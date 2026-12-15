@@ -144,8 +144,9 @@ dynamic_config:
   path: "./gateway-dynamic.yaml"
 
 # 独立控制台部署时数据面节点配置注册地址与共享令牌
-# node:
-#   console_url: "http://127.0.0.1:9001"
+# console:
+#   enabled: false
+#   url: "http://127.0.0.1:9001"
 #   token: "<SHARED_NODE_TOKEN>"
 ```
 

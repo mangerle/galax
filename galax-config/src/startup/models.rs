@@ -369,57 +369,6 @@ impl std::fmt::Debug for AdminDatabaseConfig {
     }
 }
 
-/// 网关节点静态身份与内部通信配置。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct NodeConfig {
-    /// 节点唯一标识；留空时按主机名与业务端口自动生成
-    #[serde(default)]
-    pub id: String,
-    /// 节点只读运行态接口外部可达地址，例如 `http://10.0.0.8:9000`；
-    /// 留空时默认 `http://127.0.0.1:{observability.port}`
-    #[serde(default)]
-    pub api_url: String,
-    /// 独立部署控制台的地址；配置后节点会周期性向该控制台发送注册心跳
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub console_url: Option<String>,
-    /// 节点内部接口与注册心跳共享的鉴权令牌（独立部署时必填）
-    #[serde(default)]
-    pub token: SecretString,
-}
-
-impl NodeConfig {
-    /// 返回生效的节点标识；未显式配置时使用 `主机名-业务端口` 兜底。
-    pub fn effective_id(&self, config: &GatewayConfig) -> String {
-        let explicit = self.id.trim();
-        if !explicit.is_empty() {
-            return explicit.to_string();
-        }
-        let host = std::env::var("HOSTNAME")
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| "galax".to_string());
-        let port = if config.http.enabled {
-            config.http.port
-        } else if config.tls.enabled {
-            config.tls.port
-        } else {
-            config.console.port
-        };
-        format!("{host}-{port}")
-    }
-
-    /// 返回生效的节点只读接口地址；未显式配置时回退本机可观测性端口。
-    pub fn effective_api_url(&self, config: &GatewayConfig) -> String {
-        let explicit = self.api_url.trim().trim_end_matches('/');
-        if !explicit.is_empty() {
-            return explicit.to_string();
-        }
-        format!("http://127.0.0.1:{}", config.observability.port)
-    }
-}
-
 /// 控制台管理服务配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -440,6 +389,12 @@ pub struct AdminConsoleConfig {
     /// 管理端独立数据库配置；console.enabled=true 时必填
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub database: Option<AdminDatabaseConfig>,
+    /// 独立控制台地址；数据面节点配置后周期上报注册心跳（例如 `http://console-host:9001`）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// 节点内部接口与心跳共享令牌（独立控制台部署或配置 console.url 时必填）
+    #[serde(default)]
+    pub token: SecretString,
 }
 
 impl AdminConsoleConfig {
@@ -458,6 +413,8 @@ impl Default for AdminConsoleConfig {
             tls_key: None,
             standalone: false,
             database: None,
+            url: None,
+            token: SecretString::default(),
         }
     }
 }
@@ -551,9 +508,6 @@ pub struct GatewayConfig {
     pub observability: ObservabilityConfig,
     #[serde(default)]
     pub console: AdminConsoleConfig,
-    /// 节点身份、运行态查询地址与独立控制台注册配置
-    #[serde(default)]
-    pub node: NodeConfig,
 }
 
 impl GatewayConfig {

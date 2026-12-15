@@ -163,8 +163,6 @@ export interface PortInfo {
 
 /** 网关系统信息快照 */
 export interface SystemInfo {
-  nodeId?: string;
-  nodeApiUrl?: string;
   version: string;
   buildProfile: string;
   startedAtMs: number;
@@ -209,7 +207,6 @@ export type { RouteDefinitionDto, RouteTimeoutConfig };
 /** 节点选择器选项 */
 export interface NodeOption {
   nodeId: string;
-  name: string;
   online: boolean;
 }
 

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::admin::{AdminStore, MysqlAdminStore, NodeHeartbeat};
+use crate::admin::{AdminStore, MysqlAdminStore, NodeRegistration};
 use crate::application::{
     CertificateApplication, DiscoveryApplication, DomainApplication, McpApplication,
     PluginApplication, RouteApplication, ServiceApplication, UserApplication,
@@ -251,10 +251,15 @@ impl ConsoleService {
             LocalRuntimeView::new(self.runtime.clone(), store.clone(), system_info.clone())
                 .with_console_metrics(metrics.clone()),
         );
-        let local_node = NodeHeartbeat {
-            node_id: system_info.node_id.clone(),
-            name: system_info.node_id.clone(),
-            api_url: system_info.node_api_url.clone(),
+        let (_, service_port) = system_info.gateway_listen_info();
+        let local_ip = local_node_ip();
+        let node_id = std::net::SocketAddr::new(local_ip, service_port).to_string();
+        let local_node = NodeRegistration {
+            node_id,
+            api_url: format!(
+                "http://{}",
+                std::net::SocketAddr::new(local_ip, system_info.observability.port)
+            ),
             version: system_info.version.clone(),
             started_at: system_info.started_at_ms,
             metadata: String::new(),
@@ -363,4 +368,13 @@ impl pingora::services::Service for ConsoleService {
     fn threads(&self) -> Option<usize> {
         Some(self.background_threads)
     }
+}
+
+/// 推导本机对外通信 IP；无法确定路由时回退回环地址。
+fn local_node_ip() -> std::net::IpAddr {
+    crate::runtime::detect_local_ip_for_ip(
+        std::net::IpAddr::V4(std::net::Ipv4Addr::new(192, 0, 2, 1)),
+        9,
+    )
+    .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
 }

@@ -120,16 +120,17 @@ fn setup_console(ctx: RuntimeServiceContext<'_>) -> Result<()> {
 
 /// 构建独立控制台模式的节点注册心跳服务。
 fn setup_node_heartbeat(ctx: RuntimeServiceContext<'_>) -> Result<()> {
-    let Some(console_url) = ctx.config.node.console_url.clone() else {
+    let Some(console_url) = ctx.config.console.url.clone() else {
         return Ok(());
     };
     if ctx.node_token.is_empty() {
-        anyhow::bail!("配置 node.console_url 时必须配置 node.token");
+        anyhow::bail!("配置 console.url 时必须配置 console.token");
     }
+    let (_, service_port) = ctx.system_info.gateway_listen_info();
     let heartbeat = NodeHeartbeat {
-        node_id: ctx.system_info.node_id.clone(),
-        name: ctx.system_info.node_id.clone(),
-        api_url: ctx.system_info.node_api_url.clone(),
+        ip: String::new(),
+        service_port,
+        observability_port: ctx.system_info.observability.port,
         version: ctx.system_info.version.clone(),
         started_at: ctx.system_info.started_at_ms,
         metadata: String::new(),
@@ -195,7 +196,7 @@ pub fn assemble_server(
         env!("CARGO_PKG_VERSION").to_string(),
         env!("BUILD_PROFILE").to_string(),
     );
-    let node_token = config.node.token.expose_secret().to_string();
+    let node_token = config.console.token.expose_secret().to_string();
     // 透传 pingora 段配置;take 仅掏空 pingora 字段,其余字段在下方各 setup 中继续借用。
     let pingora_conf = match config.pingora.take() {
         Some(val) => {
@@ -293,7 +294,7 @@ fn run_console_only(args: Vec<OsString>) -> Result<()> {
     );
     let dynamic_config = config.dynamic_config.clone();
     let console_config = config.console.clone();
-    let node_token = config.node.token.expose_secret().to_string();
+    let node_token = config.console.token.expose_secret().to_string();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

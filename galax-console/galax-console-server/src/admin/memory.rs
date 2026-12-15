@@ -7,7 +7,7 @@ use galax_config::StoreError;
 use parking_lot::Mutex;
 
 use super::{
-    AdminStore, AuditLogEntry, NODE_ONLINE_TTL_SECS, NewAuditLog, NodeHeartbeat, NodeRecord,
+    AdminStore, AuditLogEntry, NODE_ONLINE_TTL_SECS, NewAuditLog, NodeRecord, NodeRegistration,
     normalize_username,
 };
 use crate::models::{UserDefinition, UserRole};
@@ -26,7 +26,7 @@ struct MemoryState {
 }
 
 struct StoredNode {
-    heartbeat: NodeHeartbeat,
+    registration: NodeRegistration,
     last_heartbeat_at: i64,
 }
 
@@ -281,14 +281,14 @@ impl AdminStore for MemoryAdminStore {
 
     async fn upsert_node_heartbeat(
         &self,
-        heartbeat: NodeHeartbeat,
+        registration: NodeRegistration,
         now: i64,
     ) -> Result<(), StoreError> {
         let mut state = self.state.lock();
         state.nodes.insert(
-            heartbeat.node_id.clone(),
+            registration.node_id.clone(),
             StoredNode {
-                heartbeat,
+                registration,
                 last_heartbeat_at: now,
             },
         );
@@ -301,18 +301,26 @@ impl AdminStore for MemoryAdminStore {
             .nodes
             .values()
             .map(|node| NodeRecord {
-                node_id: node.heartbeat.node_id.clone(),
-                name: node.heartbeat.name.clone(),
-                api_url: node.heartbeat.api_url.clone(),
-                version: node.heartbeat.version.clone(),
-                started_at: node.heartbeat.started_at,
+                node_id: node.registration.node_id.clone(),
+                api_url: node.registration.api_url.clone(),
+                version: node.registration.version.clone(),
+                started_at: node.registration.started_at,
                 last_heartbeat_at: node.last_heartbeat_at,
-                metadata: node.heartbeat.metadata.clone(),
+                metadata: node.registration.metadata.clone(),
                 online: now.saturating_sub(node.last_heartbeat_at) <= NODE_ONLINE_TTL_SECS,
             })
             .collect();
         nodes.sort_by_key(|left| std::cmp::Reverse(left.last_heartbeat_at));
         Ok(nodes)
+    }
+
+    async fn prune_expired_nodes(&self, cutoff: i64) -> Result<u64, StoreError> {
+        let mut state = self.state.lock();
+        let before = state.nodes.len();
+        state
+            .nodes
+            .retain(|_, node| node.last_heartbeat_at >= cutoff);
+        Ok((before - state.nodes.len()) as u64)
     }
 }
 
@@ -435,9 +443,8 @@ mod tests {
 
         store
             .upsert_node_heartbeat(
-                NodeHeartbeat {
+                NodeRegistration {
                     node_id: "node-1".to_string(),
-                    name: "node-1".to_string(),
                     api_url: "http://127.0.0.1:9000".to_string(),
                     version: "1.0.0".to_string(),
                     started_at: 1,
@@ -451,5 +458,25 @@ mod tests {
         assert!(nodes[0].online);
         let nodes = store.list_nodes(200).await.unwrap();
         assert!(!nodes[0].online);
+
+        // 过期清理：cutoff 之后保留、之前删除
+        store
+            .upsert_node_heartbeat(
+                NodeRegistration {
+                    node_id: "node-fresh".to_string(),
+                    api_url: "http://127.0.0.1:9001".to_string(),
+                    version: "1.0.0".to_string(),
+                    started_at: 1,
+                    metadata: String::new(),
+                },
+                500,
+            )
+            .await
+            .unwrap();
+        let removed = store.prune_expired_nodes(300).await.unwrap();
+        assert_eq!(removed, 1, "仅应清理心跳早于 cutoff 的节点");
+        let nodes = store.list_nodes(510).await.unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert_eq!(nodes[0].node_id, "node-fresh");
     }
 }

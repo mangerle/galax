@@ -18,6 +18,10 @@ pub(crate) use mysql::MysqlAdminStore;
 
 /// 节点在线判定窗口（秒）：最近一次心跳在该窗口内视为在线。
 pub(crate) const NODE_ONLINE_TTL_SECS: i64 = 30;
+/// 节点离线后记录保留时长（秒）：超过后由后台清理任务删除。
+pub(crate) const NODE_EXPIRE_AFTER_SECS: i64 = 300;
+/// 过期节点清理任务执行周期（秒）。
+pub(crate) const NODE_PRUNE_INTERVAL_SECS: u64 = 60;
 
 /// 新增审计日志记录。
 #[derive(Debug, Clone)]
@@ -45,14 +49,19 @@ pub struct AuditLogEntry {
     pub created_at: i64,
 }
 
-/// 节点心跳上报载荷。
+/// 节点心跳上报载荷（节点配置不包含运行态查询地址）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeHeartbeat {
-    pub node_id: String,
+    /// 节点上报的本机可达 IP（必填，不再回退控制台侧来源地址）
     #[serde(default)]
-    pub name: String,
-    pub api_url: String,
+    pub ip: String,
+    /// 节点业务监听端口（HTTP，未启用时用 TLS），控制台按 IP + 该端口生成节点标识
+    #[serde(default)]
+    pub service_port: u16,
+    /// 节点 observability 监听端口，控制台按上报 IP + 该端口生成运行态查询地址
+    #[serde(default)]
+    pub observability_port: u16,
     #[serde(default)]
     pub version: String,
     #[serde(default)]
@@ -61,12 +70,21 @@ pub struct NodeHeartbeat {
     pub metadata: String,
 }
 
+/// 节点注册记录写入参数（运行态查询地址由控制台推导后写入注册表）。
+#[derive(Debug, Clone)]
+pub(crate) struct NodeRegistration {
+    pub(crate) node_id: String,
+    pub(crate) api_url: String,
+    pub(crate) version: String,
+    pub(crate) started_at: i64,
+    pub(crate) metadata: String,
+}
+
 /// 节点注册记录（含在线状态）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeRecord {
     pub node_id: String,
-    pub name: String,
     pub api_url: String,
     pub version: String,
     pub started_at: i64,
@@ -135,10 +153,12 @@ pub(crate) trait AdminStore: Send + Sync {
 
     async fn upsert_node_heartbeat(
         &self,
-        heartbeat: NodeHeartbeat,
+        registration: NodeRegistration,
         now: i64,
     ) -> Result<(), StoreError>;
     async fn list_nodes(&self, now: i64) -> Result<Vec<NodeRecord>, StoreError>;
+    /// 删除最后心跳时间早于 `cutoff` 的过期节点记录，返回删除数量。
+    async fn prune_expired_nodes(&self, cutoff: i64) -> Result<u64, StoreError>;
 }
 
 /// 用户名规范化（大小写不敏感匹配与索引键共用）。

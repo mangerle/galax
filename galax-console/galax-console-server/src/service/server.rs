@@ -3,7 +3,9 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use crate::admin::{AdminStore, MysqlAdminStore, NodeHeartbeat};
+use crate::admin::{
+    AdminStore, MysqlAdminStore, NODE_EXPIRE_AFTER_SECS, NODE_PRUNE_INTERVAL_SECS, NodeRegistration,
+};
 use crate::router::build_app_router;
 use crate::runtime::{RemoteRuntimeView, RuntimeView};
 use galax_config::{AdminConsoleConfig, ConfigStore};
@@ -26,7 +28,7 @@ pub(super) struct ConsoleServerParams {
     pub(super) tls_key: Option<String>,
     pub(super) node_token: String,
     pub(super) console_mode: ConsoleMode,
-    pub(super) local_node: Option<NodeHeartbeat>,
+    pub(super) local_node: Option<NodeRegistration>,
     pub(super) shutdown_token: CancellationToken,
 }
 
@@ -83,9 +85,18 @@ pub(super) async fn start_console_server(
     // into_make_service_with_connect_info:登录限流按客户端 IP 维度计数需要真实源地址
     let make_svc = app.into_make_service_with_connect_info::<SocketAddr>();
 
-    let heartbeat_task = local_node.map(|heartbeat| {
-        spawn_local_node_heartbeat(admin_store, heartbeat, shutdown_token.child_token())
-    });
+    let mut background_tasks = Vec::with_capacity(2);
+    background_tasks.push(spawn_node_prune_task(
+        admin_store.clone(),
+        shutdown_token.child_token(),
+    ));
+    if let Some(heartbeat) = local_node {
+        background_tasks.push(spawn_local_node_heartbeat(
+            admin_store,
+            heartbeat,
+            shutdown_token.child_token(),
+        ));
+    }
 
     let serve_result = match (tls_cert, tls_key) {
         (Some(cert), Some(key)) => {
@@ -122,16 +133,57 @@ pub(super) async fn start_console_server(
         }
     };
 
-    if let Some(handle) = heartbeat_task {
+    for handle in background_tasks {
         handle.abort();
         let _ = handle.await;
     }
     serve_result
 }
 
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or_default()
+}
+
+fn spawn_node_prune_task(
+    admin_store: Arc<dyn AdminStore>,
+    token: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval =
+            tokio::time::interval(std::time::Duration::from_secs(NODE_PRUNE_INTERVAL_SECS));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = token.cancelled() => {
+                    log::info!("过期节点清理任务收到停机信号，退出");
+                    break;
+                }
+                _ = interval.tick() => {
+                    let cutoff = now_secs().saturating_sub(NODE_EXPIRE_AFTER_SECS);
+                    match admin_store.prune_expired_nodes(cutoff).await {
+                        Ok(0) => {}
+                        Ok(count) => log::info!(
+                            "已清理 {} 条过期节点记录 [cutoff={}]",
+                            count,
+                            cutoff
+                        ),
+                        Err(error) => log::warn!(
+                            "清理过期节点记录失败，保留现有记录并等待下次重试: {}",
+                            error
+                        ),
+                    }
+                }
+            }
+        }
+    })
+}
+
 fn spawn_local_node_heartbeat(
     admin_store: Arc<dyn AdminStore>,
-    heartbeat: NodeHeartbeat,
+    heartbeat: NodeRegistration,
     token: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -142,10 +194,7 @@ fn spawn_local_node_heartbeat(
             tokio::select! {
                 _ = token.cancelled() => break,
                 _ = interval.tick() => {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|duration| duration.as_secs() as i64)
-                        .unwrap_or_default();
+                    let now = now_secs();
                     if let Err(error) = admin_store.upsert_node_heartbeat(heartbeat.clone(), now).await {
                         log::warn!("写入本地节点心跳失败 [node_id={}]: {error}", heartbeat.node_id);
                     }

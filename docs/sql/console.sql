@@ -42,7 +42,6 @@ CREATE TABLE IF NOT EXISTS console_login_failures (
 
 CREATE TABLE IF NOT EXISTS console_nodes (
     node_id           VARCHAR(128)  NOT NULL PRIMARY KEY,
-    name              VARCHAR(128)  NOT NULL DEFAULT '',
     api_url           VARCHAR(512)  NOT NULL,
     version           VARCHAR(64)   NOT NULL DEFAULT '',
     started_at        BIGINT        NOT NULL DEFAULT 0,

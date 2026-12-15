@@ -283,8 +283,6 @@ mod tests {
         );
         let config_store = ConfigStoreHandle::default();
         let system_info = SystemInfo {
-            node_id: "test-node".to_string(),
-            node_api_url: "http://127.0.0.1:9000".to_string(),
             version: "0.7.0-test".to_string(),
             build_profile: "debug".to_string(),
             started_at_ms: 0,
@@ -343,8 +341,6 @@ mod internal_endpoint_tests {
 
     fn test_system_info() -> SystemInfo {
         SystemInfo {
-            node_id: "test-node".to_string(),
-            node_api_url: "http://127.0.0.1:9000".to_string(),
             version: "0.7.0-test".to_string(),
             build_profile: "debug".to_string(),
             started_at_ms: 0,
@@ -428,7 +424,7 @@ mod internal_endpoint_tests {
         assert_eq!(info.status(), 200);
         let info_json: serde_json::Value =
             serde_json::from_slice(info.body()).expect("系统信息应为合法 JSON");
-        assert_eq!(info_json["nodeId"], "test-node");
+        assert_eq!(info_json["version"], "0.7.0-test");
 
         let metrics = app
             .internal_runtime_response(paths::METRICS, None, &headers)

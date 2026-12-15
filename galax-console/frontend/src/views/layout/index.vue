@@ -27,7 +27,7 @@
               :key="node.nodeId"
               :value="node.nodeId"
             >
-              {{ node.online ? '在线' : '离线' }} · {{ node.name }} ({{ node.nodeId }})
+              {{ node.online ? '在线' : '离线' }} · {{ node.nodeId }}
             </a-select-option>
           </a-select>
         </div>

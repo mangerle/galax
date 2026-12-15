@@ -152,9 +152,8 @@ async fn test_admin_mysql_live_crud_limits_audit_nodes() {
 
     store
         .upsert_node_heartbeat(
-            NodeHeartbeat {
+            NodeRegistration {
                 node_id: "node-1".to_string(),
-                name: "node-1".to_string(),
                 api_url: "http://127.0.0.1:9000".to_string(),
                 version: "1.0.0".to_string(),
                 started_at: 1,

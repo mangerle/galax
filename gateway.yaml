@@ -120,6 +120,10 @@ console:
   database:
     url: "mysql://galax_console:change_me@127.0.0.1:3306/galax_console"
     # tls_sni_servername: "mysql.internal"
+  # 独立控制台地址：仅数据面节点配置，启用后节点按 IP+业务端口自动生成标识并周期上报心跳
+  # url: "http://127.0.0.1:9001"
+  # 节点内部接口与心跳共享令牌；独立控制台部署或配置 console.url 时必填
+  # token: "shared-node-token"
 # 动态配置源规格:支持本地文件(File)、MySQL 数据库(Mysql)、Nacos 配置中心(Nacos)与 etcd v3(Etcd)。
 dynamic_config:
   # MySQL 数据库配置源:表结构需先执行 docs/sql/mysql.sql 初始化。
@@ -142,14 +146,3 @@ dynamic_config:
   # key: "/galax/dynamic-config"
   # username: "root"        # 可选,与 password 必须成对配置
   # password: "password"
-
-# 节点身份与独立控制台协同配置。
-node:
-  # 节点唯一标识，留空默认「主机名-业务端口」
-  # id: "gateway-1"
-  # 节点只读运行态接口外部可达地址（独立控制台远程查询节点时使用）
-  # api_url: "http://127.0.0.1:9000"
-  # 独立控制台地址：配置后本节点周期性向该控制台上报注册心跳（仅数据面节点需要）
-  # console_url: "http://127.0.0.1:9001"
-  # 节点内部接口与心跳共享令牌；独立部署控制台或配置 console_url 时必填
-  # token: "shared-node-token"

@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use galax_console_server::NodeHeartbeat;
+use galax_console_server::runtime::detect_local_ip_for_url;
 use galax_console_server::runtime::paths::NODE_TOKEN_HEADER;
 use reqwest::Client;
 use tokio_util::sync::CancellationToken;
@@ -69,6 +70,18 @@ impl pingora::services::Service for NodeHeartbeatService {
             }
         };
         let url = format!("{}/api/internal/nodes/heartbeat", self.console_url);
+        let mut heartbeat = self.heartbeat.clone();
+        if heartbeat.ip.trim().is_empty()
+            && let Some(ip) = detect_local_ip_for_url(&self.console_url).await
+        {
+            heartbeat.ip = ip.to_string();
+        }
+        if heartbeat.ip.trim().is_empty() {
+            log::error!(
+                "无法推导本机到控制台 {} 的出站 IP，节点心跳将因缺少 ip 被控制台拒绝；请检查本机网络配置",
+                self.console_url
+            );
+        }
         let mut interval = tokio::time::interval(HEARTBEAT_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -82,10 +95,15 @@ impl pingora::services::Service for NodeHeartbeatService {
                     break;
                 }
                 _ = interval.tick() => {
+                    if heartbeat.ip.trim().is_empty()
+                        && let Some(ip) = detect_local_ip_for_url(&self.console_url).await
+                    {
+                        heartbeat.ip = ip.to_string();
+                    }
                     let request = client
                         .post(&url)
                         .header(NODE_TOKEN_HEADER, &self.token)
-                        .json(&self.heartbeat);
+                        .json(&heartbeat);
                     match tokio::time::timeout(HEARTBEAT_TIMEOUT, request.send()).await {
                         Ok(Ok(response)) if response.status().is_success() => {}
                         Ok(Ok(response)) => {

@@ -16,10 +16,6 @@ pub struct PortInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SystemInfo {
-    /// 节点唯一标识（用于节点注册表与多节点运行态查询）
-    pub node_id: String,
-    /// 节点只读运行态接口外部可达地址
-    pub node_api_url: String,
     /// 网关版本号,取自 `galax` crate 的 `CARGO_PKG_VERSION`
     pub version: String,
     /// 编译模式, "debug" 或 "release"
@@ -121,12 +117,8 @@ impl SystemInfo {
         };
 
         let tcp_keepalive = config.timeout.tcp_keepalive.as_ref();
-        let node_id = config.node.effective_id(config);
-        let node_api_url = config.node.effective_api_url(config);
 
         Self {
-            node_id,
-            node_api_url,
             version,
             build_profile,
             started_at_ms,

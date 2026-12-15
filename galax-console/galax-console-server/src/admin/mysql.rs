@@ -9,7 +9,7 @@ use sqlx::MySqlPool;
 use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
 
 use super::{
-    AdminStore, AuditLogEntry, NODE_ONLINE_TTL_SECS, NewAuditLog, NodeHeartbeat, NodeRecord,
+    AdminStore, AuditLogEntry, NODE_ONLINE_TTL_SECS, NewAuditLog, NodeRecord, NodeRegistration,
     normalize_username, role_from_str, role_to_str,
 };
 use crate::models::{UserDefinition, UserRole};
@@ -438,24 +438,22 @@ impl AdminStore for MysqlAdminStore {
 
     async fn upsert_node_heartbeat(
         &self,
-        heartbeat: NodeHeartbeat,
+        registration: NodeRegistration,
         now: i64,
     ) -> Result<(), StoreError> {
-        let node_id = truncate_chars(&heartbeat.node_id, 128);
-        let name = truncate_chars(&heartbeat.name, 128);
-        let api_url = truncate_chars(&heartbeat.api_url, 512);
-        let version = truncate_chars(&heartbeat.version, 64);
-        let metadata = truncate_chars(&heartbeat.metadata, 1024);
+        let node_id = truncate_chars(&registration.node_id, 128);
+        let api_url = truncate_chars(&registration.api_url, 512);
+        let version = truncate_chars(&registration.version, 64);
+        let metadata = truncate_chars(&registration.metadata, 1024);
         run_db("更新节点心跳", async {
             sqlx::query(
-                "INSERT INTO console_nodes (node_id, name, api_url, version, started_at, last_heartbeat_at, metadata) VALUES (?, ?, ?, ?, ?, ?, ?) \
-                 ON DUPLICATE KEY UPDATE name = VALUES(name), api_url = VALUES(api_url), version = VALUES(version), started_at = VALUES(started_at), last_heartbeat_at = VALUES(last_heartbeat_at), metadata = VALUES(metadata)",
+                "INSERT INTO console_nodes (node_id, api_url, version, started_at, last_heartbeat_at, metadata) VALUES (?, ?, ?, ?, ?, ?) \
+                 ON DUPLICATE KEY UPDATE api_url = VALUES(api_url), version = VALUES(version), started_at = VALUES(started_at), last_heartbeat_at = VALUES(last_heartbeat_at), metadata = VALUES(metadata)",
             )
             .bind(node_id)
-            .bind(name)
             .bind(api_url)
             .bind(version)
-            .bind(heartbeat.started_at)
+            .bind(registration.started_at)
             .bind(now)
             .bind(metadata)
             .execute(&self.pool)
@@ -466,10 +464,10 @@ impl AdminStore for MysqlAdminStore {
     }
 
     async fn list_nodes(&self, now: i64) -> Result<Vec<NodeRecord>, StoreError> {
-        type NodeRow = (String, String, String, String, i64, i64, String);
+        type NodeRow = (String, String, String, i64, i64, String);
         let rows: Vec<NodeRow> = run_db("查询注册节点", async {
             sqlx::query_as(
-                "SELECT node_id, name, api_url, version, started_at, last_heartbeat_at, metadata FROM console_nodes ORDER BY last_heartbeat_at DESC",
+                "SELECT node_id, api_url, version, started_at, last_heartbeat_at, metadata FROM console_nodes ORDER BY last_heartbeat_at DESC",
             )
             .fetch_all(&self.pool)
             .await
@@ -478,11 +476,10 @@ impl AdminStore for MysqlAdminStore {
         Ok(rows
             .into_iter()
             .map(
-                |(node_id, name, api_url, version, started_at, last_heartbeat_at, metadata)| {
+                |(node_id, api_url, version, started_at, last_heartbeat_at, metadata)| {
                     let online = now.saturating_sub(last_heartbeat_at) <= NODE_ONLINE_TTL_SECS;
                     NodeRecord {
                         node_id,
-                        name,
                         api_url,
                         version,
                         started_at,
@@ -493,6 +490,17 @@ impl AdminStore for MysqlAdminStore {
                 },
             )
             .collect())
+    }
+
+    async fn prune_expired_nodes(&self, cutoff: i64) -> Result<u64, StoreError> {
+        let result = run_db("清理过期节点记录", async {
+            sqlx::query("DELETE FROM console_nodes WHERE last_heartbeat_at < ?")
+                .bind(cutoff)
+                .execute(&self.pool)
+                .await
+        })
+        .await?;
+        Ok(result.rows_affected())
     }
 }
 

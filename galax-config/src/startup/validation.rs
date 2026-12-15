@@ -14,7 +14,6 @@ impl GatewayConfig {
         self.validate_observability()?;
         self.ensure_no_port_conflict()?;
         self.validate_console()?;
-        self.validate_node()?;
         self.validate_discovery()?;
         if self.background_threads == 0 {
             anyhow::bail!("background_threads 必须大于 0");
@@ -190,6 +189,26 @@ impl GatewayConfig {
     }
 
     fn validate_console(&self) -> anyhow::Result<()> {
+        if let Some(url) = self.console.url.as_deref() {
+            let url = url.trim();
+            if url.is_empty() {
+                anyhow::bail!("console.url 不能为空字符串");
+            }
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                anyhow::bail!("console.url 必须以 http:// 或 https:// 开头: {url}");
+            }
+            if self.console.token.is_empty() {
+                anyhow::bail!("配置 console.url 时必须同时配置 console.token");
+            }
+            if !self.observability.enabled {
+                anyhow::bail!(
+                    "配置 console.url 时必须启用 observability，供独立控制台查询节点运行态"
+                );
+            }
+        }
+        if self.console.standalone && !self.console.enabled {
+            anyhow::bail!("console.standalone=true 时必须同时设置 console.enabled=true");
+        }
         if !self.console.enabled {
             return Ok(());
         }
@@ -235,9 +254,6 @@ impl GatewayConfig {
                 self.console.port
             );
         }
-        if self.console.standalone && !self.console.enabled {
-            anyhow::bail!("console.standalone=true 时必须同时设置 console.enabled=true");
-        }
         let Some(database) = self.console.database.as_ref() else {
             anyhow::bail!("启用控制台时必须配置 console.database（管理端独立 MySQL 数据库）");
         };
@@ -249,36 +265,8 @@ impl GatewayConfig {
         {
             anyhow::bail!("console.database.tls_sni_servername 不能为空");
         }
-        if self.console.standalone && self.node.token.is_empty() {
-            anyhow::bail!("独立控制台部署时必须配置 node.token（节点内部接口与心跳鉴权令牌）");
-        }
-        Ok(())
-    }
-
-    fn validate_node(&self) -> anyhow::Result<()> {
-        if let Some(url) = self.node.console_url.as_deref() {
-            let url = url.trim();
-            if url.is_empty() {
-                anyhow::bail!("node.console_url 不能为空字符串");
-            }
-            if !url.starts_with("http://") && !url.starts_with("https://") {
-                anyhow::bail!("node.console_url 必须以 http:// 或 https:// 开头: {url}");
-            }
-            if self.node.token.is_empty() {
-                anyhow::bail!("配置 node.console_url 时必须同时配置 node.token");
-            }
-            if !self.observability.enabled {
-                anyhow::bail!(
-                    "配置 node.console_url 时必须启用 observability，供独立控制台查询节点运行态"
-                );
-            }
-        }
-        let api_url = self.node.api_url.trim();
-        if !api_url.is_empty()
-            && !api_url.starts_with("http://")
-            && !api_url.starts_with("https://")
-        {
-            anyhow::bail!("node.api_url 必须以 http:// 或 https:// 开头: {api_url}");
+        if self.console.standalone && self.console.token.is_empty() {
+            anyhow::bail!("独立控制台部署时必须配置 console.token（节点内部接口与心跳鉴权令牌）");
         }
         Ok(())
     }

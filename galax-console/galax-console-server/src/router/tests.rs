@@ -1,0 +1,464 @@
+use std::fs;
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use galax_config::{ConfigStore, FileConfigStore};
+use galax_core::Gateway;
+use galax_lb::LoadBalancerRegistry;
+use galax_model::{RuntimeConfig, TimeoutConfig};
+use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Validation};
+use tempfile::{TempDir, tempdir};
+
+use super::*;
+use crate::admin::{AdminStore, memory::MemoryAdminStore};
+use crate::runtime::{LocalRuntimeView, RuntimeView};
+use crate::service::{AppStateInit, ConsoleMetrics, ConsoleMode, PortInfo, SystemInfo};
+
+async fn spawn_test_console() -> (TempDir, SocketAddr, tokio::task::JoinHandle<()>) {
+    let dir = tempdir().expect("临时目录应创建成功");
+    let path = dir.path().join("gateway-dynamic.yaml");
+    fs::write(&path, "{}\n").expect("测试配置应写入成功");
+    let config_store: Arc<dyn ConfigStore> =
+        Arc::new(FileConfigStore::new(path).expect("测试配置仓库应创建成功"));
+    let lb_registry = Arc::new(LoadBalancerRegistry::new(std::collections::HashMap::new()));
+    let runtime = Arc::new(
+        Gateway::new(
+            lb_registry,
+            RuntimeConfig::default(),
+            TimeoutConfig::default(),
+            None,
+        )
+        .expect("测试网关实例应创建成功"),
+    );
+    let secret = b"0123456789abcdef0123456789abcdef";
+    let mut jwt_validation = Validation::new(Algorithm::HS256);
+    jwt_validation.validate_nbf = true;
+    jwt_validation.set_required_spec_claims(&["exp", "sub"]);
+    let system_info = Arc::new(SystemInfo {
+        version: "0.7.0-test".to_string(),
+        build_profile: "debug".to_string(),
+        started_at_ms: 0,
+        http: PortInfo {
+            enabled: true,
+            port: 8080,
+        },
+        tls: PortInfo {
+            enabled: false,
+            port: 8443,
+        },
+        observability: PortInfo {
+            enabled: false,
+            port: 9090,
+        },
+        console_port: 0,
+        pingora_threads: Some(2),
+        connect_timeout_secs: None,
+        read_timeout_secs: None,
+        write_timeout_secs: None,
+        idle_timeout_secs: None,
+        tcp_keepalive_idle_secs: None,
+        tcp_keepalive_interval_secs: None,
+        tcp_keepalive_count: None,
+        dynamic_route: false,
+        dynamic_config_type: "File".to_string(),
+        dynamic_config_detail: "test.yaml".to_string(),
+        discovery_types: vec![],
+        log_level: "info".to_string(),
+        log_format: "compact".to_string(),
+    });
+    let admin_store: Arc<dyn AdminStore> = Arc::new(MemoryAdminStore::new());
+    let runtime_view: Arc<dyn RuntimeView> = Arc::new(LocalRuntimeView::new(
+        runtime,
+        config_store.clone(),
+        system_info.clone(),
+    ));
+    let state = Arc::new(AppState::new(AppStateInit {
+        config_store,
+        admin_store,
+        runtime_view,
+        system_info,
+        metrics: Arc::new(ConsoleMetrics::try_new().expect("测试指标应创建成功")),
+        jwt_encoding_key: EncodingKey::from_secret(secret).expect("编码密钥应创建成功"),
+        jwt_decoding_key: DecodingKey::from_secret(secret).expect("解码密钥应创建成功"),
+        jwt_validation,
+        node_token: "test-node-token".to_string(),
+        console_mode: ConsoleMode::Embedded,
+    }));
+    let app = build_app_router(state);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("测试端口应绑定成功");
+    let addr = listener.local_addr().expect("应能读取本地监听地址");
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+    (dir, addr, handle)
+}
+
+#[tokio::test]
+async fn console_router_enforces_auth_rbac_rest_and_security_headers() {
+    let (_dir, addr, server_handle) = spawn_test_console().await;
+    let base = format!("http://{addr}/api");
+    let client = reqwest::Client::new();
+
+    // 1. 公开接口状态与安全响应头校验
+    let status_resp = client
+        .get(format!("{base}/setup/status"))
+        .send()
+        .await
+        .expect("setup/status 请求应成功");
+    assert_eq!(status_resp.status(), StatusCode::OK);
+    assert_eq!(
+        status_resp
+            .headers()
+            .get("x-frame-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    assert_eq!(
+        status_resp
+            .headers()
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    let body: serde_json::Value = status_resp.json().await.expect("JSON 解析应成功");
+    assert_eq!(body["data"]["initialized"], false);
+
+    // 2. 首次初始化管理员并获取 admin JWT
+    let init_resp = client
+        .post(format!("{base}/setup/init"))
+        .json(&serde_json::json!({
+            "username": "admin",
+            "password": "AdminPassword123"
+        }))
+        .send()
+        .await
+        .expect("setup/init 请求应成功");
+    assert_eq!(init_resp.status(), StatusCode::OK);
+    let init_json: serde_json::Value = init_resp.json().await.expect("初始化响应应为 JSON");
+    let admin_token = init_json["data"]["token"]
+        .as_str()
+        .expect("初始化应签发 token")
+        .to_string();
+
+    // 3. 管理员创建普通用户并登录获取 user JWT
+    let create_user_resp = client
+        .post(format!("{base}/users"))
+        .bearer_auth(&admin_token)
+        .json(&serde_json::json!({
+            "username": "alice",
+            "password": "UserPassword123",
+            "role": "user"
+        }))
+        .send()
+        .await
+        .expect("创建普通用户请求应成功");
+    assert_eq!(create_user_resp.status(), StatusCode::CREATED);
+
+    let login_resp = client
+        .post(format!("{base}/session/login"))
+        .json(&serde_json::json!({
+            "username": "alice",
+            "password": "UserPassword123",
+            "remember": false
+        }))
+        .send()
+        .await
+        .expect("普通用户登录请求应成功");
+    assert_eq!(login_resp.status(), StatusCode::OK);
+    let login_json: serde_json::Value = login_resp.json().await.expect("登录响应应为 JSON");
+    let user_token = login_json["data"]["token"]
+        .as_str()
+        .expect("登录应签发 token")
+        .to_string();
+
+    // 4. RBAC 边界：普通用户被拒绝访问 /users 与 /tls-certificates，但可安全访问轻量 /tls-certificates/names
+    assert_eq!(
+        client
+            .get(format!("{base}/users"))
+            .bearer_auth(&user_token)
+            .send()
+            .await
+            .expect("请求应完成")
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/tls-certificates"))
+            .bearer_auth(&user_token)
+            .send()
+            .await
+            .expect("请求应完成")
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/tls-certificates/names"))
+            .bearer_auth(&user_token)
+            .send()
+            .await
+            .expect("请求应完成")
+            .status(),
+        StatusCode::OK
+    );
+
+    // 5. 严格 REST 语义：域名创建 201、重复 409、更新 200
+    let domain_payload = serde_json::json!({
+        "host": "app.example.com",
+        "https_mode": "off",
+        "certificate_id": null
+    });
+    assert_eq!(
+        client
+            .post(format!("{base}/domains"))
+            .bearer_auth(&user_token)
+            .json(&domain_payload)
+            .send()
+            .await
+            .expect("创建域名请求应完成")
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/domains"))
+            .bearer_auth(&user_token)
+            .json(&domain_payload)
+            .send()
+            .await
+            .expect("重复创建域名请求应完成")
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        client
+            .put(format!("{base}/domains/app.example.com"))
+            .bearer_auth(&user_token)
+            .json(&domain_payload)
+            .send()
+            .await
+            .expect("更新域名请求应完成")
+            .status(),
+        StatusCode::OK
+    );
+
+    // 6. 发现源严格创建返回 201 Created，重名返回 409 Conflict
+    let discovery_payload = serde_json::json!({
+        "type": "Static",
+        "id": "static-test",
+        "enabled": true,
+        "services": {
+            "demo-svc": [
+                { "ip": "127.0.0.1", "port": 8081, "weight": 1 }
+            ]
+        }
+    });
+    assert_eq!(
+        client
+            .post(format!("{base}/discovery-sources"))
+            .bearer_auth(&admin_token)
+            .json(&discovery_payload)
+            .send()
+            .await
+            .expect("创建发现源请求应完成")
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/discovery-sources"))
+            .bearer_auth(&admin_token)
+            .json(&discovery_payload)
+            .send()
+            .await
+            .expect("重复创建发现源请求应完成")
+            .status(),
+        StatusCode::CONFLICT
+    );
+
+    // 6.1 运行时只读视图：系统信息、指标与服务列表通过 RuntimeView 聚合
+    let info_resp = client
+        .get(format!("{base}/system/info"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .expect("系统信息请求应完成");
+    assert_eq!(info_resp.status(), StatusCode::OK);
+    let info_json: serde_json::Value = info_resp.json().await.expect("系统信息应为 JSON");
+    assert_eq!(info_json["data"]["version"], "0.7.0-test");
+    let metrics_resp = client
+        .get(format!("{base}/system/metrics"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .expect("指标请求应完成");
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    let metrics_json: serde_json::Value = metrics_resp.json().await.expect("指标应为 JSON");
+    assert!(metrics_json["data"].get("routesCount").is_some());
+    let services_resp = client
+        .get(format!("{base}/services"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .expect("服务列表请求应完成");
+    assert_eq!(services_resp.status(), StatusCode::OK);
+
+    // 7. 审计日志：受保护写操作已落管理端审计日志，普通用户不可读
+    assert_eq!(
+        client
+            .get(format!("{base}/audit-logs"))
+            .bearer_auth(&user_token)
+            .send()
+            .await
+            .expect("请求应完成")
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let audit_resp = client
+        .get(format!("{base}/audit-logs?limit=50"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .expect("审计日志请求应完成");
+    assert_eq!(audit_resp.status(), StatusCode::OK);
+    let audit_json: serde_json::Value = audit_resp.json().await.expect("审计日志应为 JSON");
+    let logs = audit_json["data"].as_array().expect("审计日志应为数组");
+    assert!(
+        logs.iter().any(|log| log["username"] == "admin"
+            && log["action"]
+                .as_str()
+                .is_some_and(|action| action.starts_with("user_management:"))),
+        "应记录管理员创建用户审计日志: {logs:?}"
+    );
+    assert!(
+        logs.iter()
+            .any(|log| log["username"] == "alice" && log["path"] == "/api/domains"),
+        "应记录普通用户配置变更审计日志: {logs:?}"
+    );
+
+    // 8. 节点注册心跳与节点列表
+    let heartbeat_body = serde_json::json!({
+        "ip": "10.0.0.11",
+        "servicePort": 8000,
+        "observabilityPort": 9100,
+        "version": "1.0.0",
+        "startedAt": 1,
+        "metadata": ""
+    });
+    assert_eq!(
+        client
+            .post(format!("{base}/internal/nodes/heartbeat"))
+            .json(&heartbeat_body)
+            .send()
+            .await
+            .expect("心跳请求应完成")
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/internal/nodes/heartbeat"))
+            .header("x-galax-node-token", "test-node-token")
+            .json(&heartbeat_body)
+            .send()
+            .await
+            .expect("心跳请求应完成")
+            .status(),
+        StatusCode::OK
+    );
+    let nodes_resp = client
+        .get(format!("{base}/nodes"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .expect("节点列表请求应完成");
+    assert_eq!(nodes_resp.status(), StatusCode::OK);
+    let nodes_json: serde_json::Value = nodes_resp.json().await.expect("节点列表应为 JSON");
+    let nodes = nodes_json["data"].as_array().expect("节点列表应为数组");
+    assert!(nodes.iter().any(|node| node["nodeId"] == "10.0.0.11:8000"
+        && node["online"] == true
+        && node["apiUrl"] == "http://10.0.0.11:9100"));
+
+    // 8.1 缺少或非法 ip 的心跳必须拒绝
+    let missing_ip_heartbeat = serde_json::json!({
+        "servicePort": 8100,
+        "observabilityPort": 9200,
+        "version": "1.0.0",
+        "startedAt": 1,
+        "metadata": ""
+    });
+    assert_eq!(
+        client
+            .post(format!("{base}/internal/nodes/heartbeat"))
+            .header("x-galax-node-token", "test-node-token")
+            .json(&missing_ip_heartbeat)
+            .send()
+            .await
+            .expect("缺少 IP 的心跳请求应完成")
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let invalid_ip_heartbeat = serde_json::json!({
+        "ip": "not-an-ip",
+        "servicePort": 8100,
+        "observabilityPort": 9200,
+        "version": "1.0.0",
+        "startedAt": 1,
+        "metadata": ""
+    });
+    assert_eq!(
+        client
+            .post(format!("{base}/internal/nodes/heartbeat"))
+            .header("x-galax-node-token", "test-node-token")
+            .json(&invalid_ip_heartbeat)
+            .send()
+            .await
+            .expect("非法 IP 心跳请求应完成")
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let options_resp = client
+        .get(format!("{base}/nodes/options"))
+        .bearer_auth(&user_token)
+        .send()
+        .await
+        .expect("节点选项请求应完成");
+    assert_eq!(options_resp.status(), StatusCode::OK);
+    let options_json: serde_json::Value = options_resp.json().await.expect("节点选项应为 JSON");
+    assert_eq!(options_json["data"]["mode"], "embedded");
+    assert!(
+        options_json["data"]["nodes"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["nodeId"] == "10.0.0.11:8000"))
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/system/metrics?node_id=cluster"))
+            .bearer_auth(&admin_token)
+            .send()
+            .await
+            .expect("集群指标请求应完成")
+            .status(),
+        StatusCode::OK
+    );
+
+    // 9. 未匹配 /api/** 返回 404 JSON
+    let not_found_resp = client
+        .get(format!("{base}/does-not-exist"))
+        .send()
+        .await
+        .expect("404 请求应完成");
+    assert_eq!(not_found_resp.status(), StatusCode::NOT_FOUND);
+    let nf_json: serde_json::Value = not_found_resp.json().await.expect("404 应返回 JSON");
+    assert_eq!(nf_json["code"], 404);
+
+    server_handle.abort();
+}
