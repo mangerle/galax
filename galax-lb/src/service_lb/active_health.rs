@@ -25,11 +25,19 @@ impl Drop for HealthCheckSlotGuard<'_> {
     }
 }
 
+/// 主动健康检查不可变运行态快照。
+///
+/// 将探针配置、实例状态表与预构建探测后端打包为同一发布单元，读路径一次加载即可获得
+/// 版本一致的组合，避免多次独立 `ArcSwap` 更新之间出现配置与状态表错配。
+struct ActiveHealthState {
+    config: HealthCheckRuntimeConfig,
+    health_map: HashMap<String, Arc<HealthState>>,
+    backends: HashMap<String, Backend>,
+}
+
 /// 主动健康检查跟踪器：管理探针配置、节点状态表、调度槽位并发控制及并行/串行探活执行。
 pub(super) struct ActiveHealthTracker {
-    pub(super) config: ArcSwap<HealthCheckRuntimeConfig>,
-    health_map: ArcSwap<HashMap<String, Arc<HealthState>>>,
-    health_backends: ArcSwap<HashMap<String, Backend>>,
+    state: ArcSwap<ActiveHealthState>,
     last_check_at: Mutex<Option<Instant>>,
     check_in_progress: AtomicBool,
 }
@@ -52,9 +60,11 @@ impl ActiveHealthTracker {
         };
 
         Self {
-            config: ArcSwap::new(Arc::new(hc_runtime)),
-            health_map: ArcSwap::new(Arc::new(health_map)),
-            health_backends: ArcSwap::new(Arc::new(backends)),
+            state: ArcSwap::new(Arc::new(ActiveHealthState {
+                config: hc_runtime,
+                health_map,
+                backends,
+            })),
             last_check_at: Mutex::new(None),
             check_in_progress: AtomicBool::new(false),
         }
@@ -62,19 +72,26 @@ impl ActiveHealthTracker {
 
     #[inline]
     pub(super) fn is_enabled(&self) -> bool {
-        self.config.load().enabled
+        self.state.load().config.enabled
+    }
+
+    /// 测试辅助：返回当前运行配置快照副本。
+    #[cfg(test)]
+    pub(super) fn runtime_config(&self) -> HealthCheckRuntimeConfig {
+        self.state.load().config.clone()
     }
 
     /// 实例快照更新后同步探针 Host/SNI、状态表与后端探测目标。
     pub(super) fn sync_on_instances_changed(&self, service_name: &str, nodes: &[Arc<LbNode>]) {
-        let mut hc_cfg = self.config.load_full();
-        if !hc_cfg.enabled {
+        let current = self.state.load_full();
+        if !current.config.enabled {
             return;
         }
 
         // 初始冷启动（如 DNS 解析暂未就绪导致实例列表为空）时探针可能先以 service_name 构建了 Host 头；
         // 一旦后续快照带来带 sni_host 的实例，立即重建主动健康检查器使 HTTP/HTTPS 探针 Host/SNI 生效。
         let mut rebuilt_hc = false;
+        let mut hc_cfg = current.config.clone();
         if !hc_cfg.used_sni
             && let Some(raw_cfg) = hc_cfg.raw_config.as_ref()
             && matches!(
@@ -84,13 +101,7 @@ impl ActiveHealthTracker {
             && let Some(sni) = nodes.iter().find_map(|n| n.instance.sni_host.as_deref())
         {
             let old_host = hc_cfg.probe_host.clone();
-            let rebuilt = Arc::new(HealthCheckRuntimeConfig::from_config(
-                Some(raw_cfg),
-                service_name,
-                Some(sni),
-            ));
-            self.config.store(rebuilt.clone());
-            hc_cfg = rebuilt;
+            hc_cfg = HealthCheckRuntimeConfig::from_config(Some(raw_cfg), service_name, Some(sni));
             rebuilt_hc = true;
             log::info!(
                 "服务 [{}] 首次获取到 SNI 主机名 [{}]，已刷新主动健康检查探针 Host 头（原={}）",
@@ -100,17 +111,22 @@ impl ActiveHealthTracker {
             );
         }
 
-        let old_health = self.health_map.load();
-        let prev_backends = self.health_backends.load();
-        let prev_ref = if rebuilt_hc {
+        let prev_backends = if rebuilt_hc {
             None
         } else {
-            Some(&**prev_backends)
+            Some(&current.backends)
         };
-        let (new_health, new_backends) =
-            build_initial_maps(nodes, hc_cfg.is_tls, Some(&old_health), prev_ref);
-        self.health_map.store(Arc::new(new_health));
-        self.health_backends.store(Arc::new(new_backends));
+        let (new_health, new_backends) = build_initial_maps(
+            nodes,
+            hc_cfg.is_tls,
+            Some(&current.health_map),
+            prev_backends,
+        );
+        self.state.store(Arc::new(ActiveHealthState {
+            config: hc_cfg,
+            health_map: new_health,
+            backends: new_backends,
+        }));
     }
 
     /// 热更新主动健康检查配置。
@@ -127,13 +143,20 @@ impl ActiveHealthTracker {
                     .find_map(|n| n.instance.sni_host.as_deref());
                 let hc_runtime =
                     HealthCheckRuntimeConfig::from_config(Some(cfg), service_name, fallback_sni);
-                let old_health = self.health_map.load();
-                let (new_health, new_backends) =
-                    build_initial_maps(all_nodes, hc_runtime.is_tls, Some(&old_health), None);
-                self.health_map.store(Arc::new(new_health));
-                self.health_backends.store(Arc::new(new_backends));
+                let current = self.state.load();
+                let (new_health, new_backends) = build_initial_maps(
+                    all_nodes,
+                    hc_runtime.is_tls,
+                    Some(&current.health_map),
+                    None,
+                );
+                drop(current);
                 *self.last_check_at.lock() = None;
-                self.config.store(Arc::new(hc_runtime));
+                self.state.store(Arc::new(ActiveHealthState {
+                    config: hc_runtime,
+                    health_map: new_health,
+                    backends: new_backends,
+                }));
                 log::info!(
                     "服务 [{}] 的健康检查配置已热更新（类型={}，间隔={}s）",
                     service_name,
@@ -143,11 +166,12 @@ impl ActiveHealthTracker {
             }
             None => {
                 // 禁用时同步清空实例健康状态与调度进度，避免重新启用时继承陈旧状态
-                self.config
-                    .store(Arc::new(HealthCheckRuntimeConfig::default()));
-                self.health_map.store(Arc::new(HashMap::new()));
-                self.health_backends.store(Arc::new(HashMap::new()));
                 *self.last_check_at.lock() = None;
+                self.state.store(Arc::new(ActiveHealthState {
+                    config: HealthCheckRuntimeConfig::default(),
+                    health_map: HashMap::new(),
+                    backends: HashMap::new(),
+                }));
                 log::info!("服务 [{}] 的健康检查已禁用", service_name);
             }
         }
@@ -155,8 +179,8 @@ impl ActiveHealthTracker {
 
     /// 判断给定健康检查配置与当前运行配置是否一致，供上层跳过重复重建。
     pub(super) fn is_config_unchanged(&self, config: Option<&HealthCheckConfig>) -> bool {
-        let current = self.config.load();
-        match (current.raw_config.as_ref(), config) {
+        let current = self.state.load();
+        match (current.config.raw_config.as_ref(), config) {
             (None, None) => true,
             (Some(current_cfg), Some(new_cfg)) => current_cfg == new_cfg,
             _ => false,
@@ -168,7 +192,8 @@ impl ActiveHealthTracker {
     /// 返回的守卫在析构时释放并发槽位；调用方必须将其持有至探测 future 结束（含取消场景），
     /// 避免排队前抢占导致未执行探测的服务永久停留在进行中状态。
     pub(super) fn try_acquire_slot(&self, now: Instant) -> Option<HealthCheckSlotGuard<'_>> {
-        let hc_cfg = self.config.load();
+        let state = self.state.load();
+        let hc_cfg = &state.config;
         if !hc_cfg.enabled || hc_cfg.checker.is_none() {
             return None;
         }
@@ -207,23 +232,20 @@ impl ActiveHealthTracker {
         nodes: &[Arc<LbNode>],
         metrics: &LoadBalancerMetrics,
     ) -> bool {
-        let hc_cfg = self.config.load_full();
-        let Some(checker) = hc_cfg.checker.as_ref() else {
+        let state = self.state.load_full();
+        let Some(checker) = state.config.checker.as_ref() else {
             return false;
         };
-        let is_tls = hc_cfg.is_tls;
-        let probe_timeout = hc_cfg.probe_timeout;
+        let is_tls = state.config.is_tls;
+        let probe_timeout = state.config.probe_timeout;
 
-        let health_map = self.health_map.load_full();
-        let backends = self.health_backends.load_full();
-
-        if hc_cfg.parallel && tokio::runtime::Handle::try_current().is_ok() {
+        if state.config.parallel && tokio::runtime::Handle::try_current().is_ok() {
             let futures: Vec<_> = nodes
                 .iter()
                 .map(|node| {
                     let node_c = node.clone();
-                    let state_c = health_map.get(&node.instance.instance_id).cloned();
-                    let backend_c = backends.get(&node.instance.instance_id).cloned();
+                    let state_c = state.health_map.get(&node.instance.instance_id).cloned();
+                    let backend_c = state.backends.get(&node.instance.instance_id).cloned();
                     async move {
                         check_one_node(
                             &node_c,
@@ -243,14 +265,15 @@ impl ActiveHealthTracker {
         } else {
             let mut changed = false;
             for node in nodes {
-                let state = health_map
+                let probe_state = state
+                    .health_map
                     .get(&node.instance.instance_id)
                     .map(|s| s.as_ref());
-                let backend = backends.get(&node.instance.instance_id);
+                let backend = state.backends.get(&node.instance.instance_id);
                 if check_one_node(
                     node,
                     checker.as_ref(),
-                    state,
+                    probe_state,
                     backend,
                     is_tls,
                     probe_timeout,
@@ -270,13 +293,14 @@ impl ActiveHealthTracker {
         if nodes.is_empty() {
             return Vec::new();
         }
-        let map = self.health_map.load();
-        let hc_enabled = self.config.load().enabled;
+        let state = self.state.load();
+        let hc_enabled = state.config.enabled;
         nodes
             .iter()
             .filter(|n| {
                 !hc_enabled
-                    || map
+                    || state
+                        .health_map
                         .get(&n.instance.instance_id)
                         .map(|h| h.ready())
                         .unwrap_or(true)
@@ -445,8 +469,9 @@ mod tests {
         let nodes = vec![test_node("a")];
         let tracker = ActiveHealthTracker::new("svc", &nodes, Some(&cfg));
         let old_state = tracker
-            .health_map
+            .state
             .load()
+            .health_map
             .get("a")
             .cloned()
             .expect("启用时应为实例建立健康状态");
@@ -456,14 +481,15 @@ mod tests {
         tracker.reconfigure("svc", &nodes, None);
         assert!(!tracker.is_enabled());
         assert!(
-            tracker.health_map.load().is_empty(),
+            tracker.state.load().health_map.is_empty(),
             "禁用后必须清空陈旧实例健康状态"
         );
 
         tracker.reconfigure("svc", &nodes, Some(&cfg));
         let fresh_state = tracker
-            .health_map
+            .state
             .load()
+            .health_map
             .get("a")
             .cloned()
             .expect("重新启用应重新建立状态");

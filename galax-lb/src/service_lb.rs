@@ -396,7 +396,7 @@ mod tests {
             LbPolicy::RoundRobin,
             Some(&hc_cfg),
         );
-        let initial_hc = lb.active_health.config.load();
+        let initial_hc = lb.active_health.runtime_config();
         assert!(initial_hc.enabled);
         assert!(!initial_hc.used_sni);
         assert_eq!(initial_hc.probe_host, "dns-svc");
@@ -405,7 +405,7 @@ mod tests {
         inst.sni_host = Some("api.internal.example".to_string());
         lb.update_instances_snapshot(&[Arc::new(inst)]);
 
-        let refreshed_hc = lb.active_health.config.load();
+        let refreshed_hc = lb.active_health.runtime_config();
         assert!(refreshed_hc.used_sni);
         assert_eq!(refreshed_hc.probe_host, "api.internal.example");
     }
@@ -471,7 +471,7 @@ mod tests {
             LbPolicy::RoundRobin,
             Some(&hc_cfg),
         );
-        let initial_hc = lb.active_health.config.load();
+        let initial_hc = lb.active_health.runtime_config();
         assert!(!initial_hc.used_sni);
         assert_eq!(initial_hc.probe_host, "tcp-svc");
 
@@ -479,7 +479,7 @@ mod tests {
         inst.sni_host = Some("api.internal.example".to_string());
         lb.update_instances_snapshot(&[Arc::new(inst)]);
 
-        let after_hc = lb.active_health.config.load();
+        let after_hc = lb.active_health.runtime_config();
         assert!(!after_hc.used_sni, "TCP 探针不使用 Host 头");
         assert_eq!(after_hc.probe_host, "tcp-svc");
     }
