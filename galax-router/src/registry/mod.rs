@@ -40,6 +40,9 @@ pub struct RouteRegistry<T = ()> {
 
 impl RouteRegistry<()> {
     /// 根据一组路由定义构建无附加编译载荷的路由注册中心。
+    ///
+    /// # Errors
+    /// 当任一路由缺少有效 path 断言或 method 断言配置非法时返回对应 [`RouteRegistryError`]。
     pub fn new(definitions: Vec<RouteDefinition>) -> Result<Self, RouteRegistryError> {
         Self::with_payload(definitions, |_| Ok(()))
     }
@@ -72,6 +75,10 @@ impl RouteRegistry<()> {
 
 impl<T> RouteRegistry<T> {
     /// 根据一组路由定义与载荷构建函数创建泛型路由注册中心。
+    ///
+    /// # Errors
+    /// 当任一路由缺少有效 path 断言、method 断言配置非法，或 `build_payload` 返回错误时
+    /// 返回对应 [`RouteRegistryError`]。
     pub fn with_payload<F>(
         definitions: Vec<RouteDefinition>,
         build_payload: F,
@@ -83,6 +90,10 @@ impl<T> RouteRegistry<T> {
     }
 
     /// 基于只读路由定义迭代器构建泛型路由注册中心，免除调用方全量克隆 `RouteDefinition` 数组。
+    ///
+    /// # Errors
+    /// 当任一路由缺少有效 path 断言、method 断言配置非法，或 `build_payload` 返回错误时
+    /// 返回对应 [`RouteRegistryError`]。
     pub fn with_payload_refs<'a, I, F>(
         definitions: I,
         build_payload: F,
@@ -101,6 +112,10 @@ impl<T> RouteRegistry<T> {
     }
 
     /// 按增量变更局部重建受影响的 `HostBucket<T>`（Cow 复用未受影响的桶）。
+    ///
+    /// # Errors
+    /// 当新增/更新路由缺少有效 path 断言、method 断言配置非法，或 `build_payload` 返回错误时
+    /// 返回对应 [`RouteRegistryError`]；失败不会修改旧注册中心。
     pub fn apply_route_changes_with<F>(
         &self,
         upserts: Vec<RouteDefinition>,
