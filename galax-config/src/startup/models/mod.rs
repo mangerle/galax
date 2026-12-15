@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 
 mod console;
 mod dynamic_source;
-mod logging;
 mod network;
 mod observability;
 
@@ -13,17 +12,12 @@ pub use console::{
     AdminDatabaseConfig, ConsoleAdminConfig, ConsoleServerConfig, NodeRegistrationConfig,
 };
 pub use dynamic_source::{DynamicConfigSpec, PollPolicyConfig};
-pub use logging::{
+pub use galax_model::logging::{
     AccessLogConfig, AccessLogFormat, AccessLogQueryPolicy, AnsiMode, ConsoleConfig, ConsoleTarget,
     FileLogConfig, LogConfig, LogFormat, LogRotation, TimestampConfig,
 };
 pub use network::{HttpConfig, TlsConfig};
 pub use observability::ObservabilityConfig;
-
-/// 反序列化默认值辅助：返回布尔真值。
-pub(crate) fn default_true() -> bool {
-    true
-}
 
 /// 网关启动配置。
 #[derive(Debug, Serialize, Deserialize)]

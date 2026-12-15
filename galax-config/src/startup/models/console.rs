@@ -4,7 +4,7 @@ use galax_model::SecretString;
 use serde::{Deserialize, Serialize};
 
 use super::dynamic_source::DynamicConfigSpec;
-use super::logging::LogConfig;
+use galax_model::logging::LogConfig;
 
 /// 管理端数据库配置（独立于动态配置中心数据库）。
 ///

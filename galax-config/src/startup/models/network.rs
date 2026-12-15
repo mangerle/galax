@@ -2,7 +2,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::default_true;
+/// 反序列化默认值辅助：返回布尔真值。
+fn default_true() -> bool {
+    true
+}
 
 /// 明文 HTTP 监听配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
