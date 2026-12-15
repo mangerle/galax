@@ -1,5 +1,4 @@
 use std::sync::Arc;
-use std::time::Instant;
 
 use crate::admin::{AdminStore, AuditLogStore, LoginLimitStore, NodeRegistryStore, UserStore};
 use crate::application::{
@@ -7,9 +6,8 @@ use crate::application::{
     PluginApplication, RouteApplication, ServiceApplication, UserApplication,
 };
 use galax_config::ConfigRuntime;
-use galax_console_contracts::{PluginCatalog, RuntimeView, SystemInfo, SystemMetrics};
+use galax_console_contracts::{PluginCatalog, RuntimeView, SystemInfo};
 use jsonwebtoken::{DecodingKey, EncodingKey, Validation};
-use parking_lot::Mutex;
 use tokio::sync::Semaphore;
 
 mod metrics;
@@ -51,8 +49,6 @@ pub struct AppState {
     pub(crate) jwt_validation: Validation,
     /// 首次初始化并发闸(限制 setup/init 并发,缓解 argon2 哈希 DoS)
     pub(crate) setup_semaphore: Arc<Semaphore>,
-    /// 监控指标短时快照缓存(1 秒级 TTL，避免多客户端高频轮询放大重复采集开销)
-    pub(crate) metrics_cache: Mutex<Option<(Instant, Arc<SystemMetrics>)>>,
     /// 节点内部接口与心跳共享令牌
     pub(crate) node_token: String,
     /// 宿主注入的插件校验与元数据能力
@@ -116,7 +112,6 @@ impl AppState {
             jwt_decoding_key: init.jwt_decoding_key,
             jwt_validation: init.jwt_validation,
             setup_semaphore: Arc::new(Semaphore::new(1)),
-            metrics_cache: Mutex::new(None),
             node_token: init.node_token,
             plugin_catalog: init.plugin_catalog,
             console_mode: init.console_mode,

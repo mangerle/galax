@@ -85,7 +85,7 @@ pub mod paths {
 }
 
 /// 运行态查询目标选择。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub enum NodeSelector {
     /// 未显式指定节点：选择最近心跳的在线节点。
     #[default]

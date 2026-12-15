@@ -1,10 +1,11 @@
 //! 独立部署控制台的远程运行时视图（通过节点注册表查询在线网关节点）。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
+use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 
 use super::aggregate::{
@@ -20,12 +21,25 @@ use galax_console_contracts::{
 const REMOTE_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
 /// 集群聚合时同时向节点发起的最大查询并发数。
 const MAX_CONCURRENT_NODE_QUERIES: usize = 16;
+/// 节点列表短时缓存 TTL：减少高并发请求反复查询管理端节点注册表。
+const NODE_LIST_CACHE_TTL: Duration = Duration::from_secs(1);
+/// 运行指标快照短时缓存 TTL：吸收多用户轮询造成的集群指标扇出风暴。
+const METRICS_SNAPSHOT_CACHE_TTL: Duration = Duration::from_secs(2);
+/// 运行指标缓存最大条目数，防止节点大量更替或异常查询导致内存无界增长。
+const MAX_METRICS_CACHE_ENTRIES: usize = 256;
+
+#[derive(Default)]
+struct RemoteCache {
+    nodes: Option<(Instant, Arc<Vec<NodeRecord>>)>,
+    metrics: HashMap<NodeSelector, (Instant, Arc<SystemMetrics>)>,
+}
 
 #[derive(Clone)]
 pub(crate) struct RemoteRuntimeView {
     admin_store: Arc<dyn NodeRegistryStore>,
     client: reqwest::Client,
     node_token: String,
+    cache: Arc<Mutex<RemoteCache>>,
 }
 
 impl RemoteRuntimeView {
@@ -42,18 +56,37 @@ impl RemoteRuntimeView {
             admin_store,
             client,
             node_token,
+            cache: Arc::new(Mutex::new(RemoteCache::default())),
         })
     }
 
+    async fn list_nodes_cached(&self) -> anyhow::Result<Arc<Vec<NodeRecord>>> {
+        let cached = {
+            let guard = self.cache.lock();
+            guard.nodes.as_ref().and_then(|(captured_at, nodes)| {
+                (captured_at.elapsed() < NODE_LIST_CACHE_TTL).then(|| Arc::clone(nodes))
+            })
+        };
+        if let Some(nodes) = cached {
+            return Ok(nodes);
+        }
+        let nodes = Arc::new(
+            self.admin_store
+                .list_nodes(now_secs())
+                .await
+                .map_err(|error| anyhow::anyhow!("查询节点注册表失败: {error}"))?,
+        );
+        self.cache.lock().nodes = Some((Instant::now(), Arc::clone(&nodes)));
+        Ok(nodes)
+    }
+
     async fn list_online_nodes(&self) -> anyhow::Result<Vec<NodeRecord>> {
-        let now = now_secs();
         let mut nodes: Vec<NodeRecord> = self
-            .admin_store
-            .list_nodes(now)
-            .await
-            .map_err(|error| anyhow::anyhow!("查询节点注册表失败: {error}"))?
-            .into_iter()
+            .list_nodes_cached()
+            .await?
+            .iter()
             .filter(|node| node.online)
+            .cloned()
             .collect();
         nodes.sort_by(|left, right| {
             right
@@ -76,13 +109,8 @@ impl RemoteRuntimeView {
             }
             NodeSelector::Cluster => self.list_online_nodes().await,
             NodeSelector::Node(node_id) => {
-                let now = now_secs();
-                let nodes = self
-                    .admin_store
-                    .list_nodes(now)
-                    .await
-                    .map_err(|error| anyhow::anyhow!("查询节点注册表失败: {error}"))?;
-                let Some(node) = nodes.into_iter().find(|node| node.node_id == *node_id) else {
+                let nodes = self.list_nodes_cached().await?;
+                let Some(node) = nodes.iter().find(|node| node.node_id == *node_id).cloned() else {
                     anyhow::bail!("节点 [{node_id}] 不存在");
                 };
                 if !node.online {
@@ -91,6 +119,37 @@ impl RemoteRuntimeView {
                 Ok(vec![node])
             }
         }
+    }
+
+    fn cached_metrics(&self, selector: &NodeSelector) -> Option<Arc<SystemMetrics>> {
+        let guard = self.cache.lock();
+        guard
+            .metrics
+            .get(selector)
+            .and_then(|(captured_at, metrics)| {
+                (captured_at.elapsed() < METRICS_SNAPSHOT_CACHE_TTL).then(|| Arc::clone(metrics))
+            })
+    }
+
+    fn store_metrics(&self, selector: NodeSelector, metrics: Arc<SystemMetrics>) {
+        let mut guard = self.cache.lock();
+        guard
+            .metrics
+            .retain(|_, (captured_at, _)| captured_at.elapsed() < METRICS_SNAPSHOT_CACHE_TTL);
+        if guard.metrics.len() < MAX_METRICS_CACHE_ENTRIES {
+            guard.metrics.insert(selector, (Instant::now(), metrics));
+        }
+    }
+
+    async fn fetch_metrics(&self, selector: &NodeSelector) -> anyhow::Result<SystemMetrics> {
+        let nodes = self.resolve_nodes(selector).await?;
+        if *selector != NodeSelector::Cluster {
+            return self.request_node_json(&nodes[0], paths::METRICS, &[]).await;
+        }
+        let snapshots = self
+            .fetch_many::<SystemMetrics>(&nodes, paths::METRICS, &[])
+            .await?;
+        Ok(aggregate_metrics(snapshots))
     }
 
     async fn request_node_json<T: DeserializeOwned>(
@@ -215,14 +274,12 @@ impl RuntimeView for RemoteRuntimeView {
     }
 
     async fn metrics(&self, selector: &NodeSelector) -> anyhow::Result<SystemMetrics> {
-        let nodes = self.resolve_nodes(selector).await?;
-        if *selector != NodeSelector::Cluster {
-            return self.request_node_json(&nodes[0], paths::METRICS, &[]).await;
+        if let Some(cached) = self.cached_metrics(selector) {
+            return Ok((*cached).clone());
         }
-        let snapshots = self
-            .fetch_many::<SystemMetrics>(&nodes, paths::METRICS, &[])
-            .await?;
-        Ok(aggregate_metrics(snapshots))
+        let metrics = self.fetch_metrics(selector).await?;
+        self.store_metrics(selector.clone(), Arc::new(metrics.clone()));
+        Ok(metrics)
     }
 
     async fn service_names(&self, selector: &NodeSelector) -> anyhow::Result<Vec<ServiceNameItem>> {
@@ -425,5 +482,125 @@ mod tests {
             .await
             .expect_err("无在线节点应返回错误");
         assert!(error.to_string().contains("没有在线"));
+    }
+    #[tokio::test]
+    async fn remote_runtime_view_caches_metrics_per_selector() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let route_hits = hits.clone();
+        let app = axum::Router::new().route(
+            paths::METRICS,
+            get(move || {
+                let hits = route_hits.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    axum::Json(SystemMetrics::default())
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("测试节点端口应绑定成功");
+        let addr = listener.local_addr().expect("应能读取监听地址");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let admin_store = Arc::new(MemoryAdminStore::new());
+        admin_store
+            .upsert_node_heartbeat(
+                NodeRegistration {
+                    node_id: "node-1".to_string(),
+                    api_url: format!("http://{addr}"),
+                    version: "1.0.0".to_string(),
+                    started_at: 1,
+                    metadata: String::new(),
+                },
+                now_secs(),
+            )
+            .await
+            .expect("写入节点心跳应成功");
+        let view = RemoteRuntimeView::new(admin_store, String::new()).expect("构造远程视图应成功");
+
+        view.metrics(&NodeSelector::Cluster)
+            .await
+            .expect("首次集群指标查询应成功");
+        view.metrics(&NodeSelector::Cluster)
+            .await
+            .expect("缓存命中集群指标查询应成功");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "集群指标扇出应命中短时缓存");
+
+        view.metrics(&NodeSelector::Latest)
+            .await
+            .expect("首次最近节点指标查询应成功");
+        view.metrics(&NodeSelector::Latest)
+            .await
+            .expect("缓存命中最近节点指标查询应成功");
+        assert_eq!(hits.load(Ordering::SeqCst), 2, "不同节点选择维度应独立缓存");
+
+        server.abort();
+    }
+
+    struct CountingNodeStore {
+        inner: MemoryAdminStore,
+        list_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl NodeRegistryStore for CountingNodeStore {
+        async fn upsert_node_heartbeat(
+            &self,
+            registration: NodeRegistration,
+            now: i64,
+        ) -> crate::admin::AdminResult<()> {
+            self.inner.upsert_node_heartbeat(registration, now).await
+        }
+
+        async fn list_nodes(&self, now: i64) -> crate::admin::AdminResult<Vec<NodeRecord>> {
+            self.list_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.list_nodes(now).await
+        }
+
+        async fn prune_expired_nodes(&self, cutoff: i64) -> crate::admin::AdminResult<u64> {
+            self.inner.prune_expired_nodes(cutoff).await
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_runtime_view_caches_node_list() {
+        use std::sync::atomic::Ordering;
+
+        let store = Arc::new(CountingNodeStore {
+            inner: MemoryAdminStore::new(),
+            list_calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        store
+            .upsert_node_heartbeat(
+                NodeRegistration {
+                    node_id: "node-1".to_string(),
+                    api_url: "http://127.0.0.1:9000".to_string(),
+                    version: "1.0.0".to_string(),
+                    started_at: 1,
+                    metadata: String::new(),
+                },
+                now_secs(),
+            )
+            .await
+            .expect("写入节点心跳应成功");
+        let view =
+            RemoteRuntimeView::new(store.clone(), String::new()).expect("构造远程视图应成功");
+        view.list_online_nodes()
+            .await
+            .expect("首次在线节点查询应成功");
+        view.list_online_nodes()
+            .await
+            .expect("缓存命中在线节点查询应成功");
+        assert_eq!(
+            store.list_calls.load(Ordering::SeqCst),
+            1,
+            "短时内节点列表查询应复用缓存"
+        );
     }
 }

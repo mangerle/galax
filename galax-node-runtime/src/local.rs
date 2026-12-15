@@ -22,8 +22,11 @@ use crate::process_metrics::register_process_collector;
 
 /// 服务列表短时快照 TTL：吸收短时间内多次刷新或并发打开服务页带来的 N+1 注册中心探测。
 const SERVICE_LIST_CACHE_TTL: Duration = Duration::from_secs(2);
+/// 运行指标短时快照 TTL：吸收前端多标签页或并发轮询造成的重复 Prometheus 采集。
+const METRICS_SNAPSHOT_TTL: Duration = Duration::from_secs(1);
 
 type ServiceListSnapshot = (Instant, Arc<Vec<ServiceSummary>>);
+type MetricsSnapshot = (Instant, SystemMetrics);
 
 /// 本地运行时只读视图。
 pub struct LocalRuntimeView {
@@ -31,6 +34,7 @@ pub struct LocalRuntimeView {
     config_store: Arc<dyn ConfigRuntime>,
     system_info: Arc<SystemInfo>,
     extra_metrics: Option<Arc<dyn Fn() -> Vec<prometheus::proto::MetricFamily> + Send + Sync>>,
+    metrics_cache: Mutex<Option<MetricsSnapshot>>,
     service_cache: Arc<Mutex<Option<ServiceListSnapshot>>>,
 }
 
@@ -47,6 +51,7 @@ impl LocalRuntimeView {
             config_store,
             system_info,
             extra_metrics: None,
+            metrics_cache: Mutex::new(None),
             service_cache: Arc::new(Mutex::new(None)),
         }
     }
@@ -72,10 +77,18 @@ impl RuntimeView for LocalRuntimeView {
     }
 
     async fn metrics(&self, _selector: &NodeSelector) -> anyhow::Result<SystemMetrics> {
+        {
+            let guard = self.metrics_cache.lock();
+            if let Some((captured_at, metrics)) = guard.as_ref()
+                && captured_at.elapsed() < METRICS_SNAPSHOT_TTL
+            {
+                return Ok(metrics.clone());
+            }
+        }
         let runtime = self.runtime.clone();
         let config_store = self.config_store.clone();
         let extra_metrics = self.extra_metrics.clone();
-        tokio::task::spawn_blocking(move || {
+        let metrics = tokio::task::spawn_blocking(move || {
             let mut metric_families = prometheus::gather();
             metric_families.extend(runtime.metric_families());
             metric_families.extend(config_store.metric_families());
@@ -85,7 +98,9 @@ impl RuntimeView for LocalRuntimeView {
             build_system_metrics(metric_families)
         })
         .await
-        .map_err(|error| anyhow::anyhow!("采集运行监控指标任务异常退出: {error}"))
+        .map_err(|error| anyhow::anyhow!("采集运行监控指标任务异常退出: {error}"))?;
+        *self.metrics_cache.lock() = Some((Instant::now(), metrics.clone()));
+        Ok(metrics)
     }
 
     async fn service_names(
