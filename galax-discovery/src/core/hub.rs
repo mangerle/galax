@@ -4,6 +4,7 @@ use parking_lot::Mutex;
 use tokio::sync::watch;
 
 use crate::client::InstanceSnapshot;
+use crate::core::store::send_snapshot_if_changed;
 
 /// 快照型发现源的公共服务实例 `watch` 通道管理中心。
 ///
@@ -32,7 +33,7 @@ impl WatchHub {
                 return tx.subscribe();
             }
             let rx = tx.subscribe();
-            tx.send_replace(initial);
+            send_snapshot_if_changed(tx, initial);
             return rx;
         }
         let (tx, rx) = watch::channel(initial);
@@ -47,7 +48,7 @@ impl WatchHub {
             if tx.receiver_count() == 0 {
                 guard.remove(service_name);
             } else {
-                tx.send_replace(snapshot);
+                send_snapshot_if_changed(tx, snapshot);
             }
         }
     }
