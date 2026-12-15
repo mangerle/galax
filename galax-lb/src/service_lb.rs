@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -216,25 +216,26 @@ impl ServiceLoadBalancer {
     pub fn update_instances_snapshot(&self, new_instances: &[Arc<ServiceInstance>]) {
         let _write_guard = self.write_lock.lock();
         let old_nodes = self.all_nodes.load();
-
-        if old_nodes.len() == new_instances.len() {
-            let old_by_id_check: HashMap<&str, &ServiceInstance> = old_nodes
-                .iter()
-                .map(|n| (n.instance.instance_id.as_str(), n.instance.as_ref()))
-                .collect();
-            if new_instances.iter().all(|new_i| {
-                old_by_id_check
-                    .get(new_i.instance_id.as_str())
-                    .is_some_and(|old_i| *old_i == new_i.as_ref())
-            }) {
-                return;
-            }
-        }
-
         let old_by_id: HashMap<&str, &Arc<LbNode>> = old_nodes
             .iter()
             .map(|n| (n.instance.instance_id.as_str(), n))
             .collect();
+
+        if old_nodes.len() == new_instances.len() {
+            // 无变化判断必须同时要求新旧实例 ID 均唯一，否则重复 ID 可能把
+            // 实际已变化的列表误判为未变更而跳过刷新
+            let mut seen_ids = HashSet::with_capacity(new_instances.len());
+            let unchanged = old_by_id.len() == old_nodes.len()
+                && new_instances.iter().all(|new_i| {
+                    seen_ids.insert(new_i.instance_id.as_str())
+                        && old_by_id
+                            .get(new_i.instance_id.as_str())
+                            .is_some_and(|old_node| old_node.instance.as_ref() == new_i.as_ref())
+                });
+            if unchanged {
+                return;
+            }
+        }
 
         let mut next_nodes = Vec::with_capacity(new_instances.len());
         for new_inst in new_instances {
@@ -482,5 +483,28 @@ mod tests {
         let after_hc = lb.active_health.runtime_config();
         assert!(!after_hc.used_sni, "TCP 探针不使用 Host 头");
         assert_eq!(after_hc.probe_host, "tcp-svc");
+    }
+
+    #[test]
+    fn test_update_instances_snapshot_duplicate_id_not_treated_unchanged() {
+        let lb = ServiceLoadBalancer::new(
+            "svc".to_string(),
+            vec![mk_inst("a", 8081), mk_inst("b", 8082)],
+            LbPolicy::RoundRobin,
+            None,
+        );
+        let duplicate = Arc::new(mk_inst("a", 8081));
+        lb.update_instances_snapshot(&[duplicate.clone(), duplicate]);
+
+        let ids: Vec<String> = lb
+            .all_instances()
+            .iter()
+            .map(|inst| inst.instance_id.clone())
+            .collect();
+        assert_eq!(
+            ids,
+            vec!["a", "a"],
+            "重复 ID 快照不得被误判为无变化而保留已移除节点"
+        );
     }
 }
