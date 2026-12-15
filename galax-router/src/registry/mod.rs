@@ -44,8 +44,9 @@ impl RouteRegistry<()> {
         Self::with_payload(definitions, |_| Ok(()))
     }
 
-    /// 按增量变更局部重建受影响的 `HostBucket`（Cow 复用未受影响的桶）。
-    pub fn apply_route_changes(
+    /// 按增量变更局部重建受影响的 `HostBucket`（Cow 复用未受影响的桶，仅测试便捷入口）。
+    #[cfg(test)]
+    pub(crate) fn apply_route_changes(
         &self,
         upserts: Vec<RouteDefinition>,
         removals: &[String],
@@ -53,13 +54,18 @@ impl RouteRegistry<()> {
         self.apply_route_changes_with(upserts, removals, |_| Ok(()))
     }
 
-    /// 新增或更新单条路由并返回局部重建后的新注册中心。
-    pub fn with_upserted_route(&self, def: RouteDefinition) -> Result<Self, RouteRegistryError> {
+    /// 新增或更新单条路由并返回局部重建后的新注册中心（仅测试便捷入口）。
+    #[cfg(test)]
+    pub(crate) fn with_upserted_route(
+        &self,
+        def: RouteDefinition,
+    ) -> Result<Self, RouteRegistryError> {
         self.apply_route_changes(vec![def], &[])
     }
 
-    /// 移除指定路由并返回局部重建后的新注册中心。
-    pub fn with_removed_route(&self, route_id: &str) -> Result<Self, RouteRegistryError> {
+    /// 移除指定路由并返回局部重建后的新注册中心（仅测试便捷入口）。
+    #[cfg(test)]
+    pub(crate) fn with_removed_route(&self, route_id: &str) -> Result<Self, RouteRegistryError> {
         self.apply_route_changes(Vec::new(), &[route_id.to_string()])
     }
 }
@@ -156,8 +162,9 @@ impl<T> RouteRegistry<T> {
             .map(|(entry, _)| entry)
     }
 
-    /// 高性能零分配路由匹配（不提取 `path_params`，供数据面热路径使用）。
-    pub fn match_route_fast<F>(
+    /// 高性能零分配路由匹配（不提取 `path_params`，仅测试便捷入口）。
+    #[cfg(test)]
+    pub(crate) fn match_route_fast<F>(
         &self,
         path: &str,
         method: &str,
@@ -172,7 +179,7 @@ impl<T> RouteRegistry<T> {
     }
 
     /// 匹配请求（支持多值 Header 遍历）。
-    pub fn match_route_multi<F>(
+    pub(crate) fn match_route_multi<F>(
         &self,
         path: &str,
         method: &str,

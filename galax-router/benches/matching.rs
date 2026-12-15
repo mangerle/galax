@@ -27,7 +27,7 @@ fn route_matching(c: &mut Criterion) {
     let registry = build_registry(1_000);
     c.bench_function("route_match_1000_routes", |bencher| {
         bencher.iter(|| {
-            let matched = registry.match_route_fast(
+            let matched = registry.match_route_fast_entry(
                 black_box("/svc-750/orders/42"),
                 black_box("GET"),
                 None,

@@ -260,38 +260,7 @@ impl Route {
         &self.compiled_hosts
     }
 
-    /// 评估当前路由的所有断言谓词是否全部匹配 (AND 关系)
-    pub fn matches_predicates<FH, FQ>(
-        &self,
-        method: &str,
-        get_headers: FH,
-        mut get_query_param: FQ,
-    ) -> bool
-    where
-        FH: FnMut(&str, &mut dyn FnMut(&str) -> bool),
-        // Query 值需要 URL 解码(+ -> 空格, %xx -> 字节),返回 owned String
-        FQ: FnMut(&str) -> Option<String>,
-    {
-        self.matches_predicates_borrowed(method, get_headers, |name, check| {
-            get_query_param(name).is_some_and(|v| check(&v))
-        })
-    }
-
-    /// 零克隆借用版断言谓词评估：Query 参数值以 `&str` 借用传入，避免 `.cloned()` 堆分配。
-    pub fn matches_predicates_borrowed<FH, FQ>(
-        &self,
-        method: &str,
-        get_headers: FH,
-        match_query_param: FQ,
-    ) -> bool
-    where
-        FH: FnMut(&str, &mut dyn FnMut(&str) -> bool),
-        FQ: FnMut(&str, &mut dyn FnMut(&str) -> bool) -> bool,
-    {
-        self.matches_predicates_borrowed_ext(method, get_headers, match_query_param, false)
-    }
-
-    /// 零克隆借用版断言谓词评估扩展版：支持 `skip_host_check` 跳过已由 Host 分桶保证的冗余 Host 校验。
+    /// 零克隆借用版断言谓词评估：支持 `skip_host_check` 跳过已由 Host 分桶保证的冗余 Host 校验。
     ///
     /// `skip_host_check` 依赖路由注册中心“已命中 Host 专属桶即代表 Host 断言成立”的内部不变式，
     /// 仅允许注册中心内部匹配器调用，禁止外泄为公共接口以免绕过 Host 安全边界。
