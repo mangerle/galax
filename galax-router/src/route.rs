@@ -293,7 +293,10 @@ impl Route {
     }
 
     /// 零克隆借用版断言谓词评估扩展版：支持 `skip_host_check` 跳过已由 Host 分桶保证的冗余 Host 校验。
-    pub fn matches_predicates_borrowed_ext<FH, FQ>(
+    ///
+    /// `skip_host_check` 依赖路由注册中心“已命中 Host 专属桶即代表 Host 断言成立”的内部不变式，
+    /// 仅允许注册中心内部匹配器调用，禁止外泄为公共接口以免绕过 Host 安全边界。
+    pub(crate) fn matches_predicates_borrowed_ext<FH, FQ>(
         &self,
         method: &str,
         mut get_headers: FH,
