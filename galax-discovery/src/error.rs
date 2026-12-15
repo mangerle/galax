@@ -31,6 +31,23 @@ impl DiscoveryError {
             details: format!("{error:#}"),
         }
     }
+
+    /// 将单个源操作错误归属到配置源 ID，保留操作与详情。
+    ///
+    /// 协议后端通常只关心域名、服务名或 SDK 上下文，不应各自决定日志中的
+    /// 源标识；统一在运行时内核边界绑定配置 `id`，保证所有源错误定位一致。
+    pub(crate) fn with_source_id(self, source_id: &str) -> Self {
+        match self {
+            Self::OperationFailed {
+                operation, details, ..
+            } => Self::OperationFailed {
+                source_id: source_id.to_string(),
+                operation,
+                details,
+            },
+            other => other,
+        }
+    }
 }
 
 /// 服务发现统一结果类型。

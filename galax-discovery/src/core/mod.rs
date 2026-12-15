@@ -168,7 +168,11 @@ impl SourceCore {
         let Some(backend) = &self.backend else {
             return Ok(());
         };
-        match backend.pull().await? {
+        match backend
+            .pull()
+            .await
+            .map_err(|error| error.with_source_id(&self.id))?
+        {
             PullOutcome::Unchanged => {
                 self.ready.store(true, Ordering::Release);
             }
@@ -294,7 +298,7 @@ mod tests {
                 .is_ok();
             if failed {
                 return Err(DiscoveryError::OperationFailed {
-                    source_id: "mock".to_string(),
+                    source_id: "wrong-source".to_string(),
                     operation: "测试拉取".to_string(),
                     details: "测试注入失败".to_string(),
                 });
@@ -364,6 +368,11 @@ mod tests {
             .watch_service("svc")
             .await
             .expect_err("持续不可达时必须返回错误，交由 Composite 重试");
-        assert!(matches!(error, DiscoveryError::OperationFailed { .. }));
+        match error {
+            DiscoveryError::OperationFailed { source_id, .. } => {
+                assert_eq!(source_id, "mock", "错误必须归属到配置源 ID");
+            }
+            other => panic!("错误变体不符合预期: {other:?}"),
+        }
     }
 }

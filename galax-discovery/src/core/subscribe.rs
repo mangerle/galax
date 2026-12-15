@@ -76,7 +76,11 @@ impl<B: SubscribeBackend> SubscribeSource<B> {
             else {
                 return;
             };
-            match backend.unsubscribe(&service, &removed.entry).await {
+            match backend
+                .unsubscribe(&service, &removed.entry)
+                .await
+                .map_err(|error| error.with_source_id(&id))
+            {
                 Ok(()) => log::debug!("{} 源 [{}] 服务 [{}] 自动退订完成", name, id, service),
                 Err(error) => log::warn!(
                     "{} 源 [{}] 服务 [{}] 自动退订失败: {:?}",
@@ -117,7 +121,11 @@ impl<B: SubscribeBackend> DiscoveryClient for SubscribeSource<B> {
             let id = self.id.clone();
             let name = self.name;
             async move {
-                if let Err(error) = backend.unsubscribe(&service, &entry.entry).await {
+                if let Err(error) = backend
+                    .unsubscribe(&service, &entry.entry)
+                    .await
+                    .map_err(|error| error.with_source_id(&id))
+                {
                     log::warn!(
                         "{} 源 [{}] 取消订阅 [{}] 返回错误: {:?}",
                         name,
@@ -133,11 +141,17 @@ impl<B: SubscribeBackend> DiscoveryClient for SubscribeSource<B> {
     }
 
     async fn get_instances(&self, service_name: &str) -> DiscoveryResult<Vec<ServiceInstance>> {
-        self.backend.fetch_service(service_name).await
+        self.backend
+            .fetch_service(service_name)
+            .await
+            .map_err(|error| error.with_source_id(&self.id))
     }
 
     async fn get_services(&self) -> DiscoveryResult<Vec<String>> {
-        self.backend.list_services().await
+        self.backend
+            .list_services()
+            .await
+            .map_err(|error| error.with_source_id(&self.id))
     }
 
     async fn watch_service(
@@ -152,15 +166,23 @@ impl<B: SubscribeBackend> DiscoveryClient for SubscribeSource<B> {
 
             let backend = self.backend.clone();
             let service = service_name.to_string();
+            let id = self.id.clone();
             let entry = self
                 .subscriptions
                 .get_or_try_init(service_name, || {
                     let backend = backend;
                     let service = service;
+                    let id = id;
                     async move {
-                        let initial = backend.fetch_service(&service).await?;
+                        let initial = backend
+                            .fetch_service(&service)
+                            .await
+                            .map_err(|error| error.with_source_id(&id))?;
                         let (tx, _rx) = watch::channel(to_snapshot(initial));
-                        let entry = backend.subscribe(&service, tx).await?;
+                        let entry = backend
+                            .subscribe(&service, tx)
+                            .await
+                            .map_err(|error| error.with_source_id(&id))?;
                         Ok(Arc::new(ManagedEntry {
                             entry,
                             cleanup_started: AtomicBool::new(false),
@@ -182,7 +204,11 @@ impl<B: SubscribeBackend> DiscoveryClient for SubscribeSource<B> {
 
     async fn unwatch_service(&self, service_name: &str) -> DiscoveryResult<()> {
         if let Some(entry) = self.subscriptions.take_if_idle(service_name)
-            && let Err(error) = self.backend.unsubscribe(service_name, &entry.entry).await
+            && let Err(error) = self
+                .backend
+                .unsubscribe(service_name, &entry.entry)
+                .await
+                .map_err(|error| error.with_source_id(&self.id))
         {
             log::warn!(
                 "{} 源 [{}] 显式退订服务 [{}] 失败: {:?}",
