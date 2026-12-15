@@ -15,6 +15,7 @@ pub use codec::{
     serialize_json_config, serialize_yaml_config, validate_and_serialize_json_blocking,
     validate_and_serialize_yaml_blocking,
 };
+pub(crate) use codec::{deserialize_dynamic_config_blocking, deserialize_json_snapshot_blocking};
 pub use diff::*;
 pub use error::{ConfigStoreResult, StoreError};
 pub use helpers::with_timeout;

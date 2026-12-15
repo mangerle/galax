@@ -21,7 +21,8 @@ use sqlx::mysql::{MySqlConnectOptions, MySqlPoolOptions};
 use super::change::RevisionedBackend;
 use super::contracts::{
     ConfigBackend, ConfigModify, ConfigRevision, ConfigStoreResult, StoreError, VersionedConfig,
-    decode_json_snapshot_blocking, validate_and_serialize_json_blocking, with_timeout,
+    decode_json_snapshot_blocking, deserialize_json_snapshot_blocking,
+    validate_and_serialize_json_blocking, with_timeout,
 };
 
 use galax_model::DynamicConfig;
@@ -189,7 +190,7 @@ impl ConfigBackend for MysqlConfigStore {
 
         let mut config = match row {
             Some((_version, raw)) => {
-                decode_json_snapshot_blocking(raw, "解析 MySQL 配置快照").await?
+                deserialize_json_snapshot_blocking(raw, "解析 MySQL 配置快照").await?
             }
             None => DynamicConfig::default(),
         };

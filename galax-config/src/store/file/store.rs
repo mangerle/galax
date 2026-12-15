@@ -10,6 +10,7 @@ use fs2::FileExt;
 use tokio::sync::Mutex;
 
 use super::super::change::RevisionClock;
+use crate::dynamic::deserialize_dynamic_config;
 use crate::parse_dynamic_config;
 
 use super::super::contracts::{
@@ -122,6 +123,13 @@ impl FileConfigStore {
     fn load_from_path(path: &Path) -> Result<DynamicConfig> {
         let content = Self::read_content(path)?;
         Self::parse_content(&content, path)
+    }
+
+    /// 写路径读取旧配置：仅做语法解析与发现源 ID 规范化，持久化前统一做一次完整校验。
+    fn load_for_update(path: &Path) -> Result<DynamicConfig> {
+        let content = Self::read_content(path)?;
+        deserialize_dynamic_config(&content)
+            .with_context(|| format!("加载动态配置单文件 {:?} 失败", path))
     }
 
     fn unique_temp_path(path: &Path) -> Result<PathBuf> {
@@ -292,7 +300,7 @@ impl ConfigBackend for FileConfigStore {
         .await
         .map_err(|e| StoreError::from_anyhow("获取文件配置写锁任务 join 失败", e.into()))??;
         let path = self.path.clone();
-        let mut config = tokio::task::spawn_blocking(move || Self::load_from_path(&path))
+        let mut config = tokio::task::spawn_blocking(move || Self::load_for_update(&path))
             .await
             .map_err(|e| StoreError::from_anyhow("读取配置任务 join 失败", e.into()))?
             .map_err(|e| StoreError::from_anyhow("读取配置", e))?;

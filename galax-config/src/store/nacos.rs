@@ -16,7 +16,8 @@ use crate::parse_dynamic_config;
 use super::change::{ChangeEmitter, ChangeSubscription, ConfigChangeSource, RevisionClock};
 use super::contracts::{
     ConfigBackend, ConfigModify, ConfigRevision, ConfigStoreResult, StoreError, VersionedConfig,
-    parse_dynamic_config_blocking, validate_and_serialize_yaml_blocking, with_timeout,
+    deserialize_dynamic_config_blocking, parse_dynamic_config_blocking,
+    validate_and_serialize_yaml_blocking, with_timeout,
 };
 
 /// 构造 Nacos 配置中心客户端公共属性（`ClientProps`）并返回是否启用认证插件。
@@ -197,7 +198,7 @@ impl NacosConfigStore {
             "从 Nacos 加载配置(data_id={}, group={})",
             self.data_id, self.group
         );
-        let mut config = parse_dynamic_config_blocking(content, &operation).await?;
+        let mut config = deserialize_dynamic_config_blocking(content, &operation).await?;
         modify(&mut config).map_err(|error| StoreError::from_anyhow("修改 Nacos 配置", error))?;
         let (config, new_content) =
             validate_and_serialize_yaml_blocking(config, "校验并序列化 Nacos 配置").await?;

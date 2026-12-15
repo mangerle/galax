@@ -6,7 +6,7 @@
 
 use galax_model::DynamicConfig;
 
-use crate::dynamic::parse_dynamic_config;
+use crate::dynamic::{deserialize_dynamic_config, parse_dynamic_config};
 
 use super::{ConfigStoreResult, StoreError, validate_dynamic_config};
 
@@ -51,15 +51,62 @@ pub async fn parse_dynamic_config_blocking(
     .map_err(|error| StoreError::Backend(format!("{join_operation}任务异常退出: {error}")))?
 }
 
-/// 从 JSON 快照文本解码动态配置并执行发现源 ID 规范化与全量语义校验。
-pub fn decode_json_snapshot(content: &str) -> ConfigStoreResult<DynamicConfig> {
+/// 在阻塞线程池仅反序列化 YAML 动态配置（不做全量语义校验）。
+///
+/// 仅用于写路径 `modify_all` 读取旧配置阶段，持久化前必须再执行一次
+/// [`validate_and_serialize_yaml_blocking`]；对外读取仍应使用
+/// [`parse_dynamic_config_blocking`]。
+pub(crate) async fn deserialize_dynamic_config_blocking(
+    content: String,
+    operation: &str,
+) -> ConfigStoreResult<DynamicConfig> {
+    let operation = operation.to_string();
+    let join_operation = operation.clone();
+    tokio::task::spawn_blocking(move || {
+        deserialize_dynamic_config(&content)
+            .map_err(|error| StoreError::from_anyhow(&operation, error))
+    })
+    .await
+    .map_err(|error| StoreError::Backend(format!("{join_operation}任务异常退出: {error}")))?
+}
+
+/// 仅反序列化 JSON 配置快照并规范化发现源 ID，不执行全量语义校验。
+///
+/// 仅用于写路径读取旧配置阶段复用，调用方随后必须在写入前执行完整校验。
+pub(crate) fn deserialize_json_snapshot(content: &str) -> ConfigStoreResult<DynamicConfig> {
     let mut config: DynamicConfig = serde_json::from_str(content)
         .map_err(|error| StoreError::Backend(format!("反序列化配置快照 JSON 失败: {error}")))?;
+    for source in &mut config.discovery_sources {
+        source.ensure_id();
+    }
+    Ok(config)
+}
+
+/// 从 JSON 快照文本解码动态配置并执行发现源 ID 规范化与全量语义校验。
+pub fn decode_json_snapshot(content: &str) -> ConfigStoreResult<DynamicConfig> {
+    let mut config = deserialize_json_snapshot(content)?;
     validate_dynamic_config(&mut config)?;
     Ok(config)
 }
 
-/// 在阻塞线程池解码 JSON 动态配置快照。
+/// 在阻塞线程池仅反序列化 JSON 动态配置快照（不做全量语义校验）。
+///
+/// 仅用于写路径 `modify_all` 读取旧配置阶段，写入前必须执行完整校验。
+pub(crate) async fn deserialize_json_snapshot_blocking(
+    content: String,
+    operation: &str,
+) -> ConfigStoreResult<DynamicConfig> {
+    let operation = operation.to_string();
+    let join_operation = operation.clone();
+    tokio::task::spawn_blocking(move || {
+        deserialize_json_snapshot(&content)
+            .map_err(|error| decorate_backend_error(&operation, error))
+    })
+    .await
+    .map_err(|error| StoreError::Backend(format!("{join_operation}任务异常退出: {error}")))?
+}
+
+/// 在阻塞线程池解码 JSON 动态配置快照并执行全量语义校验。
 pub async fn decode_json_snapshot_blocking(
     content: String,
     operation: &str,
@@ -153,6 +200,42 @@ mod tests {
             1,
             "操作上下文不得重复拼接: {message}"
         );
+    }
+
+    #[test]
+    fn raw_yaml_deserialize_skips_semantic_validation_until_write_boundary() {
+        let content = "routes:\n  - id: bad\n    uri: \"\"\n";
+        assert!(
+            parse_dynamic_config(content).is_err(),
+            "对外解析入口必须执行语义校验"
+        );
+        let raw = deserialize_dynamic_config(content).expect("原始反序列化应只做语法解析");
+        assert_eq!(raw.routes.len(), 1);
+        let mut config = raw;
+        assert!(
+            matches!(
+                validate_dynamic_config(&mut config),
+                Err(StoreError::Validation(_))
+            ),
+            "写入前校验边界仍必须拒绝非法配置"
+        );
+    }
+
+    #[test]
+    fn raw_json_deserialize_skips_semantic_validation_until_write_boundary() {
+        let mut invalid = DynamicConfig::default();
+        invalid.routes.push(RouteDefinition::new("bad", ""));
+        let json = serialize_json_config(&invalid, "测试序列化配置").expect("序列化应成功");
+        assert!(
+            decode_json_snapshot(&json).is_err(),
+            "对外解码入口必须执行语义校验"
+        );
+        let mut raw = deserialize_json_snapshot(&json).expect("原始 JSON 解码应只做语法解析");
+        assert_eq!(raw.routes.len(), 1);
+        assert!(matches!(
+            validate_dynamic_config(&mut raw),
+            Err(StoreError::Validation(_))
+        ));
     }
 
     #[test]

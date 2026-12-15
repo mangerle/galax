@@ -29,7 +29,8 @@ use tokio_util::sync::CancellationToken;
 use super::change::{ChangeEmitter, ChangeSubscription, ConfigChangeSource};
 use super::contracts::{
     ConfigBackend, ConfigModify, ConfigRevision, ConfigStoreResult, StoreError, VersionedConfig,
-    parse_dynamic_config_blocking, validate_and_serialize_yaml_blocking, with_timeout,
+    deserialize_dynamic_config_blocking, parse_dynamic_config_blocking,
+    validate_and_serialize_yaml_blocking, with_timeout,
 };
 use galax_model::DynamicConfig;
 
@@ -162,7 +163,7 @@ impl EtcdConfigStore {
         let operation = format!("解析 etcd 动态配置(key={})", self.key);
         let (mut config, expected_mod_revision) = match state.value {
             Some(value) => (
-                parse_dynamic_config_blocking(value.content, &operation).await?,
+                deserialize_dynamic_config_blocking(value.content, &operation).await?,
                 Some(value.mod_revision),
             ),
             None => (DynamicConfig::default(), None),
