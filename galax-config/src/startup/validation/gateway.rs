@@ -1,0 +1,146 @@
+//! 网关数据面启动配置校验。
+
+use std::fs;
+
+use anyhow::Context;
+
+use super::super::models::GatewayConfig;
+
+impl GatewayConfig {
+    /// 校验网关数据面启动配置语义。
+    ///
+    /// # Errors
+    /// 监听端口、TLS、可观测性、动态配置源或节点注册配置非法时返回错误。
+    pub fn validate(&self) -> anyhow::Result<()> {
+        self.ensure_at_least_one_listener()?;
+        self.dynamic_config.validate()?;
+        self.validate_http_port()?;
+        self.validate_tls()?;
+        self.validate_observability()?;
+        self.ensure_no_port_conflict()?;
+        self.validate_node_registration()?;
+        self.validate_discovery()?;
+        if self.background_threads == 0 {
+            anyhow::bail!("background_threads 必须大于 0");
+        }
+        Ok(())
+    }
+
+    fn validate_discovery(&self) -> anyhow::Result<()> {
+        if self.discovery.is_empty() {
+            return Ok(());
+        }
+        let mut sources = self.discovery.clone();
+        for s in sources.iter_mut() {
+            s.ensure_id();
+        }
+        galax_model::validate_discovery_sources(&sources).context("discovery 段发现源校验失败")?;
+        Ok(())
+    }
+
+    fn ensure_at_least_one_listener(&self) -> anyhow::Result<()> {
+        if !self.http.enabled && !self.tls.enabled {
+            anyhow::bail!("至少需要启用一个业务监听端口:http.enabled 或 tls.enabled");
+        }
+        Ok(())
+    }
+
+    fn validate_http_port(&self) -> anyhow::Result<()> {
+        if self.http.enabled && self.http.port == 0 {
+            anyhow::bail!("http.port 不能为 0");
+        }
+        Ok(())
+    }
+
+    fn validate_tls(&self) -> anyhow::Result<()> {
+        if !self.tls.enabled {
+            return Ok(());
+        }
+        if self.tls.port == 0 {
+            anyhow::bail!("tls.port 不能为 0");
+        }
+        if self.tls.cert.trim().is_empty() {
+            anyhow::bail!("tls.cert 路径不能为空");
+        }
+        if self.tls.key.trim().is_empty() {
+            anyhow::bail!("tls.key 路径不能为空");
+        }
+        fs::metadata(&self.tls.cert)
+            .with_context(|| format!("tls.cert 文件不存在: {}", self.tls.cert))?;
+        fs::metadata(&self.tls.key)
+            .with_context(|| format!("tls.key 文件不存在: {}", self.tls.key))?;
+        Ok(())
+    }
+
+    fn validate_observability(&self) -> anyhow::Result<()> {
+        if !self.observability.enabled {
+            return Ok(());
+        }
+        if self.observability.port == 0 {
+            anyhow::bail!("observability.port 不能为 0");
+        }
+        if self.http.enabled && self.observability.port == self.http.port {
+            anyhow::bail!(
+                "observability.port ({}) 不能与 http.port 相同",
+                self.observability.port
+            );
+        }
+        if self.tls.enabled && self.observability.port == self.tls.port {
+            anyhow::bail!(
+                "observability.port ({}) 不能与 tls.port 相同",
+                self.observability.port
+            );
+        }
+        let paths = [
+            ("live_path", self.observability.live_path.as_str()),
+            ("ready_path", self.observability.ready_path.as_str()),
+            ("health_path", self.observability.health_path.as_str()),
+            ("metrics_path", self.observability.metrics_path.as_str()),
+        ];
+        for (name, path) in paths {
+            if !path.starts_with('/') {
+                anyhow::bail!("observability.{name} ({path}) 必须以 / 开头");
+            }
+        }
+        for i in 0..paths.len() {
+            for j in (i + 1)..paths.len() {
+                if paths[i].1 == paths[j].1 {
+                    anyhow::bail!(
+                        "observability.{} ({}) 与 observability.{} 路径相同,管理端点必须互异",
+                        paths[i].0,
+                        paths[i].1,
+                        paths[j].0
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn ensure_no_port_conflict(&self) -> anyhow::Result<()> {
+        if self.http.enabled && self.tls.enabled && self.http.port == self.tls.port {
+            anyhow::bail!("http.port ({}) 不能与 tls.port 相同", self.http.port);
+        }
+        Ok(())
+    }
+
+    fn validate_node_registration(&self) -> anyhow::Result<()> {
+        let Some(url) = self.console.url.as_deref() else {
+            return Ok(());
+        };
+        let url = url.trim();
+        if url.is_empty() {
+            anyhow::bail!("console.url 不能为空字符串");
+        }
+        if !url.starts_with("http://") && !url.starts_with("https://") {
+            anyhow::bail!("console.url 必须以 http:// 或 https:// 开头: {url}");
+        }
+        if self.console.token.is_empty() {
+            anyhow::bail!("配置 console.url 时必须同时配置 console.token");
+        }
+        if !self.observability.enabled {
+            anyhow::bail!("配置 console.url 时必须启用 observability，供独立管理端查询节点运行态");
+        }
+        Ok(())
+    }
+}
