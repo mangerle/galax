@@ -42,6 +42,9 @@ matchit = "0.9.2"
 bytes = "1"
 http = "1"
 nacos-sdk = { version = "0.8" }
+# etcd v3 配置仓库后端。TLS 复用工作区 rustls + aws-lc-rs + 系统根证书栈，
+# 支持 https:// 端点按系统信任根校验服务端证书。
+etcd-client = { version = "0.21", features = ["tls-aws-lc", "tls-native-roots"] }
 # MySQL 配置仓库后端(设计文档 §7)。启用 rustls + aws-lc-rs + 系统根证书复用工作区现有 TLS 栈,
 # 支持加密连接与 TLS SNI 服务器名覆盖。runtime 须与 workspace 的 tokio 一致。
 sqlx = { version = "0.9", features = ["mysql", "runtime-tokio", "tls-rustls-aws-lc-rs-native-roots"] }

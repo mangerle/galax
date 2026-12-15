@@ -52,7 +52,7 @@ graph TD
 | **`galax-router`** | 路由匹配引擎。提供 Host 分桶、Radix Tree、谓词匹配、路径改写与增量重建。 | `matchit`, `regex` |
 | **`galax-discovery`** | 服务发现抽象与多源实现，通过 `watch` 通道聚合 Static、DNS、Nacos、Eureka 实例快照。 | `watch`, `reqwest`, `nacos-sdk` |
 | **`galax-plugin`** | 插件体系与内置插件实现，包含插件 trait、上下文、元数据、安全、流量治理、转换、缓存、压缩、镜像等插件。 | `inventory`, `reqwest`, `jsonwebtoken`, `jsonschema` |
-| **`galax-config`** | 配置语义层与配置仓库实现，统一文件、MySQL、Nacos 的读写、校验、快照与通知契约。 | `serde`, `sqlx`, `nacos-sdk` |
+| **`galax-config`** | 配置语义层与配置仓库实现，统一文件、MySQL、Nacos、etcd 的读写、校验、快照与通知契约。 | `serde`, `sqlx`, `nacos-sdk`, `etcd-client` |
 | **`galax-model`** | 领域模型与配置契约。集中定义路由、服务、插件、服务发现、MCP、超时和校验规则，不依赖运行时与网络实现。 | `serde`, `regex`, `thiserror` |
 | **`galax-lb`** | 服务级后端快照、选点与主被动健康状态，提供轮询、随机、加权、最少连接、P2C、一致性哈希等策略。 | `ArcSwap`, `pingora-load-balancing` |
 | **`galax-mcp`** | MCP 协议层，包含 JSON-RPC、OpenAPI 工具生成、请求/响应转换、会话与传输模型。 | `rmcp`, `serde_json` |

@@ -113,8 +113,7 @@ console:
   # 请自行生成随机密钥,如 `openssl rand -base64 32`,将输出填入下方。
   # 留空或非法将导致网关启动失败。首次启动前请务必配置。
   jwt_secret: "7KTYe9kTSMg0ck/fSuE7N42S7IAxadxZkWLGGXeVZHY="
-# 动态配置源规格:支持本地文件(File)、MySQL 数据库(Mysql)与 Nacos 配置中心(Nacos)。
-# 后续可平滑扩展 Etcd 等实现,网关零代码改动。
+# 动态配置源规格:支持本地文件(File)、MySQL 数据库(Mysql)、Nacos 配置中心(Nacos)与 etcd v3(Etcd)。
 dynamic_config:
   # MySQL 数据库配置源:表结构需先执行 docs/sql/mysql.sql 初始化。
   type: "Mysql"
@@ -130,3 +129,9 @@ dynamic_config:
   # data_id: "gateway-dynamic.yaml"
   # username: "nacos"
   # password: "nacos"
+  # etcd v3 配置中心示例(HTTPS 端点按系统根证书校验):
+  # type: "Etcd"
+  # endpoints: ["http://127.0.0.1:2379"]
+  # key: "/galax/dynamic-config"
+  # username: "root"        # 可选,与 password 必须成对配置
+  # password: "password"

@@ -33,6 +33,19 @@ pub enum DynamicConfigSpec {
         /// 认证密码,可选
         password: Option<SecretString>,
     },
+    /// 基于 etcd v3 集群的动态配置源。
+    Etcd {
+        /// etcd 服务端地址列表，例如 `["http://127.0.0.1:2379"]`；HTTPS 端点按系统根证书校验
+        endpoints: Vec<String>,
+        /// 完整动态配置 YAML 对应的 key，例如 `/galax/dynamic-config`
+        key: String,
+        /// 认证用户名，可选；与 password 必须成对配置
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
+        /// 认证密码，可选
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        password: Option<SecretString>,
+    },
 }
 
 impl std::fmt::Debug for DynamicConfigSpec {
@@ -60,6 +73,18 @@ impl std::fmt::Debug for DynamicConfigSpec {
                 .field("namespace", namespace)
                 .field("group", group)
                 .field("data_id", data_id)
+                .field("username", username)
+                .field("password", &"******")
+                .finish(),
+            Self::Etcd {
+                endpoints,
+                key,
+                username,
+                password: _,
+            } => f
+                .debug_struct("Etcd")
+                .field("endpoints", endpoints)
+                .field("key", key)
                 .field("username", username)
                 .field("password", &"******")
                 .finish(),

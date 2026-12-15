@@ -72,6 +72,36 @@ impl GatewayConfig {
                     anyhow::bail!("动态配置源 Mysql 的 tls_sni_servername 不能为空");
                 }
             }
+            DynamicConfigSpec::Etcd {
+                endpoints,
+                key,
+                username,
+                password,
+            } => {
+                if endpoints.is_empty() {
+                    anyhow::bail!("动态配置源 Etcd 的 endpoints 不能为空");
+                }
+                for (index, endpoint) in endpoints.iter().enumerate() {
+                    if endpoint.trim().is_empty() {
+                        anyhow::bail!("动态配置源 Etcd 的 endpoints 第 {} 项不能为空", index + 1);
+                    }
+                }
+                if key.trim().is_empty() {
+                    anyhow::bail!("动态配置源 Etcd 的 key 不能为空");
+                }
+                match (username, password) {
+                    (Some(user), Some(pass)) => {
+                        if user.trim().is_empty() {
+                            anyhow::bail!("动态配置源 Etcd 的 username 不能为空");
+                        }
+                        if pass.expose_secret().trim().is_empty() {
+                            anyhow::bail!("动态配置源 Etcd 的 password 不能为空");
+                        }
+                    }
+                    (None, None) => {}
+                    _ => anyhow::bail!("动态配置源 Etcd 的 username 与 password 必须成对配置"),
+                }
+            }
         }
         Ok(())
     }

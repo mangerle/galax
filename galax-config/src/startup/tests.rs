@@ -195,6 +195,54 @@ fn test_validate_rejects_empty_nacos_data_id() {
 }
 
 #[test]
+fn test_validate_accepts_etcd_and_masks_secret_in_debug() {
+    let mut cfg = cfg_with_port(8000);
+    cfg.dynamic_config = DynamicConfigSpec::Etcd {
+        endpoints: vec!["http://127.0.0.1:2379".to_string()],
+        key: "/galax/dynamic-config".to_string(),
+        username: Some("root".to_string()),
+        password: Some("s3cr3t".to_string().into()),
+    };
+    assert!(cfg.validate().is_ok(), "合法 etcd 配置应通过校验");
+    let debug = format!("{:?}", cfg.dynamic_config);
+    assert!(
+        !debug.contains("s3cr3t") && debug.contains("******"),
+        "Debug 输出必须脱敏密码: {debug}"
+    );
+}
+
+#[test]
+fn test_validate_rejects_invalid_etcd_config() {
+    let mut cfg = cfg_with_port(8000);
+    cfg.dynamic_config = DynamicConfigSpec::Etcd {
+        endpoints: vec![],
+        key: "/galax/dynamic-config".to_string(),
+        username: None,
+        password: None,
+    };
+    let err = cfg.validate().expect_err("空 endpoints 应校验失败");
+    assert!(format!("{err:?}").contains("endpoints"));
+
+    cfg.dynamic_config = DynamicConfigSpec::Etcd {
+        endpoints: vec!["http://127.0.0.1:2379".to_string()],
+        key: " ".to_string(),
+        username: None,
+        password: None,
+    };
+    let err = cfg.validate().expect_err("空 key 应校验失败");
+    assert!(format!("{err:?}").contains("key"));
+
+    cfg.dynamic_config = DynamicConfigSpec::Etcd {
+        endpoints: vec!["http://127.0.0.1:2379".to_string()],
+        key: "/galax/dynamic-config".to_string(),
+        username: Some("root".to_string()),
+        password: None,
+    };
+    let err = cfg.validate().expect_err("凭据未成对应校验失败");
+    assert!(format!("{err:?}").contains("成对"));
+}
+
+#[test]
 fn test_log_file_config_default_max_files() {
     let yaml = r#"
     enabled: true

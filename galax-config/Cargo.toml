@@ -22,6 +22,7 @@ log = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }
 nacos-sdk = { workspace = true }
+etcd-client = { workspace = true }
 notify = { workspace = true }
 notify-debouncer-mini = { workspace = true }
 parking_lot = { workspace = true }

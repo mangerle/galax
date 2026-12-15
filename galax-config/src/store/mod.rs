@@ -1,11 +1,13 @@
 pub mod cached;
 pub mod contracts;
+pub mod etcd;
 pub mod file;
 pub mod handle;
 pub mod mysql;
 pub mod nacos;
 
 pub use cached::CachedConfigStore;
+pub use etcd::{EtcdConfigParams, EtcdConfigStore};
 pub use file::FileConfigStore;
 pub use handle::ConfigStoreHandle;
 pub use mysql::MysqlConfigStore;
@@ -41,6 +43,22 @@ impl DynamicConfigSpec {
                 url,
                 tls_sni_servername,
             } => Self::build_mysql(url, tls_sni_servername.as_deref()).await?,
+            DynamicConfigSpec::Etcd {
+                endpoints,
+                key,
+                username,
+                password,
+            } => {
+                Self::build_etcd(EtcdConfigParams {
+                    endpoints: endpoints.clone(),
+                    key: key.clone(),
+                    username: username.clone(),
+                    password: password
+                        .as_ref()
+                        .map(|value| value.expose_secret().to_string()),
+                })
+                .await?
+            }
         };
         Ok(CachedConfigStore::new(backend).await?)
     }
@@ -88,6 +106,17 @@ impl DynamicConfigSpec {
             tls_sni_servername
         );
         let store = MysqlConfigStore::with_tls_sni(url, tls_sni_servername).await?;
+        Ok(Arc::new(store))
+    }
+
+    async fn build_etcd(params: EtcdConfigParams) -> ConfigStoreResult<Arc<dyn ConfigStore>> {
+        log::info!(
+            "正在初始化 etcd 动态配置 [endpoints={}, key={}, username={:?}]",
+            params.endpoints.join(","),
+            params.key,
+            params.username
+        );
+        let store = EtcdConfigStore::new(params).await?;
         Ok(Arc::new(store))
     }
 }

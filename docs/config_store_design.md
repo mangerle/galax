@@ -8,6 +8,7 @@
 > - `ConfigStore` trait 已精简为 4 个核心方法（`load_config` / `modify_all` / `modify_all_snapshot` / `subscribe`）及 4 个辅助/生命周期方法（`snapshot` / `current_local_revision` / `metric_families` / `shutdown`），已移除 `ConfigEvent`、`RouteModify` 以及 trait 级 CRUD 默认方法；业务增删改查统一由控制台应用服务层通过 `modify_all` 原子闭包完成。
 > - 变更通知载体已演进为 `ConfigNotification { local_revision, config: Arc<DynamicConfig>, mask: ChangeMask, discovery: DiscoveryDiff }`，数据面按 `ChangeMask` 增量重建。
 > - MySQL 后端已重构为单表版本化 JSON 快照 `config_snapshots`（见 §7 说明）。
+> - 新增 etcd v3 后端（`galax-config/src/store/etcd.rs`）：单键存完整 YAML 快照，写路径以 `mod_revision`/`create_revision` 事务 CAS 串行化，订阅走 Watch + 断线重连全量对账。
 > - 下文 §1–§3.3 及 §7.1–§7.3 保留 v9 演进背景与设计推导作为历史参考。
 
 ### v9 修订摘要（相对 v8）

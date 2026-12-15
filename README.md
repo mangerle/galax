@@ -28,7 +28,7 @@
 ## 设计取向
 
 - **热路径零锁与原子切换**：全量路由树、编译后插件链与负载均衡视图托管于 `ArcSwap<GatewayGeneration>`，请求期只读零锁竞争；配置变更在后台编译校验通过后原子替换，失败保留旧代际（Fail-Closed）。
-- **静态启动与动态业务分层**：监听端口、TLS 基线与配置源规格置于 `gateway.yaml`；路由、插件、域名、证书、服务策略、发现源与 MCP 服务托管于动态配置仓库（支持 File / MySQL 单表版本快照 / Nacos），修改后毫秒级热生效，无需重启网关。
+- **静态启动与动态业务分层**：监听端口、TLS 基线与配置源规格置于 `gateway.yaml`；路由、插件、域名、证书、服务策略、发现源与 MCP 服务托管于动态配置仓库（支持 File / MySQL 单表版本快照 / Nacos / etcd v3），修改后毫秒级热生效，无需重启网关。
 - **单一二进制开箱即用**：内置 Vue 3 + Ant Design Vue 管理控制台，默认经 `rust-embed` 编译期嵌入主程序，零外部静态服务器依赖；同时保留运行期磁盘托管特性（`console-runtime-assets`）以适配独立前端部署。
 - **默认安全与工程可观测**：控制台实施 JWT 撤销语义、RBAC 角色隔离、Argon2id 密码哈希与双维度登录限流；数据面与管理面端口物理隔离，内置健康探针与实例级 Prometheus 指标体系。
 
@@ -134,7 +134,7 @@ console:
   # 生产环境请通过 `openssl rand -base64 32` 生成独立随机密钥
   jwt_secret: "<BASE64_32BYTE_SECRET>"
 
-# 动态配置源：支持 File / Mysql / Nacos
+# 动态配置源：支持 File / Mysql / Nacos / Etcd
 dynamic_config:
   type: "File"
   path: "./gateway-dynamic.yaml"
@@ -202,7 +202,7 @@ mcp_services:
 | [插件架构设计](docs/plugin_design.md) | `inventory` 编译期汇聚、7 阶段洋葱模型与 WebSocket 兼容矩阵 |
 | [内置插件使用手册](docs/plugin_usage.md) | 全部 29 个内置插件的参数契约与 YAML 配置示例 |
 | [MCP 网关设计](docs/mcp_design.md) | Swagger/OpenAPI 自动转 MCP Tools、远程刷新与安全边界 |
-| [配置中心与持久化](docs/config_store_design.md) | File / MySQL 单表版本快照 / Nacos 后端与 `CachedConfigStore` |
+| [配置中心与持久化](docs/config_store_design.md) | File / MySQL 单表版本快照 / Nacos / etcd 后端与 `CachedConfigStore` |
 | [控制台认证与管理端](docs/console_auth_design.md) | JWT 撤销、RBAC 权限表、严格 REST 语义与统一应用服务层 |
 | [连接超时设计](docs/timeout_design.md) | 四级 `TimeoutConfig` 覆盖链与 HTTP/WebSocket 协议感知映射 |
 | [可观测性设计](docs/observability_design.md) | 实例级 Prometheus Registry、管理端指标采集与健康探针 |
@@ -220,7 +220,7 @@ galax/
 ├── galax-lb/                  # 7 种负载均衡选择器、主动健康检查与无锁实例视图
 ├── galax-plugin/              # 插件 SPI 契约、编译期注册表与 29 个内置插件
 ├── galax-mcp/                 # OpenAPI 解析器、MCP 协议分发与会话调度
-├── galax-config/              # 启动配置校验、File / MySQL / Nacos 存储与权威缓存
+├── galax-config/              # 启动配置校验、File / MySQL / Nacos / etcd 存储与权威缓存
 ├── galax-model/               # 共享领域模型、序列化契约与实体校验器
 ├── galax-console/             # 可视化管理控制台
 │   ├── frontend/              # Vue 3 + TypeScript + Ant Design Vue 前端源码与单测

@@ -21,6 +21,7 @@ pub use startup::{
     ConsoleConfig, ConsoleTarget, DynamicConfigSpec, FileLogConfig, GatewayConfig, HttpConfig,
     LogConfig, LogFormat, LogRotation, ObservabilityConfig, TimestampConfig, TlsConfig,
 };
+pub use store::EtcdConfigStore;
 pub use store::FileConfigStore;
 pub use store::MysqlConfigStore;
 pub use store::NacosConfigStore;

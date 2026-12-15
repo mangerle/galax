@@ -48,9 +48,9 @@ pub struct SystemInfo {
     pub tcp_keepalive_count: Option<u64>,
     /// 是否启用服务发现兜底路由自动同步
     pub dynamic_route: bool,
-    /// 动态配置源类型:"File" 或 "Nacos"
+    /// 动态配置源类型:"File" / "Mysql" / "Nacos" / "Etcd"
     pub dynamic_config_type: String,
-    /// 动态配置源详情:File 为文件路径,Nacos 为 server_addr + data_id
+    /// 动态配置源详情:按后端类型展示不含凭据的定位信息
     pub dynamic_config_detail: String,
     /// 已配置的服务发现源类型列表
     pub discovery_types: Vec<String>,
@@ -98,6 +98,10 @@ impl SystemInfo {
                 "Mysql".to_string(),
                 // 脱敏连接串中的用户名:密码段，避免凭证明文出现在系统信息页
                 galax_model::secret::mask_mysql_url(url),
+            ),
+            galax_config::DynamicConfigSpec::Etcd { endpoints, key, .. } => (
+                "Etcd".to_string(),
+                format!("{} (key={})", endpoints.join(","), key),
             ),
         };
         let discovery_types = config

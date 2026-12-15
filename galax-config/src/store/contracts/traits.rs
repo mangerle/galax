@@ -222,7 +222,7 @@ pub trait ConfigStore: Send + Sync {
 
     /// 后端发布的 [`ConfigNotification`] 是否已携带完整、可直接提交的新快照。
     ///
-    /// File / MySQL / Nacos 后端在通知前已完成读取与解析，返回 `true` 可使快照装饰器
+    /// File / MySQL / Nacos / etcd 后端在通知前已完成读取与解析，返回 `true` 可使快照装饰器
     /// 零重复 IO/RPC 直接提交；仅发送唤醒信号的轻量或测试后端返回 `false` 走重载流程。
     fn notification_carries_snapshot(&self) -> bool {
         false
