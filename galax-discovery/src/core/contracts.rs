@@ -80,7 +80,7 @@ pub(crate) trait SubscribeBackend: Send + Sync + 'static {
 /// 发现源的服务名作用域。
 #[derive(Debug, Clone)]
 pub(crate) enum ServiceScope {
-    /// 负责全部服务（Static、Eureka、Nacos）。
+    /// 负责全部服务（Static、Eureka）。
     All,
     /// 只负责单个服务（DNS 的 `service_name` 与解析域名解耦）。
     Single(String),

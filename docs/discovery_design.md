@@ -62,6 +62,14 @@ pub trait DiscoveryClient: DiscoveryQuery {
 
 服务发现源同时实现两个契约；`CompositeDiscoveryClient` 作为数据面聚合实现 `DiscoveryClient`，运行态视图仅依赖 `Arc<dyn DiscoveryQuery>`，避免获得订阅与停机权限。
 
+### 1.3 错误模型
+`DiscoveryError` 分为三类：
+- `AllInstancesFailed` / `ServicesFailed`：复合聚合的整体失败；
+- `OperationFailed`：单个源的操作失败，携带配置源 `id`、操作名、`DiscoveryErrorKind` 与详情；
+- `DiscoveryErrorKind`：`Timeout`、`Unavailable`、`Protocol`、`Unauthorized`、`NotFound`、`Other`，供日志分级与调用方按可恢复性决策。
+
+协议后端只抛自分域错误或经边界转换的 `OperationFailed`；运行时内核在边界统一绑定源 `id`，并保留错误类别。
+
 统一语义约定：
 - `supports_service` 为 `false` 的服务名，`watch_service` 返回 `Err`；支持但当前无实例时返回空快照流，二者不可混淆。
 - 快照型源（Static、DNS、Eureka）的 `get_instances` 读取本地权威快照；Nacos 保持实时远端查询语义，避免未订阅服务缓存陈旧。
