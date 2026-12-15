@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use galax_console_contracts::{
+use galax_common::{
     McpRuntimeStatus, PluginShortCircuitMetric, RequestDurationMetric, RequestMetric,
     ServiceNameItem, ServiceSummary, SystemMetrics, UpstreamErrorMetric, cap_system_metrics,
 };
@@ -236,7 +236,7 @@ pub(super) fn merge_mcp_tools(values: Vec<serde_json::Value>) -> serde_json::Val
 #[cfg(test)]
 mod tests {
     use super::*;
-    use galax_console_contracts::{
+    use galax_common::{
         RequestDurationMetric, RequestMetric, ServiceInstanceSummary, UpstreamErrorMetric,
     };
 

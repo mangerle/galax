@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::common::*;
-use galax_console_contracts::{NodeHeartbeat, paths::NODE_TOKEN_HEADER};
+use galax_common::{NodeHeartbeat, paths::NODE_TOKEN_HEADER};
 
 use crate::admin::{NodeRecord, NodeRegistration};
 use crate::service::{AppState, ConsoleMode};

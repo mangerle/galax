@@ -8,7 +8,7 @@ repository.workspace = true
 description = "Galax 网关嵌入式控制台服务（Pingora 生命周期适配）"
 
 [dependencies]
-galax-console-contracts = { path = "../galax-console-contracts" }
+galax-common = { path = "../../galax-common" }
 galax-console-server = { path = "../galax-console-server" }
 galax-node-runtime = { path = "../../galax-node-runtime" }
 galax-config = { path = "../../galax-config" }

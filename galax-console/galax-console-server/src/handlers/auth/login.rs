@@ -12,7 +12,7 @@ use super::{issue_login_response, record_auth_audit, resolve_gateway_listen_info
 use crate::application::security::{dummy_argon2_verify, now_secs, verify_password};
 use crate::models::{LoginRequest, LoginResponse, UserInfo};
 use crate::service::AppState;
-use galax_console_contracts::SystemInfo;
+use galax_common::SystemInfo;
 
 /// 登录:校验账号密码(argon2id 验签),无状态签发 JWT token。
 pub async fn login_handler(

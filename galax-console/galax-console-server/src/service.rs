@@ -5,8 +5,8 @@ use crate::application::{
     CertificateApplication, DiscoveryApplication, DomainApplication, McpApplication,
     PluginApplication, RouteApplication, ServiceApplication, UserApplication,
 };
+use galax_common::{PluginCatalog, RuntimeView, SystemInfo};
 use galax_config::ConfigRuntime;
-use galax_console_contracts::{PluginCatalog, RuntimeView, SystemInfo};
 use jsonwebtoken::{DecodingKey, EncodingKey, Validation};
 use tokio::sync::Semaphore;
 

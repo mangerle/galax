@@ -1579,8 +1579,8 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "galax-common",
  "galax-config",
- "galax-console-contracts",
  "galax-console-embedded",
  "galax-console-server",
  "galax-core",
@@ -1604,6 +1604,25 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "yaml_serde",
+]
+
+[[package]]
+name = "galax-common"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "galax-config",
+ "galax-model",
+ "log",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-appender",
+ "tracing-log",
+ "tracing-subscriber",
+ "url",
 ]
 
 [[package]]
@@ -1632,26 +1651,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "galax-console-contracts"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "async-trait",
- "galax-model",
- "serde",
- "serde_json",
- "tokio",
- "url",
-]
-
-[[package]]
 name = "galax-console-embedded"
 version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "galax-common",
  "galax-config",
- "galax-console-contracts",
  "galax-console-server",
  "galax-core",
  "galax-node-runtime",
@@ -1672,8 +1678,8 @@ dependencies = [
  "axum-server",
  "base64 0.23.1",
  "chrono",
+ "galax-common",
  "galax-config",
- "galax-console-contracts",
  "galax-model",
  "http",
  "jsonwebtoken",
@@ -1707,6 +1713,7 @@ dependencies = [
  "bytes",
  "dashmap 6.2.1",
  "futures",
+ "galax-common",
  "galax-config",
  "galax-discovery",
  "galax-lb",
@@ -1811,8 +1818,8 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "galax-common",
  "galax-config",
- "galax-console-contracts",
  "galax-core",
  "galax-discovery",
  "galax-lb",

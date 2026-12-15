@@ -7,7 +7,7 @@ use galax_config::{ConfigRuntime, ConfigStoreResult, StoreError};
 use galax_model::{DiscoveryConfig, validate_discovery_source_entity};
 
 use super::{load_config_snapshot, vec_store};
-use galax_console_contracts::{NodeSelector, RuntimeView};
+use galax_common::{NodeSelector, RuntimeView};
 
 /// 控制台返回给前端的发现源敏感凭据脱敏哨兵字符串。
 pub(crate) const SECRET_MASK: &str = "******";

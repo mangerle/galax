@@ -8,8 +8,8 @@ use prometheus::{Encoder, TextEncoder};
 use std::sync::Arc;
 
 use crate::node_runtime_api::NodeRuntimeApi;
+use galax_common::{SystemInfo, paths};
 use galax_config::{ConfigStoreHandle, ObservabilityConfig};
-use galax_console_contracts::{SystemInfo, paths};
 use galax_core::Gateway;
 
 /// 可观测性端点应用所需的节点运行元数据。
@@ -169,7 +169,7 @@ pub(crate) fn json_response(body: &serde_json::Value) -> Response<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use galax_console_contracts::PortInfo;
+    use galax_common::PortInfo;
 
     #[tokio::test]
     async fn test_metrics_response_encodes_off_async_worker() {

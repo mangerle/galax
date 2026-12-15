@@ -7,7 +7,7 @@ pub mod runtime;
 mod service;
 mod static_files;
 
-pub use galax_console_contracts::{
+pub use galax_common::{
     McpRuntimeStatus, McpServiceSummary, NodeHeartbeat, NodeSelector, PortInfo, RuntimeView,
     ServiceInstanceSummary, ServiceNameItem, ServiceSummary, SystemInfo, SystemMetrics, paths,
 };

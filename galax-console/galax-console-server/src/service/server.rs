@@ -9,8 +9,8 @@ use crate::admin::{
 };
 use crate::router::build_app_router;
 use crate::runtime::RemoteRuntimeView;
+use galax_common::{PluginCatalog, RuntimeView, SystemInfo};
 use galax_config::{AdminConsoleConfig, AdminDatabaseConfig, ConfigRuntime};
-use galax_console_contracts::{PluginCatalog, RuntimeView, SystemInfo};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Validation};
 use tokio_util::sync::CancellationToken;
 

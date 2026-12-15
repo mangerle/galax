@@ -3,8 +3,8 @@
 use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
 
+use galax_common::{PluginCatalog, RuntimeView, SystemInfo, detect_local_ip_for_ip};
 use galax_config::{AdminDatabaseConfig, ConfigRuntime};
-use galax_console_contracts::{PluginCatalog, RuntimeView, SystemInfo, detect_local_ip_for_ip};
 use galax_console_server::{
     ConsoleMetrics, ConsoleMode, ConsoleServeConfig, LocalNodeIdentity, serve_console,
 };

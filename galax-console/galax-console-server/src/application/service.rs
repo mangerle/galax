@@ -3,7 +3,7 @@ use std::sync::Arc;
 use galax_config::{ConfigRuntime, ConfigStoreResult, StoreError};
 use galax_model::{ServiceConfig, validate_service_entity};
 
-use galax_console_contracts::{NodeSelector, RuntimeView, ServiceNameItem, ServiceSummary};
+use galax_common::{NodeSelector, RuntimeView, ServiceNameItem, ServiceSummary};
 
 /// 服务查询与配置应用服务。
 #[derive(Clone)]

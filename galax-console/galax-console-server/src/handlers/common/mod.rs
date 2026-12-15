@@ -14,8 +14,8 @@ use std::time::Duration;
 
 use crate::admin::{AdminError, AuditLogStore, NewAuditLog};
 use crate::service::ApiResponse;
+use galax_common::{NodeSelector, PluginCatalog};
 pub(crate) use galax_config::store::StoreError;
-use galax_console_contracts::{NodeSelector, PluginCatalog};
 
 /// 控制台插件启停与 YAML 配置更新载荷。
 #[derive(Debug, Clone, Serialize, Deserialize)]

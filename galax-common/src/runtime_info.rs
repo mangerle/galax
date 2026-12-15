@@ -3,13 +3,13 @@
 //! 该映射依赖网关启动配置（动态配置源、服务发现源、超时与日志配置等），
 //! 因此归属网关自身，而非与数据面解耦的控制台服务 crate。
 
+use crate::{PortInfo, SystemInfo};
 use galax_config::{DynamicConfigSpec, GatewayConfig, LogFormat};
-use galax_console_contracts::{PortInfo, SystemInfo};
 
 /// 从网关静态配置中提取快照并构建系统信息。
 ///
 /// 须在 `config.pingora` 被 `take` 消费之前调用，否则工作线程数将读为 `None`。
-pub(crate) fn build_system_info(
+pub fn build_system_info(
     config: &GatewayConfig,
     version: String,
     build_profile: String,

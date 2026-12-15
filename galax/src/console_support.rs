@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, OnceLock};
 
-use galax_console_contracts::{PluginCatalog, PluginMetaInfo};
+use galax_common::{PluginCatalog, PluginMetaInfo};
 use galax_model::PluginDefinition;
 
 /// 基于网关插件注册表的能力实现。

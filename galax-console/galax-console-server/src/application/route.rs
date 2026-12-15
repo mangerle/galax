@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
+use galax_common::PluginCatalog;
 use galax_config::{ConfigRuntime, ConfigStoreResult, StoreError};
-use galax_console_contracts::PluginCatalog;
 use galax_model::{PluginDefinition, RouteDefinition, validate_route_entity};
 
 use super::{load_config_snapshot, vec_store};
@@ -132,7 +132,7 @@ mod tests {
     use std::fs;
 
     use crate::test_support::cached_file_store;
-    use galax_console_contracts::PluginMetaInfo;
+    use galax_common::PluginMetaInfo;
     use tempfile::{TempDir, tempdir};
 
     use super::*;

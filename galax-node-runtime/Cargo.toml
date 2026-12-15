@@ -8,7 +8,7 @@ repository.workspace = true
 description = "网关节点本地运行态只读视图与指标采集适配器（供节点内部接口与嵌入式控制台复用）"
 
 [dependencies]
-galax-console-contracts = { path = "../galax-console/galax-console-contracts" }
+galax-common = { path = "../galax-common" }
 galax-config = { path = "../galax-config" }
 galax-core = { path = "../galax-core" }
 galax-lb = { path = "../galax-lb" }

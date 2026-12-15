@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use super::common::*;
 use crate::service::AppState;
-use galax_console_contracts::SystemMetrics;
+use galax_common::SystemMetrics;
 
 /// 运行监控指标接口（短时快照缓存由具体 `RuntimeView` 实现负责）。
 pub async fn metrics_handler(

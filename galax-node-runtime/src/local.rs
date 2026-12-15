@@ -12,7 +12,7 @@ use galax_core::Gateway;
 use galax_discovery::DiscoveryClient;
 use galax_model::{DynamicConfig, RuntimeConfig, UpstreamProtocol};
 
-use galax_console_contracts::{
+use galax_common::{
     McpRuntimeStatus, NodeSelector, RuntimeView, ServiceInstanceSummary, ServiceNameItem,
     ServiceSummary, SystemInfo, SystemMetrics,
 };

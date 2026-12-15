@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
+use galax_common::PluginCatalog;
 use galax_config::{ConfigRuntime, ConfigStoreResult, StoreError};
-use galax_console_contracts::PluginCatalog;
 use galax_model::PluginDefinition;
 
 use super::{load_config_snapshot, vec_store};

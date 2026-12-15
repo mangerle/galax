@@ -12,7 +12,7 @@ use super::aggregate::{
     aggregate_metrics, merge_mcp_statuses, merge_mcp_tools, merge_service_names, merge_services,
 };
 use crate::admin::{NodeRecord, NodeRegistryStore};
-use galax_console_contracts::{
+use galax_common::{
     McpRuntimeStatus, NodeSelector, RuntimeView, ServiceNameItem, ServiceSummary, SystemInfo,
     SystemMetrics, paths,
 };

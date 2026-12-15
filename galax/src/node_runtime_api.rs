@@ -5,8 +5,8 @@ use std::sync::{Arc, OnceLock};
 use http::Response;
 
 use crate::observability::json_response;
+use galax_common::{NodeSelector, RuntimeView, SystemInfo, paths};
 use galax_config::ConfigStoreHandle;
-use galax_console_contracts::{NodeSelector, RuntimeView, SystemInfo, paths};
 use galax_core::Gateway;
 use galax_node_runtime::LocalRuntimeView;
 
@@ -140,8 +140,8 @@ fn json_error_response(status: u16, message: &str) -> Response<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use galax_common::PortInfo;
     use galax_config::{CachedConfigStore, ConfigRuntime, FileConfigStore};
-    use galax_console_contracts::PortInfo;
     use galax_core::Gateway;
     use galax_lb::LoadBalancerRegistry;
     use galax_model::{RuntimeConfig, TimeoutConfig};

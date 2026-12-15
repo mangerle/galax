@@ -1,11 +1,9 @@
 mod console_mode;
 #[cfg(feature = "console")]
 mod console_support;
-mod logging;
 mod node_heartbeat;
 mod node_runtime_api;
 mod observability;
-mod runtime_info;
 
 use anyhow::{Context, Result};
 use log::info;
@@ -19,8 +17,8 @@ use pingora::server::Server;
 use pingora::server::configuration::Opt;
 use pingora::services::listening::Service;
 
+use galax_common::{NodeHeartbeat, SystemInfo};
 use galax_config::{ConfigStoreHandle, GatewayConfig};
-use galax_console_contracts::{NodeHeartbeat, SystemInfo};
 use galax_core::{ControlPlaneConfig, ControlPlaneService, Gateway};
 use galax_lb::LoadBalancerRegistry;
 use galax_model::RuntimeConfig;
@@ -210,7 +208,7 @@ pub fn assemble_server(
     config_store_handle: &ConfigStoreHandle,
 ) -> Result<Server> {
     // 控制台系统信息:须在下方 take 之前调用,以读取 Pingora 工作线程数。
-    let system_info = runtime_info::build_system_info(
+    let system_info = galax_common::runtime_info::build_system_info(
         &config,
         env!("CARGO_PKG_VERSION").to_string(),
         env!("BUILD_PROFILE").to_string(),
@@ -242,7 +240,7 @@ pub fn assemble_server(
             startup_discovery: config.discovery.clone(),
             dynamic_route: config.dynamic_route,
             background_threads: config.background_threads,
-            update_log_level: std::sync::Arc::new(logging::update_log_level),
+            update_log_level: std::sync::Arc::new(galax_common::logging::update_log_level),
         },
     ));
 
@@ -300,7 +298,7 @@ pub fn run_with_opt(opt: Opt) -> Result<()> {
     let config = GatewayConfig::load_from_path(&config_path)?;
     //    按 config.log 构建 tracing subscriber,经 LogTracer 桥接 `log` facade
     //    (Pingora 与现有代码的 `log::` 宏统一接入,同一套 filter)。全局 subscriber 仅可安装一次。
-    logging::init_logger(&config.log)?;
+    galax_common::logging::init_logger(&config.log)?;
 
     for warning in config.collect_security_warnings() {
         log::warn!("{}", warning);

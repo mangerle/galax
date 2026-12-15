@@ -1,6 +1,6 @@
 //! 运行指标聚合：将 Prometheus 指标族转换为控制台前端展示模型。
 
-use galax_console_contracts::{
+use galax_common::{
     PluginShortCircuitMetric, RequestDurationMetric, RequestMetric, SystemMetrics,
     UpstreamErrorMetric,
 };
@@ -148,6 +148,6 @@ pub(crate) fn build_system_metrics(
         open_fds,
         max_fds,
     };
-    galax_console_contracts::cap_system_metrics(&mut metrics);
+    galax_common::cap_system_metrics(&mut metrics);
     metrics
 }

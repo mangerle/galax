@@ -23,11 +23,6 @@ use galax_console_server::{StandaloneConsoleConfig, run_standalone_console};
 
 #[cfg(feature = "console")]
 use crate::console_support::GatewayPluginCatalog;
-#[cfg(feature = "console")]
-use crate::logging;
-#[cfg(feature = "console")]
-use crate::runtime_info;
-
 /// 以独立控制台进程启动（不启动网关数据面代理监听）。
 ///
 /// # Errors
@@ -40,7 +35,7 @@ pub(crate) fn run_console_only(args: Vec<OsString>) -> Result<()> {
         .clone()
         .unwrap_or_else(|| "gateway.yaml".to_string());
     let config = GatewayConfig::load_from_path(&config_path)?;
-    logging::init_logger(&config.log)?;
+    galax_common::logging::init_logger(&config.log)?;
     for warning in config.collect_security_warnings() {
         warn!("{}", warning);
     }
@@ -52,7 +47,7 @@ pub(crate) fn run_console_only(args: Vec<OsString>) -> Result<()> {
     }
     info!("已加载独立控制台启动配置文件: {}", config_path);
 
-    let system_info = runtime_info::build_system_info(
+    let system_info = galax_common::runtime_info::build_system_info(
         &config,
         env!("CARGO_PKG_VERSION").to_string(),
         env!("BUILD_PROFILE").to_string(),

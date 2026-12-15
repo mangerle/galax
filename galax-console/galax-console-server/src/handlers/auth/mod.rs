@@ -13,7 +13,7 @@ use crate::admin::NewAuditLog;
 use crate::application::security::now_secs;
 use crate::models::{LoginResponse, UserInfo, UserRole};
 use crate::service::AppState;
-use galax_console_contracts::NodeSelector;
+use galax_common::NodeSelector;
 
 mod login;
 mod middleware;

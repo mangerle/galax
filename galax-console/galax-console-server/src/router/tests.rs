@@ -2,18 +2,18 @@ use std::fs;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use galax_config::{CachedConfigStore, ConfigRuntime, FileConfigStore};
-use galax_console_contracts::{
+use galax_common::{
     McpRuntimeStatus, NodeSelector, PluginCatalog, PluginMetaInfo, RuntimeView, ServiceNameItem,
     ServiceSummary, SystemInfo, SystemMetrics,
 };
+use galax_config::{CachedConfigStore, ConfigRuntime, FileConfigStore};
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Validation};
 use tempfile::{TempDir, tempdir};
 
 use super::*;
 use crate::admin::{AdminStore, memory::MemoryAdminStore};
 use crate::service::{AppStateInit, ConsoleMetrics, ConsoleMode};
-use galax_console_contracts::PortInfo;
+use galax_common::PortInfo;
 
 /// 路由测试使用的空插件目录实现。
 struct StubPluginCatalog;

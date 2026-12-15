@@ -4,7 +4,7 @@ use std::sync::Arc;
 use galax_config::{ConfigRuntime, ConfigStoreResult, StoreError};
 use galax_model::{McpServiceConfig, validate_mcp_entity};
 
-use galax_console_contracts::{McpRuntimeStatus, McpServiceSummary, NodeSelector, RuntimeView};
+use galax_common::{McpRuntimeStatus, McpServiceSummary, NodeSelector, RuntimeView};
 
 use super::{load_config_snapshot, vec_store};
 

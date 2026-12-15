@@ -1,0 +1,23 @@
+[package]
+name = "galax-common"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Galax 跨网关与管理端共享的无 Pingora 基础层：日志、运行信息、节点与运行态契约、通用工具"
+
+[dependencies]
+galax-model = { path = "../galax-model" }
+galax-config = { path = "../galax-config" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+url = { workspace = true }
+tokio = { workspace = true }
+log = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+tracing-log = { workspace = true }
+tracing-appender = { workspace = true }

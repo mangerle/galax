@@ -6,5 +6,5 @@
 mod aggregate;
 mod remote;
 
-pub use galax_console_contracts::{NodeSelector, RuntimeView, paths};
+pub use galax_common::{NodeSelector, RuntimeView, paths};
 pub(crate) use remote::RemoteRuntimeView;

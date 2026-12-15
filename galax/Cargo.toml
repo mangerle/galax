@@ -34,7 +34,7 @@ tracing-appender = { workspace = true }
 galax-core = { path = "../galax-core" }
 galax-config = { path = "../galax-config" }
 galax-lb = { path = "../galax-lb" }
-galax-console-contracts = { path = "../galax-console/galax-console-contracts" }
+galax-common = { path = "../galax-common" }
 galax-node-runtime = { path = "../galax-node-runtime" }
 galax-console-server = { path = "../galax-console/galax-console-server", optional = true }
 galax-console-embedded = { path = "../galax-console/galax-console-embedded", optional = true }

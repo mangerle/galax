@@ -43,7 +43,7 @@ pub fn update_log_level(level: &str) -> Result<()> {
 pub fn init_logger(config: &LogConfig) -> Result<()> {
     // 1. 过滤器:配置 level > RUST_LOG 环境变量 > 内置默认 "info"
     let filter = build_filter(&config.level)?;
-    galax_core::set_access_log_query_policy(config.access_log.query);
+    crate::access_log::set_access_log_query_policy(config.access_log.query);
 
     // 2. LogTracer:桥接 `log` facade(Pingora 与现有代码均用 `log::` 宏),
     //    并根据 EnvFilter 最大活跃级别同步收紧 `log::max_level()`。
