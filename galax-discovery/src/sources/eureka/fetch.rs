@@ -3,7 +3,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::client::EurekaDiscoveryClient;
-use super::model::{EurekaFetchError, EurekaResponseRoot, FetchAppsResult};
+use super::error::{EurekaFetchError, FetchAppsResult};
+use super::model::EurekaResponseRoot;
 use crate::ServiceInstance;
 
 /// 对 reqwest 底层错误进行细粒度归类，优先识别 DNS 解析异常以便故障定位。
