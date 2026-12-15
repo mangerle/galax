@@ -1,27 +1,8 @@
 use std::collections::HashSet;
 
 use super::{ConfigValidationResult, validate_plugins, validation_err};
-use crate::route::RouteDefinition;
+use crate::route::{RouteDefinition, is_valid_wildcard_placement};
 use crate::upstream::UpstreamTarget;
-
-/// 校验路径模式中的裸通配符(花括号外)只能出现在末尾段(`/**` 或 `/*`)。
-///
-/// `matchit` 仅识别 `{param}` / `{*param}` 与末尾段的 `*` 语义；模式中间出现的
-/// 裸 `*` / `**`（如 `/a/**/b`、`/user/**/`）会被按字面量注册导致永远不匹配，
-/// 必须在配置校验阶段直接拒绝，避免静默生成死路由。
-fn validate_wildcard_placement(pattern: &str) -> bool {
-    let mut in_param = false;
-    let bytes = pattern.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        match b {
-            b'{' => in_param = true,
-            b'}' => in_param = false,
-            b'*' if !in_param && bytes[i..].iter().any(|&x| x != b'*') => return false,
-            _ => {}
-        }
-    }
-    true
-}
 
 /// 实体级校验子集:路由 id、uri 非空、目标协议合法、path 断言非空且通配符位置合法、插件名非空。
 ///
@@ -89,7 +70,7 @@ pub fn validate_route_entity(route: &RouteDefinition) -> ConfigValidationResult<
         )));
     }
     for pattern in paths {
-        if !pattern.trim().is_empty() && !validate_wildcard_placement(pattern) {
+        if !pattern.trim().is_empty() && !is_valid_wildcard_placement(pattern) {
             return Err(validation_err(format!(
                 "路由 [{}] 的路径模式 [{}] 包含非末尾通配符，* / ** 仅允许出现在路径末尾",
                 route.id, pattern

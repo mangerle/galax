@@ -1,5 +1,5 @@
 use super::*;
-use crate::registry::path_util::{format_matchit_path, validate_wildcard_placement};
+use crate::registry::path_util::format_matchit_path;
 use galax_model::{HeaderMatch, Predicates, RegexSpec, RouteDefinition};
 use std::collections::HashMap;
 
@@ -152,17 +152,6 @@ fn test_extract_formatted_patterns_deduplicates() {
         crate::registry::builder::extract_formatted_patterns(&route).expect("路径模式应提取成功");
     assert_eq!(patterns.len(), 1, "格式化后相同的路径模式必须去重");
     assert_eq!(patterns[0].as_ref(), "/api/{*path}");
-}
-
-#[test]
-fn test_validate_wildcard_placement() {
-    assert!(validate_wildcard_placement("/api/**"));
-    assert!(validate_wildcard_placement("/api/*"));
-    assert!(validate_wildcard_placement("/api/{id}"));
-    assert!(validate_wildcard_placement("/api/{*path}"));
-    assert!(!validate_wildcard_placement("/a/**/b"));
-    assert!(!validate_wildcard_placement("/user/**/"));
-    assert!(!validate_wildcard_placement("/a/*/b"));
 }
 
 #[test]

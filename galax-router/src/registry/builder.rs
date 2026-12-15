@@ -4,13 +4,14 @@ use std::sync::Arc;
 use matchit::Router as MatchitRouter;
 
 use galax_model::RouteDefinition;
+use galax_model::route::is_valid_wildcard_placement;
 
 use crate::RouteRegistryError;
 use crate::route::{CompiledHostPattern, Route, StringInterner};
 
 use super::RouteEntry;
 use super::fallback::{FallbackEntry, RouteChain};
-use super::path_util::{format_matchit_path, validate_wildcard_placement};
+use super::path_util::format_matchit_path;
 
 mod host_bucket;
 mod incremental;
@@ -203,7 +204,7 @@ pub(super) fn extract_formatted_patterns(
     let mut formatted_patterns = Vec::with_capacity(paths.len());
     let mut seen = HashSet::with_capacity(paths.len());
     for path_pattern in paths {
-        if !validate_wildcard_placement(path_pattern) {
+        if !is_valid_wildcard_placement(path_pattern) {
             log::warn!(
                 "路由 [{}] 的路径模式 [{}] 含非末尾通配符,将按字面量注册,不会匹配任何请求",
                 route.id,

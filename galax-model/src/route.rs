@@ -51,3 +51,86 @@ impl RouteDefinition {
         }
     }
 }
+
+/// 校验路径模式中的裸通配符（花括号外）只能作为末尾独立分段（`/*` 或 `/**`）。
+///
+/// 路由层只将末尾的 `/*` / `/**` 翻译为 `matchit` 单段参数或多段 catch-all；
+/// 其他位置的裸 `*`（如 `/a/**/b`、`/a/{id}*`、`/a/***`）会被按字面量注册而永远无法命中。
+/// 该纯函数供配置校验与路由注册阶段共用，避免两处规则分叉产生静默死路由。
+pub fn is_valid_wildcard_placement(pattern: &str) -> bool {
+    let core = strip_trailing_wildcard(pattern).unwrap_or(pattern);
+    let mut in_param = false;
+    for byte in core.bytes() {
+        match byte {
+            b'{' => in_param = true,
+            b'}' => in_param = false,
+            b'*' if !in_param => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// 剥离末尾合法的独立通配符分段（`/*`、`/**`，兼容无前导斜杠的 `*` / `**` 写法）。
+fn strip_trailing_wildcard(pattern: &str) -> Option<&str> {
+    for suffix in ["/**", "/*"] {
+        if let Some(core) = pattern.strip_suffix(suffix) {
+            return Some(core);
+        }
+    }
+    if let Some(core) = pattern.strip_suffix("**")
+        && (core.is_empty() || core.ends_with('/'))
+    {
+        return Some(core);
+    }
+    if let Some(core) = pattern.strip_suffix('*')
+        && (core.is_empty() || core.ends_with('/'))
+    {
+        return Some(core);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_wildcard_placement_validation() {
+        for valid in [
+            "/api/**",
+            "/api/*",
+            "/api/{id}",
+            "/api/{*path}",
+            "/a/b/*",
+            "/a/b/**",
+            "/**",
+            "/*",
+            "**",
+            "*",
+            "api/**",
+        ] {
+            assert!(
+                is_valid_wildcard_placement(valid),
+                "合法路径模式 [{}] 不应被拒绝",
+                valid
+            );
+        }
+        for invalid in [
+            "/a/**/b",
+            "/user/**/",
+            "/a/*/b",
+            "/a/{id}*",
+            "/api/foo*",
+            "/a/***",
+            "/a/*/b/*",
+            "/a/**/b/**",
+        ] {
+            assert!(
+                !is_valid_wildcard_placement(invalid),
+                "非法路径模式 [{}] 必须被拒绝",
+                invalid
+            );
+        }
+    }
+}

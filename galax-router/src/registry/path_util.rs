@@ -84,25 +84,6 @@ pub(crate) fn format_matchit_path(pattern: &str) -> String {
     p
 }
 
-/// 校验路径模式中的裸通配符(花括号外)只能出现在末尾段(/** 或 /*)。
-///
-/// matchit 只识别 `{param}`/`{*param}` 与末尾段的 `*` 语义;模式中间的
-/// `*`/`**`(如 `/a/**/b`、`/user/**/`)会被按字面量注册,路由永不匹配。
-/// 返回 false 时调用方应显式告警,避免静默死路由。
-pub(crate) fn validate_wildcard_placement(pattern: &str) -> bool {
-    let mut in_param = false;
-    let bytes = pattern.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        match b {
-            b'{' => in_param = true,
-            b'}' => in_param = false,
-            b'*' if !in_param && bytes[i..].iter().any(|&x| x != b'*') => return false,
-            _ => {}
-        }
-    }
-    true
-}
-
 /// 按需对 URL 片段执行百分比解码：若不包含 `%` 与 `+`，直接零拷贝借用返回，消除堆分配。
 #[inline]
 pub(crate) fn percent_decode_cow(raw: &str) -> Cow<'_, str> {
