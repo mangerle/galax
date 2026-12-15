@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use galax_model::RouteDefinition;
@@ -66,6 +66,7 @@ where
     let mut entries = base_entries.clone();
     let mut removed_entries: Vec<Arc<RouteEntry<T>>> = Vec::with_capacity(removals.len());
     let mut inserted_entries = Vec::with_capacity(upserts.len());
+    let mut seen_upsert_ids: HashSet<Arc<str>> = HashSet::with_capacity(upserts.len());
 
     for id in removals {
         if let Some(old_entry) = entries.remove(id.as_str()) {
@@ -73,6 +74,10 @@ where
         }
     }
     for definition in upserts {
+        if !seen_upsert_ids.insert(Arc::from(definition.id.as_str())) {
+            log::warn!("路由 id [{}] 重复定义,已忽略后出现的定义", definition.id);
+            continue;
+        }
         let route = Arc::new(Route::from(definition));
         let formatted_patterns = extract_formatted_patterns(&route)?;
         let data = build_payload(&route).map_err(|source| RouteRegistryError::PayloadBuild {

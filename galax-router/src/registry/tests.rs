@@ -796,6 +796,26 @@ fn test_host_bucket_multi_host_fallback_matching() {
 }
 
 #[test]
+fn test_incremental_duplicate_route_id_keeps_first() {
+    let base = RouteDefinition::new("dup", "lb://v1");
+    let registry = RouteRegistry::new(vec![base]).expect("初始路由应构建成功");
+    let first = RouteDefinition::new("dup", "lb://v2");
+    let second = RouteDefinition::new("dup", "lb://v3");
+    let updated = registry
+        .apply_route_changes(vec![first, second], &[])
+        .expect("重复 id 不应使增量构建失败");
+
+    let hit = updated
+        .match_route_fast_entry("/", "GET", None, |_, _| {})
+        .expect("应命中首个定义");
+    assert_eq!(
+        hit.route.uri.as_ref(),
+        "lb://v2",
+        "增量构建应与全量一致,保留先出现的定义并忽略后者"
+    );
+}
+
+#[test]
 fn test_incremental_route_moves_between_host_buckets() {
     let mut route = RouteDefinition::new("moving", "lb://svc-a");
     route.predicates = Predicates {
