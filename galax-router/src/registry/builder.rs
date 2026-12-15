@@ -159,6 +159,22 @@ pub(crate) fn collect_route_bucket_targets(route: &Route) -> BucketTargets {
     }
 }
 
+/// 校验路由方法断言配置，拒绝空列表或空白方法名导致静默永不匹配的死路由。
+///
+/// 全量构建与增量重建共用本校验，保证两条注册路径的错误语义一致。
+pub(super) fn validate_route_method_predicate(
+    definition: &RouteDefinition,
+) -> Result<(), RouteRegistryError> {
+    if let Some(methods) = definition.predicates.method.as_deref()
+        && (methods.is_empty() || methods.iter().any(|m| m.trim().is_empty()))
+    {
+        return Err(RouteRegistryError::InvalidMethod {
+            route_id: definition.id.clone(),
+        });
+    }
+    Ok(())
+}
+
 /// 校验并提取一条路由格式化后的路径模式列表（驻留为 `Arc<str>` 跨树与分片共享）。
 ///
 /// 全量构建与增量重建共用本函数，保证通配符告警与格式化后去重的语义一致。
@@ -211,6 +227,7 @@ where
             log::warn!("路由 id [{}] 重复定义,已忽略后出现的定义", def.id);
             continue;
         }
+        validate_route_method_predicate(def)?;
         let route = Arc::new(Route::from_def_interned(def, &mut pool));
         let formatted_patterns = extract_formatted_patterns(&route)?;
         let targets = collect_route_bucket_targets(&route);

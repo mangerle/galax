@@ -8,6 +8,9 @@ pub enum RouteRegistryError {
     /// 路由缺少路径断言，无法进入匹配索引。
     #[error("路由 [{route_id}] 未配置 path 断言，至少需要指定一条路径模式")]
     MissingPath { route_id: String },
+    /// 路由的 method 断言列表为空或包含空白方法名，无法构成有效方法约束。
+    #[error("路由 [{route_id}] 的 method 断言配置非法：必须至少包含一个非空 HTTP 方法")]
+    InvalidMethod { route_id: String },
     /// 路由匹配结构已构建，但调用方提供的运行时载荷编译失败。
     #[error("路由 [{route_id}] 的运行时载荷构建失败: {source}")]
     PayloadBuild {

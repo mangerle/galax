@@ -796,6 +796,35 @@ fn test_host_bucket_multi_host_fallback_matching() {
 }
 
 #[test]
+fn test_empty_method_predicate_rejected() {
+    let mut def = RouteDefinition::new("empty-method", "lb://svc");
+    def.predicates.method = Some(vec![]);
+    let err = RouteRegistry::new(vec![def])
+        .err()
+        .expect("空 method 列表必须被拒绝");
+    assert!(matches!(
+        err,
+        crate::RouteRegistryError::InvalidMethod { .. }
+    ));
+
+    let mut blank = RouteDefinition::new("blank-method", "lb://svc");
+    blank.predicates.method = Some(vec!["  ".to_string()]);
+    assert!(
+        RouteRegistry::new(vec![blank]).is_err(),
+        "空白 method 名必须被拒绝"
+    );
+
+    let base = RouteRegistry::new(vec![RouteDefinition::new("ok", "lb://svc")])
+        .expect("合法路由应构建成功");
+    let mut bad_upsert = RouteDefinition::new("bad", "lb://svc");
+    bad_upsert.predicates.method = Some(vec![]);
+    assert!(
+        base.with_upserted_route(bad_upsert).is_err(),
+        "增量构建同样必须拒绝空 method 列表"
+    );
+}
+
+#[test]
 fn test_incremental_duplicate_route_id_keeps_first() {
     let base = RouteDefinition::new("dup", "lb://v1");
     let registry = RouteRegistry::new(vec![base]).expect("初始路由应构建成功");

@@ -101,6 +101,17 @@ fn test_validate_route_rejects_non_trailing_wildcard_and_empty_plugin() {
 }
 
 #[test]
+fn test_validate_route_rejects_empty_method_predicate() {
+    let mut empty_methods = dummy_route("r-empty-method", "/api/**");
+    empty_methods.predicates.method = Some(vec![]);
+    assert_validation_error(validate_route_entity(&empty_methods).unwrap_err());
+
+    let mut blank_method = dummy_route("r-blank-method", "/api/**");
+    blank_method.predicates.method = Some(vec!["   ".to_string()]);
+    assert_validation_error(validate_route_entity(&blank_method).unwrap_err());
+}
+
+#[test]
 fn test_validate_mcp_rejects_empty_id() {
     let svc = McpServiceConfig {
         id: "   ".to_string(),

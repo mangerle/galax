@@ -78,6 +78,7 @@ where
             log::warn!("路由 id [{}] 重复定义,已忽略后出现的定义", definition.id);
             continue;
         }
+        validate_route_method_predicate(&definition)?;
         let route = Arc::new(Route::from(definition));
         let formatted_patterns = extract_formatted_patterns(&route)?;
         let data = build_payload(&route).map_err(|source| RouteRegistryError::PayloadBuild {

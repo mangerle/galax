@@ -67,6 +67,15 @@ pub fn validate_route_entity(route: &RouteDefinition) -> ConfigValidationResult<
         UpstreamTarget::LoadBalance { .. } => {}
     }
 
+    if let Some(methods) = route.predicates.method.as_deref()
+        && (methods.is_empty() || methods.iter().any(|m| m.trim().is_empty()))
+    {
+        return Err(validation_err(format!(
+            "路由 [{}] 的 method 断言配置非法：必须至少包含一个非空 HTTP 方法",
+            route.id
+        )));
+    }
+
     let paths = route.predicates.path.as_ref().ok_or_else(|| {
         validation_err(format!(
             "路由 [{}] 未配置 path 断言谓词，至少需要指定一条有效路径模式",
