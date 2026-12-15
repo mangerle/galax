@@ -1,11 +1,10 @@
 use super::subscription::ServiceWatchEntry;
 use crate::client::DiscoveryClient;
+use crate::core::Lifecycle;
 use arc_swap::ArcSwap;
-use parking_lot::Mutex;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 /// 单次向子发现源拉取实例/服务列表的超时时间。
@@ -37,10 +36,7 @@ pub(crate) fn is_client_current(
 }
 
 /// 在订阅初始拉取失败时于后台执行指数退避补拉，并将结果并入对应服务的聚合 watch。
-pub(crate) fn spawn_initial_fetch_retry(
-    retry_tasks: &Mutex<JoinSet<()>>,
-    params: InitialFetchRetryParams,
-) {
+pub(crate) fn spawn_initial_fetch_retry(lifecycle: &Lifecycle, params: InitialFetchRetryParams) {
     let InitialFetchRetryParams {
         client,
         clients_ref,
@@ -52,9 +48,7 @@ pub(crate) fn spawn_initial_fetch_retry(
     let client_id = client.client_id().to_string();
     let client_name = client.client_name().to_string();
 
-    let mut tasks = retry_tasks.lock();
-    while tasks.try_join_next().is_some() {}
-    tasks.spawn(async move {
+    lifecycle.spawn(async move {
         let mut delay = INITIAL_RETRY_BASE_DELAY;
         for attempt in 1..=INITIAL_RETRY_MAX_ATTEMPTS {
             if cancelled.load(Ordering::Acquire) || shutdown_token.is_cancelled() {

@@ -12,7 +12,7 @@ use tokio::sync::watch;
 impl CompositeDiscoveryClient {
     /// 拒绝已停机复合客户端的后续数据面操作。
     fn ensure_active(&self) -> DiscoveryResult<()> {
-        if self.shutdown_token.is_cancelled() {
+        if self.lifecycle.is_cancelled() {
             return Err(DiscoveryError::source_disposed(self.client_id()));
         }
         Ok(())
@@ -120,8 +120,7 @@ impl DiscoveryQuery for CompositeDiscoveryClient {
 #[async_trait]
 impl DiscoveryClient for CompositeDiscoveryClient {
     async fn dispose(&self) -> DiscoveryResult<()> {
-        self.shutdown_token.cancel();
-        self.retry_tasks.lock().abort_all();
+        self.lifecycle.shutdown().await;
         let entries = self.subscriptions.drain_entries();
         for (_, entry) in entries {
             entry.cancelled.store(true, Ordering::Release);
@@ -180,7 +179,7 @@ impl DiscoveryClient for CompositeDiscoveryClient {
                         super::spawn_service_aggregator_task(super::AggregatorTaskParams {
                             clients_ref: self.clients.clone(),
                             subscriptions: self.subscriptions.clone(),
-                            shutdown: self.shutdown_token.clone(),
+                            shutdown: self.lifecycle.token(),
                             service_name: service_name.to_string(),
                             entry: entry.clone(),
                             cmd_rx,
@@ -217,7 +216,7 @@ impl DiscoveryClient for CompositeDiscoveryClient {
                 .await
                 .map_err(|error| error.with_source_id(self.client_id()))?;
 
-            if self.shutdown_token.is_cancelled() {
+            if self.lifecycle.is_cancelled() {
                 if let Some(removed) = self.subscriptions.remove_current(service_name, &entry) {
                     removed.cancelled.store(true, Ordering::Release);
                     removed.abort_aggregator();

@@ -11,6 +11,7 @@ pub(crate) use retry::*;
 pub(crate) use subscription::*;
 
 use crate::client::DiscoveryClient;
+use crate::core::Lifecycle;
 use crate::core::registry::SubscriptionRegistry;
 use crate::metrics::DiscoveryMetrics;
 use crate::{DiscoveryError, DiscoveryResult};
@@ -21,8 +22,6 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 use tokio::sync::Notify;
-use tokio::task::JoinSet;
-use tokio_util::sync::CancellationToken;
 
 const DISPOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -37,18 +36,15 @@ pub struct CompositeDiscoveryClient {
     client_write_lock: Mutex<()>,
     /// 已建立聚合 watch 的服务注册表：统一负责并发首建、失败回滚与零接收端清理。
     subscriptions: Arc<SubscriptionRegistry<ServiceWatchEntry>>,
-    /// 首拉失败退避重试后台任务，Drop 或 dispose 时统一取消并中止。
-    retry_tasks: Mutex<JoinSet<()>>,
-    /// 复合客户端优雅停机取消令牌。
-    shutdown_token: CancellationToken,
+    /// 首拉失败退避重试与整体停机统一由生命周期管理器承担。
+    lifecycle: Lifecycle,
     /// 发现源或实例集合变化通知器，用于即时唤醒动态路由循环。
     service_change_notify: Arc<Notify>,
 }
 
 impl Drop for CompositeDiscoveryClient {
     fn drop(&mut self) {
-        self.shutdown_token.cancel();
-        self.retry_tasks.lock().abort_all();
+        self.lifecycle.abort();
         for entry in self.subscriptions.entries() {
             entry.cancelled.store(true, Ordering::Release);
             entry.abort_aggregator();
@@ -72,8 +68,7 @@ impl CompositeDiscoveryClient {
             clients: Arc::new(ArcSwap::new(Arc::new(clients))),
             client_write_lock: Mutex::new(()),
             subscriptions: Arc::new(SubscriptionRegistry::new()),
-            retry_tasks: Mutex::new(JoinSet::new()),
-            shutdown_token: CancellationToken::new(),
+            lifecycle: Lifecycle::new(),
             service_change_notify: Arc::new(Notify::new()),
         }
     }
@@ -99,7 +94,7 @@ impl CompositeDiscoveryClient {
 
     /// 运行期新增或替换同 id 子客户端，并同步接入所有适用服务的现有 watch 聚合流。
     pub async fn add_client(&self, client: Arc<dyn DiscoveryClient>) {
-        if self.shutdown_token.is_cancelled() {
+        if self.lifecycle.is_cancelled() {
             log::warn!(
                 "复合发现源已停机，拒绝新增子客户端 [id={}]",
                 client.client_id()
@@ -265,14 +260,14 @@ impl CompositeDiscoveryClient {
                     e
                 );
                 spawn_initial_fetch_retry(
-                    &self.retry_tasks,
+                    &self.lifecycle,
                     InitialFetchRetryParams {
                         client: client.clone(),
                         clients_ref: self.clients.clone(),
                         service_name: service_name.to_string(),
                         entry: entry.clone(),
                         cancelled: entry.cancelled.clone(),
-                        shutdown_token: self.shutdown_token.clone(),
+                        shutdown_token: self.lifecycle.token(),
                     },
                 );
                 return false;
@@ -286,14 +281,14 @@ impl CompositeDiscoveryClient {
                     INSTANCE_FETCH_TIMEOUT
                 );
                 spawn_initial_fetch_retry(
-                    &self.retry_tasks,
+                    &self.lifecycle,
                     InitialFetchRetryParams {
                         client: client.clone(),
                         clients_ref: self.clients.clone(),
                         service_name: service_name.to_string(),
                         entry: entry.clone(),
                         cancelled: entry.cancelled.clone(),
-                        shutdown_token: self.shutdown_token.clone(),
+                        shutdown_token: self.lifecycle.token(),
                     },
                 );
                 return false;
