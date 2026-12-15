@@ -28,7 +28,7 @@ pub(crate) use lifecycle::Lifecycle;
 pub(crate) use subscribe::SubscribeSource;
 
 use crate::client::{DiscoveryClient, DiscoveryQuery, InstanceSnapshot};
-use crate::{DiscoveryError, DiscoveryResult, ServiceInstance};
+use crate::{DiscoveryError, DiscoveryErrorKind, DiscoveryResult, ServiceInstance};
 use hub::WatchHub;
 use store::SnapshotStore;
 
@@ -293,6 +293,7 @@ impl DiscoveryClient for SourceCore {
             return Err(DiscoveryError::OperationFailed {
                 source_id: self.id.clone(),
                 operation: "订阅服务".to_string(),
+                kind: DiscoveryErrorKind::Other,
                 details: format!(
                     "{} 源仅服务 [service={}],拒绝服务名 [{}] 的订阅",
                     self.name, only, service_name
@@ -352,6 +353,7 @@ mod tests {
                 return Err(DiscoveryError::OperationFailed {
                     source_id: "wrong-source".to_string(),
                     operation: "测试拉取".to_string(),
+                    kind: DiscoveryErrorKind::Other,
                     details: "测试注入失败".to_string(),
                 });
             }

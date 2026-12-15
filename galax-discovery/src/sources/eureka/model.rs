@@ -5,6 +5,8 @@ use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 use thiserror::Error;
 
+use crate::DiscoveryErrorKind;
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct EurekaResponseRoot {
     pub(crate) applications: EurekaApplicationsWrapper,
@@ -344,6 +346,21 @@ pub(crate) enum EurekaFetchError {
     /// 所有配置 URL 均不可用。
     #[error("所有 Eureka URL 均不可达: {details}")]
     AllUnavailable { details: String },
+}
+
+impl EurekaFetchError {
+    /// 映射为统一发现错误类别，供调用方按可恢复性决策。
+    pub(crate) fn kind(&self) -> DiscoveryErrorKind {
+        match self {
+            Self::NoUrls
+            | Self::Request { .. }
+            | Self::Status { .. }
+            | Self::AllUnavailable { .. } => DiscoveryErrorKind::Unavailable,
+            Self::BodyTooLarge { .. } | Self::InvalidUtf8 { .. } | Self::Decode { .. } => {
+                DiscoveryErrorKind::Protocol
+            }
+        }
+    }
 }
 
 pub(crate) type FetchAppsResult =

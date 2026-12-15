@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use galax_config::DiscoveryDiff;
 use galax_discovery::{
-    DiscoveryClient, DiscoveryError, DiscoveryResult, build_discovery_client_from_config,
+    DiscoveryClient, DiscoveryError, DiscoveryErrorKind, DiscoveryResult,
+    build_discovery_client_from_config,
 };
 use galax_model::{DiscoveryConfig, RuntimeConfig, ServiceName};
 use tokio_util::sync::CancellationToken;
@@ -41,6 +42,7 @@ fn spawn_discovery_client_builds(
                         Err(DiscoveryError::OperationFailed {
                             source_id: cancelled_id,
                             operation: "构造服务发现客户端".to_string(),
+                            kind: DiscoveryErrorKind::Unavailable,
                             details: "收到停机信号，客户端构建已取消".to_string(),
                         }),
                     )

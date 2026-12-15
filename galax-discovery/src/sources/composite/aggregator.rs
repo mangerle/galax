@@ -125,11 +125,11 @@ fn next_reconnect_future(
         let outcome =
             match tokio::time::timeout(INSTANCE_FETCH_TIMEOUT, client.watch_service(&svc)).await {
                 Ok(res) => res,
-                Err(_) => Err(DiscoveryError::OperationFailed {
-                    source_id: cid.clone(),
-                    operation: "watch 重连".to_string(),
-                    details: format!("操作超时({:?})", INSTANCE_FETCH_TIMEOUT),
-                }),
+                Err(_) => Err(DiscoveryError::timeout(
+                    cid.clone(),
+                    "watch 重连",
+                    format!("操作超时({:?})", INSTANCE_FETCH_TIMEOUT),
+                )),
             };
         SourceTaskOutput::Reconnected {
             cid,

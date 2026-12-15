@@ -225,11 +225,11 @@ impl CompositeDiscoveryClient {
             async move {
                 let outcome = match tokio::time::timeout(INSTANCE_FETCH_TIMEOUT, fut).await {
                     Ok(res) => res,
-                    Err(_) => Err(DiscoveryError::OperationFailed {
-                        source_id: client.client_id().to_string(),
-                        operation: "执行发现操作".to_string(),
-                        details: format!("操作超时({:?})", INSTANCE_FETCH_TIMEOUT),
-                    }),
+                    Err(_) => Err(DiscoveryError::timeout(
+                        client.client_id().to_string(),
+                        "执行发现操作",
+                        format!("操作超时({:?})", INSTANCE_FETCH_TIMEOUT),
+                    )),
                 };
                 (client, outcome)
             }

@@ -152,11 +152,11 @@ impl<V> SubscriptionRegistry<V> {
         let cell = {
             let mut state = self.state.lock();
             if state.closed {
-                return Err(DiscoveryError::OperationFailed {
-                    source_id: "subscription-registry".to_string(),
-                    operation: "初始化订阅".to_string(),
-                    details: "订阅注册表已关闭，拒绝建立新订阅".to_string(),
-                });
+                return Err(DiscoveryError::unavailable(
+                    "subscription-registry",
+                    "初始化订阅",
+                    "订阅注册表已关闭，拒绝建立新订阅",
+                ));
             }
             state
                 .entries
@@ -271,7 +271,7 @@ impl<V> SubscriptionRegistry<V> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::DiscoveryError;
+    use crate::{DiscoveryError, DiscoveryErrorKind};
 
     #[derive(Debug)]
     struct TestEntry {
@@ -295,6 +295,7 @@ mod tests {
         DiscoveryError::OperationFailed {
             source_id: "test".to_string(),
             operation: "初始化订阅".to_string(),
+            kind: DiscoveryErrorKind::Other,
             details: "测试注入失败".to_string(),
         }
     }

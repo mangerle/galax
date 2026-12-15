@@ -84,15 +84,19 @@ impl DnsDiscoveryClient {
             tokio::net::lookup_host((domain, lookup_port)),
         )
         .await
-        .map_err(|_| DiscoveryError::OperationFailed {
-            source_id: service_name.to_string(),
-            operation: "DNS 解析".to_string(),
-            details: format!("域名 {domain} 解析超时(5s)"),
+        .map_err(|_| {
+            DiscoveryError::timeout(
+                service_name,
+                "DNS 解析",
+                format!("域名 {domain} 解析超时(5s)"),
+            )
         })?
-        .map_err(|error| DiscoveryError::OperationFailed {
-            source_id: service_name.to_string(),
-            operation: "DNS 解析".to_string(),
-            details: format!("域名 {domain} 解析失败: {error:?}"),
+        .map_err(|error| {
+            DiscoveryError::unavailable(
+                service_name,
+                "DNS 解析",
+                format!("域名 {domain} 解析失败: {error:?}"),
+            )
         })?;
 
         let want_v4 = ip_version != IpVersion::Ipv6;

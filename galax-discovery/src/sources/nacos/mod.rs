@@ -183,15 +183,19 @@ impl NacosBackend {
                 // 阻塞控制面事件循环；5 秒超时后视为不可达并允许下次重试。
                 tokio::time::timeout(NACOS_OP_TIMEOUT, builder.build())
                     .await
-                    .map_err(|_| DiscoveryError::OperationFailed {
-                        source_id: self.id.clone(),
-                        operation: "初始化 Nacos 服务发现客户端".to_string(),
-                        details: "连接超时(5s),服务端不可达,请检查地址与网络".to_string(),
+                    .map_err(|_| {
+                        DiscoveryError::timeout(
+                            self.id.clone(),
+                            "初始化 Nacos 服务发现客户端",
+                            "连接超时(5s),服务端不可达,请检查地址与网络",
+                        )
                     })?
-                    .map_err(|error| DiscoveryError::OperationFailed {
-                        source_id: self.id.clone(),
-                        operation: "初始化 Nacos 服务发现客户端".to_string(),
-                        details: format!("{error:?}"),
+                    .map_err(|error| {
+                        DiscoveryError::unavailable(
+                            self.id.clone(),
+                            "初始化 Nacos 服务发现客户端",
+                            format!("{error:?}"),
+                        )
                     })
             })
             .await
@@ -216,17 +220,13 @@ impl SubscribeBackend for NacosBackend {
         )
         .await
         .map_err(|_| {
-            DiscoveryError::from_anyhow(
-                self.id.clone(),
-                "拉取实例",
-                anyhow::anyhow!("Nacos 拉取实例超时(5s)"),
-            )
+            DiscoveryError::timeout(self.id.clone(), "拉取实例", "Nacos 拉取实例超时(5s)")
         })?
         .map_err(|error| {
-            DiscoveryError::from_anyhow(
+            DiscoveryError::unavailable(
                 self.id.clone(),
                 "拉取实例",
-                anyhow::anyhow!("Nacos 拉取实例失败: {:?}", error),
+                format!("Nacos 拉取实例失败: {error:?}"),
             )
         })?;
 
@@ -251,20 +251,20 @@ impl SubscribeBackend for NacosBackend {
             )
             .await
             .map_err(|_| {
-                DiscoveryError::from_anyhow(
+                DiscoveryError::timeout(
                     self.id.clone(),
                     "拉取服务列表",
-                    anyhow::anyhow!(
+                    format!(
                         "Nacos 拉取服务列表超时({:?}),服务端不可达",
                         NACOS_OP_TIMEOUT
                     ),
                 )
             })?
             .map_err(|error| {
-                DiscoveryError::from_anyhow(
+                DiscoveryError::unavailable(
                     self.id.clone(),
                     "拉取服务列表",
-                    anyhow::anyhow!("Nacos 拉取服务列表失败: {:?}", error),
+                    format!("Nacos 拉取服务列表失败: {error:?}"),
                 )
             })?;
             let names = list.0;
@@ -301,18 +301,17 @@ impl SubscribeBackend for NacosBackend {
 
         match subscription {
             Ok(Ok(())) => Ok(NacosSubscription { listener, tx }),
-            Ok(Err(error)) => Err(DiscoveryError::from_anyhow(
+            Ok(Err(error)) => Err(DiscoveryError::unavailable(
                 self.id.clone(),
                 "订阅服务",
-                anyhow::anyhow!("Nacos 订阅服务变动失败: {:?}", error),
+                format!("Nacos 订阅服务变动失败: {error:?}"),
             )),
-            Err(_) => Err(DiscoveryError::from_anyhow(
+            Err(_) => Err(DiscoveryError::timeout(
                 self.id.clone(),
                 "订阅服务",
-                anyhow::anyhow!(
+                format!(
                     "Nacos 订阅服务 [{}] 超时({:?}),服务端不可达",
-                    service_name,
-                    NACOS_OP_TIMEOUT
+                    service_name, NACOS_OP_TIMEOUT
                 ),
             )),
         }
@@ -331,21 +330,20 @@ impl SubscribeBackend for NacosBackend {
         )
         .await
         .map_err(|_| {
-            DiscoveryError::from_anyhow(
+            DiscoveryError::timeout(
                 self.id.clone(),
                 "取消订阅",
-                anyhow::anyhow!(
+                format!(
                     "Nacos 取消订阅 [{}] 超时({:?}),服务端不可达",
-                    service_name,
-                    NACOS_OP_TIMEOUT
+                    service_name, NACOS_OP_TIMEOUT
                 ),
             )
         })?
         .map_err(|error| {
-            DiscoveryError::from_anyhow(
+            DiscoveryError::unavailable(
                 self.id.clone(),
                 "取消订阅",
-                anyhow::anyhow!("Nacos 取消订阅 [{}] 失败: {:?}", service_name, error),
+                format!("Nacos 取消订阅 [{}] 失败: {error:?}", service_name),
             )
         })
     }

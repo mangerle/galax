@@ -56,10 +56,8 @@ impl EurekaPullBackend {
             .iter()
             .map(|url| format!("{}/apps", url.trim_end_matches('/')))
             .collect();
-        let client = shared_eureka_client().map_err(|details| DiscoveryError::OperationFailed {
-            source_id: id.clone(),
-            operation: "初始化 Eureka HTTP 客户端".to_string(),
-            details,
+        let client = shared_eureka_client().map_err(|details| {
+            DiscoveryError::unavailable(id.clone(), "初始化 Eureka HTTP 客户端", details)
         })?;
         Ok(Self {
             id,
@@ -87,6 +85,7 @@ impl PullBackend for EurekaPullBackend {
         .map_err(|error| DiscoveryError::OperationFailed {
             source_id: self.id.clone(),
             operation: "拉取 Eureka 应用列表".to_string(),
+            kind: error.kind(),
             details: error.to_string(),
         })?;
 
