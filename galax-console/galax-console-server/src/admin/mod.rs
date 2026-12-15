@@ -24,6 +24,10 @@ pub(crate) const NODE_ONLINE_TTL_SECS: i64 = 30;
 pub(crate) const NODE_EXPIRE_AFTER_SECS: i64 = 300;
 /// 过期节点清理任务执行周期（秒）。
 pub(crate) const NODE_PRUNE_INTERVAL_SECS: u64 = 60;
+/// 审计日志保留时长（秒）：默认保留 90 天，超期记录由后台任务清理。
+pub(crate) const AUDIT_RETENTION_SECS: i64 = 90 * 24 * 60 * 60;
+/// 审计日志保留期清理任务执行周期（秒）。
+pub(crate) const AUDIT_PRUNE_INTERVAL_SECS: u64 = 60 * 60;
 
 /// 新增审计日志记录。
 #[derive(Debug, Clone)]

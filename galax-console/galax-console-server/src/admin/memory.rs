@@ -255,12 +255,14 @@ impl AuditLogStore for MemoryAdminStore {
         &self,
         limit: u32,
         username: Option<&str>,
+        before_id: Option<i64>,
     ) -> AdminResult<Vec<AuditLogEntry>> {
         let limit = limit.clamp(1, 500) as usize;
         let state = self.state.lock();
         let mut logs: Vec<AuditLogEntry> = state
             .audit_logs
             .iter()
+            .filter(|entry| before_id.is_none_or(|cursor| entry.id < cursor))
             .filter(
                 |entry| match username.map(str::trim).filter(|v| !v.is_empty()) {
                     Some(username) => entry.username.eq_ignore_ascii_case(username),
@@ -272,6 +274,13 @@ impl AuditLogStore for MemoryAdminStore {
         logs.sort_by_key(|left| std::cmp::Reverse(left.id));
         logs.truncate(limit);
         Ok(logs)
+    }
+
+    async fn prune_audit_logs(&self, cutoff: i64) -> AdminResult<u64> {
+        let mut state = self.state.lock();
+        let before = state.audit_logs.len();
+        state.audit_logs.retain(|entry| entry.created_at >= cutoff);
+        Ok((before - state.audit_logs.len()) as u64)
     }
 }
 
@@ -430,12 +439,28 @@ mod tests {
             })
             .await
             .unwrap();
-        let latest = store.list_audit_logs(1, None).await.unwrap();
+        let latest = store.list_audit_logs(1, None, None).await.unwrap();
         assert_eq!(latest.len(), 1);
         assert_eq!(latest[0].username, "alice");
-        let filtered = store.list_audit_logs(10, Some("ADMIN")).await.unwrap();
+        let filtered = store
+            .list_audit_logs(10, Some("ADMIN"), None)
+            .await
+            .unwrap();
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].path, "/api/routes");
+        let older = store
+            .list_audit_logs(10, None, Some(latest[0].id))
+            .await
+            .unwrap();
+        assert_eq!(older.len(), 1, "游标分页应只返回更早的日志记录");
+        assert_eq!(older[0].username, "admin");
+        let pruned = store.prune_audit_logs(11).await.unwrap();
+        assert_eq!(pruned, 1, "应仅清理创建时间早于 cutoff 的审计日志");
+        assert_eq!(
+            store.list_audit_logs(10, None, None).await.unwrap().len(),
+            1,
+            "保留期内审计日志不得被误删"
+        );
 
         store
             .upsert_node_heartbeat(

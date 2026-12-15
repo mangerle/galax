@@ -4,8 +4,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use crate::admin::{
-    AdminStore, MysqlAdminStore, NODE_EXPIRE_AFTER_SECS, NODE_PRUNE_INTERVAL_SECS,
-    NodeRegistration, NodeRegistryStore,
+    AUDIT_PRUNE_INTERVAL_SECS, AUDIT_RETENTION_SECS, AdminStore, AuditLogStore, MysqlAdminStore,
+    NODE_EXPIRE_AFTER_SECS, NODE_PRUNE_INTERVAL_SECS, NodeRegistration, NodeRegistryStore,
 };
 use crate::router::build_app_router;
 use crate::runtime::RemoteRuntimeView;
@@ -91,9 +91,14 @@ pub(super) async fn start_console_server(
     let make_svc = app.into_make_service_with_connect_info::<SocketAddr>();
 
     let node_store: Arc<dyn NodeRegistryStore> = admin_store.clone();
-    let mut background_tasks = Vec::with_capacity(2);
+    let audit_store: Arc<dyn AuditLogStore> = admin_store.clone();
+    let mut background_tasks = Vec::with_capacity(3);
     background_tasks.push(spawn_node_prune_task(
         node_store.clone(),
+        shutdown_token.child_token(),
+    ));
+    background_tasks.push(spawn_audit_prune_task(
+        audit_store,
         shutdown_token.child_token(),
     ));
     if let Some(heartbeat) = local_node {
@@ -179,6 +184,39 @@ fn spawn_node_prune_task(
                         Err(error) => log::warn!(
                             "清理过期节点记录失败，保留现有记录并等待下次重试: {}",
                             error
+                        ),
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn spawn_audit_prune_task(
+    audit_store: Arc<dyn AuditLogStore>,
+    token: CancellationToken,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut interval =
+            tokio::time::interval(std::time::Duration::from_secs(AUDIT_PRUNE_INTERVAL_SECS));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = token.cancelled() => {
+                    log::info!("过期审计日志清理任务收到停机信号，退出");
+                    break;
+                }
+                _ = interval.tick() => {
+                    let cutoff = now_secs().saturating_sub(AUDIT_RETENTION_SECS);
+                    match audit_store.prune_audit_logs(cutoff).await {
+                        Ok(0) => {}
+                        Ok(count) => log::info!(
+                            "已清理 {} 条过期审计日志 [cutoff={}]",
+                            count,
+                            cutoff
+                        ),
+                        Err(error) => log::warn!(
+                            "清理过期审计日志失败，保留现有记录并等待下次重试: {error}"
                         ),
                     }
                 }

@@ -5,6 +5,8 @@ use async_trait::async_trait;
 use super::{MysqlAdminStore, run_db, truncate_chars};
 use crate::admin::{AdminError, AuditLogEntry, AuditLogStore, NewAuditLog};
 
+type AuditRow = (i64, String, String, String, String, i32, String, i64);
+
 #[async_trait]
 impl AuditLogStore for MysqlAdminStore {
     async fn record_audit(&self, entry: NewAuditLog) -> Result<(), AdminError> {
@@ -34,12 +36,23 @@ impl AuditLogStore for MysqlAdminStore {
         &self,
         limit: u32,
         username: Option<&str>,
+        before_id: Option<i64>,
     ) -> Result<Vec<AuditLogEntry>, AdminError> {
         let limit = i64::from(limit.clamp(1, 500));
-        type AuditRow = (i64, String, String, String, String, i32, String, i64);
+        let username = username.map(str::trim).filter(|value| !value.is_empty());
         let rows: Vec<AuditRow> = run_db("查询审计日志", async {
-            match username.map(str::trim).filter(|value| !value.is_empty()) {
-                Some(username) => {
+            match (username, before_id) {
+                (Some(username), Some(before_id)) => {
+                    sqlx::query_as(
+                        "SELECT id, username, action, method, path, status_code, detail, created_at FROM console_audit_logs WHERE LOWER(username) = LOWER(?) AND id < ? ORDER BY id DESC LIMIT ?",
+                    )
+                    .bind(username)
+                    .bind(before_id)
+                    .bind(limit)
+                    .fetch_all(&self.pool)
+                    .await
+                }
+                (Some(username), None) => {
                     sqlx::query_as(
                         "SELECT id, username, action, method, path, status_code, detail, created_at FROM console_audit_logs WHERE LOWER(username) = LOWER(?) ORDER BY id DESC LIMIT ?",
                     )
@@ -48,7 +61,16 @@ impl AuditLogStore for MysqlAdminStore {
                     .fetch_all(&self.pool)
                     .await
                 }
-                None => {
+                (None, Some(before_id)) => {
+                    sqlx::query_as(
+                        "SELECT id, username, action, method, path, status_code, detail, created_at FROM console_audit_logs WHERE id < ? ORDER BY id DESC LIMIT ?",
+                    )
+                    .bind(before_id)
+                    .bind(limit)
+                    .fetch_all(&self.pool)
+                    .await
+                }
+                (None, None) => {
                     sqlx::query_as(
                         "SELECT id, username, action, method, path, status_code, detail, created_at FROM console_audit_logs ORDER BY id DESC LIMIT ?",
                     )
@@ -76,5 +98,16 @@ impl AuditLogStore for MysqlAdminStore {
                 },
             )
             .collect())
+    }
+
+    async fn prune_audit_logs(&self, cutoff: i64) -> Result<u64, AdminError> {
+        let result = run_db("清理过期审计日志", async {
+            sqlx::query("DELETE FROM console_audit_logs WHERE created_at < ?")
+                .bind(cutoff)
+                .execute(&self.pool)
+                .await
+        })
+        .await?;
+        Ok(result.rows_affected())
     }
 }

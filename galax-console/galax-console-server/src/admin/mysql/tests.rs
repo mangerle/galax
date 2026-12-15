@@ -150,12 +150,22 @@ async fn test_admin_mysql_live_crud_limits_audit_nodes() {
         })
         .await
         .unwrap();
-    let latest = store.list_audit_logs(1, None).await.unwrap();
+    let latest = store.list_audit_logs(1, None, None).await.unwrap();
     assert_eq!(latest.len(), 1);
     assert_eq!(latest[0].username, "alice");
-    let filtered = store.list_audit_logs(10, Some("ADMIN")).await.unwrap();
+    let filtered = store
+        .list_audit_logs(10, Some("ADMIN"), None)
+        .await
+        .unwrap();
     assert_eq!(filtered.len(), 1);
     assert_eq!(filtered[0].path, "/api/routes");
+    let older = store
+        .list_audit_logs(10, None, Some(latest[0].id))
+        .await
+        .unwrap();
+    assert_eq!(older.len(), 1);
+    assert_eq!(older[0].username, "admin");
+    assert_eq!(store.prune_audit_logs(21).await.unwrap(), 1);
 
     store
         .upsert_node_heartbeat(
