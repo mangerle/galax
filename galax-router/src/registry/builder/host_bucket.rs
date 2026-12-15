@@ -5,6 +5,7 @@ use matchit::Router as MatchitRouter;
 
 use super::super::fallback::{
     FallbackEntry, RouteChain, catch_all_bare_prefix, extract_static_first_segment,
+    split_catch_all_pattern,
 };
 use super::{
     BucketShardKey, COMPACT_BUCKET_PATH_THRESHOLD, HostBucket, LeafBucket, PathBuilderMap,
@@ -87,8 +88,9 @@ pub(super) fn build_leaf_bucket<T>(mut path_to_routes: PathBuilderMap<T>) -> Lea
     let mut fallbacks: Vec<FallbackEntry<T>> = Vec::new();
     let mut sorted_entries: Vec<_> = path_to_routes.drain().collect();
     sorted_entries.sort_by(|(a, _), (b, _)| {
-        a.ends_with("{*path}")
-            .cmp(&b.ends_with("{*path}"))
+        split_catch_all_pattern(a)
+            .is_some()
+            .cmp(&split_catch_all_pattern(b).is_some())
             .then_with(|| a.as_ref().cmp(b.as_ref()))
     });
 

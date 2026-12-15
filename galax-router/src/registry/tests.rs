@@ -281,6 +281,49 @@ fn test_fallback_path_with_param_segment_catchall() {
 }
 
 #[test]
+fn test_named_catchall_route_matches_tree_and_fallback() {
+    let mut get_route = RouteDefinition::new("capture-get", "lb://a");
+    get_route.predicates = Predicates {
+        path: Some(vec!["/orgs/{org}/{*capture}".to_string()]),
+        method: Some(vec!["GET".to_string()]),
+        ..Default::default()
+    };
+    let mut post_route = RouteDefinition::new("other-post", "lb://b");
+    post_route.predicates = Predicates {
+        path: Some(vec!["/orgs/{org}/{*other}".to_string()]),
+        method: Some(vec!["POST".to_string()]),
+        ..Default::default()
+    };
+    let registry =
+        RouteRegistry::new(vec![get_route, post_route]).expect("命名 catch-all 构建应成功");
+
+    let (route, params) = registry
+        .match_route("/orgs/42/teams/x", "GET", None, |_| None)
+        .expect("GET 应命中树内 catch-all 路由");
+    assert_eq!(route.id.as_ref(), "capture-get");
+    assert_eq!(
+        params,
+        vec![
+            ("org".to_string(), "42".to_string()),
+            ("capture".to_string(), "teams/x".to_string()),
+        ]
+    );
+
+    let (route, params) = registry
+        .match_route("/orgs/42/teams/x", "POST", None, |_| None)
+        .expect("POST 应命中回退链 catch-all 路由");
+    assert_eq!(route.id.as_ref(), "other-post");
+    assert_eq!(
+        params,
+        vec![
+            ("org".to_string(), "42".to_string()),
+            ("other".to_string(), "teams/x".to_string()),
+        ],
+        "回退链必须按实际参数名收集任意命名 catch-all 值"
+    );
+}
+
+#[test]
 fn test_single_segment_wildcard() {
     let mut def = RouteDefinition::new("single-seg", "lb://svc");
     def.predicates = Predicates {

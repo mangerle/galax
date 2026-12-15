@@ -38,6 +38,27 @@ pub(crate) fn extract_static_first_segment(pattern: &str) -> Option<Arc<str>> {
     }
 }
 
+/// 将 catch-all 路径模式拆分为（不含末尾 catch-all 段的前缀, 参数名）。
+///
+/// 支持 `matchit` 允许的任意参数名：`/api/{*path}` -> `Some(("/api", "path"))`，
+/// `/{*rest}` -> `Some(("", "rest"))`；非 catch-all 模式返回 `None`。
+/// 全模块统一通过本函数识别 catch-all，避免硬编码参数名导致树内与回退链语义分叉。
+pub(crate) fn split_catch_all_pattern(pattern: &str) -> Option<(&str, &str)> {
+    let last_segment_start = pattern.rfind('/')?;
+    let last_segment = &pattern[last_segment_start + 1..];
+    let name = last_segment.strip_prefix("{*")?.strip_suffix('}')?;
+    if name.is_empty() || name.contains(['{', '}', '*']) {
+        return None;
+    }
+    let prefix = pattern[..last_segment_start].trim_end_matches('/');
+    Some((prefix, name))
+}
+
+/// 提取单段参数名（`{id}` -> `Some("id")`）。
+fn extract_param_name(segment: &str) -> Option<&str> {
+    segment.strip_prefix('{')?.strip_suffix('}')
+}
+
 /// 匹配回退路径模式，按 `collect_params` 决定是否收集参数列表。
 ///
 /// 参数模式与 catch-all 共用同一段级匹配实现，并统一过滤空路径段。这样
@@ -52,27 +73,26 @@ pub(crate) fn matches_fallback_path_opt(
 
 fn match_fallback_path(path: &str, pattern: &str, collect: bool) -> Option<Vec<(String, String)>> {
     let mut params = collect.then(Vec::new);
-    if let Some(rest) = pattern.strip_suffix("{*path}") {
-        let rest = rest.trim_end_matches('/');
-        if rest.is_empty() {
+    if let Some((prefix, catch_all_name)) = split_catch_all_pattern(pattern) {
+        if prefix.is_empty() {
             if let Some(params) = params.as_mut() {
-                params.push(("path".to_string(), path.trim_start_matches('/').to_string()));
+                params.push((
+                    catch_all_name.to_string(),
+                    path.trim_start_matches('/').to_string(),
+                ));
             }
             return Some(params.unwrap_or_default());
         }
-        let mut rest_segs = rest.split('/').filter(|segment| !segment.is_empty());
+        let mut rest_segs = prefix.split('/').filter(|segment| !segment.is_empty());
         let mut path_segs = path.split('/').filter(|segment| !segment.is_empty());
         let mut consumed_count = 0;
         loop {
             match (rest_segs.next(), path_segs.next()) {
                 (Some(pattern_seg), Some(path_seg)) => {
                     consumed_count += 1;
-                    if pattern_seg.starts_with('{') && pattern_seg.ends_with('}') {
+                    if let Some(param_name) = extract_param_name(pattern_seg) {
                         if let Some(params) = params.as_mut() {
-                            params.push((
-                                pattern_seg[1..pattern_seg.len() - 1].to_string(),
-                                path_seg.to_string(),
-                            ));
+                            params.push((param_name.to_string(), path_seg.to_string()));
                         }
                     } else if pattern_seg != path_seg {
                         return None;
@@ -81,7 +101,7 @@ fn match_fallback_path(path: &str, pattern: &str, collect: bool) -> Option<Vec<(
                 (None, _) => {
                     if let Some(params) = params.as_mut() {
                         params.push((
-                            "path".to_string(),
+                            catch_all_name.to_string(),
                             catch_all_raw_remainder(path, consumed_count),
                         ));
                     }
@@ -96,12 +116,9 @@ fn match_fallback_path(path: &str, pattern: &str, collect: bool) -> Option<Vec<(
         loop {
             match (pattern_segs.next(), path_segs.next()) {
                 (Some(pattern_seg), Some(path_seg)) => {
-                    if pattern_seg.starts_with('{') && pattern_seg.ends_with('}') {
+                    if let Some(param_name) = extract_param_name(pattern_seg) {
                         if let Some(params) = params.as_mut() {
-                            params.push((
-                                pattern_seg[1..pattern_seg.len() - 1].to_string(),
-                                path_seg.to_string(),
-                            ));
+                            params.push((param_name.to_string(), path_seg.to_string()));
                         }
                     } else if pattern_seg != path_seg {
                         return None;
@@ -147,12 +164,11 @@ fn catch_all_raw_remainder(path: &str, consumed_segments: usize) -> String {
 
 /// 提取 catch-all 模式的裸前缀:如 `/api/{*path}` -> `/api`,根级 `/{*path}` -> `/`。
 pub(crate) fn catch_all_bare_prefix(pattern: &str) -> Option<String> {
-    let p = pattern.strip_suffix("{*path}")?;
-    let p = p.trim_end_matches('/');
-    if p.is_empty() {
+    let (prefix, _) = split_catch_all_pattern(pattern)?;
+    if prefix.is_empty() {
         Some("/".to_string())
     } else {
-        Some(p.to_string())
+        Some(prefix.to_string())
     }
 }
 
@@ -172,5 +188,33 @@ mod tests {
             matches_fallback_path_opt("/a//b", "/a/{*path}", true).expect("catch-all 应匹配");
         assert_eq!(params.len(), 1);
         assert!(params[0].1.ends_with('b'));
+    }
+
+    #[test]
+    fn test_split_catch_all_pattern_accepts_arbitrary_name() {
+        assert_eq!(
+            split_catch_all_pattern("/api/{*rest}"),
+            Some(("/api", "rest"))
+        );
+        assert_eq!(split_catch_all_pattern("/{*rest}"), Some(("", "rest")));
+        assert_eq!(split_catch_all_pattern("/api/{id}"), None);
+        assert_eq!(split_catch_all_pattern("/api/**"), None);
+        assert_eq!(
+            catch_all_bare_prefix("/api/{*rest}").as_deref(),
+            Some("/api")
+        );
+        assert_eq!(catch_all_bare_prefix("/{*rest}").as_deref(), Some("/"));
+    }
+
+    #[test]
+    fn test_named_catch_all_matches_fallback_path() {
+        assert_eq!(
+            matches_fallback_path_opt("/a/b/c", "/a/{*rest}", true),
+            Some(vec![("rest".to_string(), "b/c".to_string())])
+        );
+        assert_eq!(
+            matches_fallback_path_opt("/a", "/a/{*rest}", true),
+            Some(vec![("rest".to_string(), "".to_string())])
+        );
     }
 }
