@@ -22,8 +22,9 @@ use etcd_client::{Client, Event, EventType, WatchOptions};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::parse_dynamic_config;
 use crate::store::change::ChangeEmitter;
-use crate::store::contracts::{ConfigStoreResult, RetryBackoff, parse_dynamic_config_blocking};
+use crate::store::contracts::{ConfigStoreResult, RetryBackoff};
 
 use super::{ETCD_OP_TIMEOUT, fetch_key_state, revision_from_i64};
 
@@ -214,26 +215,36 @@ async fn handle_event(ctx: &EtcdWatchContext, event: &Event) {
 }
 
 /// 处理来自 Watch 或重连对账的最新内容：指纹去重 → 解析校验 → 广播带修订号快照。
+///
+/// 大配置的指纹计算、重复解析判断与 YAML 解析统一卸载到阻塞线程池，且内容所有权
+/// 一次性移入任务中复用，消除异步工作线程扫描与整份内容克隆的双重开销。
 async fn handle_external_content(ctx: &EtcdWatchContext, content: String, revision: u64) {
-    if ctx.emitter.is_content_known(&content) {
-        return;
-    }
-    let operation = format!("解析 etcd 动态配置(key={})", ctx.key);
-    let content_for_parse = content.clone();
-    match parse_dynamic_config_blocking(content_for_parse, &operation).await {
-        Ok(config) => {
-            ctx.emitter.emit_content(&content, config, revision);
+    let emitter = ctx.emitter.clone();
+    let key = ctx.key.clone();
+    let parsed = tokio::task::spawn_blocking(move || {
+        let fingerprint = ChangeEmitter::fingerprint(&content);
+        if emitter.is_fingerprint_known(fingerprint) {
+            return;
         }
-        Err(error) => {
-            // 记录已观测内容，避免断线重连对账反复解析同一份非法配置刷屏；
-            // 内容变化后指纹不同，仍会重新解析并尝试热更新。
-            ctx.emitter.mark_content_seen(&content);
-            log::warn!(
-                "etcd 动态配置热更新解析或校验失败，保留旧快照 [key={}, error={}]",
-                ctx.key,
-                error
-            );
+        match parse_dynamic_config(&content) {
+            Ok(config) => {
+                emitter.emit_parsed_content(fingerprint, config, revision);
+            }
+            Err(error) => {
+                // 记录已观测内容，避免断线重连对账反复解析同一份非法配置刷屏；
+                // 内容变化后指纹不同，仍会重新解析并尝试热更新。
+                emitter.mark_fingerprint_seen(fingerprint);
+                log::warn!(
+                    "etcd 动态配置热更新解析或校验失败，保留旧快照 [key={}, error={}]",
+                    key,
+                    error
+                );
+            }
         }
+    })
+    .await;
+    if let Err(error) = parsed {
+        log::error!("etcd 动态配置解析任务异常退出 [key={}]: {error}", ctx.key);
     }
 }
 

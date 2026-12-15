@@ -18,7 +18,7 @@ use galax_model::DynamicConfig;
 use crate::store::contracts::{ConfigChange, ConfigRevision, VersionedConfig, content_fingerprint};
 
 /// 内容指纹类型（字节长度 + 轻量哈希）。
-type ContentFingerprint = (usize, u64);
+pub(crate) type ContentFingerprint = (usize, u64);
 
 /// 进程内共享的单调修订号时钟，供无服务端版本的推送源与持久化后端共享排序。
 #[derive(Debug, Clone)]
@@ -77,14 +77,29 @@ impl ChangeEmitter {
         self.inner.tx.subscribe()
     }
 
+    /// 计算配置文本指纹，供调用方在阻塞线程池中单次计算并跨去重/发射复用。
+    pub(crate) fn fingerprint(content: &str) -> ContentFingerprint {
+        content_fingerprint(content)
+    }
+
     /// 当前内容指纹是否与最近一次已处理内容一致。
     pub fn is_content_known(&self, content: &str) -> bool {
-        *self.inner.last_content_fingerprint.lock() == Some(content_fingerprint(content))
+        self.is_fingerprint_known(Self::fingerprint(content))
+    }
+
+    /// 按已计算内容指纹判断是否与最近一次已处理内容一致。
+    pub(crate) fn is_fingerprint_known(&self, fingerprint: ContentFingerprint) -> bool {
+        *self.inner.last_content_fingerprint.lock() == Some(fingerprint)
     }
 
     /// 记录一份已观测内容（用于解析失败后避免重复解析刷屏）。
     pub fn mark_content_seen(&self, content: &str) {
-        *self.inner.last_content_fingerprint.lock() = Some(content_fingerprint(content));
+        self.mark_fingerprint_seen(Self::fingerprint(content));
+    }
+
+    /// 记录一份已观测内容指纹。
+    pub(crate) fn mark_fingerprint_seen(&self, fingerprint: ContentFingerprint) {
+        *self.inner.last_content_fingerprint.lock() = Some(fingerprint);
     }
 
     /// 当原始内容相对最近一次已发射内容发生变化时，直接广播完整快照与修订号。
@@ -96,7 +111,18 @@ impl ChangeEmitter {
         config: DynamicConfig,
         revision: ConfigRevision,
     ) -> bool {
-        let fingerprint = content_fingerprint(content);
+        self.emit_parsed_content(Self::fingerprint(content), config, revision)
+    }
+
+    /// 按已计算内容指纹广播解析后的配置快照，避免大配置重复全量扫描。
+    ///
+    /// 返回 `true` 表示事件已发送，`false` 表示相同内容被指纹去重。
+    pub(crate) fn emit_parsed_content(
+        &self,
+        fingerprint: ContentFingerprint,
+        config: DynamicConfig,
+        revision: ConfigRevision,
+    ) -> bool {
         {
             let mut guard = self.inner.last_content_fingerprint.lock();
             if *guard == Some(fingerprint) {
@@ -300,5 +326,27 @@ mod tests {
         })
         .await
         .expect("Drop 应保留同步中止兜底");
+    }
+    #[tokio::test]
+    async fn emit_content_deduplicates_same_content_and_preserves_revision() {
+        let emitter = ChangeEmitter::new();
+        let mut rx = emitter.subscribe();
+        let config = DynamicConfig::default();
+
+        assert!(emitter.emit_content("same-content", config.clone(), 7));
+        assert!(
+            !emitter.emit_content("same-content", config.clone(), 8),
+            "相同内容必须被指纹去重"
+        );
+        let change = rx.recv().await.expect("应收到首个快照事件");
+        match change {
+            ConfigChange::Snapshot { revision, .. } => assert_eq!(revision, 7),
+            ConfigChange::Invalidated => panic!("不应收到失效事件"),
+        }
+        assert!(rx.try_recv().is_err(), "去重内容不得重复广播");
+
+        let fingerprint = ChangeEmitter::fingerprint("same-content");
+        assert!(emitter.is_fingerprint_known(fingerprint));
+        assert!(!emitter.emit_parsed_content(fingerprint, config, 9));
     }
 }
