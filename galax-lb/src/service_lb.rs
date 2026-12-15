@@ -111,7 +111,8 @@ impl ServiceLoadBalancer {
             let node = current.choose(key)?;
             return Some((node, current.track_conns));
         }
-        let compiled = self.compiled_for_policy_slow(policy, &current);
+        drop(current);
+        let compiled = self.compiled_for_policy_slow(policy);
         let node = compiled.choose(key)?;
         Some((node, compiled.track_conns))
     }
@@ -129,19 +130,28 @@ impl ServiceLoadBalancer {
         if current.policy == policy {
             return current;
         }
-        self.compiled_for_policy_slow(policy, &current)
+        self.compiled_for_policy_slow(policy)
     }
 
     /// 策略切换过渡期慢路径：按需编译并缓存非当前基准策略的选择器视图。
-    fn compiled_for_policy_slow(
-        &self,
-        policy: LbPolicy,
-        current: &CompiledBackendSet,
-    ) -> Arc<CompiledBackendSet> {
+    ///
+    /// # 设计原理（Why）
+    /// 无锁读取缓存命中路径性能最好；未命中时必须在 `write_lock` 下重新读取最新基准快照
+    /// 后再编译并写入缓存，避免与 `publish_healthy_snapshot` 的视图刷新交错，导致基于旧节点
+    /// 集合编译的视图覆盖刷新后的新视图。
+    fn compiled_for_policy_slow(&self, policy: LbPolicy) -> Arc<CompiledBackendSet> {
         if let Some(view) = self.policy_views.get(&policy) {
             return view.clone();
         }
-        let view = Arc::new(CompiledBackendSet::compile(current.nodes.to_vec(), policy));
+        let _write_guard = self.write_lock.lock();
+        let latest = self.compiled.load_full();
+        if latest.policy == policy {
+            return latest;
+        }
+        if let Some(view) = self.policy_views.get(&policy) {
+            return view.clone();
+        }
+        let view = Arc::new(CompiledBackendSet::compile(latest.nodes.to_vec(), policy));
         self.policy_views.insert(policy, view.clone());
         view
     }
@@ -256,10 +266,11 @@ impl ServiceLoadBalancer {
             return false;
         }
         let nodes = current.nodes.to_vec();
+        drop(current);
         self.compiled
-            .store(Arc::new(CompiledBackendSet::compile(nodes.clone(), policy)));
-        self.policy_views
-            .insert(policy, Arc::new(CompiledBackendSet::compile(nodes, policy)));
+            .store(Arc::new(CompiledBackendSet::compile(nodes, policy)));
+        // 新基准策略由 compiled 直接服务，无需在策略视图中保留重复副本
+        self.policy_views.remove(&policy);
         true
     }
 
@@ -412,5 +423,25 @@ mod tests {
             "旧代际必须继续按 LeastConnections 选择，而不能读取新基准策略"
         );
         drop(first);
+    }
+
+    #[test]
+    fn test_policy_view_refreshes_after_instance_snapshot_update() {
+        let lb = ServiceLoadBalancer::new(
+            "svc".to_string(),
+            vec![mk_inst("a", 8081)],
+            LbPolicy::RoundRobin,
+            None,
+        );
+        let _old_view = lb.healthy_nodes_for_policy(LbPolicy::LeastConnections);
+        lb.update_instances_snapshot(&[Arc::new(mk_inst("b", 8082))]);
+
+        let view = lb.healthy_nodes_for_policy(LbPolicy::LeastConnections);
+        assert_eq!(view.nodes.len(), 1);
+        assert_eq!(view.nodes[0].instance.instance_id, "b");
+        let (picked, _) = lb
+            .select_primary_with_policy(LbPolicy::LeastConnections, None)
+            .expect("缓存视图应随实例快照刷新");
+        assert_eq!(picked.instance.instance_id, "b");
     }
 }
