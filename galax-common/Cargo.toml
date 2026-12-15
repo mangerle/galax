@@ -9,7 +9,6 @@ description = "Galax 跨网关与管理端共享的无 Pingora 基础层：日�
 
 [dependencies]
 galax-model = { path = "../galax-model" }
-galax-config = { path = "../galax-config" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 anyhow = { workspace = true }

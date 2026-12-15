@@ -6,7 +6,7 @@
 use std::borrow::Cow;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use galax_config::AccessLogQueryPolicy;
+use galax_model::logging::AccessLogQueryPolicy;
 
 const QUERY_POLICY_FULL: u8 = 0;
 const QUERY_POLICY_REDACTED: u8 = 1;

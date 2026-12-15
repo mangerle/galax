@@ -14,7 +14,8 @@ use pingora::server::Server;
 use pingora::server::configuration::Opt;
 use pingora::services::listening::Service;
 
-use galax_common::{NodeHeartbeat, SystemInfo};
+use galax_common::runtime_info::{DynamicConfigInfo, GatewaySystemInfoInput, build_system_info};
+use galax_common::{NodeHeartbeat, PortInfo, SystemInfo};
 use galax_config::{ConfigViewHandle, GatewayConfig};
 use galax_core::{ControlPlaneConfig, ControlPlaneService, Gateway};
 use galax_lb::LoadBalancerRegistry;
@@ -160,11 +161,41 @@ pub fn assemble_server(
     config_view_handle: &ConfigViewHandle,
 ) -> Result<Server> {
     // 控制台系统信息:须在下方 take 之前调用,以读取 Pingora 工作线程数。
-    let system_info = galax_common::runtime_info::build_system_info(
-        &config,
-        env!("CARGO_PKG_VERSION").to_string(),
-        env!("BUILD_PROFILE").to_string(),
-    );
+    let (dynamic_config_type, dynamic_config_detail) = config.dynamic_config.display_info();
+    let system_info = build_system_info(GatewaySystemInfoInput {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        build_profile: env!("BUILD_PROFILE").to_string(),
+        http: PortInfo {
+            enabled: config.http.enabled,
+            port: config.http.port,
+        },
+        tls: PortInfo {
+            enabled: config.tls.enabled,
+            port: config.tls.port,
+        },
+        observability: PortInfo {
+            enabled: config.observability.enabled,
+            port: config.observability.port,
+        },
+        pingora_threads: config
+            .pingora
+            .as_ref()
+            .and_then(|value| value.get("threads"))
+            .and_then(|value| value.as_u64())
+            .map(|threads| threads as usize),
+        timeout: config.timeout.clone(),
+        dynamic_route: config.dynamic_route,
+        dynamic_config: DynamicConfigInfo {
+            config_type: dynamic_config_type,
+            detail: dynamic_config_detail,
+        },
+        discovery_types: config
+            .discovery
+            .iter()
+            .map(|item| item.type_name().to_string())
+            .collect(),
+        log: config.log.clone(),
+    });
     let node_token = config.console.token.expose_secret().to_string();
     // 透传 pingora 段配置;take 仅掏空 pingora 字段,其余字段在下方各 setup 中继续借用。
     let pingora_conf = match config.pingora.take() {

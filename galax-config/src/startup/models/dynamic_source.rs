@@ -1,6 +1,7 @@
 //! 动态配置源规格模型。
 
 use galax_model::SecretString;
+use galax_model::secret::mask_mysql_url;
 use serde::{Deserialize, Serialize};
 
 /// 轮询型配置源调度策略。
@@ -84,6 +85,31 @@ pub enum DynamicConfigSpec {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         password: Option<SecretString>,
     },
+}
+
+impl DynamicConfigSpec {
+    /// 返回用于系统信息展示的动态配置源类型与不含凭据的定位信息。
+    ///
+    /// 将脱敏展示逻辑收敛在配置源规格定义旁，避免 `galax-common` 等基础层为了展示
+    /// 信息而反向依赖完整配置后端模块。
+    pub fn display_info(&self) -> (String, String) {
+        match self {
+            Self::File { path } => ("File".to_string(), path.clone()),
+            Self::Nacos {
+                server_addr,
+                data_id,
+                ..
+            } => (
+                "Nacos".to_string(),
+                format!("{server_addr} (data_id={data_id})"),
+            ),
+            Self::Mysql { url, .. } => ("Mysql".to_string(), mask_mysql_url(url)),
+            Self::Etcd { endpoints, key, .. } => (
+                "Etcd".to_string(),
+                format!("{} (key={})", endpoints.join(","), key),
+            ),
+        }
+    }
 }
 
 impl std::fmt::Debug for DynamicConfigSpec {

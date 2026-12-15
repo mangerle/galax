@@ -20,7 +20,7 @@ use tracing_subscriber::fmt::writer::{BoxMakeWriter, Tee};
 use tracing_subscriber::prelude::*;
 use tracing_subscriber::{EnvFilter, fmt, reload};
 
-use galax_config::{
+use galax_model::logging::{
     AccessLogFormat, AnsiMode, ConsoleConfig, ConsoleTarget, FileLogConfig, LogConfig, LogFormat,
     LogRotation,
 };

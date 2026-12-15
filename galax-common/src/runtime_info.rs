@@ -1,34 +1,49 @@
-//! 静态启动配置到运行态系统信息快照的映射。
+//! 启动配置精简快照到运行态系统信息快照的映射。
 //!
-//! 这里同时提供网关与管理端两种启动配置的映射：网关展示数据面监听、超时与 Pingora
-//! 信息；管理端只展示自身版本、配置源与日志信息，不包含数据面监听字段。
+//! # 设计原理（Why）
+//! 本模块只接收最小化的系统信息输入快照，不直接依赖 `galax-config` 的完整启动配置
+//! 模型；这样无 Pingora 的 `galax-common` 基础层不会经由 `galax-config` 传递引入
+//! Nacos、etcd、sqlx 等配置后端依赖，同时也让网关与管理端各自维护到输入快照的映射。
 
-use galax_config::{ConsoleServerConfig, DynamicConfigSpec, GatewayConfig, LogFormat};
-use galax_model::secret::mask_mysql_url;
+use galax_model::TimeoutConfig;
+use galax_model::logging::{LogConfig, LogFormat};
 
 use crate::{PortInfo, SystemInfo};
 
-/// 提取动态配置源的展示类型与不含凭据的定位信息。
-fn dynamic_config_display(spec: &DynamicConfigSpec) -> (String, String) {
-    match spec {
-        DynamicConfigSpec::File { path } => ("File".to_string(), path.clone()),
-        DynamicConfigSpec::Nacos {
-            server_addr,
-            data_id,
-            ..
-        } => (
-            "Nacos".to_string(),
-            format!("{} (data_id={})", server_addr, data_id),
-        ),
-        DynamicConfigSpec::Mysql { url, .. } => {
-            // 脱敏连接串中的用户名:密码段，避免凭证明文出现在系统信息页。
-            ("Mysql".to_string(), mask_mysql_url(url))
-        }
-        DynamicConfigSpec::Etcd { endpoints, key, .. } => (
-            "Etcd".to_string(),
-            format!("{} (key={})", endpoints.join(","), key),
-        ),
-    }
+/// 动态配置源系统信息展示描述（已脱敏）。
+#[derive(Debug, Clone)]
+pub struct DynamicConfigInfo {
+    /// 配置源类型，例如 `File` / `Mysql` / `Nacos` / `Etcd`
+    pub config_type: String,
+    /// 不含凭据的定位信息
+    pub detail: String,
+}
+
+/// 网关系统信息构建输入快照。
+///
+/// 仅包含 [`SystemInfo`] 展示需要的数据面启动配置字段。
+#[derive(Debug, Clone)]
+pub struct GatewaySystemInfoInput {
+    pub version: String,
+    pub build_profile: String,
+    pub http: PortInfo,
+    pub tls: PortInfo,
+    pub observability: PortInfo,
+    pub pingora_threads: Option<usize>,
+    pub timeout: TimeoutConfig,
+    pub dynamic_route: bool,
+    pub dynamic_config: DynamicConfigInfo,
+    pub discovery_types: Vec<String>,
+    pub log: LogConfig,
+}
+
+/// 独立管理端系统信息构建输入快照。
+#[derive(Debug, Clone)]
+pub struct ConsoleSystemInfoInput {
+    pub version: String,
+    pub build_profile: String,
+    pub dynamic_config: DynamicConfigInfo,
+    pub log: LogConfig,
 }
 
 fn log_format_str(format: LogFormat) -> &'static str {
@@ -47,78 +62,61 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// 从网关静态配置中提取快照并构建系统信息。
+/// 从网关系统信息输入快照构建系统信息。
 ///
-/// 须在 `config.pingora` 被 `take` 消费之前调用，否则工作线程数将读为 `None`。
-pub fn build_system_info(
-    config: &GatewayConfig,
-    version: String,
-    build_profile: String,
-) -> SystemInfo {
+/// 调用方须在 `config.pingora` 被 `take` 消费之前提取工作线程数，否则展示为 `None`。
+pub fn build_system_info(input: GatewaySystemInfoInput) -> SystemInfo {
+    let GatewaySystemInfoInput {
+        version,
+        build_profile,
+        http,
+        tls,
+        observability,
+        pingora_threads,
+        timeout,
+        dynamic_route,
+        dynamic_config,
+        discovery_types,
+        log,
+    } = input;
     let started_at_ms = now_ms();
-    let pingora_threads = config
-        .pingora
-        .as_ref()
-        .and_then(|value| value.get("threads"))
-        .and_then(|value| value.as_u64())
-        .map(|threads| threads as usize);
-    let (dynamic_config_type, dynamic_config_detail) =
-        dynamic_config_display(&config.dynamic_config);
-    let discovery_types = config
-        .discovery
-        .iter()
-        .map(|item| item.type_name().to_string())
-        .collect::<Vec<_>>();
-    let tcp_keepalive = config.timeout.tcp_keepalive.as_ref();
+    let tcp_keepalive = timeout.tcp_keepalive.as_ref();
 
     SystemInfo {
         version,
         build_profile,
         started_at_ms,
-        http: PortInfo {
-            enabled: config.http.enabled,
-            port: config.http.port,
-        },
-        tls: PortInfo {
-            enabled: config.tls.enabled,
-            port: config.tls.port,
-        },
-        observability: PortInfo {
-            enabled: config.observability.enabled,
-            port: config.observability.port,
-        },
+        http,
+        tls,
+        observability,
         pingora_threads,
-        connect_timeout_secs: config.timeout.connect,
-        read_timeout_secs: config.timeout.read,
-        write_timeout_secs: config.timeout.write,
-        idle_timeout_secs: config.timeout.idle,
+        connect_timeout_secs: timeout.connect,
+        read_timeout_secs: timeout.read,
+        write_timeout_secs: timeout.write,
+        idle_timeout_secs: timeout.idle,
         tcp_keepalive_idle_secs: tcp_keepalive.and_then(|item| item.idle),
         tcp_keepalive_interval_secs: tcp_keepalive.and_then(|item| item.interval),
         tcp_keepalive_count: tcp_keepalive.and_then(|item| item.count),
-        dynamic_route: config.dynamic_route,
-        dynamic_config_type,
-        dynamic_config_detail,
+        dynamic_route,
+        dynamic_config_type: dynamic_config.config_type,
+        dynamic_config_detail: dynamic_config.detail,
         discovery_types,
-        log_level: config
-            .log
-            .level
-            .clone()
-            .unwrap_or_else(|| "info".to_string()),
-        log_format: log_format_str(config.log.format).to_string(),
+        log_level: log.level.clone().unwrap_or_else(|| "info".to_string()),
+        log_format: log_format_str(log.format).to_string(),
     }
 }
 
-/// 从独立管理端启动配置构建系统信息兜底快照。
+/// 从独立管理端系统信息输入快照构建兜底系统信息。
 ///
 /// 管理端不持有数据面监听配置，因此 HTTP/TLS/可观测性端口字段均为未启用状态；
 /// 一线节点在线时管理端优先展示节点运行态返回的系统信息。
-pub fn build_console_system_info(
-    config: &ConsoleServerConfig,
-    version: String,
-    build_profile: String,
-) -> SystemInfo {
-    let (dynamic_config_type, dynamic_config_detail) =
-        dynamic_config_display(&config.dynamic_config);
+pub fn build_console_system_info(input: ConsoleSystemInfoInput) -> SystemInfo {
+    let ConsoleSystemInfoInput {
+        version,
+        build_profile,
+        dynamic_config,
+        log,
+    } = input;
     SystemInfo {
         version,
         build_profile,
@@ -144,14 +142,10 @@ pub fn build_console_system_info(
         tcp_keepalive_interval_secs: None,
         tcp_keepalive_count: None,
         dynamic_route: false,
-        dynamic_config_type,
-        dynamic_config_detail,
+        dynamic_config_type: dynamic_config.config_type,
+        dynamic_config_detail: dynamic_config.detail,
         discovery_types: Vec::new(),
-        log_level: config
-            .log
-            .level
-            .clone()
-            .unwrap_or_else(|| "info".to_string()),
-        log_format: log_format_str(config.log.format).to_string(),
+        log_level: log.level.clone().unwrap_or_else(|| "info".to_string()),
+        log_format: log_format_str(log.format).to_string(),
     }
 }

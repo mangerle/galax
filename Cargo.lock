@@ -1617,7 +1617,6 @@ name = "galax-common"
 version = "1.0.0"
 dependencies = [
  "anyhow",
- "galax-config",
  "galax-model",
  "log",
  "serde",

@@ -9,7 +9,9 @@ use anyhow::{Context, Result};
 use log::info;
 
 use galax_common::logging;
-use galax_common::runtime_info::build_console_system_info;
+use galax_common::runtime_info::{
+    ConsoleSystemInfoInput, DynamicConfigInfo, build_console_system_info,
+};
 use galax_config::ConsoleServerConfig;
 use galax_console::{StandaloneConsoleConfig, run_standalone_console};
 
@@ -22,11 +24,16 @@ fn main() -> Result<()> {
     }
     info!("已加载独立管理端启动配置文件: {config_path}");
 
-    let system_info = build_console_system_info(
-        &config,
-        env!("CARGO_PKG_VERSION").to_string(),
-        env!("BUILD_PROFILE").to_string(),
-    );
+    let (dynamic_config_type, dynamic_config_detail) = config.dynamic_config.display_info();
+    let system_info = build_console_system_info(ConsoleSystemInfoInput {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        build_profile: env!("BUILD_PROFILE").to_string(),
+        dynamic_config: DynamicConfigInfo {
+            config_type: dynamic_config_type,
+            detail: dynamic_config_detail,
+        },
+        log: config.log.clone(),
+    });
     let dynamic_config = config.dynamic_config.clone();
     let console_config = config.console.clone();
     let node_token = config.console.token.expose_secret().to_string();

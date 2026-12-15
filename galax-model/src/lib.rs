@@ -5,6 +5,7 @@
 
 pub mod config;
 pub mod discovery;
+pub mod logging;
 pub mod mcp;
 pub mod nacos;
 pub mod plugin;
