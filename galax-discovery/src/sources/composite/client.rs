@@ -95,6 +95,7 @@ impl DiscoveryQuery for CompositeDiscoveryClient {
         Ok(all_services.into_iter().collect())
     }
 
+    /// 运行态展示用的 best-effort 服务来源映射：忽略失败子源，返回当前可用部分。
     async fn get_services_with_source(&self) -> DiscoveryResult<Vec<(String, String)>> {
         self.ensure_active()?;
         let clients = self.clients.load_full();

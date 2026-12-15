@@ -73,6 +73,7 @@ pub trait DiscoveryClient: DiscoveryQuery {
 统一语义约定：
 - `supports_service` 为 `false` 的服务名，`watch_service` 返回 `Err`；支持但当前无实例时返回空快照流，二者不可混淆。
 - 快照型源（Static、DNS、Eureka）的 `get_instances` 读取本地权威快照；Nacos 保持实时远端查询语义，避免未订阅服务缓存陈旧。
+- 聚合查询语义：`get_instances` 至少一个子源成功即返回部分并集；`get_services` 严格失败；`get_services_with_source` 面向运行态展示，采用 best-effort 部分结果。
 - 服务名大小写规范化由源策略统一处理（Eureka 小写，其余保持原样），并贯穿 `get_instances`、`get_services`、`watch_service`、`unwatch_service`。
 - 首次订阅时源必须确保至少成功拉取一次；失败返回 `Err`，由 Composite 的首拉重试统一接管。
 

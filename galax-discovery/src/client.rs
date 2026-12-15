@@ -30,20 +30,27 @@ pub trait DiscoveryQuery: Send + Sync {
 
     /// 获取指定服务的当前可用实例列表。
     ///
+    /// 聚合实现可返回部分成功结果：至少一个子源成功即返回并集，仅当全部失败
+    /// 才返回错误。需要强一致的调用方应使用订阅流。
+    ///
     /// # Errors
-    /// 订阅型源实时查询失败或发现源已停机时返回领域错误。
+    /// 所有适用子源均失败或发现源已停机时返回领域错误。
     async fn get_instances(&self, service_name: &str) -> DiscoveryResult<Vec<ServiceInstance>>;
 
     /// 获取注册中心上所有微服务的名称列表。
     ///
+    /// 聚合实现采用严格语义：任一子源失败即返回错误，避免调用方把不完整集合
+    /// 误当作完整服务目录。
+    ///
     /// # Errors
-    /// 远端查询失败或发现源已停机时返回领域错误。
+    /// 任一子源查询失败或发现源已停机时返回领域错误。
     async fn get_services(&self) -> DiscoveryResult<Vec<String>>;
 
     /// 获取所有微服务名称及其来源类型（服务名 -> 来源客户端名称）。
     ///
-    /// 默认实现基于 [`get_services`](Self::get_services) 展开；需要容忍单个源失败的
-    /// 聚合实现可覆写该方法。
+    /// 该方法面向运行态展示，采用 best-effort 语义：聚合实现可忽略单个源失败，
+    /// 返回当前可用部分的来源映射；需要完整集合时调用 [`get_services`](Self::get_services)。
+    /// 默认实现基于 [`get_services`](Self::get_services) 展开。
     async fn get_services_with_source(&self) -> DiscoveryResult<Vec<(String, String)>> {
         let services = self.get_services().await?;
         let name = self.client_name().to_string();
