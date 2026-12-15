@@ -5,13 +5,15 @@
 > 关联模块：galax-model、galax-config、galax-console、galax（数据面）
 
 > **当前权威实现契约（以现行代码为准）**：
-> - 配置仓库按三层拆分：持久化后端 `ConfigBackend`（只保留 `load_config` / `modify_all`，返回持久化后的 `Arc<DynamicConfig>`）、变更检测源 `ConfigChangeSource`（`start(ChangeEmitter) -> ChangeSubscription`）与权威运行期视图 `ConfigRuntime`（由 `CachedConfigStore` 装配 backend + source 实现）。
-> - 公共变更层 `store/change/` 统一提供 `ChangeEmitter`（有界广播通道 + 原始内容指纹去重）、`ChangeSubscription`（RAII 取消/回收后台任务）与 `PollingSource`/`RevisionedBackend` 通用轮询驱动；推送型后端（File/Nacos/etcd）只负责传输监听，轮询型后端（MySQL）只实现版本探测 `poll_revision()`，不再各自手写轮询循环、广播通道与停机清理。
-> - 后端原始变更事件统一为 `ConfigChange::{Snapshot(Arc<DynamicConfig>), Invalidated}`；控制面/控制台通过 `ConfigRuntime` 获取权威共享快照、本地修订号、Prometheus 指标与细粒度通知 `ConfigNotification { local_revision, config: Arc<DynamicConfig>, mask: ChangeMask, discovery: DiscoveryDiff }`。
-> - 公共 YAML/JSON 解析、校验、序列化、统一超时、指数退避与抖动收敛到 `galax-config/src/store/contracts/{codec,helpers,backoff}.rs`，各后端不再重复实现。
-> - MySQL 后端采用单表版本化 JSON 快照 `config_snapshots`（见 §7 说明），由通用 `PollingSource` 按可选配置 `dynamic_config.poll.interval_ms`（默认 1000ms，范围 100..=3600000）与 `poll.jitter_ms`（默认 200ms，不大于 interval）轮询版本变化；该模式适合中小规模集群，大规模集群或强实时同步场景建议选用 Nacos / etcd 的推送与 Watch 订阅机制。
-> - 新增 etcd v3 后端（`galax-config/src/store/etcd.rs`）：单键存完整 YAML 快照，写路径以 `mod_revision`/`create_revision` 事务 CAS 串行化，订阅走 Watch + 断线重连全量对账。
-> - `DynamicConfig` 已移除控制台用户等管理面数据，只承载网关运行时配置；控制台用户、审计日志、共享登录限流与节点注册由独立管理端数据库（`docs/sql/console.sql`）持久化。
+> - 配置仓库按三层拆分：持久化后端 `ConfigBackend`（`load_config` / `modify_all` 返回携带后端修订号的 `VersionedConfig`）、变更检测源 `ConfigChangeSource`（`start(ChangeEmitter) -> ChangeSubscription`）与权威运行期快照 `CachedConfigStore`（实现只读视图 `ConfigView` 与读写接口 `ConfigRuntime`，`ConfigViewHandle` 仅向只读消费方共享 `Arc<dyn ConfigView>`）。
+> - `ConfigView` 提供 `snapshot` / `current_local_revision` / `metric_families`；`ConfigRuntime` 继承 `ConfigView` 并提供 `modify_all` / `subscribe` / 同步 `shutdown` 与异步 `shutdown_gracefully`。运行期不再提供整份深拷贝 `load_config`。
+> - 公共变更层 `store/change/` 统一提供 `ChangeEmitter`（有界广播通道 + 原始内容指纹去重）、`ChangeSubscription`（带任务名的优雅停机与 Drop 兜底）与 `PollingSource`/`RevisionedBackend` 通用轮询驱动；推送型后端（File/Nacos/etcd）只负责传输监听，轮询型后端（MySQL）只实现版本探测 `poll_revision()`。
+> - 后端原始变更事件统一为 `ConfigChange::Snapshot { config, revision }` / `ConfigChange::Invalidated`；`CachedConfigStore` 以短临界区提交锁比较修订号并拒绝重复或晚到的旧快照，后端网络/数据库 I/O 均在提交锁外执行。
+> - 公共 YAML/JSON 解析、校验、序列化、统一超时、指数退避与抖动收敛到 `galax-config/src/store/contracts/{codec,helpers,backoff}.rs`，各后端不再重复实现；同步解析入口统一为 `parse_dynamic_config`。
+> - MySQL 后端采用单表版本化 JSON 快照 `config_snapshots`（见 §7 说明），以 `version` 列作为后端修订号，由通用 `PollingSource` 按可选配置 `dynamic_config.poll.interval_ms`（默认 1000ms，范围 100..=3600000）与 `poll.jitter_ms`（默认 200ms，不大于 interval）轮询版本变化；该模式适合中小规模集群，大规模集群或强实时同步场景建议选用 Nacos / etcd 的推送与 Watch 订阅机制。
+> - etcd v3 后端（`galax-config/src/store/etcd/`）：单键存完整 YAML 快照，写路径以 `mod_revision`/`create_revision` 事务 CAS 串行化，订阅走 Watch + 断线重连全量对账，事件修订号来自 `mod_revision`。
+> - File 后端写入采用同目录唯一临时文件 + `sync_all` + 原子替换，并以 `.{filename}.lock` 排他文件锁串行化多进程写入；锁为 advisory lock，部署契约与限制见 README。
+> - 启动配置拆分为网关 `GatewayConfig` 与独立管理端 `ConsoleServerConfig`，各自按配置域组织模型与校验；`DynamicConfig` 只承载网关运行时配置，控制台用户、审计日志、共享登录限流与节点注册由独立管理端数据库（`docs/sql/console.sql`）持久化。
 > - 下文 §1–§3.3 及 §7.1–§7.3 保留 v9 演进背景与设计推导作为历史参考。
 
 ### v9 修订摘要（相对 v8）

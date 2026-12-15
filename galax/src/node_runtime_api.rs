@@ -7,13 +7,13 @@ use http::Response;
 use crate::observability::json_response;
 use crate::runtime_view::LocalRuntimeView;
 use galax_common::{SystemInfo, paths};
-use galax_config::ConfigStoreHandle;
+use galax_config::ConfigViewHandle;
 use galax_core::Gateway;
 
 /// 节点内部运行态接口实现：持有本地运行态视图并在配置仓库就绪后惰性初始化。
 pub(crate) struct NodeRuntimeApi {
     runtime: Arc<Gateway>,
-    config_store: ConfigStoreHandle,
+    config_view: ConfigViewHandle,
     system_info: SystemInfo,
     node_token: String,
     local_view: OnceLock<Arc<LocalRuntimeView>>,
@@ -22,13 +22,13 @@ pub(crate) struct NodeRuntimeApi {
 impl NodeRuntimeApi {
     pub(crate) fn new(
         runtime: Arc<Gateway>,
-        config_store: ConfigStoreHandle,
+        config_view: ConfigViewHandle,
         system_info: SystemInfo,
         node_token: String,
     ) -> Self {
         Self {
             runtime,
-            config_store,
+            config_view,
             system_info,
             node_token,
             local_view: OnceLock::new(),
@@ -39,10 +39,10 @@ impl NodeRuntimeApi {
         if let Some(view) = self.local_view.get() {
             return Some(view.clone());
         }
-        let store = self.config_store.current()?;
+        let config_view = self.config_view.current()?;
         let view = Arc::new(LocalRuntimeView::new(
             self.runtime.clone(),
-            store,
+            config_view,
             Arc::new(self.system_info.clone()),
         ));
         let _ = self.local_view.set(view);
@@ -187,8 +187,8 @@ mod tests {
         let store: Arc<dyn ConfigView> = CachedConfigStore::new(backend, Arc::new(source))
             .await
             .expect("缓存配置源应创建成功");
-        let config_store = ConfigStoreHandle::default();
-        config_store.install(store).expect("安装配置仓库应成功");
+        let config_view = ConfigViewHandle::default();
+        config_view.install(store).expect("安装配置仓库应成功");
 
         let gateway = Arc::new(
             Gateway::new(
@@ -201,7 +201,7 @@ mod tests {
         );
         let api = NodeRuntimeApi::new(
             gateway,
-            config_store,
+            config_view,
             test_system_info(),
             "node-token".to_string(),
         );

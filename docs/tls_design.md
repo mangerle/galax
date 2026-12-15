@@ -189,7 +189,7 @@ let target = UpstreamTarget::LoadBalance { service_name: svc, is_tls: tls, proto
 
 **作用范围**:`protocol`/`tls` **仅作用于动态兜底路由**。显式路由的协议始终由其 `uri` scheme 决定,不受此字段影响——避免一份配置两个入口互相覆盖。
 
-**热更新**:随 `services` 段热重载,与 `lb_policy` 同路径:修改 `gateway-dynamic.yaml` 保存后,300ms 内 `ConfigStoreService` 推送新配置,`apply_dynamic` 重建路由树并原子替换,`lbs://` 兜底路由即时生效。
+**热更新**:随 `services` 段热重载,与 `lb_policy` 同路径:修改 `gateway-dynamic.yaml` 保存后,300ms 内 控制面配置监听循环推送新配置,`apply_dynamic` 重建路由树并原子替换,`lbs://` 兜底路由即时生效。
 
 **抑制规则不变**:若显式路由已存在同 URI 的 `lbs://svc`,则 discovered 中 `svc` 的兜底路由被抑制(避免重复),与服务级 `protocol`/`tls` 取值无关。
 

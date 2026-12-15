@@ -449,7 +449,7 @@ async fn test_config_store_hot_reload_and_forward() -> Result<()> {
     // 6. MCP 服务 CRUD:验证持久化 + catch-all 路由展开(route_count 增减)+ 重建不失败
     // ============================================================
     // MCP 转发依赖 MCP 协议握手 + OpenAPI 异步刷新,完整 SSE 转发验证超出本测试核心目标
-    // (验证 ConfigStore CRUD -> 热更新 -> 转发链路重建)。此处以 route_count 随
+    // (验证动态配置 CRUD -> 热更新 -> 转发链路重建)。此处以 route_count 随
     // mcp_services 非空展开 catch-all 路由增减,作为「转发链路重构」的可观测证据。
     println!("== [6/6] MCP 服务 CRUD ==");
     // 前置:service echo-svc 必须存在(MCP upstream 引用完整性校验)

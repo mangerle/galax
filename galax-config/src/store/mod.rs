@@ -22,7 +22,7 @@ pub use contracts::{
 };
 pub use etcd::{EtcdChangeSource, EtcdConfigParams, EtcdConfigStore};
 pub use file::{FileChangeSource, FileConfigStore};
-pub use handle::ConfigStoreHandle;
+pub use handle::ConfigViewHandle;
 pub use mysql::MysqlConfigStore;
 pub use nacos::{NacosChangeSource, NacosConfigParams, NacosConfigStore};
 

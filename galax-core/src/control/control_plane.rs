@@ -9,12 +9,12 @@ use pingora::services::Service;
 use tokio::task::JoinSet;
 
 use crate::Gateway;
-use galax_config::{ConfigStoreHandle, DynamicConfigSpec};
+use galax_config::{ConfigViewHandle, DynamicConfigSpec};
 use galax_discovery::DiscoveryClient;
 use galax_lb::LoadBalancerRegistry;
 use galax_model::{DiscoveryConfig, TimeoutConfig};
 
-use super::config_store::{ConfigStoreInit, init_config_store, run_config_store_loop};
+use super::config_runtime::{ConfigRuntimeInit, init_config_runtime, run_config_runtime_loop};
 use super::dynamic_route::run_dynamic_route_loop;
 use super::health_check::run_health_check_loop;
 use super::mcp::run_mcp_refresh_loop;
@@ -44,19 +44,19 @@ pub struct ControlPlaneConfig {
 /// 收敛为单一 `Service`，在共享的 Tokio Runtime 内通过 [`JoinSet`] 与全局
 /// `CancellationToken` 统一编排生命周期：
 /// - 消除 4 套独立 Tokio Runtime 带来的线程数成倍放大与跨 Runtime 调度开销；
-/// - 在同一协程内严格串行执行「注入 `CompositeDiscoveryClient` → 初始化 `ConfigStore`
+/// - 在同一协程内严格串行执行「注入 `CompositeDiscoveryClient` → 初始化配置仓库
 ///   并应用初始配置」，彻底消除多 Service 并行启动时的竞态窗口；
 /// - 停机时统一触发 `gateway.shutdown()` 并等待全部后台协程有序退出。
 pub struct ControlPlaneService {
     runtime: Arc<Gateway>,
     lb_registry: Arc<LoadBalancerRegistry>,
-    config_store_handle: ConfigStoreHandle,
+    config_view_handle: ConfigViewHandle,
     config: ControlPlaneConfig,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ControlTask {
-    ConfigStore,
+    ConfigRuntime,
     HealthCheck,
     McpRefresh,
     DynamicRoute,
@@ -96,24 +96,24 @@ impl ControlPlaneService {
     pub fn new(
         runtime: Arc<Gateway>,
         lb_registry: Arc<LoadBalancerRegistry>,
-        config_store_handle: ConfigStoreHandle,
+        config_view_handle: ConfigViewHandle,
         config: ControlPlaneConfig,
     ) -> Self {
         Self {
             runtime,
             lb_registry,
-            config_store_handle,
+            config_view_handle,
             config,
         }
     }
 
     /// 初始化配置仓库并应用首份权威配置。
-    async fn initialize_runtime(&self, shutdown: &mut ShutdownWatch) -> Option<ConfigStoreInit> {
+    async fn initialize_runtime(&self, shutdown: &mut ShutdownWatch) -> Option<ConfigRuntimeInit> {
         let runtime_shutdown = self.runtime.shutdown_token();
         let initialized = tokio::select! {
-            result = init_config_store(
+            result = init_config_runtime(
                 self.runtime.as_ref(),
-                &self.config_store_handle,
+                &self.config_view_handle,
                 &self.config.dynamic_config,
                 &self.config.startup_discovery,
                 &runtime_shutdown,
@@ -135,12 +135,12 @@ impl ControlPlaneService {
     }
 
     /// 在统一 JoinSet 中派生全部控制面后台协程。
-    fn spawn_control_tasks(&self, store_init: ConfigStoreInit) -> JoinSet<TaskCompletion> {
+    fn spawn_control_tasks(&self, store_init: ConfigRuntimeInit) -> JoinSet<TaskCompletion> {
         let mut tasks = JoinSet::new();
         tasks.spawn(run_managed_task(
-            ControlTask::ConfigStore,
+            ControlTask::ConfigRuntime,
             TaskKind::Critical,
-            run_config_store_loop(self.runtime.clone(), store_init),
+            run_config_runtime_loop(self.runtime.clone(), store_init),
         ));
         tasks.spawn(run_managed_task(
             ControlTask::HealthCheck,
@@ -360,7 +360,7 @@ mod tests {
     #[test]
     fn critical_task_exit_triggers_control_plane_failure() {
         let completion = TaskCompletion {
-            task: ControlTask::ConfigStore,
+            task: ControlTask::ConfigRuntime,
             kind: TaskKind::Critical,
             panicked: false,
         };

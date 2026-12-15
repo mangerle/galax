@@ -126,7 +126,7 @@ impl DiscoveryDiff {
 
 /// 配置变更推送包：将消费方所需的新版配置快照与轻量变更掩码原子绑定。
 ///
-/// 消除消费方收到通知后再回拉 `load_config()` 造成的双重 I/O，
+/// 消除消费方收到通知后再回拉配置造成的双重 I/O，
 /// 并杜绝事件与快照版本错位导致的状态撕裂。
 #[derive(Debug, Clone)]
 pub struct ConfigNotification {
@@ -154,7 +154,7 @@ impl ConfigNotification {
 
 /// 对象安全的配置修改闭包。
 ///
-/// [`ConfigStore`] 需支持 `Arc<dyn ConfigStore>` 对象分发，因此修改闭包统一装箱。
+/// 配置后端与运行期仓库均需支持对象分发，因此修改闭包统一装箱；
 /// 闭包返回 `Err` 或修改后 `config.validate()` 失败时，本次写入整体放弃不落盘。
 pub type ConfigModify<'a> = Box<dyn FnOnce(&mut DynamicConfig) -> Result<()> + Send + 'a>;
 

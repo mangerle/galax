@@ -12,18 +12,18 @@ use super::{ConfigView, StoreError};
 /// 发生唤醒丢失。本句柄对外只暴露 [`ConfigView`]，确保只读消费方无法获得写能力；
 /// 控制面自身的写入仍持有完整的 `ConfigRuntime`。
 #[derive(Clone)]
-pub struct ConfigStoreHandle {
+pub struct ConfigViewHandle {
     tx: watch::Sender<Option<Arc<dyn ConfigView>>>,
 }
 
-impl Default for ConfigStoreHandle {
+impl Default for ConfigViewHandle {
     fn default() -> Self {
         let (tx, _) = watch::channel(None);
         Self { tx }
     }
 }
 
-impl ConfigStoreHandle {
+impl ConfigViewHandle {
     /// 发布唯一的配置仓库只读视图。
     ///
     /// # Errors
@@ -113,8 +113,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn config_store_handle_publishes_once_and_wakes_waiters() {
-        let handle = ConfigStoreHandle::default();
+    async fn config_view_handle_publishes_once_and_wakes_waiters() {
+        let handle = ConfigViewHandle::default();
         let waiter = handle.clone();
         let waiting = tokio::spawn(async move { waiter.wait().await });
 

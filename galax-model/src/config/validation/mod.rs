@@ -50,7 +50,7 @@ impl RuntimeConfig {
 impl DynamicConfig {
     /// 校验配置语义(实体级规则 + 跨实体规则),全量校验唯一入口。
     ///
-    /// 由各配置后端的 `ConfigStore::modify_all` 实现在闭包执行后、持久化前调用一次。
+    /// 由各配置后端的 `ConfigBackend::modify_all` 实现在闭包执行后、持久化前调用一次。
     ///
     /// # Errors
     /// 当任意实体级或跨实体规则校验失败时返回包装了 [`ConfigValidationError`] 的错误。

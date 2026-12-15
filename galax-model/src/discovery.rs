@@ -115,14 +115,14 @@ impl ServiceInstance {
 /// 此处的「服务发现」指从注册中心拉取「某个服务名下的物理实例列表」,
 /// 与动态配置源(路由/插件/服务策略)是两回事,二者可独立配置、分别对接不同后端。
 ///
-/// 每个源携带稳定 `id`,作为 ConfigStore CRUD 定位键与运行期增删子客户端的标识;
+/// 每个源携带稳定 `id`,作为动态配置仓库 CRUD 定位键与运行期增删子客户端的标识;
 /// 配置未显式提供时为空串,由消费方(启动构建/数据面事件处理)兜底生成。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", deny_unknown_fields)]
 pub enum DiscoveryConfig {
     /// 静态服务实例发现
     Static {
-        /// 源唯一标识,用于 ConfigStore CRUD 与运行期增删定位
+        /// 源唯一标识,用于动态配置仓库 CRUD 与运行期增删定位
         #[serde(default)]
         id: String,
         /// 是否启用该服务发现源(默认 true)
@@ -133,7 +133,7 @@ pub enum DiscoveryConfig {
     },
     /// Nacos 服务发现
     Nacos {
-        /// 源唯一标识,用于 ConfigStore CRUD 与运行期增删定位
+        /// 源唯一标识,用于动态配置仓库 CRUD 与运行期增删定位
         #[serde(default)]
         id: String,
         /// 是否启用该服务发现源(默认 true)
@@ -155,7 +155,7 @@ pub enum DiscoveryConfig {
     /// `service_name` 是路由 `lb://` 引用的服务名,`domain` 是 DNS 解析目标,二者解耦。
     /// 适用于后端无注册中心、仅通过 DNS 暴露多 IP 的场景(如云厂商负载均衡器域名)。
     Dns {
-        /// 源唯一标识,用于 ConfigStore CRUD 与运行期增删定位
+        /// 源唯一标识,用于动态配置仓库 CRUD 与运行期增删定位
         #[serde(default)]
         id: String,
         /// 是否启用该服务发现源(默认 true)
@@ -177,7 +177,7 @@ pub enum DiscoveryConfig {
     },
     /// Eureka 服务发现:定期从 Eureka Server 全量拉取服务列表与实例。
     Eureka {
-        /// 源唯一标识,用于 ConfigStore CRUD 与运行期增删定位
+        /// 源唯一标识,用于动态配置仓库 CRUD 与运行期增删定位
         #[serde(default)]
         id: String,
         /// 是否启用该服务发现源(默认 true)
@@ -252,7 +252,7 @@ impl DiscoveryConfig {
     }
 
     /// 若 id 为空,按类型兜底生成(Static 用服务名、Nacos 用 server_addr、Dns 用 service_name、Eureka 用首个 service_url),
-    /// 保证 ConfigStore 持久化与运行期增删可定位。生产环境建议显式提供 id。
+    /// 保证动态配置仓库持久化与运行期增删可定位。生产环境建议显式提供 id。
     pub fn ensure_id(&mut self) {
         match self {
             DiscoveryConfig::Static { id, services, .. } => {

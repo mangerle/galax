@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use crate::node_runtime_api::NodeRuntimeApi;
 use galax_common::{SystemInfo, paths};
-use galax_config::{ConfigStoreHandle, ObservabilityConfig};
+use galax_config::{ConfigViewHandle, ObservabilityConfig};
 use galax_core::Gateway;
 
 /// 可观测性端点应用所需的节点运行元数据。
@@ -22,8 +22,8 @@ pub struct ObservabilityRuntimeInfo {
 pub struct ObservabilityApp {
     /// 网关运行时只读查询模型
     runtime: Arc<Gateway>,
-    /// 动态配置仓库共享句柄，用于合并配置仓库指标
-    config_store: ConfigStoreHandle,
+    /// 动态配置仓库只读共享句柄，用于合并配置仓库指标
+    config_view: ConfigViewHandle,
     /// 各端点路径(来自 `observability` 配置)
     paths: ObservabilityPaths,
     /// 节点内部运行态只读接口
@@ -41,19 +41,19 @@ impl ObservabilityApp {
     /// 构造可观测性端点应用。`config` 决定各端点路径。
     pub fn new(
         runtime: Arc<Gateway>,
-        config_store: ConfigStoreHandle,
+        config_view: ConfigViewHandle,
         config: &ObservabilityConfig,
         runtime_info: ObservabilityRuntimeInfo,
     ) -> Self {
         let node_runtime_api = NodeRuntimeApi::new(
             runtime.clone(),
-            config_store.clone(),
+            config_view.clone(),
             runtime_info.system_info,
             runtime_info.node_token,
         );
         Self {
             runtime,
-            config_store,
+            config_view,
             paths: ObservabilityPaths {
                 metrics: config.metrics_path.clone(),
                 live: config.live_path.clone(),
@@ -81,8 +81,8 @@ impl ObservabilityApp {
     /// `/metrics`:将 Prometheus 指标采集与文本编码卸载至阻塞线程池，避免高基数路由场景阻塞工作线程。
     async fn metrics_response(&self) -> Response<Vec<u8>> {
         let runtime = Arc::clone(&self.runtime);
-        let config_store = self.config_store.clone();
-        match tokio::task::spawn_blocking(move || encode_metrics_payload(&runtime, &config_store))
+        let config_view = self.config_view.clone();
+        match tokio::task::spawn_blocking(move || encode_metrics_payload(&runtime, &config_view))
             .await
         {
             Ok((content_type, buffer)) => Response::builder()
@@ -100,15 +100,12 @@ impl ObservabilityApp {
 }
 
 /// 采集全局与实例级 Prometheus 指标并编码为文本字节流（运行于阻塞线程池）。
-fn encode_metrics_payload(
-    runtime: &Gateway,
-    config_store: &ConfigStoreHandle,
-) -> (String, Vec<u8>) {
+fn encode_metrics_payload(runtime: &Gateway, config_view: &ConfigViewHandle) -> (String, Vec<u8>) {
     let encoder = TextEncoder::new();
     let mut metric_families = prometheus::gather();
     metric_families.extend(runtime.metric_families());
-    if let Some(store) = config_store.current() {
-        metric_families.extend(store.metric_families());
+    if let Some(view) = config_view.current() {
+        metric_families.extend(view.metric_families());
     }
     let mut buffer = Vec::with_capacity(metric_families.len().saturating_mul(256));
     // 编码失败时返回空 body,避免管理端口自身异常
@@ -185,7 +182,7 @@ mod tests {
             )
             .unwrap(),
         );
-        let config_store = ConfigStoreHandle::default();
+        let config_view = ConfigViewHandle::default();
         let system_info = SystemInfo {
             version: "0.7.0-test".to_string(),
             build_profile: "debug".to_string(),
@@ -219,7 +216,7 @@ mod tests {
         };
         let app = ObservabilityApp::new(
             gateway,
-            config_store,
+            config_view,
             &ObservabilityConfig::default(),
             ObservabilityRuntimeInfo {
                 system_info,

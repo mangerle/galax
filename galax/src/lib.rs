@@ -15,7 +15,7 @@ use pingora::server::configuration::Opt;
 use pingora::services::listening::Service;
 
 use galax_common::{NodeHeartbeat, SystemInfo};
-use galax_config::{ConfigStoreHandle, GatewayConfig};
+use galax_config::{ConfigViewHandle, GatewayConfig};
 use galax_core::{ControlPlaneConfig, ControlPlaneService, Gateway};
 use galax_lb::LoadBalancerRegistry;
 use galax_model::RuntimeConfig;
@@ -57,7 +57,7 @@ fn setup_gateway_proxy(
 struct RuntimeServiceContext<'a> {
     server: &'a mut Server,
     gateway: &'a Arc<Gateway>,
-    config_store_handle: &'a ConfigStoreHandle,
+    config_view_handle: &'a ConfigViewHandle,
     config: &'a GatewayConfig,
     system_info: &'a SystemInfo,
     node_token: &'a str,
@@ -70,7 +70,7 @@ fn setup_observability(ctx: RuntimeServiceContext<'_>) -> Result<()> {
     }
     let app = HttpServer::new_app(observability::ObservabilityApp::new(
         ctx.gateway.clone(),
-        ctx.config_store_handle.clone(),
+        ctx.config_view_handle.clone(),
         &ctx.config.observability,
         observability::ObservabilityRuntimeInfo {
             system_info: ctx.system_info.clone(),
@@ -157,7 +157,7 @@ pub fn assemble_server(
     config_path: String,
     gateway: &Arc<Gateway>,
     lb_registry: &Arc<LoadBalancerRegistry>,
-    config_store_handle: &ConfigStoreHandle,
+    config_view_handle: &ConfigViewHandle,
 ) -> Result<Server> {
     // 控制台系统信息:须在下方 take 之前调用,以读取 Pingora 工作线程数。
     let system_info = galax_common::runtime_info::build_system_info(
@@ -183,7 +183,7 @@ pub fn assemble_server(
     server.add_service(ControlPlaneService::new(
         gateway.clone(),
         lb_registry.clone(),
-        config_store_handle.clone(),
+        config_view_handle.clone(),
         ControlPlaneConfig {
             startup_config_path: config_path,
             initial_timeout: config.timeout.clone(),
@@ -199,7 +199,7 @@ pub fn assemble_server(
     setup_observability(RuntimeServiceContext {
         server: &mut server,
         gateway,
-        config_store_handle,
+        config_view_handle,
         config: &config,
         system_info: &system_info,
         node_token: &node_token,
@@ -207,7 +207,7 @@ pub fn assemble_server(
     setup_node_heartbeat(RuntimeServiceContext {
         server: &mut server,
         gateway,
-        config_store_handle,
+        config_view_handle,
         config: &config,
         system_info: &system_info,
         node_token: &node_token,
@@ -243,11 +243,11 @@ pub fn run_with_opt(opt: Opt) -> Result<()> {
     info!("正在初始化 Galax 网关引擎...");
 
     // 2. 构建负载均衡器注册表:初始策略为空(discovery_client 由后台服务延迟注入,
-    //    策略由 ConfigStoreService 加载初始配置后经 apply_policies 热切换)。
+    //    策略由控制面配置监听循环加载初始配置后经 apply_policies 热切换)。
     let lb_registry = Arc::new(LoadBalancerRegistry::default());
-    let config_store_handle = ConfigStoreHandle::default();
+    let config_view_handle = ConfigViewHandle::default();
 
-    // 3. 初始化网关引擎:以空配置启动。ConfigStoreService apply 初始配置后开始接受流量。
+    // 3. 初始化网关引擎:以空配置启动。控制面配置监听循环应用初始配置后开始接受流量。
     let default_cert_paths = if config.tls.enabled {
         Some((config.tls.cert.clone(), config.tls.key.clone()))
     } else {
@@ -269,7 +269,7 @@ pub fn run_with_opt(opt: Opt) -> Result<()> {
         config_path,
         &gateway,
         &lb_registry,
-        &config_store_handle,
+        &config_view_handle,
     )?;
 
     info!("Galax 网关服务就绪");

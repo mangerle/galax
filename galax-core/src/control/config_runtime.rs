@@ -6,13 +6,13 @@ use tokio_util::sync::CancellationToken;
 
 use crate::Gateway;
 use galax_config::{
-    ChangeMask, ConfigNotification, ConfigRuntime, ConfigStoreHandle, ConfigView, DiscoveryDiff,
+    ChangeMask, ConfigNotification, ConfigRuntime, ConfigView, ConfigViewHandle, DiscoveryDiff,
     DynamicConfigSpec,
 };
 use galax_model::DiscoveryConfig;
 
 /// 动态配置初始化句柄，供控制面循环消费事件。
-pub(crate) struct ConfigStoreInit {
+pub(crate) struct ConfigRuntimeInit {
     pub(crate) store: Arc<dyn ConfigRuntime>,
     pub(crate) rx: broadcast::Receiver<ConfigNotification>,
 }
@@ -45,19 +45,19 @@ where
     }
 }
 
-/// 在控制面启动阶段构造 [`ConfigStore`]、订阅变更事件、写入发现源种子并应用初始配置。
-pub(crate) async fn init_config_store(
+/// 在控制面启动阶段构造动态配置仓库、订阅变更事件、写入发现源种子并应用初始配置。
+pub(crate) async fn init_config_runtime(
     runtime: &Gateway,
-    config_store_handle: &ConfigStoreHandle,
+    config_view_handle: &ConfigViewHandle,
     spec: &DynamicConfigSpec,
     startup_discovery: &[DiscoveryConfig],
     shutdown: &CancellationToken,
-) -> anyhow::Result<ConfigStoreInit> {
+) -> anyhow::Result<ConfigRuntimeInit> {
     let store = cancellable_startup(shutdown, "构造配置仓库", async {
         spec.build().await.map_err(anyhow::Error::from)
     })
     .await?;
-    config_store_handle
+    config_view_handle
         .install(store.clone())
         .map_err(anyhow::Error::from)?;
 
@@ -84,11 +84,11 @@ pub(crate) async fn init_config_store(
         .await?;
         if seeded.load(std::sync::atomic::Ordering::Relaxed) {
             log::info!(
-                "ConfigStore 无发现源，已将启动配置的 {} 个 discovery 源作为种子写入",
+                "动态配置仓库无发现源，已将启动配置的 {} 个 discovery 源作为种子写入",
                 seed_count
             );
         } else {
-            log::info!("ConfigStore 已有发现源(并发写入),跳过启动配置的 discovery 种子");
+            log::info!("动态配置仓库已有发现源(并发写入),跳过启动配置的 discovery 种子");
         }
     }
 
@@ -112,12 +112,12 @@ pub(crate) async fn init_config_store(
     )
     .await?;
 
-    Ok(ConfigStoreInit { store, rx })
+    Ok(ConfigRuntimeInit { store, rx })
 }
 
 /// 持续消费配置变更事件并驱动网关增量或全量热更新。
-pub(crate) async fn run_config_store_loop(runtime: Arc<Gateway>, init: ConfigStoreInit) {
-    let ConfigStoreInit { store, mut rx } = init;
+pub(crate) async fn run_config_runtime_loop(runtime: Arc<Gateway>, init: ConfigRuntimeInit) {
+    let ConfigRuntimeInit { store, mut rx } = init;
     let shutdown = runtime.shutdown_token();
     let mut retry_interval = tokio::time::interval(std::time::Duration::from_secs(5));
     retry_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -150,7 +150,7 @@ pub(crate) async fn run_config_store_loop(runtime: Arc<Gateway>, init: ConfigSto
                 }
             }
             _ = shutdown.cancelled() => {
-                log::info!("配置监听循环收到优雅停机信号，正在通知 ConfigStore 停止后台任务并退出");
+                log::info!("配置监听循环收到优雅停机信号，正在通知配置仓库停止后台任务并退出");
                 break;
             }
         }
