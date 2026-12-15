@@ -38,6 +38,63 @@ enum SourceTaskOutput {
 
 type BoxedSourceFuture = Pin<Box<dyn Future<Output = SourceTaskOutput> + Send>>;
 
+/// 聚合任务持有的活跃源指标守卫。
+///
+/// 任务正常退出、panic 或被 `abort` 时均由 `Drop` 清理 `watch_connected` 标签，
+/// 不依赖每个退出分支手工删除，避免 abort 路径遗留高基数指标。
+struct ActiveWatchGauges {
+    metrics: Arc<DiscoveryMetrics>,
+    service_name: String,
+    generations: HashMap<String, u64>,
+}
+
+impl ActiveWatchGauges {
+    fn new(metrics: Arc<DiscoveryMetrics>, service_name: String) -> Self {
+        Self {
+            metrics,
+            service_name,
+            generations: HashMap::new(),
+        }
+    }
+
+    fn insert(&mut self, cid: String, generation: u64) {
+        self.generations.insert(cid.clone(), generation);
+        self.set_connected(&cid, true);
+    }
+
+    fn remove(&mut self, cid: &str) {
+        if self.generations.remove(cid).is_some() {
+            self.remove_label(cid);
+        }
+    }
+
+    fn generation(&self, cid: &str) -> Option<u64> {
+        self.generations.get(cid).copied()
+    }
+
+    fn set_connected(&self, cid: &str, connected: bool) {
+        self.metrics
+            .watch_connected
+            .with_label_values(&[cid, &self.service_name])
+            .set(if connected { 1 } else { 0 });
+    }
+
+    fn remove_label(&self, cid: &str) {
+        let _ = self
+            .metrics
+            .watch_connected
+            .remove_label_values(&[cid, &self.service_name]);
+    }
+}
+
+impl Drop for ActiveWatchGauges {
+    fn drop(&mut self) {
+        for cid in self.generations.keys() {
+            self.remove_label(cid);
+        }
+    }
+}
+
 fn next_changed_future(
     cid: String,
     generation: u64,
@@ -111,7 +168,7 @@ pub(crate) fn spawn_service_aggregator_task(
     } = params;
 
     tokio::spawn(async move {
-        let mut active_generations: HashMap<String, u64> = HashMap::new();
+        let mut gauges = ActiveWatchGauges::new(metrics.clone(), svc.clone());
         let mut next_gen: u64 = 0;
         let mut futs: FuturesUnordered<BoxedSourceFuture> = FuturesUnordered::new();
         let mut cleanup_armed = false;
@@ -119,17 +176,11 @@ pub(crate) fn spawn_service_aggregator_task(
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => {
-                    for cid in active_generations.keys() {
-                        let _ = metrics.watch_connected.remove_label_values(&[cid, &svc]);
-                    }
                     break;
                 }
                 _ = entry.tx.closed(), if cleanup_armed => {
                     if let Some(removed) = subscriptions.remove_if_idle(&svc, &entry) {
                         removed.cancelled.store(true, Ordering::Release);
-                        for cid in active_generations.keys() {
-                            let _ = metrics.watch_connected.remove_label_values(&[cid, &svc]);
-                        }
                         let applicable: Vec<Arc<dyn DiscoveryClient>> = clients_ref
                             .load()
                             .iter()
@@ -149,14 +200,11 @@ pub(crate) fn spawn_service_aggregator_task(
                     match cmd {
                         Some(WatchSourceCmd::Add { cid, client, rx }) => {
                             next_gen = next_gen.saturating_add(1);
-                            active_generations.insert(cid.clone(), next_gen);
-                            metrics.watch_connected.with_label_values(&[&cid, &svc]).set(1);
+                            gauges.insert(cid.clone(), next_gen);
                             futs.push(next_changed_future(cid, next_gen, client, rx));
                         }
                         Some(WatchSourceCmd::Remove { cid }) => {
-                            if active_generations.remove(&cid).is_some() {
-                                let _ = metrics.watch_connected.remove_label_values(&[&cid, &svc]);
-                            }
+                            gauges.remove(&cid);
                         }
                         Some(WatchSourceCmd::ArmCleanup) => {
                             cleanup_armed = true;
@@ -167,12 +215,11 @@ pub(crate) fn spawn_service_aggregator_task(
                 Some(ev) = futs.next(), if !futs.is_empty() => {
                     match ev {
                         SourceTaskOutput::Changed { cid, generation, client, rx, changed } => {
-                            if active_generations.get(&cid).copied() != Some(generation) {
+                            if gauges.generation(&cid) != Some(generation) {
                                 continue;
                             }
                             if entry.cancelled.load(Ordering::Acquire) || !is_client_current(&clients_ref, &client) {
-                                active_generations.remove(&cid);
-                                let _ = metrics.watch_connected.remove_label_values(&[&cid, &svc]);
+                                gauges.remove(&cid);
                                 continue;
                             }
                             if changed.is_ok() {
@@ -181,7 +228,7 @@ pub(crate) fn spawn_service_aggregator_task(
                                 entry.publish();
                                 futs.push(next_changed_future(cid, generation, client, rx));
                             } else {
-                                metrics.watch_connected.with_label_values(&[&cid, &svc]).set(0);
+                                gauges.set_connected(&cid, false);
                                 log::warn!(
                                     "服务发现客户端 [id={}] 的服务 [{}] watch 已断开，开始自动重连",
                                     cid, svc
@@ -191,12 +238,11 @@ pub(crate) fn spawn_service_aggregator_task(
                             }
                         }
                         SourceTaskOutput::Reconnected { cid, generation, client, delay, outcome } => {
-                            if active_generations.get(&cid).copied() != Some(generation) {
+                            if gauges.generation(&cid) != Some(generation) {
                                 continue;
                             }
                             if entry.cancelled.load(Ordering::Acquire) || !is_client_current(&clients_ref, &client) {
-                                active_generations.remove(&cid);
-                                let _ = metrics.watch_connected.remove_label_values(&[&cid, &svc]);
+                                gauges.remove(&cid);
                                 continue;
                             }
                             match outcome {
@@ -204,7 +250,7 @@ pub(crate) fn spawn_service_aggregator_task(
                                     let snap = new_rx.borrow_and_update().clone();
                                     entry.insert_snapshot(cid.clone(), snap);
                                     entry.publish();
-                                    metrics.watch_connected.with_label_values(&[&cid, &svc]).set(1);
+                                    gauges.set_connected(&cid, true);
                                     log::info!("服务发现客户端 [id={}] 的服务 [{}] watch 已恢复", cid, svc);
                                     futs.push(next_changed_future(cid, generation, client, new_rx));
                                 }
@@ -226,4 +272,38 @@ pub(crate) fn spawn_service_aggregator_task(
         }
         log::debug!("服务 [{}] 聚合 watch 转发任务已退出", svc);
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn connected_series(metrics: &DiscoveryMetrics) -> usize {
+        metrics
+            .gather()
+            .iter()
+            .filter(|family| family.get_name() == "galax_discovery_watch_connected")
+            .map(|family| family.get_metric().len())
+            .sum()
+    }
+
+    #[test]
+    fn active_watch_gauges_remove_labels_on_drop() {
+        let metrics = Arc::new(DiscoveryMetrics::default());
+        {
+            let mut gauges = ActiveWatchGauges::new(metrics.clone(), "svc".to_string());
+            gauges.insert("source".to_string(), 1);
+            assert_eq!(connected_series(&metrics), 1);
+        }
+        assert_eq!(connected_series(&metrics), 0, "任务退出后不得遗留指标标签");
+    }
+
+    #[test]
+    fn active_watch_gauges_remove_label_explicitly() {
+        let metrics = Arc::new(DiscoveryMetrics::default());
+        let mut gauges = ActiveWatchGauges::new(metrics.clone(), "svc".to_string());
+        gauges.insert("source".to_string(), 1);
+        gauges.remove("source");
+        assert_eq!(connected_series(&metrics), 0);
+    }
 }
