@@ -145,13 +145,18 @@ pub struct Route {
     compiled_hosts: Vec<CompiledHostPattern>,
 }
 
-impl Route {
-    /// 基于只读配置引用的池化构建，避免先全量克隆 `RouteDefinition` 数组再转换。
-    pub(crate) fn from_def_interned(def: &RouteDefinition, pool: &mut StringInterner) -> Self {
-        let target = UpstreamTarget::parse(&def.uri);
-        let method_mask = MethodMask::compile(def.predicates.method.as_deref());
-        let compiled_hosts = def
-            .predicates
+/// 从路由配置一次性预计算出的编译期派生字段。
+struct CompiledRouteFields {
+    target: UpstreamTarget,
+    method_mask: MethodMask,
+    compiled_hosts: Vec<CompiledHostPattern>,
+}
+
+impl CompiledRouteFields {
+    fn compile(uri: &str, predicates: &Predicates) -> Self {
+        let target = UpstreamTarget::parse(uri);
+        let method_mask = MethodMask::compile(predicates.method.as_deref());
+        let compiled_hosts = predicates
             .host
             .as_deref()
             .map(|hosts| {
@@ -161,7 +166,57 @@ impl Route {
                     .collect()
             })
             .unwrap_or_default();
+        Self {
+            target,
+            method_mask,
+            compiled_hosts,
+        }
+    }
+}
+
+/// 构造运行时路由所需的原始字段，隔离池化/拥有型两种来源的差异。
+struct RouteFields {
+    id: Arc<str>,
+    uri: Arc<str>,
+    order: i32,
+    predicates: Predicates,
+    plugins: Vec<PluginDefinition>,
+    strip_prefix: Option<usize>,
+    strip_index: Option<usize>,
+    timeout: Option<TimeoutConfig>,
+}
+
+impl Route {
+    fn from_fields(fields: RouteFields) -> Self {
+        let compiled = CompiledRouteFields::compile(&fields.uri, &fields.predicates);
+        let RouteFields {
+            id,
+            uri,
+            order,
+            predicates,
+            plugins,
+            strip_prefix,
+            strip_index,
+            timeout,
+        } = fields;
         Route {
+            id,
+            uri,
+            order,
+            predicates,
+            plugins,
+            strip_prefix,
+            strip_index,
+            timeout,
+            target: compiled.target,
+            method_mask: compiled.method_mask,
+            compiled_hosts: compiled.compiled_hosts,
+        }
+    }
+
+    /// 基于只读配置引用的池化构建，避免先全量克隆 `RouteDefinition` 数组再转换。
+    pub(crate) fn from_def_interned(def: &RouteDefinition, pool: &mut StringInterner) -> Self {
+        Self::from_fields(RouteFields {
             id: Arc::from(def.id.as_str()),
             uri: pool.intern(&def.uri),
             order: def.order,
@@ -170,41 +225,32 @@ impl Route {
             strip_prefix: def.strip_prefix,
             strip_index: def.strip_index,
             timeout: def.timeout.clone(),
-            target,
-            method_mask,
-            compiled_hosts,
-        }
+        })
     }
 }
 
 impl From<RouteDefinition> for Route {
     fn from(def: RouteDefinition) -> Self {
-        let target = UpstreamTarget::parse(&def.uri);
-        let method_mask = MethodMask::compile(def.predicates.method.as_deref());
-        let compiled_hosts = def
-            .predicates
-            .host
-            .as_deref()
-            .map(|hosts| {
-                hosts
-                    .iter()
-                    .map(|h| CompiledHostPattern::compile(h))
-                    .collect()
-            })
-            .unwrap_or_default();
-        Route {
-            id: Arc::from(def.id),
-            uri: Arc::from(def.uri),
-            order: def.order,
-            predicates: def.predicates,
-            plugins: def.plugins,
-            strip_prefix: def.strip_prefix,
-            strip_index: def.strip_index,
-            timeout: def.timeout,
-            target,
-            method_mask,
-            compiled_hosts,
-        }
+        let RouteDefinition {
+            id,
+            uri,
+            order,
+            predicates,
+            plugins,
+            strip_prefix,
+            strip_index,
+            timeout,
+        } = def;
+        Self::from_fields(RouteFields {
+            id: Arc::from(id),
+            uri: Arc::from(uri),
+            order,
+            predicates,
+            plugins,
+            strip_prefix,
+            strip_index,
+            timeout,
+        })
     }
 }
 
