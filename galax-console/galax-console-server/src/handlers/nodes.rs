@@ -59,7 +59,7 @@ pub async fn node_heartbeat_handler(
         .map(|duration| duration.as_secs() as i64)
         .unwrap_or_default();
     state
-        .admin_store
+        .node_store
         .upsert_node_heartbeat(registration, now)
         .await
         .map_err(|error| ApiError::internal("保存节点心跳失败", error))?;
@@ -73,7 +73,7 @@ pub async fn list_nodes_handler(State(state): State<Arc<AppState>>) -> ApiResult
         .map(|duration| duration.as_secs() as i64)
         .unwrap_or_default();
     let nodes = state
-        .admin_store
+        .node_store
         .list_nodes(now)
         .await
         .map_err(|error| ApiError::internal("查询节点注册表失败", error))?;
@@ -105,7 +105,7 @@ pub async fn list_node_options_handler(
         .map(|duration| duration.as_secs() as i64)
         .unwrap_or_default();
     let nodes = state
-        .admin_store
+        .node_store
         .list_nodes(now)
         .await
         .map_err(|error| ApiError::internal("查询节点选项失败", error))?;

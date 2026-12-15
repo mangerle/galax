@@ -1690,6 +1690,7 @@ dependencies = [
  "sha2",
  "sqlx",
  "tempfile",
+ "thiserror 2.0.21",
  "tokio",
  "tokio-util",
  "tower-http 0.7.1",

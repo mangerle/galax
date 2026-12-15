@@ -4,7 +4,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use crate::admin::{
-    AdminStore, MysqlAdminStore, NODE_EXPIRE_AFTER_SECS, NODE_PRUNE_INTERVAL_SECS, NodeRegistration,
+    AdminStore, MysqlAdminStore, NODE_EXPIRE_AFTER_SECS, NODE_PRUNE_INTERVAL_SECS,
+    NodeRegistration, NodeRegistryStore,
 };
 use crate::router::build_app_router;
 use crate::runtime::RemoteRuntimeView;
@@ -89,14 +90,15 @@ pub(super) async fn start_console_server(
     // into_make_service_with_connect_info:登录限流按客户端 IP 维度计数需要真实源地址
     let make_svc = app.into_make_service_with_connect_info::<SocketAddr>();
 
+    let node_store: Arc<dyn NodeRegistryStore> = admin_store.clone();
     let mut background_tasks = Vec::with_capacity(2);
     background_tasks.push(spawn_node_prune_task(
-        admin_store.clone(),
+        node_store.clone(),
         shutdown_token.child_token(),
     ));
     if let Some(heartbeat) = local_node {
         background_tasks.push(spawn_local_node_heartbeat(
-            admin_store,
+            node_store,
             heartbeat,
             shutdown_token.child_token(),
         ));
@@ -152,7 +154,7 @@ fn now_secs() -> i64 {
 }
 
 fn spawn_node_prune_task(
-    admin_store: Arc<dyn AdminStore>,
+    admin_store: Arc<dyn NodeRegistryStore>,
     token: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
@@ -186,7 +188,7 @@ fn spawn_node_prune_task(
 }
 
 fn spawn_local_node_heartbeat(
-    admin_store: Arc<dyn AdminStore>,
+    admin_store: Arc<dyn NodeRegistryStore>,
     heartbeat: NodeRegistration,
     token: CancellationToken,
 ) -> tokio::task::JoinHandle<()> {
@@ -324,11 +326,13 @@ pub async fn run_standalone_console(
         .database
         .as_ref()
         .ok_or("独立控制台缺少 console.database 配置")?;
-    let admin_store: Arc<dyn AdminStore> = Arc::new(MysqlAdminStore::new(database).await?);
+    let admin_store = Arc::new(MysqlAdminStore::new(database).await?);
+    let node_store: Arc<dyn NodeRegistryStore> = admin_store.clone();
     let runtime_view: Arc<dyn RuntimeView> = Arc::new(RemoteRuntimeView::new(
-        admin_store.clone(),
+        node_store,
         config.node_token.clone(),
     )?);
+    let admin_store: Arc<dyn AdminStore> = admin_store;
     let metrics = Arc::new(ConsoleMetrics::try_new()?);
     start_console_server(ConsoleServerParams {
         config_store: config.config_store,

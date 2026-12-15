@@ -10,7 +10,7 @@ use serde::de::DeserializeOwned;
 use super::aggregate::{
     aggregate_metrics, merge_mcp_statuses, merge_mcp_tools, merge_service_names, merge_services,
 };
-use crate::admin::{AdminStore, NodeRecord};
+use crate::admin::{NodeRecord, NodeRegistryStore};
 use galax_console_contracts::{
     McpRuntimeStatus, NodeSelector, RuntimeView, ServiceNameItem, ServiceSummary, SystemInfo,
     SystemMetrics, paths,
@@ -23,14 +23,14 @@ const MAX_CONCURRENT_NODE_QUERIES: usize = 16;
 
 #[derive(Clone)]
 pub(crate) struct RemoteRuntimeView {
-    admin_store: Arc<dyn AdminStore>,
+    admin_store: Arc<dyn NodeRegistryStore>,
     client: reqwest::Client,
     node_token: String,
 }
 
 impl RemoteRuntimeView {
     pub(crate) fn new(
-        admin_store: Arc<dyn AdminStore>,
+        admin_store: Arc<dyn NodeRegistryStore>,
         node_token: String,
     ) -> anyhow::Result<Self> {
         let client = reqwest::Client::builder()
@@ -328,8 +328,8 @@ fn now_secs() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::admin::NodeRegistration;
     use crate::admin::memory::MemoryAdminStore;
-    use crate::admin::{AdminStore, NodeRegistration};
     use axum::extract::Query;
     use axum::http::HeaderMap;
     use axum::routing::get;

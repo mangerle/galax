@@ -3,12 +3,11 @@
 use std::collections::HashMap;
 
 use async_trait::async_trait;
-use galax_config::StoreError;
 use parking_lot::Mutex;
 
 use super::{
-    AdminStore, AuditLogEntry, NODE_ONLINE_TTL_SECS, NewAuditLog, NodeRecord, NodeRegistration,
-    normalize_username,
+    AdminError, AdminResult, AuditLogEntry, AuditLogStore, LoginLimitStore, NODE_ONLINE_TTL_SECS,
+    NewAuditLog, NodeRecord, NodeRegistration, NodeRegistryStore, UserStore, normalize_username,
 };
 use crate::models::{UserDefinition, UserRole};
 
@@ -43,18 +42,16 @@ impl MemoryAdminStore {
 }
 
 #[async_trait]
-impl AdminStore for MemoryAdminStore {
-    async fn setup_initialized(&self) -> Result<bool, StoreError> {
+impl UserStore for MemoryAdminStore {
+    async fn setup_initialized(&self) -> AdminResult<bool> {
         Ok(!self.state.lock().users.is_empty())
     }
-
-    async fn list_users(&self) -> Result<Vec<UserDefinition>, StoreError> {
+    async fn list_users(&self) -> AdminResult<Vec<UserDefinition>> {
         let mut users = self.state.lock().users.clone();
         users.sort_by(|left, right| left.username.cmp(&right.username));
         Ok(users)
     }
-
-    async fn find_user(&self, username: &str) -> Result<Option<UserDefinition>, StoreError> {
+    async fn find_user(&self, username: &str) -> AdminResult<Option<UserDefinition>> {
         Ok(self
             .state
             .lock()
@@ -63,21 +60,20 @@ impl AdminStore for MemoryAdminStore {
             .find(|user| user.username.eq_ignore_ascii_case(username))
             .cloned())
     }
-
     async fn create_user(
         &self,
         username: &str,
         role: UserRole,
         password_hash: &str,
         now: i64,
-    ) -> Result<(), StoreError> {
+    ) -> AdminResult<()> {
         let mut state = self.state.lock();
         if state
             .users
             .iter()
             .any(|user| user.username.eq_ignore_ascii_case(username))
         {
-            return Err(StoreError::Conflict(format!("用户 [{username}] 已存在")));
+            return Err(AdminError::Conflict(format!("用户 [{username}] 已存在")));
         }
         state.users.push(UserDefinition {
             username: username.to_string(),
@@ -88,14 +84,13 @@ impl AdminStore for MemoryAdminStore {
         });
         Ok(())
     }
-
     async fn update_user(
         &self,
         username: &str,
         password_hash: Option<&str>,
         role: Option<UserRole>,
         now: i64,
-    ) -> Result<(), StoreError> {
+    ) -> AdminResult<()> {
         let mut state = self.state.lock();
         let admin_count = state
             .users
@@ -107,13 +102,13 @@ impl AdminStore for MemoryAdminStore {
             .iter()
             .position(|user| user.username.eq_ignore_ascii_case(username))
         else {
-            return Err(StoreError::NotFound(format!("用户 [{username}] 不存在")));
+            return Err(AdminError::NotFound(format!("用户 [{username}] 不存在")));
         };
         if role == Some(UserRole::User)
             && state.users[index].role == UserRole::Admin
             && admin_count <= 1
         {
-            return Err(StoreError::Conflict(
+            return Err(AdminError::Conflict(
                 "至少保留一个 admin 角色用户".to_string(),
             ));
         }
@@ -126,8 +121,7 @@ impl AdminStore for MemoryAdminStore {
         state.users[index].updated_at = now;
         Ok(())
     }
-
-    async fn delete_user(&self, username: &str) -> Result<(), StoreError> {
+    async fn delete_user(&self, username: &str) -> AdminResult<()> {
         let mut state = self.state.lock();
         let admin_count = state
             .users
@@ -139,26 +133,25 @@ impl AdminStore for MemoryAdminStore {
             .iter()
             .position(|user| user.username.eq_ignore_ascii_case(username))
         else {
-            return Err(StoreError::NotFound(format!("用户 [{username}] 不存在")));
+            return Err(AdminError::NotFound(format!("用户 [{username}] 不存在")));
         };
         if state.users[index].role == UserRole::Admin && admin_count <= 1 {
-            return Err(StoreError::Conflict(
+            return Err(AdminError::Conflict(
                 "至少保留一个 admin 角色用户".to_string(),
             ));
         }
         state.users.remove(index);
         Ok(())
     }
-
     async fn initialize_admin(
         &self,
         username: &str,
         password_hash: &str,
         now: i64,
-    ) -> Result<(), StoreError> {
+    ) -> AdminResult<()> {
         let mut state = self.state.lock();
         if !state.users.is_empty() {
-            return Err(StoreError::Conflict(
+            return Err(AdminError::Conflict(
                 "控制台已初始化,请使用登录接口".to_string(),
             ));
         }
@@ -171,32 +164,34 @@ impl AdminStore for MemoryAdminStore {
         });
         Ok(())
     }
-
     async fn change_own_password(
         &self,
         username: &str,
         password_hash: &str,
         now: i64,
-    ) -> Result<(), StoreError> {
+    ) -> AdminResult<()> {
         let mut state = self.state.lock();
         let Some(user) = state
             .users
             .iter_mut()
             .find(|user| user.username.eq_ignore_ascii_case(username))
         else {
-            return Err(StoreError::NotFound(format!("用户 [{username}] 不存在")));
+            return Err(AdminError::NotFound(format!("用户 [{username}] 不存在")));
         };
         user.password_hash = password_hash.to_string();
         user.updated_at = now;
         Ok(())
     }
+}
 
+#[async_trait]
+impl LoginLimitStore for MemoryAdminStore {
     async fn is_login_limited(
         &self,
         username: &str,
         ip: Option<&str>,
         now: i64,
-    ) -> Result<bool, StoreError> {
+    ) -> AdminResult<bool> {
         let cutoff = now.saturating_sub(LOGIN_WINDOW_SECS);
         let state = self.state.lock();
         if let Some(ip) = ip {
@@ -216,13 +211,12 @@ impl AdminStore for MemoryAdminStore {
             .count();
         Ok(count >= USERNAME_MAX_FAILURES as usize)
     }
-
     async fn record_login_failure(
         &self,
         username: &str,
         ip: Option<&str>,
         now: i64,
-    ) -> Result<(), StoreError> {
+    ) -> AdminResult<()> {
         let cutoff = now.saturating_sub(LOGIN_WINDOW_SECS);
         let mut state = self.state.lock();
         state.failures.retain(|(_, at)| *at > cutoff);
@@ -231,15 +225,17 @@ impl AdminStore for MemoryAdminStore {
         }
         Ok(())
     }
-
-    async fn clear_login_limits(&self, username: &str, ip: Option<&str>) -> Result<(), StoreError> {
+    async fn clear_login_limits(&self, username: &str, ip: Option<&str>) -> AdminResult<()> {
         let keys = failure_keys(username, ip);
         let mut state = self.state.lock();
         state.failures.retain(|(key, _)| !keys.contains(key));
         Ok(())
     }
+}
 
-    async fn record_audit(&self, entry: NewAuditLog) -> Result<(), StoreError> {
+#[async_trait]
+impl AuditLogStore for MemoryAdminStore {
+    async fn record_audit(&self, entry: NewAuditLog) -> AdminResult<()> {
         let mut state = self.state.lock();
         state.next_audit_id += 1;
         let id = state.next_audit_id;
@@ -255,12 +251,11 @@ impl AdminStore for MemoryAdminStore {
         });
         Ok(())
     }
-
     async fn list_audit_logs(
         &self,
         limit: u32,
         username: Option<&str>,
-    ) -> Result<Vec<AuditLogEntry>, StoreError> {
+    ) -> AdminResult<Vec<AuditLogEntry>> {
         let limit = limit.clamp(1, 500) as usize;
         let state = self.state.lock();
         let mut logs: Vec<AuditLogEntry> = state
@@ -278,12 +273,15 @@ impl AdminStore for MemoryAdminStore {
         logs.truncate(limit);
         Ok(logs)
     }
+}
 
+#[async_trait]
+impl NodeRegistryStore for MemoryAdminStore {
     async fn upsert_node_heartbeat(
         &self,
         registration: NodeRegistration,
         now: i64,
-    ) -> Result<(), StoreError> {
+    ) -> AdminResult<()> {
         let mut state = self.state.lock();
         state.nodes.insert(
             registration.node_id.clone(),
@@ -294,8 +292,7 @@ impl AdminStore for MemoryAdminStore {
         );
         Ok(())
     }
-
-    async fn list_nodes(&self, now: i64) -> Result<Vec<NodeRecord>, StoreError> {
+    async fn list_nodes(&self, now: i64) -> AdminResult<Vec<NodeRecord>> {
         let state = self.state.lock();
         let mut nodes: Vec<NodeRecord> = state
             .nodes
@@ -313,8 +310,7 @@ impl AdminStore for MemoryAdminStore {
         nodes.sort_by_key(|left| std::cmp::Reverse(left.last_heartbeat_at));
         Ok(nodes)
     }
-
-    async fn prune_expired_nodes(&self, cutoff: i64) -> Result<u64, StoreError> {
+    async fn prune_expired_nodes(&self, cutoff: i64) -> AdminResult<u64> {
         let mut state = self.state.lock();
         let before = state.nodes.len();
         state
@@ -353,17 +349,17 @@ mod tests {
         assert!(store.setup_initialized().await.unwrap());
         assert!(matches!(
             store.initialize_admin("other", "hash", 101).await,
-            Err(StoreError::Conflict(_))
+            Err(AdminError::Conflict(_))
         ));
         assert!(matches!(
             store
                 .update_user("admin", None, Some(UserRole::User), 102)
                 .await,
-            Err(StoreError::Conflict(_))
+            Err(AdminError::Conflict(_))
         ));
         assert!(matches!(
             store.delete_user("admin").await,
-            Err(StoreError::Conflict(_))
+            Err(AdminError::Conflict(_))
         ));
     }
 

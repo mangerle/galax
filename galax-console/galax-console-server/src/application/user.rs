@@ -1,25 +1,23 @@
 use std::sync::Arc;
 
-use galax_config::{ConfigStoreResult, StoreError};
-
 use super::security::{
     hash_password, now_secs, validate_password_strength, validate_username_format, verify_password,
 };
-use crate::admin::AdminStore;
+use crate::admin::{AdminError, AdminResult, UserStore};
 use crate::models::{UserDefinition, UserRole};
 
 /// 控制台用户管理应用服务（由独立管理端数据库持久化）。
 #[derive(Clone)]
 pub(crate) struct UserApplication {
-    store: Arc<dyn AdminStore>,
+    store: Arc<dyn UserStore>,
 }
 
 impl UserApplication {
-    pub(crate) fn new(store: Arc<dyn AdminStore>) -> Self {
+    pub(crate) fn new(store: Arc<dyn UserStore>) -> Self {
         Self { store }
     }
 
-    pub(crate) async fn list(&self) -> ConfigStoreResult<Vec<UserDefinition>> {
+    pub(crate) async fn list(&self) -> AdminResult<Vec<UserDefinition>> {
         self.store.list_users().await
     }
 
@@ -28,14 +26,14 @@ impl UserApplication {
         username: String,
         role: UserRole,
         password: String,
-    ) -> ConfigStoreResult<()> {
+    ) -> AdminResult<()> {
         validate_username_format(&username)
-            .map_err(|error| StoreError::Validation(error.to_string()))?;
+            .map_err(|error| AdminError::Validation(error.to_string()))?;
         validate_password_strength(&password)
-            .map_err(|error| StoreError::Validation(error.to_string()))?;
+            .map_err(|error| AdminError::Validation(error.to_string()))?;
         let password_hash = hash_password(password)
             .await
-            .map_err(|error| StoreError::from_anyhow("哈希用户密码", error))?;
+            .map_err(|error| AdminError::from_anyhow("哈希用户密码", error))?;
         let now = now_secs() as i64;
         self.store
             .create_user(&username, role, &password_hash, now)
@@ -49,19 +47,19 @@ impl UserApplication {
         username: &str,
         password: Option<String>,
         role: Option<UserRole>,
-    ) -> ConfigStoreResult<()> {
+    ) -> AdminResult<()> {
         if password.is_none() && role.is_none() {
-            return Err(StoreError::Validation(
+            return Err(AdminError::Validation(
                 "至少需要指定 password 或 role 之一".to_string(),
             ));
         }
         let new_hash = if let Some(password) = password {
             validate_password_strength(&password)
-                .map_err(|error| StoreError::Validation(error.to_string()))?;
+                .map_err(|error| AdminError::Validation(error.to_string()))?;
             Some(
                 hash_password(password)
                     .await
-                    .map_err(|error| StoreError::from_anyhow("哈希用户密码", error))?,
+                    .map_err(|error| AdminError::from_anyhow("哈希用户密码", error))?,
             )
         } else {
             None
@@ -74,7 +72,7 @@ impl UserApplication {
         Ok(())
     }
 
-    pub(crate) async fn delete(&self, username: &str) -> ConfigStoreResult<()> {
+    pub(crate) async fn delete(&self, username: &str) -> AdminResult<()> {
         self.store.delete_user(username).await?;
         log::info!("成功删除用户 [username={}]", username);
         Ok(())
@@ -84,14 +82,14 @@ impl UserApplication {
         &self,
         username: String,
         password: String,
-    ) -> ConfigStoreResult<()> {
+    ) -> AdminResult<()> {
         validate_username_format(&username)
-            .map_err(|error| StoreError::Validation(error.to_string()))?;
+            .map_err(|error| AdminError::Validation(error.to_string()))?;
         validate_password_strength(&password)
-            .map_err(|error| StoreError::Validation(error.to_string()))?;
+            .map_err(|error| AdminError::Validation(error.to_string()))?;
         let password_hash = hash_password(password)
             .await
-            .map_err(|error| StoreError::from_anyhow("哈希初始管理员密码", error))?;
+            .map_err(|error| AdminError::from_anyhow("哈希初始管理员密码", error))?;
         let now = now_secs() as i64;
         self.store
             .initialize_admin(&username, &password_hash, now)
@@ -106,16 +104,16 @@ impl UserApplication {
         username: &str,
         old_password: String,
         new_password: String,
-    ) -> ConfigStoreResult<()> {
+    ) -> AdminResult<()> {
         if old_password.len() > 72 {
-            return Err(StoreError::Validation(
+            return Err(AdminError::Validation(
                 "原密码长度不能超过 72 字节".to_string(),
             ));
         }
         validate_password_strength(&new_password)
-            .map_err(|error| StoreError::Validation(error.to_string()))?;
+            .map_err(|error| AdminError::Validation(error.to_string()))?;
         if old_password == new_password {
-            return Err(StoreError::Validation(
+            return Err(AdminError::Validation(
                 "新密码不能与当前密码相同".to_string(),
             ));
         }
@@ -123,13 +121,13 @@ impl UserApplication {
             .store
             .find_user(username)
             .await?
-            .ok_or_else(|| StoreError::NotFound(format!("用户 [{username}] 不存在")))?;
+            .ok_or_else(|| AdminError::NotFound(format!("用户 [{username}] 不存在")))?;
         if !verify_password(old_password, user.password_hash).await {
-            return Err(StoreError::Validation("原密码错误".to_string()));
+            return Err(AdminError::Validation("原密码错误".to_string()));
         }
         let new_hash = hash_password(new_password)
             .await
-            .map_err(|error| StoreError::from_anyhow("哈希用户新密码", error))?;
+            .map_err(|error| AdminError::from_anyhow("哈希用户新密码", error))?;
         let now = now_secs() as i64;
         self.store
             .change_own_password(username, &new_hash, now)
@@ -162,13 +160,13 @@ mod tests {
             .change_own_password("alice", "WrongPass1".to_string(), "NewPass123".to_string())
             .await
             .expect_err("原密码错误应拒绝");
-        assert!(matches!(err, StoreError::Validation(_)));
+        assert!(matches!(err, AdminError::Validation(_)));
 
         let same_err = app
             .change_own_password("alice", "Pass12345".to_string(), "Pass12345".to_string())
             .await
             .expect_err("新旧密码相同应拒绝");
-        assert!(matches!(same_err, StoreError::Validation(_)));
+        assert!(matches!(same_err, AdminError::Validation(_)));
 
         app.change_own_password("alice", "Pass12345".to_string(), "NewPass123".to_string())
             .await

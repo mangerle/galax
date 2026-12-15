@@ -89,7 +89,7 @@ async fn record_auth_audit(
     detail: &str,
 ) {
     record_audit_best_effort(
-        &state.admin_store,
+        &state.audit_store,
         NewAuditLog {
             username: username.to_string(),
             action: action.to_string(),
@@ -153,7 +153,7 @@ pub async fn auth_middleware(
             ) {
                 let action = audit_action_for_mutation(method.as_str(), &nested_path);
                 record_audit_best_effort(
-                    &state.admin_store,
+                    &state.audit_store,
                     NewAuditLog {
                         username,
                         action,
@@ -183,7 +183,7 @@ fn is_user_record_valid(user: Option<&UserDefinition>, role: UserRole, iat: u64)
 /// 鉴权回查管理端数据库：管理请求 QPS 低，直接查库保证删除/改密/降级后尽快失效。
 /// 数据库故障时按 fail-closed 拒绝放行并递增指标，防止异常期间旧令牌绕过撤销检查。
 async fn check_user_valid(state: &Arc<AppState>, username: &str, role: UserRole, iat: u64) -> bool {
-    match state.admin_store.find_user(username).await {
+    match state.user_store.find_user(username).await {
         Ok(user) => is_user_record_valid(user.as_ref(), role, iat),
         Err(error) => {
             log::error!("鉴权回查管理端数据库失败，按 fail-closed 策略拒绝放行: {error}");
@@ -212,7 +212,7 @@ pub async fn setup_status_handler(
     State(state): State<Arc<AppState>>,
 ) -> ApiResult<serde_json::Value> {
     let initialized = state
-        .admin_store
+        .user_store
         .setup_initialized()
         .await
         .map_err(|error| ApiError::internal("读取控制台初始化状态失败", error))?;
@@ -226,7 +226,7 @@ pub async fn setup_init_handler(
 ) -> ApiResult<LoginResponse> {
     let app = state.user_app();
     let initialized = state
-        .admin_store
+        .user_store
         .setup_initialized()
         .await
         .map_err(|error| ApiError::internal("读取控制台初始化状态失败", error))?;
@@ -281,7 +281,7 @@ pub async fn login_handler(
     let client_ip = Some(addr.ip().to_string());
     let now = now_secs() as i64;
     let limited = state
-        .admin_store
+        .login_limit_store
         .is_login_limited(&payload.username, client_ip.as_deref(), now)
         .await
         .map_err(|error| ApiError::internal("登录限流存储不可用", error))?;
@@ -290,7 +290,7 @@ pub async fn login_handler(
     }
 
     let user = state
-        .admin_store
+        .user_store
         .find_user(&payload.username)
         .await
         .map_err(|error| ApiError::internal("读取用户存储失败", error))?;
@@ -299,7 +299,7 @@ pub async fn login_handler(
             if verify_password(payload.password.clone(), user.password_hash.clone()).await =>
         {
             if let Err(error) = state
-                .admin_store
+                .login_limit_store
                 .clear_login_limits(&user.username, client_ip.as_deref())
                 .await
             {
@@ -358,7 +358,7 @@ pub async fn login_handler(
 
 async fn record_login_failure(state: &Arc<AppState>, username: &str, ip: Option<&str>, now: i64) {
     if let Err(error) = state
-        .admin_store
+        .login_limit_store
         .record_login_failure(username, ip, now)
         .await
     {

@@ -18,7 +18,7 @@ pub async fn list_audit_logs_handler(
     Query(query): Query<AuditLogQuery>,
 ) -> ApiResult<Vec<AuditLogEntry>> {
     let logs = state
-        .admin_store
+        .audit_store
         .list_audit_logs(query.limit.unwrap_or(100), query.username.as_deref())
         .await
         .map_err(|error| ApiError::internal("读取审计日志失败", error))?;

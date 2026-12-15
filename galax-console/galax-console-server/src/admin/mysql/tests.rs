@@ -1,4 +1,11 @@
+use super::login_limits::{IP_MAX_FAILURES, USERNAME_MAX_FAILURES};
 use super::*;
+use crate::admin::{
+    AdminError, AuditLogStore, LoginLimitStore, NewAuditLog, NodeRegistration, NodeRegistryStore,
+    UserStore,
+};
+use crate::models::UserRole;
+use galax_config::AdminDatabaseConfig;
 
 #[tokio::test]
 #[ignore = "需要本地 MySQL 并执行 docs/sql/console.sql 初始化管理端库"]
@@ -36,17 +43,17 @@ async fn test_admin_mysql_live_crud_limits_audit_nodes() {
     assert!(store.setup_initialized().await.unwrap());
     assert!(matches!(
         store.initialize_admin("other", "hash", 101).await,
-        Err(StoreError::Conflict(_))
+        Err(AdminError::Conflict(_))
     ));
     assert!(matches!(
         store
             .update_user("admin", None, Some(UserRole::User), 102)
             .await,
-        Err(StoreError::Conflict(_))
+        Err(AdminError::Conflict(_))
     ));
     assert!(matches!(
         store.delete_user("admin").await,
-        Err(StoreError::Conflict(_))
+        Err(AdminError::Conflict(_))
     ));
 
     store
@@ -57,7 +64,7 @@ async fn test_admin_mysql_live_crud_limits_audit_nodes() {
         store
             .create_user("alice", UserRole::User, "hash-alice-2", 104)
             .await,
-        Err(StoreError::Conflict(_))
+        Err(AdminError::Conflict(_))
     ));
     let found = store.find_user("ALICE").await.unwrap().expect("应找到用户");
     assert_eq!(found.username, "Alice");

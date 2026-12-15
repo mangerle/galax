@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::admin::{AdminStore, NewAuditLog};
+use crate::admin::{AdminError, AuditLogStore, NewAuditLog};
 use crate::service::ApiResponse;
 pub(crate) use galax_config::store::StoreError;
 use galax_console_contracts::{NodeSelector, PluginCatalog};
@@ -105,6 +105,29 @@ impl IntoResponse for ApiError {
 impl From<StoreError> for ApiError {
     fn from(err: StoreError) -> Self {
         Self(map_store_err(err))
+    }
+}
+
+/// 统一映射管理端存储错误：与配置仓库错误映射保持相同 HTTP 语义分类。
+pub(crate) fn map_admin_err(admin_err: AdminError) -> Response {
+    match &admin_err {
+        AdminError::Conflict(msg) => error_response(StatusCode::CONFLICT, 409, msg.clone()),
+        AdminError::NotFound(msg) => not_found(msg.clone()),
+        AdminError::Validation(msg) => bad_request(msg.clone()),
+        AdminError::Timeout { .. } => {
+            log::error!("管理端存储操作超时: {}", admin_err);
+            error_response(StatusCode::GATEWAY_TIMEOUT, 504, admin_err.to_string())
+        }
+        AdminError::Backend(details) => {
+            log::error!("管理端存储后端异常: {}", details);
+            internal_server_error("管理端存储操作失败")
+        }
+    }
+}
+
+impl From<AdminError> for ApiError {
+    fn from(err: AdminError) -> Self {
+        Self(map_admin_err(err))
     }
 }
 
@@ -231,7 +254,7 @@ pub(crate) fn build_plugin_view_list(
 }
 
 /// best-effort 写入管理端审计日志：失败只记录告警，不影响主业务响应。
-pub(crate) async fn record_audit_best_effort(store: &Arc<dyn AdminStore>, entry: NewAuditLog) {
+pub(crate) async fn record_audit_best_effort(store: &Arc<dyn AuditLogStore>, entry: NewAuditLog) {
     if let Err(error) = store.record_audit(entry).await {
         log::warn!("写入管理端审计日志失败: {error}");
     }

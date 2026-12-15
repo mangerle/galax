@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::admin::AdminStore;
+use crate::admin::{AdminStore, AuditLogStore, LoginLimitStore, NodeRegistryStore, UserStore};
 use crate::application::{
     CertificateApplication, DiscoveryApplication, DomainApplication, McpApplication,
     PluginApplication, RouteApplication, ServiceApplication, UserApplication,
@@ -34,7 +34,10 @@ pub enum ConsoleMode {
 /// 控制台全局状态
 pub struct AppState {
     pub config_store: Arc<dyn ConfigRuntime>,
-    pub(crate) admin_store: Arc<dyn AdminStore>,
+    pub(crate) user_store: Arc<dyn UserStore>,
+    pub(crate) login_limit_store: Arc<dyn LoginLimitStore>,
+    pub(crate) audit_store: Arc<dyn AuditLogStore>,
+    pub(crate) node_store: Arc<dyn NodeRegistryStore>,
     pub(crate) runtime_view: Arc<dyn RuntimeView>,
     /// 控制台本地静态配置快照（用于节点系统信息不可用时的兜底展示）
     pub system_info: Arc<SystemInfo>,
@@ -95,10 +98,17 @@ impl AppState {
         let domain_app = DomainApplication::new(init.config_store.clone());
         let plugin_app =
             PluginApplication::new(init.config_store.clone(), init.plugin_catalog.clone());
-        let user_app = UserApplication::new(init.admin_store.clone());
+        let user_store: Arc<dyn UserStore> = init.admin_store.clone();
+        let login_limit_store: Arc<dyn LoginLimitStore> = init.admin_store.clone();
+        let audit_store: Arc<dyn AuditLogStore> = init.admin_store.clone();
+        let node_store: Arc<dyn NodeRegistryStore> = init.admin_store.clone();
+        let user_app = UserApplication::new(user_store.clone());
         Self {
             config_store: init.config_store,
-            admin_store: init.admin_store,
+            user_store,
+            login_limit_store,
+            audit_store,
+            node_store,
             runtime_view: init.runtime_view,
             system_info: init.system_info,
             metrics: init.metrics,
