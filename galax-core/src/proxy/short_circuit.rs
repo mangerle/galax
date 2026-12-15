@@ -26,7 +26,9 @@ pub(crate) fn record_short_circuit(ctx: &ProxyCtx, session: &Session, source: &s
     let metric_cache = ctx
         .matched_entry
         .as_ref()
-        .map_or(&ctx.metrics.unmatched_metrics, |entry| &entry.data.metrics);
+        .map_or(&ctx.metrics.unmatched_metrics, |entry| {
+            &entry.payload.metrics
+        });
     metric_cache.record_short_circuit(&ctx.metrics, route_id, source, status);
     metric_cache.record_request(&ctx.metrics, route_id, method, status);
 }
@@ -114,7 +116,7 @@ impl ProxyEngine {
             .matched_entry
             .as_ref()
             .map(|matched| {
-                matched.data.plugins.request_filters[short_circuit.index]
+                matched.payload.plugins.request_filters[short_circuit.index]
                     .plugin
                     .clone()
             })
@@ -167,7 +169,11 @@ impl ProxyEngine {
         let plugin = ctx
             .matched_entry
             .as_ref()
-            .map(|matched| matched.data.plugins.request_filters[index].plugin.clone())
+            .map(|matched| {
+                matched.payload.plugins.request_filters[index]
+                    .plugin
+                    .clone()
+            })
             .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
         let request_id = ctx.plugin.ensure_request_id().to_string();
         error!(

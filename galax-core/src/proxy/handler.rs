@@ -136,7 +136,7 @@ impl RouteExecutor {
             super::plugin_runner::run_response_filters(
                 session,
                 upstream_response,
-                &matched.data.plugins,
+                &matched.payload.plugins,
                 &mut ctx.plugin,
             )
             .await?;
@@ -232,7 +232,7 @@ impl RouteExecutor {
                 is_tls: dir_tls,
                 protocol: dir_proto,
             } => {
-                if let Some(ref precompiled) = matched_entry.data.direct_target {
+                if let Some(ref precompiled) = matched_entry.payload.direct_target {
                     engine
                         .resolve_direct_peer_compiled(precompiled, *dir_tls, *dir_proto)
                         .await?
@@ -263,11 +263,11 @@ impl RouteExecutor {
             }
         };
         let is_ws = route.target.is_ws();
-        let peer_policy = if let Some(timeout_slot) = matched_entry.data.timeout_slot
+        let peer_policy = if let Some(timeout_slot) = matched_entry.payload.timeout_slot
             && let Some(compiled) = state.route_timeout_policy_by_slot(timeout_slot)
         {
             compiled.for_protocol(protocol, is_ws)
-        } else if let Some(service_slot) = matched_entry.data.service_slot
+        } else if let Some(service_slot) = matched_entry.payload.service_slot
             && let Some(svc) = state.service_policy_by_slot(service_slot)
         {
             svc.peer_policy_for(protocol, is_ws)
@@ -299,7 +299,7 @@ impl RouteExecutor {
                 session,
                 body,
                 end_of_stream,
-                &matched.data.plugins,
+                &matched.payload.plugins,
                 &mut ctx.plugin,
             )
             .await
@@ -327,7 +327,7 @@ impl RouteExecutor {
             .matched_entry
             .as_ref()
             .map(|matched| {
-                matched.data.plugins.request_body_filters[short_circuit.index]
+                matched.payload.plugins.request_body_filters[short_circuit.index]
                     .plugin
                     .clone()
             })
@@ -372,7 +372,7 @@ impl RouteExecutor {
             .matched_entry
             .as_ref()
             .map(|matched| {
-                matched.data.plugins.request_body_filters[index]
+                matched.payload.plugins.request_body_filters[index]
                     .plugin
                     .clone()
             })
@@ -413,7 +413,7 @@ impl RouteExecutor {
                 session,
                 body,
                 end_of_stream,
-                &matched.data.plugins,
+                &matched.payload.plugins,
                 &mut ctx.plugin,
             )
         };
@@ -425,7 +425,7 @@ impl RouteExecutor {
             .matched_entry
             .as_ref()
             .map(|matched| {
-                matched.data.plugins.response_body_filters[failure.plugin_index]
+                matched.payload.plugins.response_body_filters[failure.plugin_index]
                     .plugin
                     .clone()
             })

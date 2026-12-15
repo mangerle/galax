@@ -133,12 +133,12 @@ where
         let route = Arc::new(Route::from_def_interned(def, &mut pool));
         let formatted_patterns = extract_formatted_patterns(&route)?;
         let targets = collect_route_bucket_targets(&route);
-        let data = build_payload(&route).map_err(|source| RouteRegistryError::PayloadBuild {
+        let payload = build_payload(&route).map_err(|source| RouteRegistryError::PayloadBuild {
             route_id: route.id.to_string(),
             source,
         })?;
         let route_id = Arc::clone(&route.id);
-        let entry = Arc::new(RouteEntry { route, data });
+        let entry = Arc::new(RouteEntry { route, payload });
 
         if targets.is_global {
             for pattern in &formatted_patterns {

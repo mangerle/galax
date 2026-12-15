@@ -13,7 +13,7 @@ pub(super) type BucketMatch<'a, T> = (&'a Arc<RouteEntry<T>>, Vec<(String, Strin
 
 /// 单桶匹配请求上下文参数。
 #[derive(Clone, Copy)]
-struct MatchReq<'a> {
+struct MatchRequest<'a> {
     path: &'a str,
     method: &'a str,
     need_params: bool,
@@ -24,7 +24,7 @@ struct MatchReq<'a> {
 /// 在单个 `HostBucket<T>` 中匹配最优路由（小规模走免分片紧凑快路径，大规模走前缀分片 + `min_order` 剪枝）。
 fn match_in_bucket<'a, T, F>(
     bucket: &'a HostBucket<T>,
-    req: MatchReq<'_>,
+    req: MatchRequest<'_>,
     get_headers: &mut F,
     query: &mut ParsedQuery<'_>,
 ) -> Option<BucketMatch<'a, T>>
@@ -42,7 +42,7 @@ where
                     continue;
                 }
                 if let Some(hit) =
-                    match_in_leaf(leaf, MatchReq { best_order, ..req }, get_headers, query)
+                    match_in_leaf(leaf, MatchRequest { best_order, ..req }, get_headers, query)
                 {
                     best_order = hit.0.route.order;
                     best = Some(hit);
@@ -61,7 +61,7 @@ where
                     continue;
                 }
                 if let Some(hit) =
-                    match_in_leaf(leaf, MatchReq { best_order, ..req }, get_headers, query)
+                    match_in_leaf(leaf, MatchRequest { best_order, ..req }, get_headers, query)
                 {
                     best_order = hit.0.route.order;
                     best = Some(hit);
@@ -76,7 +76,7 @@ where
 /// 在单个分片叶子桶 [`LeafBucket<T>`] 内依次执行树内检索与回退链评估。
 fn match_in_leaf<'a, T, F>(
     leaf: &'a LeafBucket<T>,
-    mut req: MatchReq<'_>,
+    mut req: MatchRequest<'_>,
     get_headers: &mut F,
     query: &mut ParsedQuery<'_>,
 ) -> Option<BucketMatch<'a, T>>
@@ -96,7 +96,7 @@ where
 /// 在 `matchit` 树中检索首个通过断言且 order 最优的候选路由。
 fn match_in_tree<'a, T, F>(
     leaf: &'a LeafBucket<T>,
-    req: MatchReq<'_>,
+    req: MatchRequest<'_>,
     get_headers: &mut F,
     query: &mut ParsedQuery<'_>,
 ) -> Option<BucketMatch<'a, T>>
@@ -119,7 +119,7 @@ where
 /// 评估树外冲突路由回退链，仅在首段前缀匹配且 `min_order` 更优时进入路径约束匹配。
 fn match_in_fallbacks<'a, T, F>(
     leaf: &'a LeafBucket<T>,
-    req: MatchReq<'_>,
+    req: MatchRequest<'_>,
     get_headers: &mut F,
     query: &mut ParsedQuery<'_>,
 ) -> Option<BucketMatch<'a, T>>
@@ -171,7 +171,7 @@ where
 /// 评估单条路由的断言谓词，复用同一份解析后的 Query 上下文。
 fn route_matches<F>(
     route: &Route,
-    req: &MatchReq<'_>,
+    req: &MatchRequest<'_>,
     get_headers: &mut F,
     query: &mut ParsedQuery<'_>,
 ) -> bool
@@ -297,7 +297,7 @@ where
     }
 
     fn match_bucket(&mut self, bucket: &'r HostBucket<T>, skip_host_check: bool) {
-        let req = MatchReq {
+        let req = MatchRequest {
             path: self.request.path,
             method: self.request.method,
             need_params: self.request.need_params,

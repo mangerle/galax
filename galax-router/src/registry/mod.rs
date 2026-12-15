@@ -27,7 +27,7 @@ use matcher::match_across_buckets;
 #[derive(Debug)]
 pub struct RouteEntry<T = ()> {
     pub route: Arc<Route>,
-    pub data: T,
+    pub payload: T,
 }
 
 /// 路由匹配成功的结果元组：匹配到的运行时路由引用 + 解析出的路径参数对列表

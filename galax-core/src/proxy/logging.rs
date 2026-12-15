@@ -36,7 +36,9 @@ impl ProxyEngine {
         let metric_cache = ctx
             .matched_entry
             .as_ref()
-            .map_or(&ctx.metrics.unmatched_metrics, |entry| &entry.data.metrics);
+            .map_or(&ctx.metrics.unmatched_metrics, |entry| {
+                &entry.payload.metrics
+            });
 
         if !ctx.plugin.short_circuited {
             // fail_to_proxy 已在 logging 前设置 upstream_status;
@@ -67,7 +69,7 @@ impl ProxyEngine {
         ctx: &mut ProxyCtx,
     ) {
         if let Some(ref matched) = ctx.matched_entry {
-            for entry in matched.data.plugins.logging_filters.iter() {
+            for entry in matched.payload.plugins.logging_filters.iter() {
                 ctx.plugin.set_active_slot(entry.slot);
                 entry.plugin.logging(session, &mut ctx.plugin);
             }
@@ -251,7 +253,9 @@ impl ProxyEngine {
             let metric_cache = ctx
                 .matched_entry
                 .as_ref()
-                .map_or(&ctx.metrics.unmatched_metrics, |entry| &entry.data.metrics);
+                .map_or(&ctx.metrics.unmatched_metrics, |entry| {
+                    &entry.payload.metrics
+                });
             metric_cache.record_upstream_error(&ctx.metrics, ctx.route_id(), error_type);
             ctx.plugin.upstream_status = Some(status_code);
         }
@@ -280,7 +284,7 @@ impl ProxyEngine {
             && !matches!(e.esource(), pingora::ErrorSource::Downstream)
             && let Some(ref matched) = ctx.matched_entry
         {
-            for entry in matched.data.plugins.on_proxy_error_filters.iter() {
+            for entry in matched.payload.plugins.on_proxy_error_filters.iter() {
                 ctx.plugin.set_active_slot(entry.slot);
                 if let Err(e) = entry.plugin.on_proxy_error(&mut ctx.plugin) {
                     log::warn!(

@@ -100,7 +100,7 @@ impl ProxyEngine {
         let service_slot = ctx
             .matched_entry
             .as_ref()
-            .and_then(|entry| entry.data.service_slot);
+            .and_then(|entry| entry.payload.service_slot);
         let need_prebound = ctx.resolved_lb().is_none();
         let (prebound_lb, policy) = {
             let fallback_state;
@@ -203,7 +203,7 @@ impl ProxyEngine {
         );
 
         if let Some(matched) = ctx.matched_entry.as_ref() {
-            for entry in matched.data.plugins.upstream_peer_filters.iter() {
+            for entry in matched.payload.plugins.upstream_peer_filters.iter() {
                 ctx.plugin.set_active_slot(entry.slot);
                 if let Err(plugin_error) =
                     entry

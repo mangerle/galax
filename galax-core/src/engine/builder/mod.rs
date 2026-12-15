@@ -489,7 +489,7 @@ pub(crate) fn build_compiled_route_registry(
             && let Some(old_entry) = prev_reg.entries().get(route.id.as_ref())
             && old_entry.route.plugins == route.plugins
         {
-            old_entry.data.plugins.clone()
+            old_entry.payload.plugins.clone()
         } else if route.plugins.is_empty() {
             if let Some(ref chain) = shared_global_chain_opt {
                 chain.clone()
@@ -539,7 +539,7 @@ pub(crate) fn build_compiled_route_registry(
 
         let metrics = prev
             .and_then(|prev_reg| prev_reg.entries().get(route.id.as_ref()))
-            .map(|old| old.data.metrics.clone())
+            .map(|old| old.payload.metrics.clone())
             .unwrap_or_default();
         let service_slot = match (&route.target, policy_slots) {
             (UpstreamTarget::LoadBalance { service_name, .. }, Some(slots)) => {
@@ -662,14 +662,14 @@ pub(crate) fn build_dynamic_routes(
         let route = Arc::new(galax_router::Route::from(def));
         let metrics = prev_dynamic_routes
             .and_then(|prev| prev.get(svc))
-            .map(|entry| entry.data.metrics.clone())
+            .map(|entry| entry.payload.metrics.clone())
             .unwrap_or_default();
         let service_slot = policy_slots.map(|slots| slots.register_service(svc.as_str()));
         dynamic_routes.insert(
             svc.clone(),
             Arc::new(RouteEntry {
                 route: route.clone(),
-                data: CompiledRoute {
+                payload: CompiledRoute {
                     executor: RouteExecutor::Http,
                     plugins: global_plugin_chain.clone(),
                     direct_target: preparse_direct_target(&route),

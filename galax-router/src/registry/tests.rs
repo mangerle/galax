@@ -786,7 +786,7 @@ fn test_generic_route_registry_with_payload() {
         })
         .expect("大小写混合+端口的精确 Host 桶应通过栈缓冲零分配命中");
     assert_eq!(hit.route.id.as_ref(), "compiled-r1");
-    assert_eq!(hit.data, "compiled-r1".len());
+    assert_eq!(hit.payload, "compiled-r1".len());
 }
 
 #[test]

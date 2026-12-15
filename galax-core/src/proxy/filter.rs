@@ -117,9 +117,10 @@ impl ProxyEngine {
 
         let route = &entry.route;
         ctx.plugin.is_websocket = route.target.is_ws();
-        if !entry.data.plugins.all.is_empty() {
+        if !entry.payload.plugins.all.is_empty() {
             ctx.plugin.route_id = Some(Arc::clone(&entry.route.id));
-            ctx.plugin.plugin_names_header = Some(entry.data.plugins.plugin_names_header.clone());
+            ctx.plugin.plugin_names_header =
+                Some(entry.payload.plugins.plugin_names_header.clone());
         }
         debug!(
             "请求已成功匹配到路由 [{}] (目标 URI: {})",
@@ -131,7 +132,7 @@ impl ProxyEngine {
                 session,
                 ctx,
                 route,
-                entry.data.plugins.needs_original_path,
+                entry.payload.plugins.needs_original_path,
             )?;
         }
 
@@ -217,7 +218,7 @@ impl ProxyEngine {
             .match_route_fast_entry(path, method, req_header.uri.query(), |name, cb| {
                 lookup_route_header(req_header, name, cb)
             }) {
-            let mcp_hint = if matches!(entry.data.executor, crate::engine::RouteExecutor::Mcp) {
+            let mcp_hint = if matches!(entry.payload.executor, crate::engine::RouteExecutor::Mcp) {
                 Some((state.mcp.clone(), state.mcp.match_endpoint(path)))
             } else {
                 None
@@ -277,7 +278,7 @@ impl ProxyEngine {
             let Some(matched) = ctx.matched_entry.as_ref() else {
                 return Ok(false);
             };
-            run_request_filters(session, &matched.data.plugins, &mut ctx.plugin).await
+            run_request_filters(session, &matched.payload.plugins, &mut ctx.plugin).await
         };
 
         match outcome {

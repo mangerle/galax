@@ -98,13 +98,13 @@ impl ProxyCtx {
     pub fn route_executor(&self) -> RouteExecutor {
         self.matched_entry
             .as_ref()
-            .map(|entry| entry.data.executor)
+            .map(|entry| entry.payload.executor)
             .unwrap_or(RouteExecutor::Http)
     }
 
     #[inline]
     pub fn plugins(&self) -> Option<&Arc<CompiledPluginPipeline>> {
-        self.matched_entry.as_ref().map(|e| &e.data.plugins)
+        self.matched_entry.as_ref().map(|e| &e.payload.plugins)
     }
 
     #[inline]

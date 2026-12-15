@@ -51,7 +51,7 @@ fn test_build_plugin_cache_sorts_by_order() {
         .entries()
         .get("r1")
         .expect("应存在 r1 条目")
-        .data
+        .payload
         .plugins;
     assert_eq!(chain.all.len(), 3, "应有 2 个路由插件 + 1 个全局插件");
     assert_eq!(chain.all[0].name(), "Header", "order=50 最优先");

@@ -476,8 +476,8 @@ async fn test_route_timeout_premerged_slot_updates_with_service_without_rebuildi
         .entries()
         .get("r-custom-timeout")
         .expect("路由必须存在");
-    let timeout_slot = entry.data.timeout_slot.expect("应分配预合并超时槽位");
-    assert!(entry.data.service_slot.is_some(), "应分配服务槽位");
+    let timeout_slot = entry.payload.timeout_slot.expect("应分配预合并超时槽位");
+    assert!(entry.payload.service_slot.is_some(), "应分配服务槽位");
     let pre = before
         .route_timeout_policy_by_slot(timeout_slot)
         .expect("预合并超时槽位必须可 O(1) 读取");

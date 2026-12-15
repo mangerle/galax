@@ -90,12 +90,12 @@ where
         validate_route_method_predicate(&definition)?;
         let route = Arc::new(Route::from(definition));
         let formatted_patterns = extract_formatted_patterns(&route)?;
-        let data = build_payload(&route).map_err(|source| RouteRegistryError::PayloadBuild {
+        let payload = build_payload(&route).map_err(|source| RouteRegistryError::PayloadBuild {
             route_id: route.id.to_string(),
             source,
         })?;
         let route_id = Arc::clone(&route.id);
-        let new_entry = Arc::new(RouteEntry { route, data });
+        let new_entry = Arc::new(RouteEntry { route, payload });
         if let Some(old_entry) = entries.insert(route_id, new_entry.clone()) {
             removed_entries.push(old_entry);
         }
