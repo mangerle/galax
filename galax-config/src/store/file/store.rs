@@ -5,8 +5,10 @@ use async_trait::async_trait;
 use tokio::sync::Mutex;
 
 use super::super::change::RevisionClock;
+use crate::parse_dynamic_config;
+
 use super::super::contracts::{
-    ConfigBackend, ConfigModify, ConfigStoreResult, StoreError, VersionedConfig, parse_yaml_config,
+    ConfigBackend, ConfigModify, ConfigStoreResult, StoreError, VersionedConfig,
     serialize_yaml_config,
 };
 use galax_model::DynamicConfig;
@@ -66,7 +68,7 @@ impl FileConfigStore {
     }
 
     pub(crate) fn parse_content(content: &str, path: &Path) -> Result<DynamicConfig> {
-        let config = parse_yaml_config(content)
+        let config = parse_dynamic_config(content)
             .with_context(|| format!("加载动态配置单文件 {:?} 失败", path))?;
         log::info!(
             "从配置文件 [path={:?}] 加载动态配置 [routes={}, global_plugins={}, services={}]",

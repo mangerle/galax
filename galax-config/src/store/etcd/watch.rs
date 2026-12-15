@@ -23,7 +23,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::store::change::ChangeEmitter;
-use crate::store::contracts::{ConfigStoreResult, RetryBackoff, parse_yaml_config_blocking};
+use crate::store::contracts::{ConfigStoreResult, RetryBackoff, parse_dynamic_config_blocking};
 
 use super::{ETCD_OP_TIMEOUT, fetch_key_state, revision_from_i64};
 
@@ -220,7 +220,7 @@ async fn handle_external_content(ctx: &EtcdWatchContext, content: String, revisi
     }
     let operation = format!("解析 etcd 动态配置(key={})", ctx.key);
     let content_for_parse = content.clone();
-    match parse_yaml_config_blocking(content_for_parse, &operation).await {
+    match parse_dynamic_config_blocking(content_for_parse, &operation).await {
         Ok(config) => {
             ctx.emitter.emit_content(&content, config, revision);
         }

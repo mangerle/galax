@@ -6,20 +6,9 @@
 
 use galax_model::DynamicConfig;
 
-use super::{ConfigStoreResult, StoreError, validate_dynamic_config};
+use crate::dynamic::parse_dynamic_config;
 
-/// 从 YAML 文本解析并校验动态配置。
-///
-/// 发现源缺失 ID 时先生成稳定兜底 ID，与启动配置 discovery 段保持同一契约。
-pub fn parse_yaml_config(content: &str) -> anyhow::Result<DynamicConfig> {
-    let mut config: DynamicConfig = yaml_serde::from_str(content)
-        .map_err(|error| anyhow::anyhow!("解析动态配置内容失败: {error}"))?;
-    for source in &mut config.discovery_sources {
-        source.ensure_id();
-    }
-    config.validate()?;
-    Ok(config)
-}
+use super::{ConfigStoreResult, StoreError, validate_dynamic_config};
 
 /// 对配置文本计算轻量确定性指纹 `(字节长度, FNV-1a 64-bit)`。
 ///
@@ -41,19 +30,22 @@ fn decorate_backend_error(operation: &str, error: StoreError) -> StoreError {
     }
 }
 
-/// 在阻塞线程池解析 YAML 动态配置并校验。
+/// 在阻塞线程池解析并校验 YAML 动态配置。
 ///
-/// `operation` 描述调用现场（如“加载动态配置单文件 ...”），用于构造中文错误上下文。
-pub async fn parse_yaml_config_blocking(
+/// `operation` 描述调用现场（如“从 Nacos 加载配置(...)”），统一作为错误上下文
+/// 前缀注入一次，避免与内部错误信息重复拼接。
+///
+/// # Errors
+/// 解析或校验失败返回携带操作上下文的 [`StoreError::Backend`]；阻塞任务异常退出
+/// 返回任务退出错误。
+pub async fn parse_dynamic_config_blocking(
     content: String,
     operation: &str,
 ) -> ConfigStoreResult<DynamicConfig> {
     let operation = operation.to_string();
     let join_operation = operation.clone();
     tokio::task::spawn_blocking(move || {
-        parse_yaml_config(&content).map_err(|error| {
-            decorate_backend_error(&operation, StoreError::from_anyhow(&operation, error))
-        })
+        parse_dynamic_config(&content).map_err(|error| StoreError::from_anyhow(&operation, error))
     })
     .await
     .map_err(|error| StoreError::Backend(format!("{join_operation}任务异常退出: {error}")))?
@@ -139,8 +131,28 @@ mod tests {
             .routes
             .push(RouteDefinition::new("roundtrip", "lb://svc"));
         let content = serialize_yaml_config(&config, "测试序列化配置").expect("序列化应成功");
-        let restored = parse_yaml_config(&content).expect("解析应成功");
+        let restored = parse_dynamic_config(&content).expect("解析应成功");
         assert_eq!(format!("{restored:?}"), format!("{config:?}"));
+    }
+
+    #[tokio::test]
+    async fn blocking_parse_error_contains_operation_context_once() {
+        let error = parse_dynamic_config_blocking(
+            "routes: \"not-a-list\"\n".to_string(),
+            "测试加载动态配置",
+        )
+        .await
+        .expect_err("非法 YAML 应解析失败");
+        let message = error.to_string();
+        assert!(
+            message.contains("解析动态配置内容失败"),
+            "应保留底层解析错误: {message}"
+        );
+        assert_eq!(
+            message.matches("测试加载动态配置").count(),
+            1,
+            "操作上下文不得重复拼接: {message}"
+        );
     }
 
     #[test]

@@ -11,11 +11,12 @@ use nacos_sdk::api::props::ClientProps;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+use crate::parse_dynamic_config;
+
 use super::change::{ChangeEmitter, ChangeSubscription, ConfigChangeSource, RevisionClock};
 use super::contracts::{
     ConfigBackend, ConfigModify, ConfigRevision, ConfigStoreResult, StoreError, VersionedConfig,
-    parse_yaml_config, parse_yaml_config_blocking, validate_and_serialize_yaml_blocking,
-    with_timeout,
+    parse_dynamic_config_blocking, validate_and_serialize_yaml_blocking, with_timeout,
 };
 
 /// 构造 Nacos 配置中心客户端公共属性（`ClientProps`）并返回是否启用认证插件。
@@ -182,7 +183,7 @@ impl NacosConfigStore {
             "从 Nacos 加载配置(data_id={}, group={})",
             self.data_id, self.group
         );
-        let config = parse_yaml_config_blocking(content, &operation).await?;
+        let config = parse_dynamic_config_blocking(content, &operation).await?;
         Ok(VersionedConfig::new(config, revision))
     }
 
@@ -196,7 +197,7 @@ impl NacosConfigStore {
             "从 Nacos 加载配置(data_id={}, group={})",
             self.data_id, self.group
         );
-        let mut config = parse_yaml_config_blocking(content, &operation).await?;
+        let mut config = parse_dynamic_config_blocking(content, &operation).await?;
         modify(&mut config).map_err(|error| StoreError::from_anyhow("修改 Nacos 配置", error))?;
         let (config, new_content) =
             validate_and_serialize_yaml_blocking(config, "校验并序列化 Nacos 配置").await?;
@@ -333,7 +334,7 @@ impl ConfigChangeSource for NacosChangeSource {
                     if emitter_ref.is_content_known(&content) {
                         return;
                     }
-                    match parse_yaml_config(&content) {
+                    match parse_dynamic_config(&content) {
                         Ok(new_config) => {
                             emitter_ref.emit_content(&content, new_config, revision);
                         }

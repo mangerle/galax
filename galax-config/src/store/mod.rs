@@ -16,7 +16,7 @@ pub use contracts::{
     ChangeMask, ConfigBackend, ConfigChange, ConfigModify, ConfigNotification, ConfigRevision,
     ConfigRuntime, ConfigStoreResult, DiscoveryDiff, Jitter, RetryBackoff, StoreError,
     VersionedConfig, decode_json_snapshot, decode_json_snapshot_blocking, diff_configs,
-    map_validation_error, parse_yaml_config, parse_yaml_config_blocking, serialize_json_config,
+    map_validation_error, parse_dynamic_config_blocking, serialize_json_config,
     serialize_yaml_config, validate_and_serialize_json_blocking,
     validate_and_serialize_yaml_blocking, validate_dynamic_config, with_timeout,
 };
