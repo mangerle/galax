@@ -9,6 +9,16 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::sync::watch;
 
+impl CompositeDiscoveryClient {
+    /// 拒绝已停机复合客户端的后续数据面操作。
+    fn ensure_active(&self) -> DiscoveryResult<()> {
+        if self.shutdown_token.is_cancelled() {
+            return Err(DiscoveryError::source_disposed(self.client_id()));
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl DiscoveryClient for CompositeDiscoveryClient {
     fn client_name(&self) -> &str {
@@ -22,7 +32,6 @@ impl DiscoveryClient for CompositeDiscoveryClient {
     async fn dispose(&self) -> DiscoveryResult<()> {
         self.shutdown_token.cancel();
         self.retry_tasks.lock().abort_all();
-
         let entries = self.subscriptions.drain_entries();
         for (_, entry) in entries {
             entry.cancelled.store(true, Ordering::Release);
@@ -46,6 +55,7 @@ impl DiscoveryClient for CompositeDiscoveryClient {
     }
 
     async fn get_instances(&self, service_name: &str) -> DiscoveryResult<Vec<ServiceInstance>> {
+        self.ensure_active()?;
         let clients = self.clients.load_full();
         if clients.is_empty() {
             return Ok(Vec::new());
@@ -87,6 +97,7 @@ impl DiscoveryClient for CompositeDiscoveryClient {
     }
 
     async fn get_services(&self) -> DiscoveryResult<Vec<String>> {
+        self.ensure_active()?;
         let clients = self.clients.load_full();
         let results =
             Self::fanout_with_timeout(&clients, |c| async move { c.get_services().await }).await;
@@ -110,6 +121,7 @@ impl DiscoveryClient for CompositeDiscoveryClient {
     }
 
     async fn get_services_with_source(&self) -> DiscoveryResult<Vec<(String, String)>> {
+        self.ensure_active()?;
         let clients = self.clients.load_full();
         let results =
             Self::fanout_with_timeout(&clients, |c| async move { c.get_services().await }).await;
@@ -134,6 +146,7 @@ impl DiscoveryClient for CompositeDiscoveryClient {
         service_name: &str,
     ) -> DiscoveryResult<watch::Receiver<InstanceSnapshot>> {
         loop {
+            self.ensure_active()?;
             if let Some((entry, rx)) = self.subscriptions.get_and_subscribe(service_name) {
                 if !entry.cancelled.load(Ordering::Acquire) {
                     entry.arm_cleanup();
@@ -198,8 +211,19 @@ impl DiscoveryClient for CompositeDiscoveryClient {
                     entry.publish();
                     Ok(entry)
                 })
-                .await?;
+                .await
+                .map_err(|error| error.with_source_id(self.client_id()))?;
 
+            if self.shutdown_token.is_cancelled() {
+                if let Some(removed) = self.subscriptions.remove_current(service_name, &entry) {
+                    removed.cancelled.store(true, Ordering::Release);
+                    removed.abort_aggregator();
+                } else {
+                    entry.cancelled.store(true, Ordering::Release);
+                    entry.abort_aggregator();
+                }
+                return Err(DiscoveryError::source_disposed(self.client_id()));
+            }
             let Some(rx) = self
                 .subscriptions
                 .subscribe_if_current(service_name, &entry)

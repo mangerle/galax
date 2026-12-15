@@ -10,7 +10,7 @@ use super::contracts::SubscribeBackend;
 use super::registry::{SubscriptionRegistry, WatchSender};
 use super::store::to_snapshot;
 use crate::client::{DiscoveryClient, InstanceSnapshot};
-use crate::{DiscoveryResult, ServiceInstance};
+use crate::{DiscoveryError, DiscoveryResult, ServiceInstance};
 
 /// 订阅条目包装：在协议条目之外记录自动清理监控是否已启动。
 struct ManagedEntry<E> {
@@ -92,6 +92,34 @@ impl<B: SubscribeBackend> SubscribeSource<B> {
             }
         });
     }
+
+    /// 拒绝已停机发现源的后续操作。
+    fn ensure_active(&self) -> DiscoveryResult<()> {
+        if self.lifecycle.is_cancelled() {
+            return Err(DiscoveryError::source_disposed(&self.id));
+        }
+        Ok(())
+    }
+
+    /// 清理停机竞态下已经建立的远端订阅。
+    async fn discard_subscription(&self, service_name: &str, entry: &Arc<ManagedEntry<B::Entry>>) {
+        let removed = self.subscriptions.remove_current(service_name, entry);
+        let target = removed.unwrap_or_else(|| entry.clone());
+        if let Err(error) = self
+            .backend
+            .unsubscribe(service_name, &target.entry)
+            .await
+            .map_err(|error| error.with_source_id(&self.id))
+        {
+            log::warn!(
+                "{} 源 [{}] 停机清理订阅 [{}] 失败: {:?}",
+                self.name,
+                self.id,
+                service_name,
+                error
+            );
+        }
+    }
 }
 
 #[async_trait]
@@ -141,6 +169,7 @@ impl<B: SubscribeBackend> DiscoveryClient for SubscribeSource<B> {
     }
 
     async fn get_instances(&self, service_name: &str) -> DiscoveryResult<Vec<ServiceInstance>> {
+        self.ensure_active()?;
         self.backend
             .fetch_service(service_name)
             .await
@@ -148,6 +177,7 @@ impl<B: SubscribeBackend> DiscoveryClient for SubscribeSource<B> {
     }
 
     async fn get_services(&self) -> DiscoveryResult<Vec<String>> {
+        self.ensure_active()?;
         self.backend
             .list_services()
             .await
@@ -159,6 +189,7 @@ impl<B: SubscribeBackend> DiscoveryClient for SubscribeSource<B> {
         service_name: &str,
     ) -> DiscoveryResult<watch::Receiver<InstanceSnapshot>> {
         loop {
+            self.ensure_active()?;
             if let Some((entry, rx)) = self.subscriptions.get_and_subscribe(service_name) {
                 self.ensure_cleanup_monitor(service_name, entry);
                 return Ok(rx);
@@ -189,8 +220,13 @@ impl<B: SubscribeBackend> DiscoveryClient for SubscribeSource<B> {
                         }))
                     }
                 })
-                .await?;
+                .await
+                .map_err(|error| error.with_source_id(&self.id))?;
 
+            if self.lifecycle.is_cancelled() {
+                self.discard_subscription(service_name, &entry).await;
+                return Err(DiscoveryError::source_disposed(&self.id));
+            }
             let Some(rx) = self
                 .subscriptions
                 .subscribe_if_current(service_name, &entry)
@@ -203,6 +239,9 @@ impl<B: SubscribeBackend> DiscoveryClient for SubscribeSource<B> {
     }
 
     async fn unwatch_service(&self, service_name: &str) -> DiscoveryResult<()> {
+        if self.lifecycle.is_cancelled() {
+            return Ok(());
+        }
         if let Some(entry) = self.subscriptions.take_if_idle(service_name)
             && let Err(error) = self
                 .backend
@@ -283,5 +322,19 @@ mod tests {
         drop(rx2);
         source.unwatch_service("svc").await.expect("退订应成功");
         assert!(source.subscriptions.entries().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dispose_is_terminal_for_watch_and_query() {
+        let source = SubscribeSource::new("s1".to_string(), "Test", Arc::new(TestBackend));
+        let _rx = source.watch_service("svc").await.expect("首次订阅应成功");
+        source.dispose().await.expect("停机应成功");
+
+        assert!(
+            source.watch_service("svc").await.is_err(),
+            "停机后不得重新建立订阅"
+        );
+        assert!(source.get_instances("svc").await.is_err());
+        assert!(source.get_services().await.is_err());
     }
 }

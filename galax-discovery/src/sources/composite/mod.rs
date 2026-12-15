@@ -99,6 +99,13 @@ impl CompositeDiscoveryClient {
 
     /// 运行期新增或替换同 id 子客户端，并同步接入所有适用服务的现有 watch 聚合流。
     pub async fn add_client(&self, client: Arc<dyn DiscoveryClient>) {
+        if self.shutdown_token.is_cancelled() {
+            log::warn!(
+                "复合发现源已停机，拒绝新增子客户端 [id={}]",
+                client.client_id()
+            );
+            return;
+        }
         let cid = client.client_id().to_string();
         let (replaced, subscriptions) = {
             let _write_guard = self.client_write_lock.lock();

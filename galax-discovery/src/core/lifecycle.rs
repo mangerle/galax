@@ -36,6 +36,11 @@ impl Lifecycle {
         self.shutdown.clone()
     }
 
+    /// 是否已进入停机或已销毁状态。
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.shutdown.is_cancelled()
+    }
+
     /// 纳管并启动一个后台任务。
     ///
     /// 同时顺带回收已结束的任务句柄，避免长期运行的源持续累积已完成任务。

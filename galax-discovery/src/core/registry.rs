@@ -8,8 +8,8 @@ use tokio::sync::OnceCell;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-use crate::DiscoveryResult;
 use crate::client::InstanceSnapshot;
+use crate::{DiscoveryError, DiscoveryResult};
 
 /// 订阅条目需要向外暴露快照发送端，供注册表判断接收端是否全部释放。
 pub(crate) trait WatchSender {
@@ -18,6 +18,11 @@ pub(crate) trait WatchSender {
 }
 
 type EntryCell<V> = Arc<OnceCell<Arc<V>>>;
+
+struct RegistryState<V> {
+    entries: HashMap<String, EntryCell<V>>,
+    closed: bool,
+}
 
 /// 按服务名懒惰维护远端订阅的注册表。
 ///
@@ -29,15 +34,20 @@ type EntryCell<V> = Arc<OnceCell<Arc<V>>>;
 /// # 并发约束
 /// 锁只保护注册表映射本身，绝不跨 `.await` 持有；异步初始化在锁外执行，
 /// 失败时再回到锁内按 `Arc::ptr_eq` 精确回滚，防止误删其他线程新建的条目。
+/// `drain_entries` 将注册表置为终态，之后拒绝任何新订阅，避免 `dispose` 与
+/// 并发 `watch_service` 竞态下复活已销毁的源。
 pub(crate) struct SubscriptionRegistry<V> {
-    entries: Mutex<HashMap<String, EntryCell<V>>>,
+    state: Mutex<RegistryState<V>>,
 }
 
 impl<V> SubscriptionRegistry<V> {
     /// 创建空注册表。
     pub(crate) fn new() -> Self {
         Self {
-            entries: Mutex::new(HashMap::new()),
+            state: Mutex::new(RegistryState {
+                entries: HashMap::new(),
+                closed: false,
+            }),
         }
     }
 
@@ -49,8 +59,12 @@ impl<V> SubscriptionRegistry<V> {
     where
         V: WatchSender,
     {
-        let entries = self.entries.lock();
-        let entry = entries
+        let state = self.state.lock();
+        if state.closed {
+            return None;
+        }
+        let entry = state
+            .entries
             .get(service_name)
             .and_then(|cell| cell.get())
             .cloned()?;
@@ -67,8 +81,12 @@ impl<V> SubscriptionRegistry<V> {
     where
         V: WatchSender,
     {
-        let entries = self.entries.lock();
-        let current = entries
+        let state = self.state.lock();
+        if state.closed {
+            return None;
+        }
+        let current = state
+            .entries
             .get(service_name)
             .and_then(|cell| cell.get())
             .filter(|current| Arc::ptr_eq(current, entry))?;
@@ -77,8 +95,9 @@ impl<V> SubscriptionRegistry<V> {
 
     /// 返回全部已初始化条目（不携带服务名）。
     pub(crate) fn entries(&self) -> Vec<Arc<V>> {
-        self.entries
+        self.state
             .lock()
+            .entries
             .values()
             .filter_map(|cell| cell.get().cloned())
             .collect()
@@ -86,16 +105,21 @@ impl<V> SubscriptionRegistry<V> {
 
     /// 返回全部已初始化条目及其服务名。
     pub(crate) fn entries_with_services(&self) -> Vec<(String, Arc<V>)> {
-        self.entries
+        self.state
             .lock()
+            .entries
             .iter()
             .filter_map(|(service, cell)| cell.get().map(|entry| (service.clone(), entry.clone())))
             .collect()
     }
 
-    /// 摘除并返回全部已初始化条目，用于客户端销毁。
+    /// 摘除并返回全部已初始化条目，并将注册表置为终态。
     pub(crate) fn drain_entries(&self) -> Vec<(String, Arc<V>)> {
-        let drained = mem::take(&mut *self.entries.lock());
+        let drained = {
+            let mut state = self.state.lock();
+            state.closed = true;
+            mem::take(&mut state.entries)
+        };
         drained
             .into_iter()
             .filter_map(|(service, cell)| cell.get().map(|entry| (service, entry.clone())))
@@ -104,8 +128,9 @@ impl<V> SubscriptionRegistry<V> {
 
     /// 判断条目是否仍是注册表中该服务的当前条目。
     pub(crate) fn is_current(&self, service_name: &str, entry: &Arc<V>) -> bool {
-        self.entries
+        self.state
             .lock()
+            .entries
             .get(service_name)
             .and_then(|cell| cell.get())
             .is_some_and(|current| Arc::ptr_eq(current, entry))
@@ -114,7 +139,7 @@ impl<V> SubscriptionRegistry<V> {
     /// 并发安全地获取或初始化指定服务的订阅条目。
     ///
     /// # Errors
-    /// 初始化失败时返回原始领域错误，并移除本次失败建立的空单元格。
+    /// 注册表已关闭或初始化失败时返回领域错误；初始化失败会移除本次建立的空单元格。
     pub(crate) async fn get_or_try_init<F, Fut>(
         &self,
         service_name: &str,
@@ -125,8 +150,16 @@ impl<V> SubscriptionRegistry<V> {
         Fut: Future<Output = DiscoveryResult<Arc<V>>>,
     {
         let cell = {
-            let mut entries = self.entries.lock();
-            entries
+            let mut state = self.state.lock();
+            if state.closed {
+                return Err(DiscoveryError::OperationFailed {
+                    source_id: "subscription-registry".to_string(),
+                    operation: "初始化订阅".to_string(),
+                    details: "订阅注册表已关闭，拒绝建立新订阅".to_string(),
+                });
+            }
+            state
+                .entries
                 .entry(service_name.to_string())
                 .or_insert_with(|| Arc::new(OnceCell::new()))
                 .clone()
@@ -135,12 +168,13 @@ impl<V> SubscriptionRegistry<V> {
         match cell.get_or_try_init(init).await {
             Ok(entry) => Ok(entry.clone()),
             Err(error) => {
-                let mut entries = self.entries.lock();
-                if entries
+                let mut state = self.state.lock();
+                if state
+                    .entries
                     .get(service_name)
                     .is_some_and(|current| Arc::ptr_eq(current, &cell))
                 {
-                    entries.remove(service_name);
+                    state.entries.remove(service_name);
                 }
                 Err(error)
             }
@@ -149,13 +183,15 @@ impl<V> SubscriptionRegistry<V> {
 
     /// 在确认条目指针一致后强制摘除（用于条目已被取消但仍在表中的防御场景）。
     pub(crate) fn remove_current(&self, service_name: &str, entry: &Arc<V>) -> Option<Arc<V>> {
-        let mut entries = self.entries.lock();
-        let current = entries
+        let mut state = self.state.lock();
+        let current = state
+            .entries
             .get(service_name)
             .and_then(|cell| cell.get())
             .filter(|current| Arc::ptr_eq(current, entry))?;
         let _ = current;
-        entries
+        state
+            .entries
             .remove(service_name)
             .and_then(|cell| cell.get().cloned())
     }
@@ -165,15 +201,17 @@ impl<V> SubscriptionRegistry<V> {
     where
         V: WatchSender,
     {
-        let mut entries = self.entries.lock();
-        let idle = entries
+        let mut state = self.state.lock();
+        let idle = state
+            .entries
             .get(service_name)
             .and_then(|cell| cell.get())
             .is_some_and(|entry| entry.sender().receiver_count() == 0);
         if !idle {
             return None;
         }
-        entries
+        state
+            .entries
             .remove(service_name)
             .and_then(|cell| cell.get().cloned())
     }
@@ -183,15 +221,17 @@ impl<V> SubscriptionRegistry<V> {
     where
         V: WatchSender,
     {
-        let mut entries = self.entries.lock();
-        let current = entries
+        let mut state = self.state.lock();
+        let current = state
+            .entries
             .get(service_name)
             .and_then(|cell| cell.get())
             .filter(|current| Arc::ptr_eq(current, entry))?;
         if current.sender().receiver_count() > 0 {
             return None;
         }
-        entries
+        state
+            .entries
             .remove(service_name)
             .and_then(|cell| cell.get().cloned())
     }
@@ -257,6 +297,23 @@ mod tests {
             operation: "初始化订阅".to_string(),
             details: "测试注入失败".to_string(),
         }
+    }
+
+    #[tokio::test]
+    async fn drain_entries_closes_registry_and_rejects_new_subscriptions() {
+        let registry = SubscriptionRegistry::<TestEntry>::new();
+        let _entry = registry
+            .get_or_try_init("svc", || async { Ok(TestEntry::new()) })
+            .await
+            .expect("初始化应成功");
+        assert_eq!(registry.drain_entries().len(), 1);
+
+        let error = registry
+            .get_or_try_init("svc", || async { Ok(TestEntry::new()) })
+            .await
+            .expect_err("关闭后的注册表必须拒绝新订阅");
+        assert!(matches!(error, DiscoveryError::OperationFailed { .. }));
+        assert!(registry.get_and_subscribe("svc").is_none());
     }
 
     #[tokio::test]

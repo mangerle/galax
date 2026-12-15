@@ -136,19 +136,33 @@ impl SourceCore {
     /// 执行一次拉取并提交快照。
     ///
     /// # Errors
-    /// 后端拉取失败时返回领域错误；失败不会清空已有快照。
+    /// 后端拉取失败或发现源已停机时返回领域错误；失败不会清空已有快照。
     pub(crate) async fn refresh(&self) -> DiscoveryResult<()> {
+        self.ensure_active()?;
         if self.backend.is_none() {
             return Ok(());
         }
         let _guard = self.refresh_lock.lock().await;
+        self.ensure_active()?;
         self.pull_locked().await
     }
 
     /// 全量替换实例表并推送变化服务（供 Static 配置热更新调用）。
     pub(crate) fn apply_all(&self, raw: HashMap<String, Vec<ServiceInstance>>) {
+        if self.lifecycle.is_cancelled() {
+            log::warn!("{} 发现源 [id={}] 已停机，忽略配置更新", self.name, self.id);
+            return;
+        }
         let changed = self.store.apply_all(raw);
         self.publish_changed(&changed);
+    }
+
+    /// 拒绝已停机发现源的后续操作。
+    fn ensure_active(&self) -> DiscoveryResult<()> {
+        if self.lifecycle.is_cancelled() {
+            return Err(DiscoveryError::source_disposed(&self.id));
+        }
+        Ok(())
     }
 
     /// 首次订阅前确保已经完成过一次成功拉取。
@@ -216,6 +230,7 @@ impl DiscoveryClient for SourceCore {
     }
 
     async fn get_instances(&self, service_name: &str) -> DiscoveryResult<Vec<ServiceInstance>> {
+        self.ensure_active()?;
         let service = self.normalizer.normalize(service_name);
         if !self.scope.contains(service.as_ref()) {
             return Ok(Vec::new());
@@ -224,6 +239,7 @@ impl DiscoveryClient for SourceCore {
     }
 
     async fn get_services(&self) -> DiscoveryResult<Vec<String>> {
+        self.ensure_active()?;
         if let Some(service) = self.scope.single_name() {
             return Ok(vec![service.to_string()]);
         }
@@ -239,6 +255,7 @@ impl DiscoveryClient for SourceCore {
         &self,
         service_name: &str,
     ) -> DiscoveryResult<watch::Receiver<InstanceSnapshot>> {
+        self.ensure_active()?;
         let service = self.normalizer.normalize(service_name);
         if !self.scope.contains(service.as_ref()) {
             let only = self.scope.single_name().unwrap_or_default();
@@ -252,12 +269,16 @@ impl DiscoveryClient for SourceCore {
             });
         }
         self.ensure_ready().await?;
-        Ok(self
-            .hub
-            .watch(service.as_ref(), self.store.snapshot_for(service.as_ref())))
+        self.ensure_active()?;
+        self.hub
+            .watch(service.as_ref(), self.store.snapshot_for(service.as_ref()))
+            .ok_or_else(|| DiscoveryError::source_disposed(&self.id))
     }
 
     async fn unwatch_service(&self, service_name: &str) -> DiscoveryResult<()> {
+        if self.lifecycle.is_cancelled() {
+            return Ok(());
+        }
         let service = self.normalizer.normalize(service_name);
         self.hub.unwatch(service.as_ref());
         Ok(())
@@ -359,6 +380,26 @@ mod tests {
             .await
             .expect("首次订阅应触发一次重试并成功");
         assert_eq!(rx.borrow().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn dispose_is_terminal_for_watch_and_query() {
+        let core = build_core(MockPullBackend::new(vec![instance("1")], 0)).await;
+        core.dispose().await.expect("停机应成功");
+
+        let watch_error = core
+            .watch_service("svc")
+            .await
+            .expect_err("停机后不得重新建立订阅");
+        assert!(matches!(
+            watch_error,
+            DiscoveryError::OperationFailed { .. }
+        ));
+        assert!(
+            core.get_instances("svc").await.is_err(),
+            "停机后查询必须返回错误而不是陈旧快照"
+        );
+        assert!(core.get_services().await.is_err());
     }
 
     #[tokio::test]

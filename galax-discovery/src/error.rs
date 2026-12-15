@@ -48,6 +48,15 @@ impl DiscoveryError {
             other => other,
         }
     }
+
+    /// 构造发现源已停机后的拒绝错误。
+    pub(crate) fn source_disposed(source_id: impl Into<String>) -> Self {
+        Self::OperationFailed {
+            source_id: source_id.into(),
+            operation: "访问发现源".to_string(),
+            details: "发现源已 dispose，拒绝后续操作".to_string(),
+        }
+    }
 }
 
 /// 服务发现统一结果类型。

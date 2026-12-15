@@ -675,6 +675,11 @@ async fn test_composite_dispose_cancels_and_disposes_children() {
 
     assert!(disposed1.load(Ordering::Acquire));
     assert!(disposed2.load(Ordering::Acquire));
+    assert!(
+        composite.watch_service("svc").await.is_err(),
+        "停机后不得重新建立订阅"
+    );
+    assert!(composite.get_instances("svc").await.is_err());
 }
 
 #[tokio::test]
