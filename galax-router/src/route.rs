@@ -108,7 +108,10 @@ impl CompiledHostPattern {
     }
 }
 
-/// 编译期字符串驻留池：消除十万/百万级路由共享相同上游 URI、模式与分段前缀的重复堆分配。
+/// 编译期上游 URI 驻留池：消除十万/百万级路由共享相同上游 URI 的重复堆分配。
+///
+/// 当前仅驻留 `Route.uri`；路径模式等其余字符串仍各自持有 `Arc<str>`，
+/// 增量构建路径也不经过本驻留池。
 #[derive(Default)]
 pub(crate) struct StringInterner {
     pool: HashSet<Arc<str>>,

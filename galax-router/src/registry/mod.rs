@@ -111,7 +111,8 @@ impl<T> RouteRegistry<T> {
         })
     }
 
-    /// 按增量变更局部重建受影响的 `HostBucket<T>`（Cow 复用未受影响的桶）。
+    /// 按增量变更局部重建受影响的 `HostBucket<T>`：未受影响的桶与分片通过 `Arc::clone` 复用，
+    /// 但 `entries` 与桶外层映射表仍需浅拷贝，整体为 O(N)（N 为路由与桶数量）。
     ///
     /// # Errors
     /// 当新增/更新路由缺少有效 path 断言、method 断言配置非法，或 `build_payload` 返回错误时

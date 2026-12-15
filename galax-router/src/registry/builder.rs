@@ -36,8 +36,8 @@ pub(crate) enum BucketShardKey {
 
 /// 最小调度分片单元：包裹单一局部 `MatchitRouter` 与冲突回退链。
 ///
-/// 百万级路由变更少量路径时，仅需克隆与重建命中的单个 `LeafBucket`，其余未受影响分片
-/// 通过 `Arc::clone` 零拷贝复用，将全桶重插耗时降至亚毫秒级。
+/// 百万级路由变更少量路径时，仅需重建命中的单个 `LeafBucket`，其余未受影响分片
+/// 通过 `Arc::clone` 零拷贝复用，将重建开销限制在单分片规模内。
 pub(crate) struct LeafBucket<T = ()> {
     pub(crate) router: MatchitRouter<RouteChain<T>>,
     pub(crate) fallbacks: Vec<FallbackEntry<T>>,

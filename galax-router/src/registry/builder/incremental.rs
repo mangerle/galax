@@ -46,7 +46,7 @@ type ShardDeltaMap<T> = HashMap<BucketShardKey, Vec<PatternDelta<T>>>;
 type HostShardDeltaMap<T> = HashMap<String, ShardDeltaMap<T>>;
 
 /// 仅对受变更路由命中的 `(HostBucket, BucketShardKey)` 叶子分片执行局部重建，
-/// 未命中分片直接通过 `Arc::clone` 复用。
+/// 未命中分片直接通过 `Arc::clone` 复用；`entries` 与桶映射表仍需浅拷贝（O(N) 指针拷贝）。
 pub(crate) fn apply_incremental_bucket_changes<T, F>(
     params: IncrementalReindexParams<'_, T>,
     mut build_payload: F,
