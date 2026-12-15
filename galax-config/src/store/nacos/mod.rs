@@ -350,16 +350,18 @@ fn spawn_nacos_consumer(
             let emitter_ref = emitter.clone();
             if let Err(error) = tokio::task::spawn_blocking(move || {
                 let PendingConfigPush { content, revision } = pending_push;
-                if emitter_ref.is_content_known(&content) {
+                // 一次计算内容指纹并在去重、发射与失败标记间复用，避免大配置重复扫描。
+                let fingerprint = ChangeEmitter::fingerprint(&content);
+                if emitter_ref.is_fingerprint_known(fingerprint) {
                     return;
                 }
                 match parse_dynamic_config(&content) {
                     Ok(new_config) => {
-                        emitter_ref.emit_content(&content, new_config, revision);
+                        emitter_ref.emit_parsed_content(fingerprint, new_config, revision);
                     }
                     Err(error) => {
-                        emitter_ref.mark_content_seen(&content);
-                        log::error!("Nacos 动态配置热重载解析失败: {:?}", error);
+                        emitter_ref.mark_fingerprint_seen(fingerprint);
+                        log::error!("Nacos 动态配置热重载解析失败: {error}");
                     }
                 }
             })
