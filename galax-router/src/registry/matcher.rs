@@ -1,6 +1,8 @@
+use std::sync::Arc;
+
 use crate::route::{Route, normalize_host};
 
-use super::builder::{BucketShardKey, HostBucket, LeafBucket, request_lookup_shards};
+use super::builder::{HostBucket, LeafBucket, request_lookup_shards};
 use super::fallback::matches_fallback_path_opt;
 use super::path_util::{ParsedQuery, first_non_empty_segment};
 use super::{RouteEntry, RouteRegistry};
@@ -8,9 +10,8 @@ use super::{RouteEntry, RouteRegistry};
 /// 路由桶匹配结果引用 + 可选路径参数列表。
 pub(super) type BucketMatch<'a, T> = (&'a Arc<RouteEntry<T>>, Vec<(String, String)>);
 
-use std::sync::Arc;
-
 /// 单桶匹配请求上下文参数。
+#[derive(Clone, Copy)]
 struct MatchReq<'a> {
     path: &'a str,
     method: &'a str,
@@ -47,22 +48,12 @@ where
                 }
             }
         }
-        HostBucket::Sharded {
-            unprefixed,
-            seg1_shards,
-            seg2_shards,
-            ..
-        } => {
+        HostBucket::Sharded { .. } => {
             for shard_opt in request_lookup_shards(req.path) {
                 let Some(shard_key) = shard_opt else {
                     break;
                 };
-                let leaf_opt = match shard_key {
-                    BucketShardKey::Unprefixed => unprefixed.as_ref(),
-                    BucketShardKey::Prefix1(idx) => seg1_shards.get(&idx),
-                    BucketShardKey::Prefix2(idx) => seg2_shards.get(&idx),
-                };
-                let Some(leaf) = leaf_opt else {
+                let Some(leaf) = bucket.leaf_for_shard(shard_key) else {
                     continue;
                 };
                 if leaf.min_order >= best_order {
@@ -81,8 +72,28 @@ where
     best
 }
 
-/// 在单个分片叶子桶 [`LeafBucket<T>`] 内执行 `matchit` 检索与回退链评估。
+/// 在单个分片叶子桶 [`LeafBucket<T>`] 内依次执行树内检索与回退链评估。
 fn match_in_leaf<'a, T, F>(
+    leaf: &'a LeafBucket<T>,
+    mut req: MatchReq<'_>,
+    get_headers: &mut F,
+    query: &mut ParsedQuery<'_>,
+) -> Option<BucketMatch<'a, T>>
+where
+    F: FnMut(&str, &mut dyn FnMut(&str) -> bool),
+{
+    let tree_hit = match_in_tree(leaf, req, get_headers, query);
+    if leaf.fallbacks.is_empty() {
+        return tree_hit;
+    }
+    if let Some(hit) = &tree_hit {
+        req.best_order = hit.0.route.order;
+    }
+    match_in_fallbacks(leaf, req, get_headers, query).or(tree_hit)
+}
+
+/// 在 `matchit` 树中检索首个通过断言且 order 最优的候选路由。
+fn match_in_tree<'a, T, F>(
     leaf: &'a LeafBucket<T>,
     req: MatchReq<'_>,
     get_headers: &mut F,
@@ -91,55 +102,33 @@ fn match_in_leaf<'a, T, F>(
 where
     F: FnMut(&str, &mut dyn FnMut(&str) -> bool),
 {
-    let MatchReq {
-        path,
-        method,
-        need_params,
-        skip_host_check,
-        best_order,
-    } = req;
-    let mut eval_route = |route: &Route, get_hdrs: &mut F| -> bool {
-        route.matches_predicates_borrowed_ext(
-            method,
-            get_hdrs,
-            |q_name, check| query.matches(q_name, check),
-            skip_host_check,
-        )
-    };
-
-    let mut local_best: Option<BucketMatch<'a, T>> = None;
-    let mut local_best_order = best_order;
-
-    // 1. 在桶内 matchit 树中进行路径检索并校验断言
-    if let Ok(matched) = leaf.router.at(path) {
-        for entry in matched.value.routes.iter() {
-            if entry.route.order >= local_best_order {
-                break;
-            }
-            if eval_route(&entry.route, get_headers) {
-                let params = if need_params && !matched.params.is_empty() {
-                    let mut p = Vec::with_capacity(matched.params.len());
-                    for (k, v) in matched.params.iter() {
-                        p.push((k.to_string(), v.to_string()));
-                    }
-                    p
-                } else {
-                    Vec::new()
-                };
-                local_best_order = entry.route.order;
-                local_best = Some((entry, params));
-                break;
-            }
+    let matched = leaf.router.at(req.path).ok()?;
+    for entry in matched.value.routes.iter() {
+        if entry.route.order >= req.best_order {
+            break;
+        }
+        if route_matches(&entry.route, &req, get_headers, query) {
+            let params = collect_params(matched.params.iter(), req.need_params);
+            return Some((entry, params));
         }
     }
+    None
+}
 
-    if leaf.fallbacks.is_empty() {
-        return local_best;
-    }
+/// 评估树外冲突路由回退链，仅在首段前缀匹配且 `min_order` 更优时进入路径约束匹配。
+fn match_in_fallbacks<'a, T, F>(
+    leaf: &'a LeafBucket<T>,
+    req: MatchReq<'_>,
+    get_headers: &mut F,
+    query: &mut ParsedQuery<'_>,
+) -> Option<BucketMatch<'a, T>>
+where
+    F: FnMut(&str, &mut dyn FnMut(&str) -> bool),
+{
+    let mut local_best: Option<BucketMatch<'a, T>> = None;
+    let mut local_best_order = req.best_order;
+    let req_first = first_non_empty_segment(req.path);
 
-    let req_first = first_non_empty_segment(path);
-
-    // 2. 评估回退链，仅在首段前缀匹配且 min_order < local_best_order 时进入路径匹配
     for entry in &leaf.fallbacks {
         let min_entry_order = entry
             .chain
@@ -159,7 +148,8 @@ where
             continue;
         }
 
-        let Some(params) = matches_fallback_path_opt(path, &entry.pattern, need_params) else {
+        let Some(params) = matches_fallback_path_opt(req.path, &entry.pattern, req.need_params)
+        else {
             continue;
         };
 
@@ -167,7 +157,7 @@ where
             if route_entry.route.order >= local_best_order {
                 break;
             }
-            if eval_route(&route_entry.route, get_headers) {
+            if route_matches(&route_entry.route, &req, get_headers, query) {
                 local_best_order = route_entry.route.order;
                 local_best = Some((route_entry, params));
                 break;
@@ -176,6 +166,174 @@ where
     }
 
     local_best
+}
+
+/// 评估单条路由的断言谓词，复用同一份解析后的 Query 上下文。
+fn route_matches<F>(
+    route: &Route,
+    req: &MatchReq<'_>,
+    get_headers: &mut F,
+    query: &mut ParsedQuery<'_>,
+) -> bool
+where
+    F: FnMut(&str, &mut dyn FnMut(&str) -> bool),
+{
+    route.matches_predicates_borrowed_ext(
+        req.method,
+        get_headers,
+        |q_name, check| query.matches(q_name, check),
+        req.skip_host_check,
+    )
+}
+
+/// 将 `matchit` 路径参数迭代器转换为拥有的参数对列表。
+fn collect_params<'k, 'v, I>(params: I, need_params: bool) -> Vec<(String, String)>
+where
+    I: Iterator<Item = (&'k str, &'v str)>,
+{
+    if !need_params {
+        return Vec::new();
+    }
+    let (lower, _) = params.size_hint();
+    let mut collected = Vec::with_capacity(lower);
+    for (key, value) in params {
+        collected.push((key.to_string(), value.to_string()));
+    }
+    collected
+}
+
+/// 请求侧规范化 Host 集合：常规单 Host 走栈缓冲区零堆分配，异常多值/超长时退化堆向量。
+struct RequestHosts {
+    stack_buf: [u8; 255],
+    stack_len: Option<usize>,
+    overflow: Vec<String>,
+}
+
+impl RequestHosts {
+    fn collect<F>(get_headers: &mut F) -> Self
+    where
+        F: FnMut(&str, &mut dyn FnMut(&str) -> bool),
+    {
+        let mut hosts = Self {
+            stack_buf: [0u8; 255],
+            stack_len: None,
+            overflow: Vec::new(),
+        };
+        get_headers("Host", &mut |raw_host| {
+            let norm = normalize_host(raw_host);
+            if hosts.stack_len.is_none()
+                && hosts.overflow.is_empty()
+                && norm.len() <= hosts.stack_buf.len()
+            {
+                let len = norm.len();
+                hosts.stack_buf[..len].copy_from_slice(norm.as_bytes());
+                hosts.stack_buf[..len].make_ascii_lowercase();
+                hosts.stack_len = Some(len);
+            } else {
+                if let Some(prev_len) = hosts.stack_len.take() {
+                    let prev =
+                        std::str::from_utf8(&hosts.stack_buf[..prev_len]).unwrap_or_default();
+                    hosts.overflow.push(prev.to_string());
+                }
+                hosts.overflow.push(norm.to_ascii_lowercase());
+            }
+            true
+        });
+        hosts
+    }
+
+    fn for_each(&self, mut visit: impl FnMut(&str)) {
+        if let Some(len) = self.stack_len {
+            let host_key = std::str::from_utf8(&self.stack_buf[..len]).unwrap_or_default();
+            visit(host_key);
+        } else {
+            for host_key in &self.overflow {
+                visit(host_key);
+            }
+        }
+    }
+}
+
+/// 单次匹配请求的不可变输入参数。
+#[derive(Clone, Copy)]
+struct RequestMeta<'a> {
+    path: &'a str,
+    method: &'a str,
+    need_params: bool,
+}
+
+/// 跨 Host 桶匹配的可变上下文，聚合已解析 Query、Header 读取闭包与当前全局最优结果。
+struct RequestMatcher<'r, 'p, 'q, T, F> {
+    registry: &'r RouteRegistry<T>,
+    request: RequestMeta<'p>,
+    get_headers: F,
+    query: ParsedQuery<'q>,
+    best: Option<BucketMatch<'r, T>>,
+    best_order: i32,
+}
+
+impl<'r, 'p, 'q, T, F> RequestMatcher<'r, 'p, 'q, T, F>
+where
+    F: FnMut(&str, &mut dyn FnMut(&str) -> bool),
+{
+    fn new(
+        registry: &'r RouteRegistry<T>,
+        request: RequestMeta<'p>,
+        query_str: Option<&'q str>,
+        get_headers: F,
+    ) -> Self {
+        Self {
+            registry,
+            request,
+            get_headers,
+            query: ParsedQuery::new(query_str),
+            best: None,
+            best_order: i32::MAX,
+        }
+    }
+
+    fn match_bucket(&mut self, bucket: &'r HostBucket<T>, skip_host_check: bool) {
+        let req = MatchReq {
+            path: self.request.path,
+            method: self.request.method,
+            need_params: self.request.need_params,
+            skip_host_check,
+            best_order: self.best_order,
+        };
+        if let Some(hit) = match_in_bucket(bucket, req, &mut self.get_headers, &mut self.query) {
+            self.best_order = hit.0.route.order;
+            self.best = Some(hit);
+        }
+    }
+
+    fn match_host_key(&mut self, host_key: &str) {
+        let registry = self.registry;
+        if let Some(bucket) = registry.exact_buckets.get(host_key) {
+            self.match_bucket(bucket, true);
+        }
+        if !registry.wildcard_buckets.is_empty()
+            && let Some(dot_pos) = host_key.find('.')
+            && dot_pos > 0
+        {
+            let suffix = &host_key[dot_pos + 1..];
+            if let Some(bucket) = registry.wildcard_buckets.get(suffix) {
+                self.match_bucket(bucket, true);
+            }
+        }
+    }
+
+    fn search_hosts(&mut self) {
+        let hosts = RequestHosts::collect(&mut self.get_headers);
+        hosts.for_each(|host_key| self.match_host_key(host_key));
+    }
+
+    fn search_global(&mut self) {
+        let registry = self.registry;
+        let bucket = &registry.global_bucket;
+        if bucket.min_order() < self.best_order {
+            self.match_bucket(bucket, false);
+        }
+    }
 }
 
 /// 在多级 Host 分桶索引中检索全局最优（最小 `order`）匹配路由。
@@ -187,110 +345,26 @@ pub(super) fn match_across_buckets<'a, T, F>(
     path: &str,
     method: &str,
     query_str: Option<&str>,
-    mut get_headers: F,
+    get_headers: F,
     need_params: bool,
 ) -> Option<BucketMatch<'a, T>>
 where
     F: FnMut(&str, &mut dyn FnMut(&str) -> bool),
 {
-    let mut best: Option<BucketMatch<'a, T>> = None;
-    let mut best_order = i32::MAX;
-    let mut query = ParsedQuery::new(query_str);
+    let mut matcher = RequestMatcher::new(
+        registry,
+        RequestMeta {
+            path,
+            method,
+            need_params,
+        },
+        query_str,
+        get_headers,
+    );
 
-    // 1. 仅当存在 Host 专属桶时才解析一次请求侧 Host Header
     if !registry.exact_buckets.is_empty() || !registry.wildcard_buckets.is_empty() {
-        let mut stack_buf = [0u8; 255];
-        let mut stack_len: Option<usize> = None;
-        let mut overflow_hosts: Vec<String> = Vec::new();
-
-        get_headers("Host", &mut |raw_host| {
-            let norm = normalize_host(raw_host);
-            if stack_len.is_none() && overflow_hosts.is_empty() && norm.len() <= stack_buf.len() {
-                let len = norm.len();
-                stack_buf[..len].copy_from_slice(norm.as_bytes());
-                stack_buf[..len].make_ascii_lowercase();
-                stack_len = Some(len);
-            } else {
-                if let Some(prev_len) = stack_len.take() {
-                    let prev = std::str::from_utf8(&stack_buf[..prev_len]).unwrap_or_default();
-                    overflow_hosts.push(prev.to_string());
-                }
-                overflow_hosts.push(norm.to_ascii_lowercase());
-            }
-            true
-        });
-
-        let mut match_host = |host_key: &str| {
-            if let Some(bucket) = registry.exact_buckets.get(host_key)
-                && let Some(hit) = match_in_bucket(
-                    bucket,
-                    MatchReq {
-                        path,
-                        method,
-                        need_params,
-                        skip_host_check: true,
-                        best_order,
-                    },
-                    &mut get_headers,
-                    &mut query,
-                )
-            {
-                best_order = hit.0.route.order;
-                best = Some(hit);
-            }
-
-            if !registry.wildcard_buckets.is_empty()
-                && let Some(dot_pos) = host_key.find('.')
-                && dot_pos > 0
-            {
-                let suffix = &host_key[dot_pos + 1..];
-                if let Some(bucket) = registry.wildcard_buckets.get(suffix)
-                    && let Some(hit) = match_in_bucket(
-                        bucket,
-                        MatchReq {
-                            path,
-                            method,
-                            need_params,
-                            skip_host_check: true,
-                            best_order,
-                        },
-                        &mut get_headers,
-                        &mut query,
-                    )
-                {
-                    best_order = hit.0.route.order;
-                    best = Some(hit);
-                }
-            }
-        };
-
-        if let Some(len) = stack_len {
-            let host_key = std::str::from_utf8(&stack_buf[..len]).unwrap_or_default();
-            match_host(host_key);
-        } else {
-            for host_key in &overflow_hosts {
-                match_host(host_key);
-            }
-        }
+        matcher.search_hosts();
     }
-
-    // 2. 检索全局桶（未限制 Host 或配置 `*` 的路由），仅当全局桶存在可能击败当前 best_order 的路由时才执行匹配
-    if registry.global_bucket.min_order() < best_order
-        && let Some(hit) = match_in_bucket(
-            &registry.global_bucket,
-            MatchReq {
-                path,
-                method,
-                need_params,
-                skip_host_check: false,
-                best_order,
-            },
-            &mut get_headers,
-            &mut query,
-        )
-    {
-        best = Some(hit);
-    }
-
-    best
+    matcher.search_global();
+    matcher.best
 }

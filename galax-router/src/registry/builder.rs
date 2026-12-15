@@ -95,6 +95,24 @@ impl<T> HostBucket<T> {
         }
     }
 
+    /// 根据分片键获取对应前缀分片叶子，非分片桶返回 `None`。
+    #[inline]
+    pub(crate) fn leaf_for_shard(&self, shard_key: BucketShardKey) -> Option<&LeafBucket<T>> {
+        match self {
+            Self::Sharded {
+                unprefixed,
+                seg1_shards,
+                seg2_shards,
+                ..
+            } => match shard_key {
+                BucketShardKey::Unprefixed => unprefixed.as_deref(),
+                BucketShardKey::Prefix1(idx) => seg1_shards.get(&idx).map(Arc::as_ref),
+                BucketShardKey::Prefix2(idx) => seg2_shards.get(&idx).map(Arc::as_ref),
+            },
+            _ => None,
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn iter_leaves(&self) -> Box<dyn Iterator<Item = &LeafBucket<T>> + '_> {
         match self {
