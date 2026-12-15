@@ -1,5 +1,6 @@
 use crate::ServiceInstance;
 use crate::client::InstanceSnapshot;
+use crate::core::store::{send_snapshot_if_changed, to_snapshot};
 use nacos_sdk::api::naming::{NamingChangeEvent, NamingEventListener};
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -18,15 +19,20 @@ impl NamingEventListener for NacosListener {
         );
 
         let nacos_insts = event.instances.clone().unwrap_or_default();
-        let instances: InstanceSnapshot = nacos_insts
-            .into_iter()
-            .filter(|inst| inst.enabled && inst.healthy)
-            .filter_map(|inst| map_nacos_instance(inst, &self.service_name, &self.group_name))
-            .map(Arc::new)
-            .collect::<Vec<_>>()
-            .into();
+        let instances = to_snapshot(
+            nacos_insts
+                .into_iter()
+                .filter(|inst| inst.enabled && inst.healthy)
+                .filter_map(|inst| map_nacos_instance(inst, &self.service_name, &self.group_name))
+                .collect(),
+        );
 
-        self.tx.send_replace(instances);
+        if !send_snapshot_if_changed(&self.tx, instances) {
+            log::trace!(
+                "Nacos 推送快照内容未变化，跳过广播: service={}",
+                self.service_name
+            );
+        }
     }
 }
 
@@ -67,4 +73,119 @@ pub(super) fn map_nacos_instance(
         },
         sni_host: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+    use nacos_sdk::api::naming::ServiceInstance as NacosInstance;
+
+    fn nacos_instance(port: i32, weight: f64) -> NacosInstance {
+        NacosInstance {
+            instance_id: None,
+            ip: "10.0.0.1".to_string(),
+            port,
+            weight,
+            healthy: true,
+            enabled: true,
+            ephemeral: true,
+            cluster_name: None,
+            service_name: Some("svc".to_string()),
+            metadata: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn map_nacos_instance_rejects_invalid_ports() {
+        assert!(map_nacos_instance(nacos_instance(0, 1.0), "svc", "g").is_none());
+        assert!(map_nacos_instance(nacos_instance(-1, 1.0), "svc", "g").is_none());
+        assert!(map_nacos_instance(nacos_instance(65536, 1.0), "svc", "g").is_none());
+        assert!(map_nacos_instance(nacos_instance(8080, 1.0), "svc", "g").is_some());
+    }
+
+    #[test]
+    fn map_nacos_instance_normalizes_weight() {
+        assert_eq!(
+            map_nacos_instance(nacos_instance(8080, 1.5), "svc", "g")
+                .expect("合法实例应映射成功")
+                .weight,
+            150
+        );
+        assert_eq!(
+            map_nacos_instance(nacos_instance(8080, 0.0), "svc", "g")
+                .expect("合法实例应映射成功")
+                .weight,
+            0
+        );
+        assert_eq!(
+            map_nacos_instance(nacos_instance(8080, f64::NAN), "svc", "g")
+                .expect("合法实例应映射成功")
+                .weight,
+            100
+        );
+        assert_eq!(
+            map_nacos_instance(nacos_instance(8080, -1.0), "svc", "g")
+                .expect("合法实例应映射成功")
+                .weight,
+            100
+        );
+    }
+
+    #[test]
+    fn map_nacos_instance_falls_back_to_group_prefixed_id() {
+        let instance = map_nacos_instance(nacos_instance(8080, 1.0), "svc", "gray")
+            .expect("合法实例应映射成功");
+        assert_eq!(instance.instance_id, "gray#10.0.0.1#8080#svc");
+    }
+
+    fn event(instances: Vec<NacosInstance>) -> NamingChangeEvent {
+        NamingChangeEvent {
+            service_name: "svc".to_string(),
+            group_name: "g".to_string(),
+            clusters: String::new(),
+            instances: Some(instances),
+        }
+    }
+
+    #[test]
+    fn listener_skips_duplicate_push() {
+        let (tx, mut rx) = watch::channel(Vec::new().into());
+        rx.borrow_and_update();
+        let listener = NacosListener {
+            service_name: "svc".to_string(),
+            group_name: "g".to_string(),
+            tx,
+        };
+
+        listener.event(Arc::new(event(vec![nacos_instance(8080, 1.0)])));
+        assert!(
+            rx.has_changed().expect("接收端应保持连接"),
+            "首次推送必须唤醒接收端"
+        );
+        let _ = rx.borrow_and_update();
+
+        listener.event(Arc::new(event(vec![nacos_instance(8080, 1.0)])));
+        assert!(
+            !rx.has_changed().expect("接收端应保持连接"),
+            "内容未变化的重复推送不得唤醒接收端"
+        );
+    }
+
+    #[test]
+    fn listener_deduplicates_instances_by_id() {
+        let (tx, rx) = watch::channel(Vec::new().into());
+        let listener = NacosListener {
+            service_name: "svc".to_string(),
+            group_name: "g".to_string(),
+            tx,
+        };
+
+        listener.event(Arc::new(event(vec![
+            nacos_instance(8080, 1.0),
+            nacos_instance(8080, 1.0),
+        ])));
+        assert_eq!(rx.borrow().len(), 1, "重复实例应在快照入口被去重");
+    }
 }
