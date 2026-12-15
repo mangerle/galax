@@ -459,9 +459,10 @@ async fn run_lb_watch_task(params: LbWatchTaskParams) {
         };
         if changed.is_ok() {
             let new_instances = rx.borrow().clone();
-            log::info!(
-                "接收到服务 [service={}] 的实例变更推送事件，正在刷新本地负载均衡器...",
-                svc
+            log::debug!(
+                "接收到服务 [service={}] 的实例变更推送事件（实例 {} 个），正在刷新本地负载均衡器...",
+                svc,
+                new_instances.len()
             );
             lb.update_instances_snapshot(&new_instances);
             continue;
