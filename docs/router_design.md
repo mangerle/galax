@@ -49,7 +49,7 @@ graph TD
   - 通配后缀桶（`wildcard_buckets`）：`*.example.com` 按 `example.com` 后缀查找，仅匹配单 label（与 RFC 6125 一致）；
   - 全局桶（`global_bucket`）：未配置 Host 或配置 `*` 的路由。
   命中 Host 专属桶的路由可跳过重复 Host 校验；跨桶按 `order` 取全局最优。
-- **强制 Path 约束**：配置校验层（`validate_route_entity`）强制要求每条路由必须显式声明非空的 `path` 谓词，路由注册层在缺失时返回 `RouteRegistryError::MissingPath`，杜绝空 path 或通配溢出导致路由树崩溃或无法命中；`method` 断言为空列表或包含空白方法名时在配置校验与注册期均显式拒绝。
+- **强制 Path 约束**：配置校验层（`validate_route_entity`）强制要求每条路由必须显式声明非空的 `path` 谓词，路由注册层在缺失时返回 `RouteRegistryError::MissingPath`，杜绝空 path 或通配溢出导致路由树崩溃或无法命中；裸通配符未位于末尾独立分段（如 `/a/**/b`、`/a/{id}*`）在配置校验与注册期（`InvalidPathPattern`）均显式拒绝；`method` 断言为空列表或包含空白方法名时在配置校验与注册期均显式拒绝。
 - **叶子分片与候选链（RouteChain）**：每个 Host 桶由若干 `LeafBucket` 组成，叶子内部持有独立的 `matchit` 基数树与冲突回退链。相同格式化路径的路由构成 `RouteChain`，按 `order` 升序排列（数值越小越优先评估）。
 - **冲突回退链**：`matchit` 不接受冲突的路径模式（如 `/user/{id}` 与 `/user/{name}`），后插入的冲突模式进入回退链；回退评估通过 `matches_fallback_path_opt` 做路径约束校验并按 `order` 竞争。回退匹配与 `matchit` 共享同一套 catch-all 识别逻辑，支持任意命名 catch-all（如 `{*rest}`），并有属性测试锁定两者语义一致。
 - **自适应桶布局**：单桶唯一路径模式数不超过 `COMPACT_BUCKET_PATH_THRESHOLD`（256）时采用免分片布局，将路径按静态前缀层级折叠为最多 3 个叶子；超过阈值后自动升级为按前两段静态分段哈希分片的布局，并通过各叶子预计算的 `min_order` 剪枝。增量删除使路径数回落到阈值以内时会自动回退为紧凑布局。

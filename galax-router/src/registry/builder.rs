@@ -196,7 +196,7 @@ pub(super) fn validate_route_method_predicate(
 
 /// 校验并提取一条路由格式化后的路径模式列表（驻留为 `Arc<str>` 跨树与分片共享）。
 ///
-/// 全量构建与增量重建共用本函数，保证通配符告警与格式化后去重的语义一致。
+/// 全量构建与增量重建共用本函数，保证通配符校验错误与格式化后去重的语义一致。
 pub(super) fn extract_formatted_patterns(
     route: &Route,
 ) -> Result<Vec<Arc<str>>, RouteRegistryError> {
@@ -205,11 +205,10 @@ pub(super) fn extract_formatted_patterns(
     let mut seen = HashSet::with_capacity(paths.len());
     for path_pattern in paths {
         if !is_valid_wildcard_placement(path_pattern) {
-            log::warn!(
-                "路由 [{}] 的路径模式 [{}] 含非末尾通配符,将按字面量注册,不会匹配任何请求",
-                route.id,
-                path_pattern
-            );
+            return Err(RouteRegistryError::InvalidPathPattern {
+                route_id: route.id.to_string(),
+                pattern: path_pattern.clone(),
+            });
         }
         let formatted: Arc<str> = Arc::from(format_matchit_path(path_pattern));
         if seen.insert(Arc::clone(&formatted)) {

@@ -140,6 +140,28 @@ fn test_conflicting_param_routes_deterministic() {
 }
 
 #[test]
+fn test_invalid_wildcard_pattern_rejected() {
+    let mut def = RouteDefinition::new("bad-wildcard", "lb://svc");
+    def.predicates.path = Some(vec!["/api/**/detail".to_string()]);
+    let err = RouteRegistry::new(vec![def])
+        .err()
+        .expect("非末尾通配符路径模式必须被拒绝");
+    assert!(matches!(
+        err,
+        crate::RouteRegistryError::InvalidPathPattern { .. }
+    ));
+
+    let base = RouteRegistry::new(vec![RouteDefinition::new("ok", "lb://svc")])
+        .expect("合法路由应构建成功");
+    let mut bad_upsert = RouteDefinition::new("bad", "lb://svc");
+    bad_upsert.predicates.path = Some(vec!["/a/{id}*".to_string()]);
+    assert!(
+        base.with_upserted_route(bad_upsert).is_err(),
+        "增量构建同样必须拒绝非法通配符路径模式"
+    );
+}
+
+#[test]
 fn test_extract_formatted_patterns_deduplicates() {
     let mut def = RouteDefinition::new("dup-paths", "lb://svc");
     def.predicates.path = Some(vec![
