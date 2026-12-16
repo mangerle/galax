@@ -28,9 +28,12 @@ impl LoadBalancerRegistry {
 
         // 遍历所有已懒加载的 cells，对变更的服务原位更新健康检查器
         let mut updated = 0usize;
-        for entry in self.cells.iter() {
+        for entry in self.inner.cells.iter() {
             let svc = entry.key();
             if let Some(Ok((lb, _))) = entry.value().get() {
+                if lb.is_watch_closed() {
+                    continue;
+                }
                 let old_cfg = old.get(svc).and_then(|c| c.as_ref());
                 let new_cfg = new_configs.get(svc).and_then(|c| c.as_ref()).cloned();
 
@@ -57,8 +60,14 @@ impl LoadBalancerRegistry {
     /// 槽位抢占在并发流项真正被 poll 时执行并持有 RAII 守卫，确保被取消或尚在排队的项
     /// 不会遗留 `check_in_progress` 占用。
     pub async fn run_all_health_checks(&self) {
-        let lbs: Vec<Arc<ServiceLoadBalancer>> =
-            self.ready_cache.load().values().cloned().collect();
+        let lbs: Vec<Arc<ServiceLoadBalancer>> = self
+            .inner
+            .ready_cache
+            .load()
+            .values()
+            .filter(|lb| !lb.is_watch_closed())
+            .cloned()
+            .collect();
         if lbs.is_empty() {
             return;
         }

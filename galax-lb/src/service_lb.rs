@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
@@ -32,6 +33,8 @@ pub struct ServiceLoadBalancer {
     passive_outlier: PassiveOutlierTracker,
     write_lock: Mutex<()>,
     metrics: Arc<LoadBalancerMetrics>,
+    /// 服务发现订阅是否已终止；终止后旧绑定不可继续复用，需由注册表懒加载重建
+    watch_closed: AtomicBool,
 }
 
 impl ServiceLoadBalancer {
@@ -77,7 +80,19 @@ impl ServiceLoadBalancer {
             passive_outlier: PassiveOutlierTracker::new(),
             write_lock: Mutex::new(()),
             metrics,
+            watch_closed: AtomicBool::new(false),
         }
+    }
+
+    /// 标记实例订阅已终止，供持有旧绑定的调用方感知并转向注册表重新懒加载。
+    pub(crate) fn mark_watch_closed(&self) {
+        self.watch_closed.store(true, Ordering::Release);
+    }
+
+    /// 实例订阅是否已终止。
+    #[inline]
+    pub fn is_watch_closed(&self) -> bool {
+        self.watch_closed.load(Ordering::Acquire)
     }
 
     pub fn service_name(&self) -> &str {

@@ -24,9 +24,6 @@ struct FlakyDiscoveryClient {
     attempts: std::sync::atomic::AtomicUsize,
     instances: Vec<galax_discovery::ServiceInstance>,
     watch_tx: ParkingMutex<Option<watch::Sender<InstanceSnapshot>>>,
-    hang_watch: std::sync::atomic::AtomicBool,
-    hang_entered: Arc<std::sync::atomic::AtomicBool>,
-    watch_dropped: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl DiscoveryQuery for FlakyDiscoveryClient {
@@ -97,18 +94,6 @@ impl DiscoveryClient for FlakyDiscoveryClient {
         Self: 'async_trait,
     {
         Box::pin(async move {
-            if self.hang_watch.load(std::sync::atomic::Ordering::Acquire) {
-                struct DropMarker(Arc<std::sync::atomic::AtomicBool>);
-                impl Drop for DropMarker {
-                    fn drop(&mut self) {
-                        self.0.store(true, std::sync::atomic::Ordering::Release);
-                    }
-                }
-                let _marker = DropMarker(self.watch_dropped.clone());
-                self.hang_entered
-                    .store(true, std::sync::atomic::Ordering::Release);
-                std::future::pending::<()>().await;
-            }
             let instances = self.get_instances(service_name).await?;
             let snapshot: InstanceSnapshot = instances
                 .into_iter()
@@ -161,7 +146,7 @@ async fn test_watch_task_handle_drop_aborts_background_task() {
 #[test]
 fn test_watch_gauge_guard_removes_label_series() {
     let metrics = Arc::new(LoadBalancerMetrics::new().expect("测试指标定义应合法"));
-    metrics.watch_connected.with_label_values(&["svc"]).set(1);
+    let inner = Arc::new(LoadBalancerRegistryInner::new());
     let has_series = |current: &LoadBalancerMetrics| {
         current.gather().iter().any(|family| {
             family.get_name() == "galax_lb_instance_watch_connected"
@@ -173,58 +158,78 @@ fn test_watch_gauge_guard_removes_label_series() {
                 })
         })
     };
-    assert!(has_series(&metrics));
+    let old_generation = inner.begin_watch("svc");
+    metrics.watch_connected.with_label_values(&["svc"]).set(1);
+    let new_generation = inner.begin_watch("svc");
 
     drop(WatchGaugeGuard {
         service: "svc".to_string(),
         metrics: metrics.clone(),
+        registry: inner.clone(),
+        generation: old_generation,
+    });
+    assert!(
+        has_series(&metrics),
+        "旧代际任务退出不得误删新代际任务已发布的指标标签"
+    );
+
+    drop(WatchGaugeGuard {
+        service: "svc".to_string(),
+        metrics: metrics.clone(),
+        registry: inner.clone(),
+        generation: new_generation,
     });
     assert!(
         !has_series(&metrics),
-        "watch 任务退出后必须移除对应服务标签序列，避免标签基数泄漏"
+        "当前代际 watch 任务退出后必须移除对应服务标签序列，避免标签基数泄漏"
     );
 }
 
 #[tokio::test]
-async fn test_shutdown_cancels_inflight_reconnect_attempt() {
-    let hang_entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let watch_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+async fn test_subscription_channel_close_invalidates_cell_and_next_request_recreates_lb() {
     let flaky = Arc::new(FlakyDiscoveryClient {
         attempts: std::sync::atomic::AtomicUsize::new(1),
         instances: vec![svc_inst("1")],
         watch_tx: ParkingMutex::new(None),
-        hang_watch: std::sync::atomic::AtomicBool::new(false),
-        hang_entered: hang_entered.clone(),
-        watch_dropped: watch_dropped.clone(),
     });
     let reg = LoadBalancerRegistry::new(StdHashMap::new());
     reg.set_discovery_client(flaky.clone() as Arc<dyn DiscoveryClient>);
-    let _lb = reg
+    let lb1 = reg
         .get_or_create_load_balancer("X")
         .await
         .expect("首次懒加载应成功");
+    assert!(!lb1.is_watch_closed());
+    assert!(reg.get_ready("X").is_some_and(|lb| Arc::ptr_eq(&lb, &lb1)));
 
-    flaky
-        .hang_watch
-        .store(true, std::sync::atomic::Ordering::Release);
+    // 释放发现层订阅发送端，模拟订阅通道进入终态
     *flaky.watch_tx.lock() = None;
-
-    tokio::time::timeout(std::time::Duration::from_secs(3), async {
-        while !hang_entered.load(std::sync::atomic::Ordering::Acquire) {
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("watch 任务应进入重连尝试");
-
-    reg.shutdown();
     tokio::time::timeout(std::time::Duration::from_secs(1), async {
-        while !watch_dropped.load(std::sync::atomic::Ordering::Acquire) {
+        while !lb1.is_watch_closed() || !reg.inner.cells.is_empty() {
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("停机必须取消进行中的 watch 重连尝试");
+    .expect("订阅通道关闭后 watch 任务应标记终止并回收注册表 cell");
+
+    assert!(
+        reg.get_ready("X").is_none(),
+        "终止订阅的负载均衡器不得继续从 ready_cache 返回"
+    );
+    assert!(
+        reg.active_balancers().is_empty(),
+        "终止订阅的负载均衡器不得出现在活跃快照中"
+    );
+
+    let lb2 = reg
+        .get_or_create_load_balancer("X")
+        .await
+        .expect("下一次请求应重新懒加载成功");
+    assert!(!Arc::ptr_eq(&lb1, &lb2), "应创建新的负载均衡器实例");
+    assert!(!lb2.is_watch_closed());
+    assert!(
+        reg.get_ready("X").is_some_and(|lb| Arc::ptr_eq(&lb, &lb2)),
+        "重建后的负载均衡器应重新进入 ready_cache"
+    );
 }
 
 #[tokio::test]
@@ -235,9 +240,6 @@ async fn test_lazy_load_failure_not_cached_then_recovers() {
         attempts: std::sync::atomic::AtomicUsize::new(0),
         instances: vec![svc_inst("1")],
         watch_tx: ParkingMutex::new(None),
-        hang_watch: std::sync::atomic::AtomicBool::new(false),
-        hang_entered: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-        watch_dropped: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     }) as Arc<dyn DiscoveryClient>;
     let composite: Arc<dyn DiscoveryClient> = Arc::new(CompositeDiscoveryClient::new(vec![flaky]));
     let reg = LoadBalancerRegistry::new(StdHashMap::new());

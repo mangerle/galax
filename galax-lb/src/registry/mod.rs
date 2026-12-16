@@ -4,6 +4,7 @@ mod tests;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
@@ -49,24 +50,101 @@ impl Drop for LbWatchTaskHandle {
     }
 }
 
+/// 注册表共享核心状态：由注册表与 watch 任务共同持有，使订阅终止清理无需额外后台任务。
+///
+/// # 设计原理（Why）
+/// watch 任务在发现通道关闭时需要立即回收对应 cell 并刷新无锁快照；将 cell 表与
+/// `ready_cache` 收口到共享内核后，后台任务可直接执行条件删除，不依赖额外消息通道或
+/// 延迟到下一次请求才清理，同时保持 `LoadBalancerRegistry` 外部接口不变。
+struct LoadBalancerRegistryInner {
+    cells: DashMap<String, LoadBalancerCell>,
+    ready_cache: ArcSwap<HashMap<String, Arc<ServiceLoadBalancer>>>,
+    ready_cache_lock: parking_lot::Mutex<()>,
+    next_watch_generation: AtomicU64,
+    active_watch_generations: parking_lot::Mutex<HashMap<String, u64>>,
+}
+
+impl LoadBalancerRegistryInner {
+    fn new() -> Self {
+        Self {
+            cells: DashMap::new(),
+            ready_cache: ArcSwap::new(Arc::new(HashMap::new())),
+            ready_cache_lock: parking_lot::Mutex::new(()),
+            next_watch_generation: AtomicU64::new(0),
+            active_watch_generations: parking_lot::Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn active_balancers(&self) -> HashMap<String, Arc<ServiceLoadBalancer>> {
+        let mut map = HashMap::with_capacity(self.cells.len());
+        for entry in self.cells.iter() {
+            if let Some(Ok((lb, _))) = entry.value().get()
+                && !lb.is_watch_closed()
+            {
+                map.insert(entry.key().clone(), lb.clone());
+            }
+        }
+        map
+    }
+
+    fn refresh_ready_cache(&self) {
+        let _guard = self.ready_cache_lock.lock();
+        self.ready_cache.store(Arc::new(self.active_balancers()));
+    }
+
+    /// 仅回收与指定负载均衡器指针一致的终止订阅 cell，避免误删重建后的新实例。
+    fn remove_terminated(&self, service_name: &str, lb: &Arc<ServiceLoadBalancer>) {
+        let removed = self.cells.remove_if(service_name, |_, cell| {
+            cell.get().is_some_and(
+                |result| matches!(result, Ok((current, _)) if Arc::ptr_eq(current, lb)),
+            )
+        });
+        if removed.is_some() {
+            self.refresh_ready_cache();
+        }
+    }
+
+    /// 登记一次 watch 任务启动并返回代际编号，用于隔离新旧任务的指标标签清理。
+    fn begin_watch(&self, service_name: &str) -> u64 {
+        let generation = self.next_watch_generation.fetch_add(1, Ordering::Relaxed);
+        self.active_watch_generations
+            .lock()
+            .insert(service_name.to_string(), generation);
+        generation
+    }
+
+    /// 仅当指定代际仍为当前活跃代际时移除记录并返回 `true`。
+    fn finish_watch(&self, service_name: &str, generation: u64) -> bool {
+        let mut active = self.active_watch_generations.lock();
+        if active.get(service_name).copied() == Some(generation) {
+            active.remove(service_name);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// 跨轮次健康检查全局最大并发探测服务数。
 const MAX_CONCURRENT_HEALTH_CHECKS: usize = 32;
-/// 服务实例 watch 重连单次建连超时。
-const WATCH_RECONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// 任务退出时统一清理 watch 连接状态指标。
 struct WatchGaugeGuard {
     service: String,
     metrics: Arc<LoadBalancerMetrics>,
+    registry: Arc<LoadBalancerRegistryInner>,
+    generation: u64,
 }
 
 impl Drop for WatchGaugeGuard {
     fn drop(&mut self) {
-        // 移除标签序列而非置 0，避免已回收服务在 Prometheus 中永久残留 0 值时间序列
-        let _ = self
-            .metrics
-            .watch_connected
-            .remove_label_values(&[&self.service]);
+        // 仅在当前代际仍归属本任务时移除标签序列，防止旧任务退出误删新任务已发布的指标
+        if self.registry.finish_watch(&self.service, self.generation) {
+            let _ = self
+                .metrics
+                .watch_connected
+                .remove_label_values(&[&self.service]);
+        }
     }
 }
 
@@ -86,15 +164,11 @@ pub struct LoadBalancerRegistry {
     /// 服务名 → 健康检查配置 的映射, 用于懒加载时构建健康检查器。
     /// 为 `None` 表示该服务不启用健康检查。
     health_check_configs: ArcSwap<HashMap<String, Option<HealthCheckConfig>>>,
-    /// 服务名 → [`OnceCell`]<LB> 的并发映射,单字段同时承担「热路径读」与「懒加载初始化」职责。
-    cells: DashMap<String, LoadBalancerCell>,
-    /// 已就绪服务的无锁只读快照缓存（供数据面 O(1) 纯无锁查找，免去 DashMap 分片锁竞争）。
-    ready_cache: ArcSwap<HashMap<String, Arc<ServiceLoadBalancer>>>,
-    /// 串行化 `ready_cache` 刷新，防止并发创建与 GC 互相覆盖快照。
-    ready_cache_lock: parking_lot::Mutex<()>,
+    /// 注册表共享内核：统一承载 cell 表、无锁 ready_cache 与 watch 任务代际状态。
+    inner: Arc<LoadBalancerRegistryInner>,
     /// 纳管退订、旧订阅清理等后台维护任务，禁止裸 spawn 后丢弃句柄。
     maintenance_tasks: parking_lot::Mutex<tokio::task::JoinSet<()>>,
-    /// 实例订阅任务共享的停机令牌，使重连退避能够响应优雅停机。
+    /// 实例订阅任务共享的停机令牌，使 watch 任务与维护任务能够响应优雅停机。
     shutdown: CancellationToken,
 }
 
@@ -102,7 +176,7 @@ impl Drop for LoadBalancerRegistry {
     fn drop(&mut self) {
         self.shutdown.cancel();
         self.maintenance_tasks.lock().abort_all();
-        for entry in self.cells.iter() {
+        for entry in self.inner.cells.iter() {
             if let Some(Ok((_, handle))) = entry.value().get() {
                 handle.abort();
             }
@@ -132,9 +206,7 @@ impl LoadBalancerRegistry {
             discovery_client: OnceCell::new(),
             service_policies: ArcSwap::new(Arc::new(service_policies)),
             health_check_configs: ArcSwap::new(Arc::new(HashMap::new())),
-            cells: DashMap::new(),
-            ready_cache: ArcSwap::new(Arc::new(HashMap::new())),
-            ready_cache_lock: parking_lot::Mutex::new(()),
+            inner: Arc::new(LoadBalancerRegistryInner::new()),
             maintenance_tasks: parking_lot::Mutex::new(tokio::task::JoinSet::new()),
             shutdown: CancellationToken::new(),
         }
@@ -152,15 +224,17 @@ impl LoadBalancerRegistry {
     }
 
     /// 热路径无锁查找已就绪的服务级负载均衡器（直接读取 `ready_cache`）。
+    ///
+    /// 订阅已终止的负载均衡器不会返回，调用方按未命中走懒加载重建路径。
     #[inline]
     pub fn get_ready(&self, service_name: &str) -> Option<Arc<ServiceLoadBalancer>> {
-        self.ready_cache.load().get(service_name).cloned()
+        let lb = self.inner.ready_cache.load().get(service_name).cloned()?;
+        (!lb.is_watch_closed()).then_some(lb)
     }
 
     /// 刷新 `ready_cache` 无锁快照（在构建、GC 回收等冷路径串行调用）。
     fn refresh_ready_cache(&self) {
-        let _guard = self.ready_cache_lock.lock();
-        self.ready_cache.store(Arc::new(self.active_balancers()));
+        self.inner.refresh_ready_cache();
     }
 
     /// 注入服务发现客户端抽象。重复注入会被忽略并告警。
@@ -177,13 +251,7 @@ impl LoadBalancerRegistry {
 
     /// 获取已加载的所有服务的负载均衡器快照，供控制台等查询运行时状态。
     pub fn active_balancers(&self) -> HashMap<String, Arc<ServiceLoadBalancer>> {
-        let mut map = HashMap::with_capacity(self.cells.len());
-        for entry in self.cells.iter() {
-            if let Some(Ok((lb, _))) = entry.value().get() {
-                map.insert(entry.key().clone(), lb.clone());
-            }
-        }
-        map
+        self.inner.active_balancers()
     }
 
     /// 获取或懒加载创建指定微服务的负载均衡器。
@@ -193,12 +261,17 @@ impl LoadBalancerRegistry {
     ) -> LoadBalancerRegistryResult<Arc<ServiceLoadBalancer>> {
         // 热路径:DashMap 分片读 + OnceCell::get 无锁读,命中即返回。
         // Ref 在 and_then 闭包内完成 get+clone 即 drop,不跨 await 持有分片读锁。
-        if let Some(lb) = self.cells.get(service_name).and_then(|entry| {
+        let existing = self.inner.cells.get(service_name).and_then(|entry| {
             entry
                 .get()
                 .and_then(|r| r.as_ref().ok().map(|(lb, _)| lb.clone()))
-        }) {
-            return Ok(lb);
+        });
+        if let Some(lb) = existing {
+            if !lb.is_watch_closed() {
+                return Ok(lb);
+            }
+            // 订阅已终止的缓存实例不可继续复用，回收后走冷路径重新建立订阅
+            self.inner.remove_terminated(service_name, &lb);
         }
 
         // discovery_client 由后台 Service 在启动时注入;未注入时(空配置窗口期)快速失败。
@@ -214,6 +287,7 @@ impl LoadBalancerRegistry {
         // 冷路径:取出(或首次创建)该服务的 OnceCell。
         // 关键:只 clone 出 Arc<OnceCell> 后立即 drop Entry 写锁,避免跨 await 持有分片写锁。
         let cell = self
+            .inner
             .cells
             .entry(service_name.to_string())
             .or_insert_with(|| Arc::new(OnceCell::new()))
@@ -263,7 +337,8 @@ impl LoadBalancerRegistry {
                 // 通过 remove_if 在同一分片锁内完成指针身份校验与删除:
                 // 构建期间其他请求可能已移除旧 cell 并重建出新 cell,分离的
                 // 先查后删会在并发下误删新 cell、使并发构建成果丢失。
-                self.cells
+                self.inner
+                    .cells
                     .remove_if(service_name, |_, value| Arc::ptr_eq(value, &cell));
                 Err(e.clone())
             }
@@ -272,7 +347,8 @@ impl LoadBalancerRegistry {
 
     /// 判断指定 cell 是否仍是注册表当前纳管的实例。
     fn is_current_cell(&self, service_name: &str, cell: &LoadBalancerCell) -> bool {
-        self.cells
+        self.inner
+            .cells
             .get(service_name)
             .is_some_and(|entry| Arc::ptr_eq(entry.value(), cell))
     }
@@ -336,9 +412,9 @@ impl LoadBalancerRegistry {
             service: service_name.to_string(),
             lb: lb.clone(),
             rx,
-            discovery_client: discovery_client.clone(),
             metrics: self.metrics.clone(),
             shutdown: self.shutdown.clone(),
+            registry: self.inner.clone(),
         })));
 
         Ok((lb, handle))
@@ -347,6 +423,7 @@ impl LoadBalancerRegistry {
     /// 回收已下线服务（不在 `active_services` 中）的负载均衡器与 watch 转发任务。
     pub fn gc_unused(&self, active_services: &HashSet<String>) -> usize {
         let stale_keys: Vec<String> = self
+            .inner
             .cells
             .iter()
             .filter(|entry| !active_services.contains(entry.key()))
@@ -358,7 +435,7 @@ impl LoadBalancerRegistry {
         let mut removed = Vec::new();
         for key in stale_keys {
             if !active_services.contains(&key)
-                && let Some((_, cell)) = self.cells.remove(&key)
+                && let Some((_, cell)) = self.inner.cells.remove(&key)
             {
                 if let Some(Ok((_, handle))) = cell.get() {
                     handle.abort();
@@ -401,9 +478,12 @@ impl LoadBalancerRegistry {
         let policies = self.service_policies.load();
 
         let mut updated = 0usize;
-        for entry in self.cells.iter() {
+        for entry in self.inner.cells.iter() {
             let svc = entry.key();
             if let Some(Ok((lb, _))) = entry.value().get() {
+                if lb.is_watch_closed() {
+                    continue;
+                }
                 let target_policy = policies.get(svc).copied().unwrap_or(LbPolicy::RoundRobin);
                 if lb.reconfigure_policy(target_policy) {
                     updated += 1;
@@ -429,92 +509,63 @@ struct LbWatchTaskParams {
     service: String,
     lb: Arc<ServiceLoadBalancer>,
     rx: tokio::sync::watch::Receiver<galax_discovery::InstanceSnapshot>,
-    discovery_client: Arc<dyn DiscoveryClient>,
     metrics: Arc<LoadBalancerMetrics>,
     shutdown: CancellationToken,
+    registry: Arc<LoadBalancerRegistryInner>,
 }
 
 /// 持续消费服务发现推送的实例快照并刷新对应负载均衡器。
 ///
-/// 当上游为 `CompositeDiscoveryClient` 时，子发现源的断线重连由发现层统一处理，
-/// 此处的重连兜底仅在直连单发现源或上游通道意外关闭时触发。
+/// # 设计原理（Why）
+/// 订阅维护与重连完全由发现层负责，本任务只消费已聚合的服务级快照。接收通道关闭代表
+/// 订阅终态：正常停机时安静退出；运行期非预期关闭时标记负载均衡器不可用并条件回收注册表
+/// cell，下一请求经懒加载重新建立订阅，避免在 LB 层重复维护重连状态机、错误重试已停机的
+/// 发现客户端，以及在新旧任务交接期间遗留陈旧快照。
 async fn run_lb_watch_task(params: LbWatchTaskParams) {
     let LbWatchTaskParams {
         service: svc,
         lb,
         mut rx,
-        discovery_client,
         metrics,
         shutdown,
+        registry,
     } = params;
+    let generation = registry.begin_watch(&svc);
     let _gauge_guard = WatchGaugeGuard {
         service: svc.clone(),
         metrics: metrics.clone(),
+        registry: registry.clone(),
+        generation,
     };
     metrics.watch_connected.with_label_values(&[&svc]).set(1);
 
-    'watch: loop {
+    loop {
         let changed = tokio::select! {
             _ = shutdown.cancelled() => break,
             changed = rx.changed() => changed,
         };
-        if changed.is_ok() {
-            let new_instances = rx.borrow().clone();
-            log::debug!(
-                "接收到服务 [service={}] 的实例变更推送事件（实例 {} 个），正在刷新本地负载均衡器...",
-                svc,
-                new_instances.len()
-            );
-            lb.update_instances_snapshot(&new_instances);
-            continue;
-        }
-
-        metrics.watch_connected.with_label_values(&[&svc]).set(0);
-        log::warn!("服务 [{}] 的实例变更 watch 已断开，开始自动重连", svc);
-        let mut retry_delay = std::time::Duration::from_secs(1);
-
-        loop {
-            tokio::select! {
-                _ = shutdown.cancelled() => break 'watch,
-                _ = tokio::time::sleep(retry_delay) => {}
+        match changed {
+            Ok(()) => {
+                let new_instances = rx.borrow().clone();
+                log::debug!(
+                    "接收到服务 [service={}] 的实例变更推送事件（实例 {} 个），正在刷新本地负载均衡器...",
+                    svc,
+                    new_instances.len()
+                );
+                lb.update_instances_snapshot(&new_instances);
             }
-            metrics.watch_reconnects.inc();
-            let attempt = tokio::select! {
-                _ = shutdown.cancelled() => break 'watch,
-                result = tokio::time::timeout(
-                    WATCH_RECONNECT_TIMEOUT,
-                    discovery_client.watch_service(&svc),
-                ) => result,
-            };
-            match attempt {
-                Ok(Ok(mut new_rx)) => {
-                    let instances = new_rx.borrow_and_update().clone();
-                    lb.update_instances_snapshot(&instances);
-                    metrics.watch_connected.with_label_values(&[&svc]).set(1);
-                    log::info!("服务 [{}] 的实例变更 watch 已恢复", svc);
-                    rx = new_rx;
-                    continue 'watch;
+            Err(_) => {
+                if shutdown.is_cancelled() {
+                    break;
                 }
-                Ok(Err(e)) => {
-                    metrics.watch_reconnect_failures.inc();
-                    log::warn!(
-                        "服务 [{}] 的实例变更 watch 重连失败，{} 秒后重试: {:?}",
-                        svc,
-                        retry_delay.as_secs(),
-                        e
-                    );
-                }
-                Err(_) => {
-                    metrics.watch_reconnect_failures.inc();
-                    log::warn!(
-                        "服务 [{}] 的实例变更 watch 重连超时({:?})，{} 秒后重试",
-                        svc,
-                        WATCH_RECONNECT_TIMEOUT,
-                        retry_delay.as_secs()
-                    );
-                }
+                lb.mark_watch_closed();
+                log::error!(
+                    "服务 [{}] 的实例变更订阅通道已终止，回收负载均衡器并等待下一次请求重新建立订阅",
+                    svc
+                );
+                registry.remove_terminated(&svc, &lb);
+                break;
             }
-            retry_delay = (retry_delay * 2).min(std::time::Duration::from_secs(30));
         }
     }
     log::debug!("服务 [{}] 实例变更 watch 监听任务已退出", svc);

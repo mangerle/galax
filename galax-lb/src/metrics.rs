@@ -13,8 +13,6 @@ pub struct LoadBalancerMetrics {
     pub(crate) registry: Registry,
     pub(crate) hc_failures: IntCounter,
     pub(crate) hc_recoveries: IntCounter,
-    pub(crate) watch_reconnects: IntCounter,
-    pub(crate) watch_reconnect_failures: IntCounter,
     pub(crate) watch_connected: IntGaugeVec,
 }
 
@@ -41,19 +39,9 @@ impl LoadBalancerMetrics {
             "健康检查恢复次数(实例恢复健康)",
             &registry
         )?;
-        let watch_reconnects = register_int_counter_with_registry!(
-            "galax_lb_instance_watch_reconnects_total",
-            "负载均衡实例订阅重连尝试累计次数",
-            &registry
-        )?;
-        let watch_reconnect_failures = register_int_counter_with_registry!(
-            "galax_lb_instance_watch_reconnect_failures_total",
-            "负载均衡实例订阅重连失败累计次数",
-            &registry
-        )?;
         let watch_connected = register_int_gauge_vec_with_registry!(
             "galax_lb_instance_watch_connected",
-            "负载均衡服务实例 watch 连接状态(1=已连接,0=已断开)",
+            "负载均衡服务实例 watch 订阅状态(1=活跃,任务退出后移除标签)",
             &["service"],
             &registry
         )?;
@@ -61,8 +49,6 @@ impl LoadBalancerMetrics {
             registry,
             hc_failures,
             hc_recoveries,
-            watch_reconnects,
-            watch_reconnect_failures,
             watch_connected,
         })
     }

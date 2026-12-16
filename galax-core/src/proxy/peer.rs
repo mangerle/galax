@@ -101,7 +101,7 @@ impl ProxyEngine {
             .matched_entry
             .as_ref()
             .and_then(|entry| entry.payload.service_slot);
-        let need_prebound = ctx.resolved_lb().is_none();
+        let need_prebound = ctx.resolved_lb().is_none_or(|lb| lb.is_watch_closed());
         let (prebound_lb, policy) = {
             let fallback_state;
             let state = match ctx.generation() {
@@ -126,11 +126,13 @@ impl ProxyEngine {
                 None => (None, None),
             }
         };
-        if let Some(prebound) = prebound_lb {
+        if let Some(prebound) = prebound_lb
+            && !prebound.is_watch_closed()
+        {
             ctx.set_resolved_lb(prebound);
         }
 
-        if ctx.resolved_lb().is_none() {
+        if ctx.resolved_lb().is_none_or(|lb| lb.is_watch_closed()) {
             let lb = self
                 .lb_registry()
                 .get_or_create_load_balancer(service_name)
