@@ -450,3 +450,54 @@ fn test_custom_bounds_not_overwritten_by_shared_pool_and_fork_keeps_budget() {
             .is_none()
     );
 }
+
+#[test]
+fn test_auth_cache_policy_blocks_mismatched_and_custom_auth_credentials() {
+    use super::filters::{AuthCachePolicy, evaluate_auth_cache_policy};
+    use pingora::http::RequestHeader;
+
+    let only_auth_vary = ResponseCachePlugin::new(ResponseCacheConfig {
+        vary_headers: vec!["Authorization".to_string()],
+        ..Default::default()
+    })
+    .unwrap();
+    let both_vary = ResponseCachePlugin::new(ResponseCacheConfig {
+        vary_headers: vec!["Authorization".to_string(), "Cookie".to_string()],
+        ..Default::default()
+    })
+    .unwrap();
+
+    // 1. 携带 Cookie 但 vary_headers 仅含 Authorization -> 必须 NeverCache
+    let mut cookie_req = RequestHeader::build("GET", b"/api/profile", None).unwrap();
+    cookie_req.insert_header("Cookie", "sid=user-a").unwrap();
+    let ctx_plain = PluginCtx::default();
+    assert_eq!(
+        evaluate_auth_cache_policy(&cookie_req, &ctx_plain, &only_auth_vary.runtime),
+        AuthCachePolicy::NeverCache,
+        "带 Cookie 请求在 vary_headers 仅含 Authorization 时必须禁止缓存"
+    );
+
+    // 2. 同时携带 Authorization 和 Cookie，且 vary_headers 仅含 Authorization -> 必须 NeverCache
+    let mut dual_req = RequestHeader::build("GET", b"/api/profile", None).unwrap();
+    dual_req.insert_header("Authorization", "Bearer a").unwrap();
+    dual_req.insert_header("Cookie", "sid=user-a").unwrap();
+    assert_eq!(
+        evaluate_auth_cache_policy(&dual_req, &ctx_plain, &only_auth_vary.runtime),
+        AuthCachePolicy::NeverCache
+    );
+    assert_eq!(
+        evaluate_auth_cache_policy(&dual_req, &ctx_plain, &both_vary.runtime),
+        AuthCachePolicy::VaryAuthenticated
+    );
+
+    // 3. 携带非标准认证凭据（如 ApiKey / ApiSignature）即使有 Authorization in vary 也必须 NeverCache
+    let mut custom_ctx = PluginCtx::default();
+    custom_ctx.mark_custom_auth_credentials();
+    let mut auth_req = RequestHeader::build("GET", b"/api/profile", None).unwrap();
+    auth_req.insert_header("Authorization", "Bearer a").unwrap();
+    assert_eq!(
+        evaluate_auth_cache_policy(&auth_req, &custom_ctx, &only_auth_vary.runtime),
+        AuthCachePolicy::NeverCache,
+        "非标准/已剥离认证凭据必须 Fail-Closed 禁止共享缓存"
+    );
+}

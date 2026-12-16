@@ -130,6 +130,12 @@ impl GatewayPlugin for JwtPlugin {
                 return Ok(PluginAction::reject(401, "Unauthorized", "缺少 JWT 凭证"));
             }
             ctx.set_has_auth_credentials(true);
+            if self.hide_credentials
+                || self.header_name != http::header::AUTHORIZATION
+                || self.query_name.is_some()
+            {
+                ctx.mark_custom_auth_credentials();
+            }
 
             // 2. 逐个候选解码:任一通过即放行(重复参数/多来源下首个失效不再误拒)。
             //    快路径: 无 inject_claims 时用 IgnoredAny 零 JSON AST 堆内存分配验证;

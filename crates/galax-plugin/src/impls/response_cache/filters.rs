@@ -73,6 +73,10 @@ impl GatewayPlugin for ResponseCachePlugin {
             if !self.request_is_cacheable(request) {
                 return Ok(PluginAction::Continue);
             }
+            let auth_policy = evaluate_auth_cache_policy(request, ctx, &self.runtime);
+            if matches!(auth_policy, AuthCachePolicy::NeverCache) {
+                return Ok(PluginAction::Continue);
+            }
             let method = request.method.as_str();
             let host = request
                 .headers
@@ -87,12 +91,12 @@ impl GatewayPlugin for ResponseCachePlugin {
                 request.uri.query(),
                 Some(&request.headers),
             );
-            let has_auth_credentials = request_has_auth_credentials(request, ctx);
-            if let Some(action) = self.cached_hit_action(request, &cache_key, has_auth_credentials)
-            {
+            if let Some(action) = self.cached_hit_action(request, &cache_key, auth_policy) {
                 return Ok(action);
             }
-            ctx.set_state(self.pending_state(cache_key, has_auth_credentials));
+            let requires_shared_auth_header =
+                matches!(auth_policy, AuthCachePolicy::VaryAuthenticated);
+            ctx.set_state(self.pending_state(cache_key, requires_shared_auth_header));
             Ok(PluginAction::Continue)
         })())
     }
@@ -124,7 +128,7 @@ impl GatewayPlugin for ResponseCachePlugin {
         }
 
         let cache_control = joined_cache_control(&upstream_response.headers);
-        if !authenticated_response_is_cacheable(ctx, runtime, cache_control.as_deref()) {
+        if !authenticated_response_is_cacheable(ctx, cache_control.as_deref()) {
             mark_skip(ctx);
             return Ok(());
         }
@@ -196,11 +200,11 @@ impl ResponseCachePlugin {
         &self,
         request: &RequestHeader,
         cache_key: &ResponseCacheKey,
-        has_auth_credentials: bool,
+        auth_policy: AuthCachePolicy,
     ) -> Option<PluginAction> {
         let entry = self.cache.get().get(cache_key)?;
         if entry.created_at.elapsed() > entry.ttl
-            || !authenticated_cache_entry_can_serve(&self.runtime, &entry, has_auth_credentials)
+            || !authenticated_cache_entry_can_serve(&entry, auth_policy)
         {
             return None;
         }
@@ -257,51 +261,67 @@ impl ResponseCachePlugin {
     }
 }
 
-fn request_has_auth_credentials(request: &RequestHeader, ctx: &PluginCtx) -> bool {
-    request.headers.contains_key(http::header::AUTHORIZATION)
-        || request.headers.contains_key(http::header::COOKIE)
-        || ctx.has_auth_credentials()
-        || ctx.original_query().is_some()
+/// 认证请求在响应缓存中的隔离策略（强类型枚举，杜绝不同认证维度失配时的跨用户泄露）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum AuthCachePolicy {
+    /// 无认证凭据的公开请求，允许常规共享缓存。
+    Public,
+    /// 请求携带的标准认证头（`Authorization` / `Cookie`）已全部纳入 `vary_headers`，
+    /// 仅在上游响应显式允许共享缓存（如 `Cache-Control: public`）时可读写缓存。
+    VaryAuthenticated,
+    /// 携带了未被 `vary_headers` 完整覆盖的标准认证头，或携带了 `ApiKey`/`ApiSignature`/
+    /// query/已剥离等非标准认证凭据，强制 Fail-Closed 禁止读写共享缓存。
+    NeverCache,
 }
 
-fn authenticated_cache_entry_can_serve(
-    runtime: &ResponseCacheRuntime,
-    entry: &CacheEntry,
-    has_auth_credentials: bool,
-) -> bool {
-    if !has_auth_credentials {
-        return true;
-    }
-    let auth_in_vary = runtime
-        .vary_headers
-        .iter()
-        .any(|header| *header == http::header::AUTHORIZATION || *header == http::header::COOKIE);
-    if !auth_in_vary {
-        return false;
-    }
-    cache_control_allows_shared_auth(entry.headers.iter().find_map(|(name, value)| {
-        (name == http::header::CACHE_CONTROL)
-            .then(|| value.to_str().ok())
-            .flatten()
-    }))
-}
-
-fn authenticated_response_is_cacheable(
+pub(super) fn evaluate_auth_cache_policy(
+    request: &RequestHeader,
     ctx: &PluginCtx,
     runtime: &ResponseCacheRuntime,
-    cache_control: Option<&str>,
-) -> bool {
+) -> AuthCachePolicy {
+    if ctx.has_custom_auth_credentials() || ctx.original_query().is_some() {
+        return AuthCachePolicy::NeverCache;
+    }
+    let has_authorization = request.headers.contains_key(http::header::AUTHORIZATION);
+    let has_cookie = request.headers.contains_key(http::header::COOKIE);
+    if !has_authorization && !has_cookie {
+        return if ctx.has_auth_credentials() {
+            AuthCachePolicy::NeverCache
+        } else {
+            AuthCachePolicy::Public
+        };
+    }
+    let vary_has_authorization = runtime.vary_headers.contains(&http::header::AUTHORIZATION);
+    let vary_has_cookie = runtime.vary_headers.contains(&http::header::COOKIE);
+    if (!has_authorization || vary_has_authorization) && (!has_cookie || vary_has_cookie) {
+        AuthCachePolicy::VaryAuthenticated
+    } else {
+        AuthCachePolicy::NeverCache
+    }
+}
+
+fn authenticated_cache_entry_can_serve(entry: &CacheEntry, auth_policy: AuthCachePolicy) -> bool {
+    match auth_policy {
+        AuthCachePolicy::Public => true,
+        AuthCachePolicy::NeverCache => false,
+        AuthCachePolicy::VaryAuthenticated => {
+            cache_control_allows_shared_auth(entry.headers.iter().find_map(|(name, value)| {
+                (name == http::header::CACHE_CONTROL)
+                    .then(|| value.to_str().ok())
+                    .flatten()
+            }))
+        }
+    }
+}
+
+fn authenticated_response_is_cacheable(ctx: &PluginCtx, cache_control: Option<&str>) -> bool {
     let Some(state) = ctx.get_state::<PendingCacheState>() else {
         return true;
     };
     if !state.has_auth_header {
         return true;
     }
-    let auth_in_vary = runtime
-        .vary_headers
-        .iter()
-        .any(|header| *header == http::header::AUTHORIZATION || *header == http::header::COOKIE);
-    auth_in_vary && cache_control_allows_shared_auth(cache_control)
+    cache_control_allows_shared_auth(cache_control)
 }
 
 fn cache_control_allows_shared_auth(cache_control: Option<&str>) -> bool {

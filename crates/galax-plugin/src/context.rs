@@ -223,6 +223,9 @@ struct RequestMeta {
     original_query: Option<String>,
     /// 请求是否携带身份认证凭据
     has_auth_credentials: bool,
+    /// 请求是否携带非标准认证凭据（如 API Key、签名、自定义 JWT 头或已被前置插件剥离的凭据），
+    /// 供 `ResponseCache` 执行 Fail-Closed 认证隔离，避免跨用户共享缓存。
+    has_custom_auth_credentials: bool,
     /// 是否为 WebSocket 请求
     is_websocket: bool,
     /// 是否为长连接请求（如 SSE）
@@ -664,6 +667,19 @@ impl PluginCtx {
     #[inline]
     pub fn set_original_path(&mut self, original_path: String) {
         self.request.original_path = Some(original_path);
+    }
+
+    /// 标记当前请求携带了非标准或已剥离的认证凭据，禁止共享响应缓存。
+    #[inline]
+    pub(crate) fn mark_custom_auth_credentials(&mut self) {
+        self.request.has_auth_credentials = true;
+        self.request.has_custom_auth_credentials = true;
+    }
+
+    /// 返回当前请求是否携带非标准或已剥离的认证凭据。
+    #[inline]
+    pub(crate) fn has_custom_auth_credentials(&self) -> bool {
+        self.request.has_custom_auth_credentials
     }
 
     /// 记录请求是否携带身份认证凭据。
