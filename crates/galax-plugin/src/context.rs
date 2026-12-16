@@ -4,6 +4,7 @@ use crate::slot_state::{PluginSlotState, SlotState};
 use bytes::Bytes;
 use galax_model::ServiceInstance;
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -143,6 +144,9 @@ struct OutcomeMeta {
 ///
 /// 内部字段按热/冷路径分离：热路径核心字段内联存储，Body 缓冲/JSON 缓存/gRPC 等冷路径字段
 /// 延迟装入 `cold: Option<Box<ColdPluginExt>>`。
+///
+/// `slot_states` 底层缓冲通过线程本地有界池跨请求复用（见 [`SLOT_STATE_POOL_BUDGET`]），
+/// 避免高并发下有状态插件请求反复触发 `Vec` 扩容分配，同时保持 `PluginCtx` 本身体积不变。
 #[derive(Default)]
 pub struct PluginCtx {
     /// 请求标识、连接属性与认证标记
@@ -157,6 +161,59 @@ pub struct PluginCtx {
     slot_states: Vec<Option<SlotState>>,
     /// 冷路径按需扩展状态（零初始化堆分配）
     cold: Option<Box<ColdPluginExt>>,
+}
+
+/// 每线程复用的槽位状态缓冲总容量预算（槽位个数）。
+const SLOT_STATE_POOL_BUDGET: usize = 512;
+/// 每线程最多缓存的槽位状态缓冲数量。
+const SLOT_STATE_POOL_MAX_BUFFERS: usize = 32;
+
+/// 线程本地插件槽位状态缓冲池（有界容量，随线程生命周期自动回收）。
+#[derive(Default)]
+struct SlotStatePool {
+    buffers: Vec<Vec<Option<SlotState>>>,
+    total_capacity: usize,
+}
+
+thread_local! {
+    static SLOT_STATE_POOL: RefCell<SlotStatePool> = RefCell::new(SlotStatePool::default());
+}
+
+/// 从线程本地池取出可复用缓冲；线程析构阶段安全降级为空缓冲。
+fn take_slot_state_buffer() -> Vec<Option<SlotState>> {
+    SLOT_STATE_POOL
+        .try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            let Some(mut buffer) = pool.buffers.pop() else {
+                return Vec::new();
+            };
+            pool.total_capacity = pool.total_capacity.saturating_sub(buffer.capacity());
+            buffer.clear();
+            buffer
+        })
+        .unwrap_or_default()
+}
+
+/// 请求上下文析构时将槽位状态缓冲归还线程本地池（超预算直接释放，防止线程占用无限膨胀）。
+impl Drop for PluginCtx {
+    fn drop(&mut self) {
+        let mut buffer = std::mem::take(&mut self.slot_states);
+        let capacity = buffer.capacity();
+        if capacity == 0 {
+            return;
+        }
+        // 归还缓冲池前必须清空槽位状态，确保插件状态中的 RAII 守卫与内存预算立即释放。
+        buffer.clear();
+        let _ = SLOT_STATE_POOL.try_with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.buffers.len() < SLOT_STATE_POOL_MAX_BUFFERS
+                && pool.total_capacity.saturating_add(capacity) <= SLOT_STATE_POOL_BUDGET
+            {
+                pool.total_capacity += capacity;
+                pool.buffers.push(buffer);
+            }
+        });
+    }
 }
 
 /// 请求元数据只读视图：插件与内核通过该领域接口读取请求标识、连接属性与认证标记。
@@ -412,10 +469,9 @@ impl PluginCtx {
     }
     /// 创建已绑定活跃槽位的上下文（供执行器或测试初始化使用）。
     pub fn with_active_slot(slot: usize) -> Self {
-        Self {
-            current_slot: Some(slot),
-            ..Self::default()
-        }
+        let mut ctx = Self::default();
+        ctx.current_slot = Some(slot);
+        ctx
     }
 
     /// 切换当前活跃的插件槽位索引（由核心引擎在调用插件钩子前设置）。
@@ -438,6 +494,9 @@ impl PluginCtx {
             log::error!("插件状态写入失败: 当前未设置活跃插件槽位");
             return false;
         };
+        if self.slot_states.is_empty() {
+            self.slot_states = take_slot_state_buffer();
+        }
         if self.slot_states.len() <= slot {
             self.slot_states.resize_with(slot + 1, || None);
         }
@@ -800,5 +859,49 @@ mod tests {
             0,
             "上下文析构后所有盒装与内联槽位状态均应精准释放"
         );
+    }
+
+    #[test]
+    fn test_slot_state_buffer_is_reused_across_request_contexts() {
+        SLOT_STATE_POOL.with(|pool| {
+            *pool.borrow_mut() = SlotStatePool::default();
+        });
+        let mut first = PluginCtx::with_active_slot(0);
+        assert!(first.set_state(TrafficRoutingState {
+            active_tag: "first".to_string(),
+        }));
+        let pointer = first.slot_states.as_ptr();
+        let capacity = first.slot_states.capacity();
+        assert!(capacity >= 1);
+        drop(first);
+
+        let mut second = PluginCtx::with_active_slot(0);
+        assert!(second.set_state(TrafficRoutingState {
+            active_tag: "second".to_string(),
+        }));
+        assert_eq!(
+            second.slot_states.as_ptr(),
+            pointer,
+            "同线程后续请求必须复用线程本地槽位状态缓冲，避免再次分配"
+        );
+        assert_eq!(second.slot_states.capacity(), capacity);
+    }
+
+    #[test]
+    fn test_slot_state_buffer_pool_is_bounded() {
+        SLOT_STATE_POOL.with(|pool| {
+            *pool.borrow_mut() = SlotStatePool::default();
+        });
+        for idx in 0..(SLOT_STATE_POOL_MAX_BUFFERS + 8) {
+            let mut ctx = PluginCtx::with_active_slot(0);
+            assert!(ctx.set_state(TrafficRoutingState {
+                active_tag: format!("ctx-{idx}"),
+            }));
+        }
+        SLOT_STATE_POOL.with(|pool| {
+            let pool = pool.borrow();
+            assert!(pool.buffers.len() <= SLOT_STATE_POOL_MAX_BUFFERS);
+            assert!(pool.total_capacity <= SLOT_STATE_POOL_BUDGET);
+        });
     }
 }
