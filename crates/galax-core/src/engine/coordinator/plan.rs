@@ -1,12 +1,9 @@
-//! 增量配置编译计划推导、修订号判旧与锁外预取辅助逻辑。
+//! 增量配置编译计划推导、修订号判旧与预取辅助逻辑。
 
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::HashMap;
 
-use galax_config::{ChangeMask, DiscoveryDiff};
-use galax_model::{HealthCheckConfig, LbPolicy, RuntimeConfig, ServiceName};
-
-use super::super::GatewayGeneration;
+use galax_config::ChangeMask;
+use galax_model::{HealthCheckConfig, LbPolicy, RuntimeConfig};
 
 pub(super) type LbConfigMaps = (
     HashMap<String, LbPolicy>,
@@ -65,19 +62,6 @@ impl RebuildPlan {
     }
 }
 
-/// 增量应用上下文（在预检、编译、锁内提交与锁外收尾之间单一传递）。
-pub(super) struct IncrementalApplyCtx {
-    pub(super) config: Arc<RuntimeConfig>,
-    pub(super) mask: ChangeMask,
-    pub(super) discovery: DiscoveryDiff,
-    pub(super) local_revision: u64,
-    pub(super) effective_mask: ChangeMask,
-    pub(super) discovered: Arc<HashSet<ServiceName>>,
-    pub(super) prev: Arc<GatewayGeneration>,
-    pub(super) plan: RebuildPlan,
-    pub(super) is_full_reload: bool,
-}
-
 /// 从动态配置中提取服务级负载均衡策略与健康检查配置映射。
 pub(super) fn extract_lb_configs(config: &RuntimeConfig) -> LbConfigMaps {
     let mut policies = HashMap::with_capacity(config.services.len());
@@ -109,18 +93,4 @@ pub(super) fn should_prefetch_mcp(config: &RuntimeConfig, effective_mask: Change
     }
     effective_mask.contains(ChangeMask::SERVICES)
         && config.mcp_services.iter().any(|svc| svc.enabled)
-}
-
-/// 记录提交后仍需进行的发现同步维度。
-pub(super) fn update_pending_discovery_mask(
-    pending: &parking_lot::Mutex<ChangeMask>,
-    needs_full_discovery_sync: bool,
-    discovery: &DiscoveryDiff,
-) {
-    let mut dirty = pending.lock();
-    if needs_full_discovery_sync || !discovery.is_empty() {
-        *dirty = ChangeMask::DISCOVERY;
-    } else {
-        *dirty = ChangeMask::EMPTY;
-    }
 }

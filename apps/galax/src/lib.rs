@@ -273,9 +273,8 @@ pub fn run_with_opt(opt: Opt) -> Result<()> {
     info!("已加载启动配置文件: {}", config_path);
     info!("正在初始化 Galax 网关引擎...");
 
-    // 2. 构建负载均衡器注册表:初始策略为空(discovery_client 由后台服务延迟注入,
-    //    策略由控制面配置监听循环加载初始配置后经 apply_policies 热切换)。
-    let lb_registry = Arc::new(LoadBalancerRegistry::default());
+    // 2. 配置只读视图句柄；负载均衡注册表由 Gateway 独占创建并注入 Composite 发现客户端，
+    //    控制面配置监听循环加载初始配置后经 apply_policies 热切换策略。
     let config_view_handle = ConfigViewHandle::default();
 
     // 3. 初始化网关引擎:以空配置启动。控制面配置监听循环应用初始配置后开始接受流量。
@@ -286,11 +285,11 @@ pub fn run_with_opt(opt: Opt) -> Result<()> {
     };
 
     let gateway = Arc::new(Gateway::new(
-        lb_registry.clone(),
         RuntimeConfig::default(),
         config.timeout.clone(),
         default_cert_paths,
     )?);
+    let lb_registry = gateway.lb_registry();
 
     // 4. 组装 Pingora 服务器:移交 config 所有权,内部完成系统信息构造、pingora 段消费
     //    与全部服务挂载;时序约束收敛于 assemble_server 内。

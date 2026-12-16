@@ -1,21 +1,21 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use prometheus::proto::MetricFamily;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
-use galax_config::ChangeMask;
 use galax_discovery::{CompositeDiscoveryClient, DiscoveryClient};
 use galax_lb::{LoadBalancerRegistry, ServiceLoadBalancer};
 use galax_mcp::McpGatewaySnapshot;
-use galax_model::{DiscoveryConfig, RuntimeConfig, ServiceName, TimeoutConfig};
+use galax_model::{RuntimeConfig, TimeoutConfig};
 use galax_plugin::{PluginBuildContext, ServiceEndpointResolver};
+
+use coordinator::ControlPlaneCoordinator;
 
 use crate::proxy::timeout::GlobalTimeouts;
 use crate::resources::GatewayResources;
@@ -99,33 +99,27 @@ impl ProxyEngine {
     }
 }
 
-/// 控制面协调状态（仅由后台控制面与控制台使用，彻底隔离于数据面热路径）。
-pub(crate) struct ControlPlane {
-    pub(super) discovered_services: Arc<ArcSwap<HashSet<ServiceName>>>,
-    pub(super) synced_discovery_sources: Arc<parking_lot::Mutex<HashMap<String, DiscoveryConfig>>>,
-    /// 控制面唯一写通道：所有配置、超时、发现集合与路由快照变更均由此锁串行化。
-    pub(crate) state_mutex: Arc<tokio::sync::Mutex<()>>,
-    /// 发现源对账独立串行锁：避免旧批次在锁外删除新批次刚加入的源。
-    pub(super) discovery_write_lock: Arc<tokio::sync::Mutex<()>>,
-    pub(super) rebuild_fail_count: Arc<AtomicU64>,
-    pub(super) default_cert_paths: Option<(String, String)>,
-    /// 热更新失败时累积待重试的脏维度掩码，防止 Store 基线推进导致永久状态漂移。
-    pub(super) pending_dirty_mask: Arc<parking_lot::Mutex<ChangeMask>>,
-}
-
-/// 网关运行时：由只读数据面 [`ProxyEngine`] 与控制面 [`ControlPlane`] 组合而成。
+/// 网关运行时：由只读数据面 [`ProxyEngine`] 与控制面 [`ControlPlaneCoordinator`] 组合而成。
 #[derive(Clone)]
 pub struct Gateway {
     /// 轻量化数据面代理引擎
     engine: ProxyEngine,
-    /// 控制面协调状态
-    control: Arc<ControlPlane>,
+    /// 控制面协调器（统一承载控制面锁、脏维度与发现同步状态）
+    control: Arc<ControlPlaneCoordinator>,
 }
 
 impl Gateway {
     /// 创建一个新的网关实例。
+    ///
+    /// # 设计原理（Why）
+    /// 负载均衡注册表由 Gateway 内部独占创建并注入唯一的 `CompositeDiscoveryClient`，
+    /// 外部通过 [`Gateway::lb_registry`] 获取共享句柄。相比接收外部注册表再运行期
+    /// `bail!` 检查是否已预注入发现客户端，该构造方式从 API 层面消除了“预注入外部
+    /// 发现客户端”的非法状态，避免组合根出现两阶段 Injection 时序约束。
+    ///
+    /// # Errors
+    /// 初始配置路由/插件/TLS 编译失败或 Prometheus 指标注册失败时返回错误。
     pub fn new(
-        lb_registry: Arc<LoadBalancerRegistry>,
         initial_config: RuntimeConfig,
         timeout_config: TimeoutConfig,
         default_cert_paths: Option<(String, String)>,
@@ -133,6 +127,7 @@ impl Gateway {
         let global_timeouts_val = GlobalTimeouts::from_config(&timeout_config);
         let resources =
             Arc::new(GatewayResources::try_new().context("初始化网关实例级 Prometheus 指标失败")?);
+        let lb_registry = Arc::new(LoadBalancerRegistry::default());
 
         let default_paths = default_cert_paths
             .as_ref()
@@ -144,11 +139,6 @@ impl Gateway {
             .with_body_budget(resources.body_budget.clone())
             .with_response_cache(resources.response_cache.clone()),
         );
-        if lb_registry.discovery_client().is_some() {
-            bail!(
-                "LoadBalancerRegistry 已注入外部发现客户端，Gateway 必须独占并注入 CompositeDiscoveryClient"
-            );
-        }
         let discovery = Arc::new(CompositeDiscoveryClient::new(vec![]));
         lb_registry.set_discovery_client(discovery.clone() as Arc<dyn DiscoveryClient>);
         let session_registry = Arc::new(galax_mcp::SessionRegistry::with_queue_budget(
@@ -191,15 +181,7 @@ impl Gateway {
             lifecycle: lifecycle::Lifecycle::new(),
         };
 
-        let control = Arc::new(ControlPlane {
-            discovered_services: Arc::new(ArcSwap::new(Arc::new(HashSet::new()))),
-            synced_discovery_sources: Arc::new(parking_lot::Mutex::new(HashMap::new())),
-            state_mutex: Arc::new(tokio::sync::Mutex::new(())),
-            discovery_write_lock: Arc::new(tokio::sync::Mutex::new(())),
-            rebuild_fail_count: Arc::new(AtomicU64::new(0)),
-            default_cert_paths,
-            pending_dirty_mask: Arc::new(parking_lot::Mutex::new(ChangeMask::default())),
-        });
+        let control = Arc::new(ControlPlaneCoordinator::new(default_cert_paths));
 
         Ok(Self { engine, control })
     }
@@ -207,6 +189,11 @@ impl Gateway {
     /// 构造仅包含数据面热路径句柄的轻量化 [`ProxyEngine`]。
     pub fn proxy_engine(&self) -> ProxyEngine {
         self.engine.clone()
+    }
+
+    /// 返回当前代际的负载均衡注册表共享句柄（由 Gateway 独占创建并注入内部发现客户端）。
+    pub fn lb_registry(&self) -> Arc<LoadBalancerRegistry> {
+        self.engine.lb_registry()
     }
 
     /// 获取网关全局停机取消令牌。
@@ -233,12 +220,12 @@ impl Gateway {
         self.engine.session_registry().shutdown();
     }
 
-    /// 热更新全局默认超时基线，并持 `state_mutex` 重建完整路由快照后一次提交。
+    /// 热更新全局默认超时基线，持协调器状态写锁编译策略补丁并派生提交新代际。
     ///
     /// # Errors
-    /// 路由快照重建失败时保留旧超时基线与旧状态，并登记待重试脏维度。
+    /// 策略补丁编译任务异常退出时保留旧超时基线与旧状态。
     pub(crate) async fn update_global_timeouts(&self, tc: &TimeoutConfig) -> Result<()> {
-        let _guard = self.control.state_mutex.lock().await;
+        let _guard = self.control.lock_state().await;
         let new_global = GlobalTimeouts::from_config(tc);
         let current = self.engine.state.load_full();
         let current_for_derive = current.clone();
@@ -260,12 +247,12 @@ impl Gateway {
 
     /// 是否存在等待下一次配置事件驱动重试的脏维度。
     pub(crate) fn has_pending_dirty(&self) -> bool {
-        !self.control.pending_dirty_mask.lock().is_empty()
+        self.control.has_pending_dirty()
     }
 
     /// 读取 [`try_build_state`] 失败累计次数
     pub fn rebuild_fail_count(&self) -> u64 {
-        self.control.rebuild_fail_count.load(Ordering::Relaxed)
+        self.control.rebuild_fail_count()
     }
 
     /// 标记网关已完成权威配置提交并可用于数据面流量。

@@ -170,12 +170,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_metrics_response_encodes_off_async_worker() {
-        let lb_registry = Arc::new(galax_lb::LoadBalancerRegistry::new(
-            std::collections::HashMap::new(),
-        ));
         let gateway = Arc::new(
             Gateway::new(
-                lb_registry,
                 galax_model::RuntimeConfig::default(),
                 galax_model::TimeoutConfig::default(),
                 None,

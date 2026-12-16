@@ -1,3 +1,8 @@
+//! 服务发现源对账与动态兜底路由重建。
+//!
+//! 发现源的增删改同步由独立的 `discovery_write_lock` 串行化；动态兜底路由重建
+//! 复用协调器统一的乐观提交原语，确保与配置热更新在同一状态锁边界下原子发布。
+
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -9,11 +14,13 @@ use galax_discovery::{
 use galax_model::{DiscoveryConfig, ServiceName};
 use tokio_util::sync::CancellationToken;
 
-use super::{Gateway, build_dynamic_routes, collect_active_lb_services};
-use crate::engine::{DynamicRoutesParams, GenerationPatch, PolicySnapshot, RouteSnapshot};
-
-/// 动态路由锁外编译最大重试次数。
-const MAX_DYNAMIC_ROUTE_COMPILE_ATTEMPTS: usize = 3;
+use super::{
+    Gateway, LockedCommitOutcome, MAX_OPTIMISTIC_ATTEMPTS, build_dynamic_routes,
+    collect_active_lb_services,
+};
+use crate::engine::{
+    DynamicRoutesParams, GatewayGeneration, GenerationPatch, PolicySnapshot, RouteSnapshot,
+};
 
 /// 单个服务发现源并发构建任务的返回三元组（源 ID、配置、构建结果）。
 type DiscoveryClientBuildItem = (
@@ -75,10 +82,7 @@ impl Gateway {
                 .discovery_client_handle()
                 .add_client(client)
                 .await;
-            self.control
-                .synced_discovery_sources
-                .lock()
-                .insert(id.to_string(), source.clone());
+            self.control.mark_discovery_source_synced(id, source);
         } else {
             log::info!("发现源 [id={}] 在构建期间已变更或停用，丢弃旧构建结果", id);
         }
@@ -90,7 +94,7 @@ impl Gateway {
     /// 始终以 `engine.state` 最新快照的 `discovery_sources` 为权威目标，防止晚到的旧批次
     /// 误删新批次刚加入的源；同时仅对缺失或配置内容发生变化的源触发重建，避免全量重连风暴。
     pub(super) async fn sync_discovery_sources(&self) -> bool {
-        let _discovery_guard = self.control.discovery_write_lock.lock().await;
+        let _discovery_guard = self.control.lock_discovery_sync().await;
         let composite = self.engine.discovery_client_handle();
         let target_sources = self
             .engine
@@ -110,22 +114,19 @@ impl Gateway {
             if !target_ids.contains(id.as_str()) {
                 log::info!("发现源已停用或移除 [id={}]", id);
                 composite.remove_client(id).await;
-                self.control.synced_discovery_sources.lock().remove(id);
+                self.control.forget_discovery_source(id);
             }
         }
 
-        let to_add: Vec<DiscoveryConfig> = {
-            let synced = self.control.synced_discovery_sources.lock();
-            target_sources
-                .iter()
-                .filter(|source| {
-                    source.is_enabled()
-                        && (!current_ids.contains(source.id())
-                            || synced.get(source.id()) != Some(*source))
-                })
-                .cloned()
-                .collect()
-        };
+        let to_add: Vec<DiscoveryConfig> = target_sources
+            .iter()
+            .filter(|source| {
+                source.is_enabled()
+                    && (!current_ids.contains(source.id())
+                        || !self.control.is_discovery_source_synced(source))
+            })
+            .cloned()
+            .collect();
         if to_add.is_empty() {
             return true;
         }
@@ -153,7 +154,7 @@ impl Gateway {
 
     /// 应用发现源增删事件，返回本轮是否全部成功。
     pub(super) async fn apply_discovery_source_events(&self, discovery: &DiscoveryDiff) -> bool {
-        let _discovery_guard = self.control.discovery_write_lock.lock().await;
+        let _discovery_guard = self.control.lock_discovery_sync().await;
         let composite = self.engine.discovery_client_handle();
         let current_meta = self.engine.state.load_full().control_meta().clone();
         let mut any_failed = false;
@@ -168,7 +169,7 @@ impl Gateway {
                 continue;
             }
             let removed = composite.remove_client(id).await;
-            self.control.synced_discovery_sources.lock().remove(id);
+            self.control.forget_discovery_source(id);
             log::info!("发现源已删除 [id={}, removed={}]", id, removed);
         }
 
@@ -176,10 +177,7 @@ impl Gateway {
         for source in &discovery.upserted {
             if !source.is_enabled() {
                 let removed = composite.remove_client(source.id()).await;
-                self.control
-                    .synced_discovery_sources
-                    .lock()
-                    .remove(source.id());
+                self.control.forget_discovery_source(source.id());
                 log::info!("发现源已停用 [id={}, removed={}]", source.id(), removed);
             } else {
                 to_build.push(source.clone());
@@ -212,96 +210,121 @@ impl Gateway {
     /// 全量替换服务发现衍生的服务名集合。
     pub(crate) async fn replace_discovered_services(&self, services: HashSet<String>) -> bool {
         let valid_services = Arc::new(validate_discovered_services(services));
-        for _ in 0..MAX_DYNAMIC_ROUTE_COMPILE_ATTEMPTS {
+        for _ in 0..MAX_OPTIMISTIC_ATTEMPTS {
             let prev = self.engine.state.load_full();
-            let control_meta = prev.control_meta().clone();
-            let route_registry = prev.route_registry().clone();
-            let global_timeouts = prev.global_timeouts().clone();
-            let global_plugin_chain = prev.global_plugin_chain().clone();
-            let lb_registry = prev.runtime().lb_registry.clone();
-            let prev_policy_slots = prev.policy_slots().clone();
-            let services_for_build = valid_services.clone();
-            let prev_dynamic_routes = prev.dynamic_routes().clone();
             let compile_base = prev.clone();
-            let build_result = tokio::task::spawn_blocking(move || {
-                let mut policy_slots = (*prev_policy_slots).clone();
-                let routes = build_dynamic_routes(DynamicRoutesParams {
-                    route_registry: &route_registry,
-                    services: &control_meta.services,
-                    discovered: &services_for_build,
-                    global_plugin_chain: &global_plugin_chain,
-                    prev_dynamic_routes: Some(prev_dynamic_routes.as_ref()),
-                    policy_slots: Some(&mut policy_slots),
-                });
-                let policies = policy_slots.ensure_and_build_service_policies(
-                    &control_meta.services,
-                    &services_for_build,
-                    &lb_registry,
-                    &global_timeouts,
-                );
-                let timeout_policies =
-                    policy_slots.build_route_timeout_policies(&policies, &global_timeouts);
-                (routes, policies, timeout_policies, Arc::new(policy_slots))
-            })
-            .await;
-            let (dynamic_routes, service_policies, route_timeout_policies, policy_slots) =
-                match build_result {
-                    Ok(quad) => quad,
+            let (routes, policies) =
+                match compile_discovered_route_snapshots(prev, Arc::clone(&valid_services)).await {
+                    Ok(snapshots) => snapshots,
                     Err(error) => {
-                        let error = anyhow::anyhow!("服务发现动态路由重建任务 join 失败: {error}");
                         self.handle_rebuild_failure("服务发现路由", &error);
                         return false;
                     }
                 };
-
-            let _guard = self.control.state_mutex.lock().await;
-            if !Arc::ptr_eq(&self.engine.state.load_full(), &compile_base) {
-                drop(_guard);
-                continue;
+            match self
+                .commit_discovered_route_snapshots(
+                    &compile_base,
+                    routes,
+                    policies,
+                    Arc::clone(&valid_services),
+                )
+                .await
+            {
+                LockedCommitOutcome::Committed((merged_count, base_routes_count)) => {
+                    self.handle_rebuild_success(
+                        merged_count,
+                        base_routes_count,
+                        valid_services.len(),
+                    );
+                    return true;
+                }
+                LockedCommitOutcome::Conflict => continue,
+                LockedCommitOutcome::Stale => return false,
             }
-            let discovered_count = valid_services.len();
-            let routes = RouteSnapshot::new(
-                compile_base.route_registry().clone(),
-                Arc::new(dynamic_routes),
-                compile_base.global_plugin_chain().clone(),
-            );
-            let policies = PolicySnapshot::new(
-                policy_slots,
-                service_policies,
-                route_timeout_policies,
-                compile_base.default_peer_policies().clone(),
-                compile_base.global_timeouts().clone(),
-            );
-            let new_state = Arc::new(
-                compile_base.derive(
-                    GenerationPatch::new()
-                        .with_routes(routes)
-                        .with_policies(policies),
-                ),
-            );
-            let merged_count =
-                new_state.route_registry().route_count() + new_state.dynamic_routes().len();
-            let base_routes_count = new_state.route_registry().route_count();
-
-            self.control
-                .discovered_services
-                .store(valid_services.clone());
-            self.engine.state.store(new_state.clone());
-            let active_services = collect_active_lb_services(
-                new_state.route_registry(),
-                &self.control.discovered_services.load(),
-            );
-            self.engine.lb_registry().gc_unused(&active_services);
-            drop(_guard);
-
-            self.handle_rebuild_success(merged_count, base_routes_count, discovered_count);
-            return true;
         }
 
-        let error = anyhow::anyhow!("服务发现动态路由编译连续遇到并发状态变化");
+        let error = anyhow::anyhow!(
+            "服务发现动态路由编译连续 {} 次遇到并发状态变化",
+            MAX_OPTIMISTIC_ATTEMPTS
+        );
         self.handle_rebuild_failure("服务发现路由", &error);
         false
     }
+
+    /// 在协调器状态锁下核对基础快照并原子提交发现路由新代际。
+    async fn commit_discovered_route_snapshots(
+        &self,
+        compile_base: &Arc<GatewayGeneration>,
+        routes: RouteSnapshot,
+        policies: PolicySnapshot,
+        valid_services: Arc<HashSet<ServiceName>>,
+    ) -> LockedCommitOutcome<(usize, usize)> {
+        self.control
+            .commit_if_base_current(&self.engine.state, compile_base, |current| {
+                let new_state = Arc::new(
+                    current.derive(
+                        GenerationPatch::new()
+                            .with_routes(routes)
+                            .with_policies(policies),
+                    ),
+                );
+                let merged_count =
+                    new_state.route_registry().route_count() + new_state.dynamic_routes().len();
+                let base_routes_count = new_state.route_registry().route_count();
+                self.control
+                    .store_discovered_services(Arc::clone(&valid_services));
+                self.engine.state.store(new_state.clone());
+                let active_services = collect_active_lb_services(
+                    new_state.route_registry(),
+                    &self.control.discovered_services(),
+                );
+                self.engine.lb_registry().gc_unused(&active_services);
+                LockedCommitOutcome::Committed((merged_count, base_routes_count))
+            })
+            .await
+    }
+}
+
+/// 锁外编译发现路由子快照（动态兜底路由与配套服务/超时策略）。
+async fn compile_discovered_route_snapshots(
+    prev: Arc<GatewayGeneration>,
+    valid_services: Arc<HashSet<ServiceName>>,
+) -> anyhow::Result<(RouteSnapshot, PolicySnapshot)> {
+    tokio::task::spawn_blocking(move || -> anyhow::Result<(RouteSnapshot, PolicySnapshot)> {
+        let control_meta = prev.control_meta();
+        let mut policy_slots = (**prev.policy_slots()).clone();
+        let routes = build_dynamic_routes(DynamicRoutesParams {
+            route_registry: prev.route_registry().as_ref(),
+            services: &control_meta.services,
+            discovered: valid_services.as_ref(),
+            global_plugin_chain: prev.global_plugin_chain(),
+            prev_dynamic_routes: Some(prev.dynamic_routes().as_ref()),
+            policy_slots: Some(&mut policy_slots),
+        });
+        let service_policies = policy_slots.ensure_and_build_service_policies(
+            &control_meta.services,
+            valid_services.as_ref(),
+            &prev.runtime().lb_registry,
+            prev.global_timeouts(),
+        );
+        let route_timeout_policies =
+            policy_slots.build_route_timeout_policies(&service_policies, prev.global_timeouts());
+        let route_snapshot = RouteSnapshot::new(
+            prev.route_registry().clone(),
+            Arc::new(routes),
+            prev.global_plugin_chain().clone(),
+        );
+        let policy_snapshot = PolicySnapshot::new(
+            Arc::new(policy_slots),
+            service_policies,
+            route_timeout_policies,
+            prev.default_peer_policies().clone(),
+            prev.global_timeouts().clone(),
+        );
+        Ok((route_snapshot, policy_snapshot))
+    })
+    .await
+    .map_err(|error| anyhow::anyhow!("服务发现动态路由重建任务 join 失败: {error}"))?
 }
 
 /// 将外部发现结果收敛为已校验服务名，非法值只告警并跳过，不进入路由构建。

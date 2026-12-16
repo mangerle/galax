@@ -1,14 +1,8 @@
 use super::*;
 #[tokio::test]
 async fn test_direct_dns_failure_populates_negative_cache() {
-    let lb_registry = Arc::new(LoadBalancerRegistry::default());
-    let gateway = Gateway::new(
-        lb_registry,
-        RuntimeConfig::default(),
-        TimeoutConfig::default(),
-        None,
-    )
-    .expect("创建 Gateway 实例失败");
+    let gateway = Gateway::new(RuntimeConfig::default(), TimeoutConfig::default(), None)
+        .expect("创建 Gateway 实例失败");
 
     // 触发必然失败的域名解析（.invalid 为 RFC 6761 保留无效顶级域）
     let err = gateway
@@ -44,14 +38,8 @@ fn test_fail_to_connect_retries_and_tracks_failed_instances() {
     use galax_discovery::ServiceInstance;
     use pingora::upstreams::peer::HttpPeer;
 
-    let lb_registry = Arc::new(LoadBalancerRegistry::default());
-    let gw = Gateway::new(
-        lb_registry,
-        RuntimeConfig::default(),
-        TimeoutConfig::default(),
-        None,
-    )
-    .expect("创建 Gateway 失败");
+    let gw = Gateway::new(RuntimeConfig::default(), TimeoutConfig::default(), None)
+        .expect("创建 Gateway 失败");
 
     let node1 = Arc::new(galax_lb::LbNode::new(Arc::new(ServiceInstance {
         service_name: "svc".to_string(),
@@ -127,20 +115,10 @@ fn test_fail_to_connect_retries_and_tracks_failed_instances() {
 
 #[test]
 fn test_gateway_instance_resources_and_generation_runtime_are_isolated() {
-    let first = Gateway::new(
-        Arc::new(LoadBalancerRegistry::default()),
-        RuntimeConfig::default(),
-        TimeoutConfig::default(),
-        None,
-    )
-    .expect("创建首个网关");
-    let second = Gateway::new(
-        Arc::new(LoadBalancerRegistry::default()),
-        RuntimeConfig::default(),
-        TimeoutConfig::default(),
-        None,
-    )
-    .expect("创建第二个网关");
+    let first = Gateway::new(RuntimeConfig::default(), TimeoutConfig::default(), None)
+        .expect("创建首个网关");
+    let second = Gateway::new(RuntimeConfig::default(), TimeoutConfig::default(), None)
+        .expect("创建第二个网关");
 
     let first_state = first.engine.state.load_full();
     let second_state = second.engine.state.load_full();
@@ -172,13 +150,8 @@ fn test_gateway_instance_resources_and_generation_runtime_are_isolated() {
 
 #[test]
 fn test_generation_derive_inherits_unchanged_dimensions_and_bumps_id_once() {
-    let gateway = Gateway::new(
-        Arc::new(LoadBalancerRegistry::default()),
-        RuntimeConfig::default(),
-        TimeoutConfig::default(),
-        None,
-    )
-    .expect("创建网关");
+    let gateway =
+        Gateway::new(RuntimeConfig::default(), TimeoutConfig::default(), None).expect("创建网关");
     let base = gateway.engine.state.load_full();
 
     let next_revision = base.derive(GenerationPatch::new().with_applied_local_revision(7));

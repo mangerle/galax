@@ -1,7 +1,6 @@
 use super::*;
 #[tokio::test]
 async fn test_gateway_new_and_atomic_apply() {
-    let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
     let mut config = RuntimeConfig::default();
     config.routes.push(RouteDefinition {
         id: "r1".to_string(),
@@ -17,7 +16,7 @@ async fn test_gateway_new_and_atomic_apply() {
         timeout: None,
     });
 
-    let gw = Gateway::new(lb, config.clone(), TimeoutConfig::default(), None).unwrap();
+    let gw = Gateway::new(config.clone(), TimeoutConfig::default(), None).unwrap();
     assert_eq!(gw.route_count(), 1);
     assert!(!gw.is_ready(), "未 apply 前不就绪");
 
@@ -94,9 +93,8 @@ async fn test_gateway_new_and_atomic_apply() {
 
 #[tokio::test]
 async fn test_gateway_lifecycle_rejects_new_requests_after_shutdown_or_failure() {
-    let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
-    let gateway = Gateway::new(lb, RuntimeConfig::default(), TimeoutConfig::default(), None)
-        .expect("构造网关");
+    let gateway =
+        Gateway::new(RuntimeConfig::default(), TimeoutConfig::default(), None).expect("构造网关");
     assert_eq!(gateway.lifecycle(), LifecycleState::Starting);
 
     gateway.mark_ready();
@@ -114,9 +112,8 @@ async fn test_gateway_lifecycle_rejects_new_requests_after_shutdown_or_failure()
 
 #[tokio::test]
 async fn test_dynamic_discovery_rejects_invalid_service_names() {
-    let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
-    let gateway = Gateway::new(lb, RuntimeConfig::default(), TimeoutConfig::default(), None)
-        .expect("构造网关");
+    let gateway =
+        Gateway::new(RuntimeConfig::default(), TimeoutConfig::default(), None).expect("构造网关");
 
     assert!(
         gateway
@@ -137,7 +134,6 @@ async fn test_dynamic_discovery_rejects_invalid_service_names() {
 
 #[tokio::test]
 async fn test_apply_config_events_service_change_rebuilds_routes() {
-    let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
     let mut config = RuntimeConfig::default();
     config.routes.push(RouteDefinition {
         id: "r1".to_string(),
@@ -163,7 +159,7 @@ async fn test_apply_config_events_service_change_rebuilds_routes() {
         },
     );
 
-    let gw = Gateway::new(lb, config.clone(), TimeoutConfig::default(), None).unwrap();
+    let gw = Gateway::new(config.clone(), TimeoutConfig::default(), None).unwrap();
     let state_v0 = gw.engine.state.load_full();
     // 注入发现服务集:动态兜底路由 /svc1/** 参与构建且不触发显式路由树重建
     gw.replace_discovered_services(HashSet::from(["svc1".to_string()]))
@@ -209,7 +205,6 @@ async fn test_apply_config_events_service_change_rebuilds_routes() {
 
 #[tokio::test]
 async fn test_apply_config_events_service_timeout_rebuilds_explicit_route_policy() {
-    let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
     let mut config = RuntimeConfig::default();
     config.routes.push(RouteDefinition {
         id: "r1".to_string(),
@@ -239,7 +234,7 @@ async fn test_apply_config_events_service_timeout_rebuilds_explicit_route_policy
         },
     );
 
-    let gw = Gateway::new(lb, config.clone(), TimeoutConfig::default(), None).unwrap();
+    let gw = Gateway::new(config.clone(), TimeoutConfig::default(), None).unwrap();
     let before = gw.engine.state.load_full();
     assert_eq!(
         before
@@ -288,7 +283,6 @@ async fn test_apply_config_events_service_timeout_rebuilds_explicit_route_policy
 
 #[tokio::test]
 async fn test_stale_config_local_revision_does_not_overwrite_newer_runtime_state() {
-    let lb = Arc::new(LoadBalancerRegistry::default());
     let mut config = RuntimeConfig::default();
     config.routes.push(RouteDefinition {
         id: "new-route".to_string(),
@@ -303,7 +297,7 @@ async fn test_stale_config_local_revision_does_not_overwrite_newer_runtime_state
         strip_index: None,
         timeout: None,
     });
-    let gw = Gateway::new(lb, RuntimeConfig::default(), TimeoutConfig::default(), None).unwrap();
+    let gw = Gateway::new(RuntimeConfig::default(), TimeoutConfig::default(), None).unwrap();
     gw.apply_dynamic(Arc::new(config), 10)
         .await
         .expect("新版本配置应应用成功");
@@ -343,25 +337,25 @@ async fn test_stale_config_local_revision_does_not_overwrite_newer_runtime_state
 }
 
 #[test]
-fn gateway_rejects_preinjected_discovery_client() {
-    use galax_discovery::{DiscoveryClient, StaticDiscoveryClient};
+fn gateway_owns_lb_registry_and_injects_composite_discovery_client() {
+    use galax_discovery::DiscoveryQuery;
 
-    let lb = Arc::new(LoadBalancerRegistry::default());
-    lb.set_discovery_client(Arc::new(StaticDiscoveryClient::new(
-        "external".to_string(),
-        HashMap::new(),
-    )) as Arc<dyn DiscoveryClient>);
-
-    let error = match Gateway::new(lb, RuntimeConfig::default(), TimeoutConfig::default(), None) {
-        Ok(_) => panic!("预注入发现客户端时必须拒绝构造 Gateway"),
-        Err(error) => error,
-    };
-    assert!(error.to_string().contains("已注入外部发现客户端"));
+    let gateway =
+        Gateway::new(RuntimeConfig::default(), TimeoutConfig::default(), None).expect("构造网关");
+    let lb_registry = gateway.lb_registry();
+    assert_eq!(
+        lb_registry
+            .discovery_client()
+            .map(|client| client.client_id().to_string())
+            .as_deref(),
+        Some("composite"),
+        "Gateway 必须独占创建 LB 注册表并注入 Composite 发现客户端"
+    );
+    assert_eq!(gateway.discovery_client().client_id(), "composite");
 }
 
 #[tokio::test]
 async fn test_update_global_timeouts_keeps_route_registry_unchanged() {
-    let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
     let mut config = RuntimeConfig::default();
     config.routes.push(RouteDefinition::new(
         "r1".to_string(),
@@ -377,7 +371,7 @@ async fn test_update_global_timeouts_keeps_route_registry_unchanged() {
             timeout: None,
         },
     );
-    let gw = Gateway::new(lb, config, TimeoutConfig::default(), None).unwrap();
+    let gw = Gateway::new(config, TimeoutConfig::default(), None).unwrap();
     let before = gw.engine.state.load_full();
     assert_eq!(
         before.default_peer_policies().http.read_timeout,
@@ -441,7 +435,6 @@ fn test_incremental_route_registry_reuses_arc_when_routes_unchanged() {
 
 #[tokio::test]
 async fn test_failed_compile_does_not_pollute_policy_slots_or_plugin_cache() {
-    let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
     let mut initial = RuntimeConfig::default();
     initial.routes.push(RouteDefinition {
         id: "r-keep".to_string(),
@@ -466,7 +459,7 @@ async fn test_failed_compile_does_not_pollute_policy_slots_or_plugin_cache() {
             ..Default::default()
         }),
     });
-    let gw = Gateway::new(lb, initial, TimeoutConfig::default(), None).unwrap();
+    let gw = Gateway::new(initial, TimeoutConfig::default(), None).unwrap();
     let before = gw.engine.state.load_full();
     let before_slot = before
         .route_registry()
@@ -573,7 +566,6 @@ fn test_policy_slot_table_compacts_when_empty_ratio_exceeds_threshold() {
 
 #[tokio::test]
 async fn test_route_timeout_premerged_slot_updates_with_service_without_rebuilding_routes() {
-    let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
     let mut config = RuntimeConfig::default();
     config.routes.push(RouteDefinition {
         id: "r-custom-timeout".to_string(),
@@ -606,7 +598,7 @@ async fn test_route_timeout_premerged_slot_updates_with_service_without_rebuildi
         },
     );
 
-    let gw = Gateway::new(lb, config.clone(), TimeoutConfig::default(), None).unwrap();
+    let gw = Gateway::new(config.clone(), TimeoutConfig::default(), None).unwrap();
     let before = gw.engine.state.load_full();
     let entry = before
         .route_registry()

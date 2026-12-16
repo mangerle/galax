@@ -138,7 +138,6 @@ mod tests {
     use galax_common::PortInfo;
     use galax_config::{CachedConfigStore, ConfigView, FileConfigStore};
     use galax_core::Gateway;
-    use galax_lb::LoadBalancerRegistry;
     use galax_model::{RuntimeConfig, TimeoutConfig};
 
     fn test_system_info() -> SystemInfo {
@@ -191,13 +190,7 @@ mod tests {
         config_view.install(store).expect("安装配置仓库应成功");
 
         let gateway = Arc::new(
-            Gateway::new(
-                Arc::new(LoadBalancerRegistry::new(std::collections::HashMap::new())),
-                RuntimeConfig::default(),
-                TimeoutConfig::default(),
-                None,
-            )
-            .unwrap(),
+            Gateway::new(RuntimeConfig::default(), TimeoutConfig::default(), None).unwrap(),
         );
         let api = NodeRuntimeApi::new(
             gateway,

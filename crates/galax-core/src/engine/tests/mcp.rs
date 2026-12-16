@@ -80,13 +80,7 @@ async fn test_service_change_refreshes_mcp_upstream_transport_snapshot() {
         },
     });
 
-    let gateway = Gateway::new(
-        Arc::new(LoadBalancerRegistry::default()),
-        config.clone(),
-        TimeoutConfig::default(),
-        None,
-    )
-    .expect("构造网关");
+    let gateway = Gateway::new(config.clone(), TimeoutConfig::default(), None).expect("构造网关");
     gateway
         .apply_dynamic(Arc::new(config.clone()), 0)
         .await

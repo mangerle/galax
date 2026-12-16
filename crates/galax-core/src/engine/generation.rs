@@ -1,7 +1,7 @@
 //! 网关运行代际快照与编译期不可变数据契约。
 //!
 //! 将数据面请求路径消费的不可变代际结构（[`GatewayGeneration`]、[`CompiledRoute`] 等）
-//! 与控制面编排入口（[`super::Gateway`]、[`super::ControlPlane`]）分离，避免引擎顶层模块职责混杂。
+//! 与控制面编排入口（[`super::Gateway`]、[`super::coordinator::ControlPlaneCoordinator`]）分离，避免引擎顶层模块职责混杂。
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;

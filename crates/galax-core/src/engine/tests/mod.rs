@@ -8,10 +8,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use galax_config::{ChangeMask, DiscoveryDiff};
-use galax_lb::LoadBalancerRegistry;
 use galax_model::{
-    LbPolicy, McpServiceConfig, OpenapiConfig, OpenapiLocation, PluginDefinition, Predicates,
-    RouteDefinition, RuntimeConfig, ServiceConfig, ServiceName, UpstreamProtocol,
+    DiscoveryConfig, LbPolicy, McpServiceConfig, OpenapiConfig, OpenapiLocation, PluginDefinition,
+    Predicates, RouteDefinition, RuntimeConfig, ServiceConfig, ServiceName, UpstreamProtocol,
 };
 use galax_router::RouteRegistry;
 

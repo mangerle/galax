@@ -16,8 +16,6 @@ async fn test_full_reload_syncs_discovery_sources() {
         }
     }
 
-    let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
-
     let config = RuntimeConfig {
         discovery_sources: vec![DiscoveryConfig::Static {
             id: "s1".to_string(),
@@ -27,7 +25,7 @@ async fn test_full_reload_syncs_discovery_sources() {
         ..Default::default()
     };
 
-    let gw = Gateway::new(lb, config.clone(), TimeoutConfig::default(), None).unwrap();
+    let gw = Gateway::new(config.clone(), TimeoutConfig::default(), None).unwrap();
     let composite = gw.discovery_client();
     gw.apply_dynamic(Arc::new(config.clone()), 0)
         .await
@@ -148,7 +146,6 @@ async fn test_sync_discovery_sources_skips_unchanged_and_rejects_stale_build() {
         }
     }
 
-    let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
     let s1 = DiscoveryConfig::Static {
         id: "s1".to_string(),
         enabled: true,
@@ -158,7 +155,7 @@ async fn test_sync_discovery_sources_skips_unchanged_and_rejects_stale_build() {
         discovery_sources: vec![s1.clone()],
         ..Default::default()
     };
-    let gw = Gateway::new(lb, config_v1.clone(), TimeoutConfig::default(), None).unwrap();
+    let gw = Gateway::new(config_v1.clone(), TimeoutConfig::default(), None).unwrap();
     gw.apply_dynamic(Arc::new(config_v1), 1).await.unwrap();
 
     // 仅新增 s2 时，s1 配置未变，同步应保留 s1 且加入 s2

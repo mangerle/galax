@@ -100,9 +100,8 @@ fn test_h2_authority_matches_case_insensitive_host_predicate() {
 
 #[tokio::test]
 async fn test_resolve_direct_peer_ipv6_bracket_syntax() {
-    let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
     let base = RuntimeConfig::default();
-    let gateway = Gateway::new(lb, base, TimeoutConfig::default(), None).unwrap();
+    let gateway = Gateway::new(base, TimeoutConfig::default(), None).unwrap();
 
     let engine = gateway.proxy_engine();
 
@@ -155,13 +154,7 @@ async fn test_encoded_path_traversal_is_rejected_without_waf_plugin() {
         strip_index: None,
         timeout: None,
     });
-    let gateway = Gateway::new(
-        Arc::new(LoadBalancerRegistry::new(HashMap::new())),
-        config,
-        TimeoutConfig::default(),
-        None,
-    )
-    .unwrap();
+    let gateway = Gateway::new(config, TimeoutConfig::default(), None).unwrap();
     gateway.mark_ready();
     let engine = gateway.proxy_engine();
 
@@ -330,20 +323,8 @@ fn test_plugin_instance_cache_isolated_between_gateways() {
             "rules": [{ "action": "add", "target": "request", "name": "X-G1", "value": "1" }]
         })),
     });
-    let gw1 = Gateway::new(
-        Arc::new(LoadBalancerRegistry::default()),
-        cfg1,
-        TimeoutConfig::default(),
-        None,
-    )
-    .unwrap();
-    let gw2 = Gateway::new(
-        Arc::new(LoadBalancerRegistry::default()),
-        RuntimeConfig::default(),
-        TimeoutConfig::default(),
-        None,
-    )
-    .unwrap();
+    let gw1 = Gateway::new(cfg1, TimeoutConfig::default(), None).unwrap();
+    let gw2 = Gateway::new(RuntimeConfig::default(), TimeoutConfig::default(), None).unwrap();
 
     assert_eq!(
         gw1.engine
