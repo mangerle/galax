@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::time::Duration;
 
+use http::header::{CONTENT_ENCODING, CONTENT_LENGTH, HOST};
 use log::debug;
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::proxy::Session;
@@ -31,7 +32,7 @@ fn apply_dns_host_header(upstream_request: &mut RequestHeader, ctx: &ProxyCtx) {
     if let Some(inst) = ctx.plugin.target_instance()
         && let Some(domain) = inst.sni_host.as_deref()
     {
-        let _ = upstream_request.insert_header("Host", domain);
+        let _ = upstream_request.insert_header(HOST, domain);
     }
 }
 
@@ -102,10 +103,10 @@ impl RouteExecutor {
     ) -> pingora::Result<()> {
         apply_dns_host_header(upstream_request, ctx);
         if ctx.plugin.strip_upstream_content_length() {
-            let _ = upstream_request.remove_header(http::header::CONTENT_LENGTH.as_str());
+            let _ = upstream_request.remove_header(&CONTENT_LENGTH);
         }
         if ctx.plugin.strip_upstream_content_encoding() {
-            let _ = upstream_request.remove_header(http::header::CONTENT_ENCODING.as_str());
+            let _ = upstream_request.remove_header(&CONTENT_ENCODING);
         }
         if matches!(self, Self::Mcp) {
             McpSessionHandler::on_upstream_request_filter(ctx, upstream_request);

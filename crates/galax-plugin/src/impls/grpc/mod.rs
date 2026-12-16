@@ -7,6 +7,7 @@ pub use status::GrpcStatusCode;
 pub use timeout::parse_grpc_timeout;
 
 use crate::context::{GrpcStatusState, PluginCtx};
+use crate::headers::{GRPC_MESSAGE, GRPC_STATUS, GRPC_TIMEOUT};
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
@@ -36,12 +37,12 @@ impl GrpcGovernancePlugin {
         headers: &http::HeaderMap,
         ctx: &mut PluginCtx,
     ) -> Option<GrpcStatusCode> {
-        if let Some(status_str) = headers.get("grpc-status").and_then(|v| v.to_str().ok())
+        if let Some(status_str) = headers.get(&GRPC_STATUS).and_then(|v| v.to_str().ok())
             && let Ok(code) = status_str.trim().parse::<u32>()
         {
             let grpc_status = GrpcStatusCode::from_u32(code);
             let message = headers
-                .get("grpc-message")
+                .get(&GRPC_MESSAGE)
                 .and_then(|v| v.to_str().ok())
                 .map(galax_model::url_util::percent_decode);
             ctx.set_grpc_status(GrpcStatusState {
@@ -75,7 +76,7 @@ impl GatewayPlugin for GrpcGovernancePlugin {
         if let Some(timeout_str) = session
             .req_header()
             .headers
-            .get("grpc-timeout")
+            .get(&GRPC_TIMEOUT)
             .and_then(|v| v.to_str().ok())
             && let Some(duration) = parse_grpc_timeout(timeout_str)
             && !duration.is_zero()

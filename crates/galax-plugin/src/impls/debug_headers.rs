@@ -1,12 +1,19 @@
-use crate::context::PluginCtx;
-use crate::traits::{
-    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
-};
+use std::io::Write;
+use std::sync::Arc;
+use std::time::Instant;
+
+use http::HeaderValue;
 use http::header::HeaderName;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
-use std::sync::Arc;
-use std::time::Instant;
+
+use crate::context::PluginCtx;
+use crate::headers::{
+    X_DEBUG_DURATION_MS, X_DEBUG_NODE, X_DEBUG_PLUGINS, X_DEBUG_ROUTE_ID, X_DEBUG_UPSTREAM,
+};
+use crate::traits::{
+    GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
+};
 
 pub use galax_plugin_schema::debug_headers::*;
 
@@ -24,7 +31,7 @@ pub struct DebugHeadersPlugin {
     include_upstream: bool,
     include_duration: bool,
     include_node: bool,
-    node_name: String,
+    node_name: Option<HeaderValue>,
 }
 
 impl DebugHeadersPlugin {
@@ -37,9 +44,10 @@ impl DebugHeadersPlugin {
             );
         }
 
-        let node_name = config.node_name.unwrap_or_else(|| {
+        let raw_node_name = config.node_name.unwrap_or_else(|| {
             std::env::var("HOSTNAME").unwrap_or_else(|_| "galax-gateway".to_string())
         });
+        let node_name = HeaderValue::from_str(&raw_node_name).ok();
 
         Ok(Self {
             trigger_header,
@@ -101,17 +109,23 @@ impl GatewayPlugin for DebugHeadersPlugin {
             return Ok(());
         };
 
-        // 1. 注入耗时
+        // 1. 注入耗时（栈缓冲格式化，避免每请求 String 堆分配与动态头名解析）
         if self.include_duration {
             let duration_ms = state.start_time.elapsed().as_secs_f64() * 1000.0;
-            let _ = upstream_response
-                .insert_header("X-Debug-Duration-Ms", format!("{:.2}ms", duration_ms));
+            let mut buf = [0u8; 32];
+            let mut cursor = std::io::Cursor::new(&mut buf[..]);
+            if write!(cursor, "{duration_ms:.2}ms").is_ok() {
+                let len = cursor.position() as usize;
+                if let Ok(hv) = HeaderValue::from_bytes(&buf[..len]) {
+                    let _ = upstream_response.insert_header(X_DEBUG_DURATION_MS, hv);
+                }
+            }
         }
 
         // 2. 注入路由 ID
         if self.include_route_id {
             let r_id = ctx.route_id();
-            let _ = upstream_response.insert_header("X-Debug-Route-Id", r_id);
+            let _ = upstream_response.insert_header(X_DEBUG_ROUTE_ID, r_id);
         }
 
         // 3. 注入已匹配插件列表
@@ -119,20 +133,28 @@ impl GatewayPlugin for DebugHeadersPlugin {
             && let Some(names) = ctx.plugin_names_header()
             && !names.is_empty()
         {
-            let _ = upstream_response.insert_header("X-Debug-Plugins", names);
+            let _ = upstream_response.insert_header(X_DEBUG_PLUGINS, names);
         }
 
-        // 4. 注入节点标识
-        if self.include_node {
-            let _ = upstream_response.insert_header("X-Debug-Node", &self.node_name);
+        // 4. 注入节点标识（复用启动期预编译 HeaderValue）
+        if self.include_node
+            && let Some(ref node_hv) = self.node_name
+        {
+            let _ = upstream_response.insert_header(X_DEBUG_NODE, node_hv.clone());
         }
 
-        // 5. 注入上游目标地址
+        // 5. 注入上游目标地址（栈缓冲拼接 ip:port，避免每请求 format! 分配）
         if self.include_upstream
             && let Some(inst) = ctx.target_instance()
         {
-            let upstream_addr = format!("{}:{}", inst.ip, inst.port);
-            let _ = upstream_response.insert_header("X-Debug-Upstream", upstream_addr);
+            let mut buf = [0u8; 64];
+            let mut cursor = std::io::Cursor::new(&mut buf[..]);
+            if write!(cursor, "{}:{}", inst.ip, inst.port).is_ok() {
+                let len = cursor.position() as usize;
+                if let Ok(hv) = HeaderValue::from_bytes(&buf[..len]) {
+                    let _ = upstream_response.insert_header(X_DEBUG_UPSTREAM, hv);
+                }
+            }
         }
 
         Ok(())

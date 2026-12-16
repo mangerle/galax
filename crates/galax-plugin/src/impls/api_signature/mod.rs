@@ -1,5 +1,6 @@
 use crate::body_collector::BodyCollectStep;
 use crate::context::PluginCtx;
+use crate::headers::X_BODY_SHA256;
 use crate::runtime::{BodyBudgetCell, PluginBuildContext};
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
@@ -257,7 +258,7 @@ impl GatewayPlugin for ApiSignaturePlugin {
             let sign_path = ctx.original_path().unwrap_or(req_uri.path());
             let body_sha256 = req_header
                 .headers
-                .get("X-Body-Sha256")
+                .get(&X_BODY_SHA256)
                 .and_then(|v| v.to_str().ok())
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
@@ -412,7 +413,7 @@ impl GatewayPlugin for ApiSignaturePlugin {
             let declared = session
                 .req_header()
                 .headers
-                .get("X-Body-Sha256")
+                .get(&X_BODY_SHA256)
                 .and_then(|v| v.to_str().ok())
                 .map(str::trim)
                 .unwrap_or("");

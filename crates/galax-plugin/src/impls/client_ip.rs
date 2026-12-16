@@ -6,6 +6,8 @@ use std::net::IpAddr;
 
 use pingora::proxy::Session;
 
+use crate::headers::{X_FORWARDED_FOR, X_REAL_IP};
+
 /// 解析请求的真实客户端 IP。
 ///
 /// `trust_x_forwarded_for` 为 false(默认)时仅取 TCP 直连地址(不可伪造);
@@ -23,7 +25,7 @@ pub fn resolve_client_ip(session: &Session, trust_x_forwarded_for: bool) -> Opti
         // 客户端自行伪造的 IP 位于左侧，右起首项由最靠近网关的受信前置代理追加。
         // 从右向左提取首个合法 IP 能够有效抵御客户端在 XFF 最左端伪造内网 IP 的欺骗攻击。
         let forwarded = headers
-            .get("X-Forwarded-For")
+            .get(&X_FORWARDED_FOR)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| {
                 s.split(',')
@@ -31,7 +33,7 @@ pub fn resolve_client_ip(session: &Session, trust_x_forwarded_for: bool) -> Opti
                     .find_map(|p| p.trim().parse::<IpAddr>().ok())
             });
         let real_ip = headers
-            .get("X-Real-IP")
+            .get(&X_REAL_IP)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<IpAddr>().ok());
         forwarded.or(real_ip).or_else(|| direct_ip(session))

@@ -11,6 +11,7 @@ use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::proxy::Session;
 
 use galax_model::url_util::{contains_encoded_path_traversal, is_clean_path, normalize_path};
+use galax_plugin::headers::{X_FORWARDED_FOR, X_REQUEST_ID, X_TRACE_ID};
 use galax_router::{Route, RouteEntry};
 
 use super::handler;
@@ -63,8 +64,8 @@ impl ProxyEngine {
         if let Some(req_id) = session
             .req_header()
             .headers
-            .get("x-request-id")
-            .or_else(|| session.req_header().headers.get("x-trace-id"))
+            .get(&X_REQUEST_ID)
+            .or_else(|| session.req_header().headers.get(&X_TRACE_ID))
             .and_then(|v| v.to_str().ok())
         {
             ctx.plugin.set_request_id(req_id.to_string());
@@ -80,7 +81,7 @@ impl ProxyEngine {
         } else if let Some(raw_ip) = session
             .req_header()
             .headers
-            .get("x-forwarded-for")
+            .get(&X_FORWARDED_FOR)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.split(',').next())
             .map(str::trim)

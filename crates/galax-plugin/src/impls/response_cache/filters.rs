@@ -1,6 +1,7 @@
 use super::*;
 use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::PluginCtx;
+use crate::headers::X_CACHE;
 use crate::runtime::PluginBuildContext;
 use crate::traits::{
     GatewayPlugin, HookOutput, PluginAction, PluginErrorPolicy, PluginPhase, PluginPhases,
@@ -103,7 +104,7 @@ impl GatewayPlugin for ResponseCachePlugin {
         ctx: &mut PluginCtx,
     ) -> crate::PluginResult<()> {
         let runtime = &self.runtime;
-        let _ = upstream_response.insert_header("X-Cache", "MISS");
+        let _ = upstream_response.insert_header(X_CACHE, HeaderValue::from_static("MISS"));
         let status = upstream_response.status.as_u16();
         if !runtime.cacheable_status.contains(&status)
             || upstream_response

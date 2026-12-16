@@ -157,7 +157,7 @@ impl GatewayPlugin for CorsPlugin {
             if is_preflight {
                 let request_origin = req_header
                     .headers
-                    .get("Origin")
+                    .get(&http::header::ORIGIN)
                     .and_then(|v| v.to_str().ok());
                 let allowed_origin = self.resolve_allowed_origin(request_origin);
 
@@ -212,7 +212,7 @@ impl GatewayPlugin for CorsPlugin {
         let request_origin = session
             .req_header()
             .headers
-            .get("Origin")
+            .get(&http::header::ORIGIN)
             .and_then(|v| v.to_str().ok());
         let allowed_origin = self.resolve_allowed_origin(request_origin);
 
