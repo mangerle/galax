@@ -5,26 +5,39 @@ use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
 use dashmap::DashMap;
+use dashmap::mapref::entry::Entry;
 use pingora::proxy::Session;
 use std::borrow::Cow;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::time::Instant;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub use galax_plugin_schema::concurrency_limit::*;
 
-/// 最大可追踪的不同客户端 IP 数量上限，防止 DashMap 无限制膨胀 (RES-2)
-const MAX_TRACKED_IPS: usize = 10000;
-/// IP 映射表满载后触发全表清理的最小冷却窗口（毫秒），防止攻击者保持满表并发下每请求全分片扫描。
-const IP_EVICT_COOLDOWN_MS: u64 = 1000;
+/// 最大可追踪的不同客户端 IP 数量上限，防止 DashMap 无限制膨胀。
+const MAX_TRACKED_IPS: usize = 10_000;
 
-/// 带近似原子计数与冷却闸门的 IP 并发追踪表，消灭热路径 `DashMap::len()` 全分片锁扫描与满表清理风暴。
+/// IP 并发槽位获取结果。
+enum IpAcquireOutcome {
+    /// 获取成功。
+    Acquired,
+    /// 该 IP 在途并发数已达上限。
+    LimitExceeded { current: usize },
+    /// 活跃追踪 IP 总数达到上限。
+    TableFull,
+}
+
+/// 分片内原子管理的 IP 并发追踪表。
+///
+/// # 设计原理（Why）
+/// 将 IP 并发计数直接内联为 `DashMap<IpAddr, usize>`，把「查表/建槽 + 上限校验 + 递增」
+/// 以及「递减 + 归零移除」全部收敛在同一 `DashMap` 分片锁内线性化执行：
+/// 1. 彻底消除原先克隆 `Arc<AtomicUsize>` 后与 `on_release` 归零删除之间的 TOCTOU 竞态；
+/// 2. 归零瞬间即在同一分片锁内删除条目，表中永远不存在 0 计数僵尸条目，无需全表 `retain` 扫描；
+/// 3. 消灭每 IP 一次 `Arc<AtomicUsize>` 堆分配与原子引用计数开销。
 struct IpCounterTable {
-    map: DashMap<IpAddr, Arc<AtomicUsize>>,
+    map: DashMap<IpAddr, usize>,
     count: AtomicUsize,
-    created_at: Instant,
-    last_evict_ms: AtomicU64,
 }
 
 impl IpCounterTable {
@@ -32,46 +45,77 @@ impl IpCounterTable {
         Self {
             map: DashMap::new(),
             count: AtomicUsize::new(0),
-            created_at: Instant::now(),
-            last_evict_ms: AtomicU64::new(0),
         }
     }
 
-    fn try_acquire_evict_cooldown(&self) -> bool {
-        let now_ms = u64::try_from(self.created_at.elapsed().as_millis())
-            .unwrap_or(u64::MAX)
-            .saturating_add(IP_EVICT_COOLDOWN_MS);
-        let prev = self.last_evict_ms.load(Ordering::Relaxed);
-        if prev != 0 && now_ms.saturating_sub(prev) < IP_EVICT_COOLDOWN_MS {
-            return false;
+    fn try_acquire(&self, ip: IpAddr, max_concurrency: usize) -> IpAcquireOutcome {
+        if let Some(mut entry) = self.map.get_mut(&ip) {
+            let current = *entry;
+            if current >= max_concurrency {
+                return IpAcquireOutcome::LimitExceeded { current };
+            }
+            *entry = current + 1;
+            return IpAcquireOutcome::Acquired;
         }
-        self.last_evict_ms
-            .compare_exchange(prev, now_ms, Ordering::AcqRel, Ordering::Relaxed)
-            .is_ok()
+
+        if self.count.load(Ordering::Relaxed) >= MAX_TRACKED_IPS {
+            return IpAcquireOutcome::TableFull;
+        }
+
+        match self.map.entry(ip) {
+            Entry::Occupied(mut occ) => {
+                let current = *occ.get();
+                if current >= max_concurrency {
+                    return IpAcquireOutcome::LimitExceeded { current };
+                }
+                *occ.get_mut() = current + 1;
+                IpAcquireOutcome::Acquired
+            }
+            Entry::Vacant(vac) => {
+                if self.count.load(Ordering::Relaxed) >= MAX_TRACKED_IPS {
+                    return IpAcquireOutcome::TableFull;
+                }
+                vac.insert(1);
+                self.count.fetch_add(1, Ordering::Relaxed);
+                IpAcquireOutcome::Acquired
+            }
+        }
+    }
+
+    fn release(&self, ip: IpAddr) {
+        if let Entry::Occupied(mut occ) = self.map.entry(ip) {
+            let current = *occ.get();
+            if current <= 1 {
+                occ.remove();
+                galax_model::atomic_saturating_dec(&self.count, Ordering::Relaxed);
+            } else {
+                *occ.get_mut() = current - 1;
+            }
+        }
     }
 }
 
-type IpGuardInfo = Option<(IpAddr, Arc<IpCounterTable>)>;
+/// 并发限制守卫释放目标（强类型区分全局与 IP 维度）。
+enum ReleaseTarget {
+    Global(Arc<AtomicUsize>),
+    Ip {
+        ip: IpAddr,
+        table: Arc<IpCounterTable>,
+    },
+}
 
-/// 并发限制守卫载荷：请求结束时仅递减一次并发计数，且计数归零时主动清理 IP 记录。
+/// 并发限制守卫载荷：请求结束时仅递减一次并发计数，IP 维度归零时在分片锁内同步清理。
 pub(crate) struct ConcurrencyRelease {
-    counter: Arc<AtomicUsize>,
-    ip_info: IpGuardInfo,
+    target: ReleaseTarget,
 }
 
 impl ReleaseAction for ConcurrencyRelease {
     fn on_release(&self) {
-        // 安全递减，防止极端异常下 usize 下溢 (问题 22)
-        let prev = galax_model::atomic_saturating_dec(&self.counter, Ordering::Relaxed);
-        // 当计数归零时，若为 IP 计数器则主动淘汰条目防止内存泄漏 (RES-2)
-        if prev <= 1
-            && let Some((ip, ref table)) = self.ip_info
-            && table
-                .map
-                .remove_if(&ip, |_k, v| v.load(Ordering::Relaxed) == 0)
-                .is_some()
-        {
-            galax_model::atomic_saturating_dec(&table.count, Ordering::Relaxed);
+        match &self.target {
+            ReleaseTarget::Global(counter) => {
+                galax_model::atomic_saturating_dec(counter, Ordering::Relaxed);
+            }
+            ReleaseTarget::Ip { ip, table } => table.release(*ip),
         }
     }
 }
@@ -107,42 +151,30 @@ impl ConcurrencyLimitPlugin {
         })
     }
 
-    /// 获取或创建指定 IP 的并发计数器，带 O(1) 容量探测与清理冷却保护 (RES-2)
-    fn get_ip_counter(&self, ip: IpAddr) -> Option<Arc<AtomicUsize>> {
-        if let Some(c) = self.ip_table.map.get(&ip) {
-            return Some(c.clone());
-        }
-
-        if self.ip_table.count.load(Ordering::Relaxed) >= MAX_TRACKED_IPS {
-            if !self.ip_table.try_acquire_evict_cooldown() {
-                return None;
+    fn try_acquire_global(&self) -> Result<(), usize> {
+        let max_concurrency = self.max_concurrency;
+        loop {
+            let current = self.global_counter.load(Ordering::Relaxed);
+            if current >= max_concurrency {
+                return Err(current);
             }
-            // 仅在冷却期到期时清理一轮计数已为 0 的条目，并重算准确原子计数
-            self.ip_table
-                .map
-                .retain(|_, v| v.load(Ordering::Relaxed) > 0);
-            let remaining = self.ip_table.map.len();
-            self.ip_table.count.store(remaining, Ordering::Relaxed);
-            if remaining >= MAX_TRACKED_IPS {
-                log::warn!("ConcurrencyLimit: 追踪的客户端 IP 数量达到上限, 触发安全保护");
-                return None;
+            if self
+                .global_counter
+                .compare_exchange_weak(current, current + 1, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return Ok(());
             }
         }
+    }
 
-        let mut inserted = false;
-        let counter = self
-            .ip_table
-            .map
-            .entry(ip)
-            .or_insert_with(|| {
-                inserted = true;
-                Arc::new(AtomicUsize::new(0))
-            })
-            .clone();
-        if inserted {
-            self.ip_table.count.fetch_add(1, Ordering::Relaxed);
+    fn reject_action(&self, reason: Cow<'static, str>) -> PluginAction {
+        PluginAction::ShortCircuit {
+            status: self.reject_status,
+            body: self.reject_body.clone(),
+            headers: None,
+            reason: Some(reason),
         }
-        Some(counter)
     }
 }
 impl GatewayPlugin for ConcurrencyLimitPlugin {
@@ -177,75 +209,58 @@ impl GatewayPlugin for ConcurrencyLimitPlugin {
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
         HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
-            let (counter, ip_info) = match self.key_type {
-                ConcurrencyKeyType::Global => (self.global_counter.clone(), None),
+            let target = match self.key_type {
+                ConcurrencyKeyType::Global => match self.try_acquire_global() {
+                    Ok(()) => ReleaseTarget::Global(self.global_counter.clone()),
+                    Err(current) => {
+                        log::debug!(
+                            "ConcurrencyLimit: 全局并发数 [{}] 达到上限 [{}], 触发限制拒绝",
+                            current,
+                            self.max_concurrency
+                        );
+                        return Ok(self.reject_action(Cow::Owned(format!(
+                            "并发请求数达到上限 (当前: {}, 上限: {})",
+                            current, self.max_concurrency
+                        ))));
+                    }
+                },
                 ConcurrencyKeyType::Ip => {
                     let Some(client_ip) = resolve_client_ip(session, ctx, self.trust_xff) else {
-                        log::warn!(
+                        log::debug!(
                             "ConcurrencyLimit: 无法解析客户端 IP，直接拒绝请求以防共享未指定 IP 桶耗尽配额"
                         );
-                        return Ok(PluginAction::ShortCircuit {
-                            status: self.reject_status,
-                            body: self.reject_body.clone(),
-                            headers: None,
-                            reason: Some(Cow::Borrowed("无法解析客户端 IP 地址")),
-                        });
+                        return Ok(self.reject_action(Cow::Borrowed("无法解析客户端 IP 地址")));
                     };
-                    let c = match self.get_ip_counter(client_ip) {
-                        Some(c) => c,
-                        None => {
-                            return Ok(PluginAction::ShortCircuit {
-                                status: self.reject_status,
-                                body: self.reject_body.clone(),
-                                headers: None,
-                                reason: Some(Cow::Borrowed("并发限制 IP 映射表容量已满")),
-                            });
+                    match self.ip_table.try_acquire(client_ip, self.max_concurrency) {
+                        IpAcquireOutcome::Acquired => ReleaseTarget::Ip {
+                            ip: client_ip,
+                            table: self.ip_table.clone(),
+                        },
+                        IpAcquireOutcome::LimitExceeded { current } => {
+                            log::debug!(
+                                "ConcurrencyLimit: IP [{}] 并发数 [{}] 达到上限 [{}], 触发限制拒绝",
+                                client_ip,
+                                current,
+                                self.max_concurrency
+                            );
+                            return Ok(self.reject_action(Cow::Owned(format!(
+                                "并发请求数达到上限 (当前: {}, 上限: {})",
+                                current, self.max_concurrency
+                            ))));
                         }
-                    };
-                    (c, Some((client_ip, self.ip_table.clone())))
+                        IpAcquireOutcome::TableFull => {
+                            log::debug!(
+                                "ConcurrencyLimit: 追踪的客户端 IP 数量达到上限，拒绝新 IP"
+                            );
+                            return Ok(
+                                self.reject_action(Cow::Borrowed("并发限制 IP 映射表容量已满"))
+                            );
+                        }
+                    }
                 }
             };
 
-            let max_concurrency = self.max_concurrency;
-            // 尝试 CAS 递增并发计数
-            loop {
-                let current = counter.load(Ordering::Relaxed);
-                if current >= max_concurrency {
-                    log::warn!(
-                        "ConcurrencyLimit: 当前并发数 [{}] 达到上限 [{}], 触发限制拒绝",
-                        current,
-                        max_concurrency
-                    );
-                    return Ok(PluginAction::ShortCircuit {
-                        status: self.reject_status,
-                        body: self.reject_body.clone(),
-                        headers: None,
-                        reason: Some(Cow::Owned(format!(
-                            "并发请求数达到上限 (当前: {}, 上限: {})",
-                            current, max_concurrency
-                        ))),
-                    });
-                }
-
-                if counter
-                    .compare_exchange_weak(
-                        current,
-                        current + 1,
-                        Ordering::Relaxed,
-                        Ordering::Relaxed,
-                    )
-                    .is_ok()
-                {
-                    break;
-                }
-            }
-
-            // 成功占用并发槽位，注入守卫
-            ctx.set_state(ConcurrencyGuard::new(ConcurrencyRelease {
-                counter,
-                ip_info,
-            }));
-
+            ctx.set_state(ConcurrencyGuard::new(ConcurrencyRelease { target }));
             Ok(PluginAction::Continue)
         })())
     }
@@ -299,58 +314,82 @@ mod tests {
     fn test_concurrency_guard_release_idempotency_and_cleanup() {
         let ip_table = Arc::new(IpCounterTable::new());
         let ip = "192.168.1.1".parse::<IpAddr>().unwrap();
-        let counter = Arc::new(AtomicUsize::new(1));
-        ip_table.map.insert(ip, counter.clone());
-        ip_table.count.store(1, Ordering::Relaxed);
+        assert!(matches!(
+            ip_table.try_acquire(ip, 4),
+            IpAcquireOutcome::Acquired
+        ));
+        assert_eq!(ip_table.count.load(Ordering::Relaxed), 1);
 
         let guard = ConcurrencyGuard::new(ConcurrencyRelease {
-            counter: counter.clone(),
-            ip_info: Some((ip, ip_table.clone())),
+            target: ReleaseTarget::Ip {
+                ip,
+                table: ip_table.clone(),
+            },
         });
 
         guard.release();
-        assert_eq!(counter.load(Ordering::Relaxed), 0);
         // 归零后已从 map 移除并扣减原子计数
         assert!(!ip_table.map.contains_key(&ip));
         assert_eq!(ip_table.count.load(Ordering::Relaxed), 0);
 
         // 重复释放幂等
         guard.release();
-        assert_eq!(counter.load(Ordering::Relaxed), 0);
+        assert!(!ip_table.map.contains_key(&ip));
+        assert_eq!(ip_table.count.load(Ordering::Relaxed), 0);
     }
 
     #[test]
-    fn test_ip_table_evict_cooldown_skips_redundant_full_scan() {
-        let plugin = ConcurrencyLimitPlugin::new(ConcurrencyLimitConfig {
-            max_concurrency: 10,
-            key_type: ConcurrencyKeyType::Ip,
-            trust_x_forwarded_for: false,
-            reject_status: 503,
-            reject_message: "busy".to_string(),
-        })
-        .unwrap();
-        let stale_ip: IpAddr = "10.0.0.1".parse().unwrap();
-        plugin
-            .ip_table
-            .map
-            .insert(stale_ip, Arc::new(AtomicUsize::new(0)));
-        // 模拟已处于冷却期内且计数触达上限：必须直接拒绝而不得扫表清理 stale_ip
-        plugin
-            .ip_table
-            .count
-            .store(MAX_TRACKED_IPS, Ordering::Relaxed);
-        let now_ms = u64::try_from(plugin.ip_table.created_at.elapsed().as_millis())
-            .unwrap_or(u64::MAX)
-            .saturating_add(IP_EVICT_COOLDOWN_MS);
-        plugin
-            .ip_table
-            .last_evict_ms
-            .store(now_ms, Ordering::Relaxed);
+    fn test_ip_table_atomic_acquire_and_release_no_toctou() {
+        use std::sync::Barrier;
 
-        assert!(plugin.get_ip_counter("10.0.0.2".parse().unwrap()).is_none());
+        let table = Arc::new(IpCounterTable::new());
+        let ip: IpAddr = "10.0.0.1".parse().unwrap();
+        let max_concurrency = 2;
+        let inflight = Arc::new(AtomicUsize::new(0));
+        let max_observed = Arc::new(AtomicUsize::new(0));
+        let threads = 12;
+        let barrier = Arc::new(Barrier::new(threads));
+
+        std::thread::scope(|s| {
+            for _ in 0..threads {
+                let t = Arc::clone(&table);
+                let inf = Arc::clone(&inflight);
+                let max_obs = Arc::clone(&max_observed);
+                let b = Arc::clone(&barrier);
+                s.spawn(move || {
+                    b.wait();
+                    for _ in 0..500 {
+                        if matches!(
+                            t.try_acquire(ip, max_concurrency),
+                            IpAcquireOutcome::Acquired
+                        ) {
+                            let cur = inf.fetch_add(1, Ordering::AcqRel) + 1;
+                            max_obs.fetch_max(cur, Ordering::AcqRel);
+                            std::thread::yield_now();
+                            inf.fetch_sub(1, Ordering::AcqRel);
+                            t.release(ip);
+                        }
+                    }
+                });
+            }
+        });
+
         assert!(
-            plugin.ip_table.map.contains_key(&stale_ip),
-            "冷却期内不得触发全表 retain 扫描"
+            max_observed.load(Ordering::Acquire) <= max_concurrency,
+            "IP 并发限制在高并发归零竞争下绝不得突破 max_concurrency，实测峰值: {}",
+            max_observed.load(Ordering::Acquire)
         );
+        assert!(table.map.is_empty(), "全部释放后 IP 表必须为空");
+        assert_eq!(table.count.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn test_ip_table_rejects_new_ip_when_capacity_full() {
+        let table = IpCounterTable::new();
+        table.count.store(MAX_TRACKED_IPS, Ordering::Relaxed);
+        assert!(matches!(
+            table.try_acquire("10.0.0.2".parse().unwrap(), 10),
+            IpAcquireOutcome::TableFull
+        ));
     }
 }
