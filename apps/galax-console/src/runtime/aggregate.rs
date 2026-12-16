@@ -49,19 +49,22 @@ pub(super) fn aggregate_metrics(items: Vec<SystemMetrics>) -> SystemMetrics {
         open_fds = open_fds.saturating_add(item.open_fds);
         max_fds = max_fds.saturating_add(item.max_fds);
         for metric in item.requests_total {
-            *requests
+            let entry = requests
                 .entry((metric.route, metric.method, metric.status))
-                .or_default() += metric.value;
+                .or_default();
+            *entry = entry.saturating_add(metric.value);
         }
         for metric in item.upstream_errors {
-            *upstream_errors
+            let entry = upstream_errors
                 .entry((metric.route, metric.error_type))
-                .or_default() += metric.value;
+                .or_default();
+            *entry = entry.saturating_add(metric.value);
         }
         for metric in item.plugin_short_circuits {
-            *plugin_short_circuits
+            let entry = plugin_short_circuits
                 .entry((metric.route, metric.plugin, metric.status))
-                .or_default() += metric.value;
+                .or_default();
+            *entry = entry.saturating_add(metric.value);
         }
         for metric in item.request_duration {
             let entry = request_duration
@@ -81,8 +84,9 @@ pub(super) fn aggregate_metrics(items: Vec<SystemMetrics>) -> SystemMetrics {
             value,
         })
         .collect();
-    requests_total
-        .sort_by_key(|item| (item.route.clone(), item.method.clone(), item.status.clone()));
+    requests_total.sort_unstable_by(|left, right| {
+        (&left.route, &left.method, &left.status).cmp(&(&right.route, &right.method, &right.status))
+    });
     let mut upstream_errors: Vec<UpstreamErrorMetric> = upstream_errors
         .into_iter()
         .map(|((route, error_type), value)| UpstreamErrorMetric {

@@ -26,6 +26,10 @@ const NODE_LIST_CACHE_TTL: Duration = Duration::from_secs(1);
 const METRICS_SNAPSHOT_CACHE_TTL: Duration = Duration::from_secs(2);
 /// 运行指标缓存最大条目数，防止节点大量更替或异常查询导致内存无界增长。
 const MAX_METRICS_CACHE_ENTRIES: usize = 256;
+/// 单次节点运行态 HTTP 响应体读取上限（8MB），防止异常节点返回超大响应撑爆控制台内存。
+const MAX_REMOTE_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+/// 错误响应预览读取上限（4KB）。
+const MAX_REMOTE_ERROR_PREVIEW_BYTES: usize = 4 * 1024;
 
 #[derive(Default)]
 struct RemoteCache {
@@ -39,6 +43,10 @@ pub(crate) struct NodeRuntimeClient {
     client: reqwest::Client,
     node_token: String,
     cache: Arc<Mutex<RemoteCache>>,
+    /// 节点列表刷新 Singleflight 锁，防止 TTL 过期瞬间多请求同时穿透查询数据库。
+    nodes_refresh_lock: Arc<tokio::sync::Mutex<()>>,
+    /// 按 `NodeSelector` 分组的指标刷新 Singleflight 锁，防止多面板轮询在过期瞬间触发扇出风暴。
+    metrics_inflight: Arc<Mutex<HashMap<NodeSelector, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 impl NodeRuntimeClient {
@@ -56,17 +64,24 @@ impl NodeRuntimeClient {
             client,
             node_token,
             cache: Arc::new(Mutex::new(RemoteCache::default())),
+            nodes_refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
+            metrics_inflight: Arc::new(Mutex::new(HashMap::new())),
+        })
+    }
+
+    fn cached_nodes_if_fresh(&self) -> Option<Arc<Vec<NodeRecord>>> {
+        let guard = self.cache.lock();
+        guard.nodes.as_ref().and_then(|(captured_at, nodes)| {
+            (captured_at.elapsed() < NODE_LIST_CACHE_TTL).then(|| Arc::clone(nodes))
         })
     }
 
     pub(crate) async fn list_nodes_cached(&self) -> anyhow::Result<Arc<Vec<NodeRecord>>> {
-        let cached = {
-            let guard = self.cache.lock();
-            guard.nodes.as_ref().and_then(|(captured_at, nodes)| {
-                (captured_at.elapsed() < NODE_LIST_CACHE_TTL).then(|| Arc::clone(nodes))
-            })
-        };
-        if let Some(nodes) = cached {
+        if let Some(nodes) = self.cached_nodes_if_fresh() {
+            return Ok(nodes);
+        }
+        let _refresh_guard = self.nodes_refresh_lock.lock().await;
+        if let Some(nodes) = self.cached_nodes_if_fresh() {
             return Ok(nodes);
         }
         let nodes = Arc::new(
@@ -194,14 +209,26 @@ impl NodeRuntimeClient {
             })?;
         if !response.status().is_success() {
             let status = response.status();
-            let body = response.text().await.unwrap_or_default();
+            let preview_bytes =
+                read_bounded_response_bytes(response, MAX_REMOTE_ERROR_PREVIEW_BYTES, false)
+                    .await
+                    .unwrap_or_default();
+            let body = String::from_utf8_lossy(&preview_bytes);
             let preview: String = body.chars().take(256).collect();
             anyhow::bail!(
                 "节点 [{}] 运行态接口返回错误(status={status}, path={path}): {preview}",
                 node.node_id
             );
         }
-        response.json::<T>().await.map_err(|error| {
+        let bytes = read_bounded_response_bytes(response, MAX_REMOTE_RESPONSE_BYTES, true)
+            .await
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "读取节点 [{}] 运行态响应体失败(path={path}): {error}",
+                    node.node_id
+                )
+            })?;
+        serde_json::from_slice::<T>(&bytes).map_err(|error| {
             anyhow::anyhow!(
                 "解析节点 [{}] 运行态响应失败(path={path}): {error}",
                 node.node_id
@@ -277,7 +304,23 @@ impl NodeRuntimeClient {
         self.fetch_first(selector, paths::SYSTEM_INFO).await
     }
 
+    fn metrics_singleflight_lock(&self, selector: &NodeSelector) -> Arc<tokio::sync::Mutex<()>> {
+        let mut inflight = self.metrics_inflight.lock();
+        if inflight.len() >= MAX_METRICS_CACHE_ENTRIES && !inflight.contains_key(selector) {
+            inflight.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        inflight
+            .entry(selector.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
     pub(crate) async fn metrics(&self, selector: &NodeSelector) -> anyhow::Result<SystemMetrics> {
+        if let Some(cached) = self.cached_metrics(selector) {
+            return Ok((*cached).clone());
+        }
+        let lock = self.metrics_singleflight_lock(selector);
+        let _guard = lock.lock().await;
         if let Some(cached) = self.cached_metrics(selector) {
             return Ok((*cached).clone());
         }
@@ -380,6 +423,38 @@ impl NodeRuntimeClient {
             .await?;
         Ok(merge_mcp_tools(values))
     }
+}
+
+/// 有界流式读取远程节点 HTTP 响应体；`strict_limit` 为 `true` 时超限报错，为 `false` 时截断预览。
+async fn read_bounded_response_bytes(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+    strict_limit: bool,
+) -> anyhow::Result<Vec<u8>> {
+    if strict_limit
+        && let Some(content_length) = response.content_length()
+        && content_length > max_bytes as u64
+    {
+        anyhow::bail!("节点响应体声明大小 ({content_length} 字节) 超出 {max_bytes} 字节上限");
+    }
+    let initial_cap = response
+        .content_length()
+        .and_then(|len| usize::try_from(len).ok())
+        .map(|len| len.min(max_bytes).min(64 * 1024))
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = response.chunk().await? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            if strict_limit {
+                anyhow::bail!("节点响应体实际读取大小超出 {max_bytes} 字节上限");
+            }
+            let remaining = max_bytes.saturating_sub(buf.len());
+            buf.extend_from_slice(&chunk[..remaining]);
+            break;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 fn now_secs() -> i64 {
