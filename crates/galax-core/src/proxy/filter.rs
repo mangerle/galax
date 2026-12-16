@@ -331,7 +331,9 @@ impl ProxyEngine {
         upstream_request: &mut RequestHeader,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
-        ctx.plugin.ensure_upstream_start(Instant::now());
+        if ctx.plugin.upstream_start().is_none() {
+            ctx.plugin.mark_upstream_start(Instant::now());
+        }
         ctx.route_executor()
             .upstream_request_filter(session, upstream_request, ctx)
     }

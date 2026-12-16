@@ -7,6 +7,7 @@ mod mcp;
 mod metrics;
 mod proxy;
 mod resources;
+mod sharded_metrics;
 mod tls;
 
 pub use control::{ControlPlaneConfig, ControlPlaneService, LogLevelUpdater};

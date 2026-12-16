@@ -17,6 +17,7 @@ use prometheus::{
 };
 
 use crate::proxy::metrics_labels::{metric_method_label, metric_status_label};
+use crate::sharded_metrics::{ShardedBoolCounterVec, ShardedIntCounter, ShardedIntGauge};
 
 /// 单个网关实例的 Prometheus 指标集合。
 pub(crate) struct GatewayMetrics {
@@ -32,8 +33,8 @@ pub(crate) struct GatewayMetrics {
     pub(crate) route_match_failures: IntCounter,
     /// 插件短路计数。
     pub(crate) plugin_short_circuits: IntCounterVec,
-    /// 当前并发请求数。
-    pub(crate) active_requests: IntGauge,
+    /// 当前并发请求数（128B 缓存行对齐分片 Gauge，消除多核热路径伪共享）。
+    pub(crate) active_requests: ShardedIntGauge,
     /// 配置重建失败累计次数。
     pub(crate) config_rebuild_failures: IntCounter,
     /// 当前生效路由数。
@@ -42,10 +43,8 @@ pub(crate) struct GatewayMetrics {
     pub(crate) applied_local_revision: IntGauge,
     /// 当前 WebSocket 活跃连接数。
     pub(crate) ws_active_connections: IntGauge,
-    /// 预绑定的上游连接复用计数器（避免热路径 `with_label_values` 哈希与读锁）。
-    pub(crate) upstream_connections_reused: IntCounter,
-    /// 预绑定的上游新建连接计数器（避免热路径 `with_label_values` 哈希与读锁）。
-    pub(crate) upstream_connections_new: IntCounter,
+    /// 上游连接建立与连接池复用总数（分片二元计数器，消除多核热路径缓存行争用）。
+    pub(crate) upstream_connections: ShardedBoolCounterVec,
     /// MCP 协议路由未命中/转发前降级使用的 `unmatched` 固定指标槽位缓存。
     pub(crate) unmatched_metrics: RouteMetricCache,
     /// MCP 请求总数。
@@ -99,11 +98,9 @@ impl GatewayMetrics {
             &["route", "plugin", "status"],
             &registry
         )?;
-        let active_requests = register_int_gauge_with_registry!(
-            "galax_active_requests",
-            "当前并发处理的请求数(in-flight)",
-            &registry
-        )?;
+        let active_requests =
+            ShardedIntGauge::new("galax_active_requests", "当前并发处理的请求数(in-flight)")?;
+        registry.register(Box::new(active_requests.clone()))?;
         let config_rebuild_failures = register_int_counter_with_registry!(
             "galax_config_rebuild_failures",
             "配置热更新重建失败累计次数",
@@ -121,14 +118,12 @@ impl GatewayMetrics {
             "当前 WebSocket 活跃连接数(已升级)",
             &registry
         )?;
-        let upstream_connections = register_int_counter_vec_with_registry!(
+        let upstream_connections = ShardedBoolCounterVec::new(
             "galax_upstream_connections_total",
             "上游连接建立与连接池复用总数",
-            &["reused"],
-            &registry
+            "reused",
         )?;
-        let upstream_connections_reused = upstream_connections.with_label_values(&["true"]);
-        let upstream_connections_new = upstream_connections.with_label_values(&["false"]);
+        registry.register(Box::new(upstream_connections.clone()))?;
         let mcp_requests = register_int_counter_vec_with_registry!(
             "galax_mcp_requests_total",
             "MCP 请求总数(按 JSON-RPC 方法与传输协议)",
@@ -174,8 +169,7 @@ impl GatewayMetrics {
             routes_count,
             applied_local_revision,
             ws_active_connections,
-            upstream_connections_reused,
-            upstream_connections_new,
+            upstream_connections,
             unmatched_metrics: RouteMetricCache::default(),
             mcp_requests,
             mcp_tool_calls,
@@ -191,14 +185,10 @@ impl GatewayMetrics {
             .set(i64::try_from(local_revision).unwrap_or(i64::MAX));
     }
 
-    /// 获取预绑定的上游连接复用/新建计数器，热路径零锁零哈希。
+    /// 获取预绑定的上游连接复用/新建分片计数器，热路径零锁、零哈希、零伪共享。
     #[inline]
-    pub(crate) fn upstream_connections_counter(&self, reused: bool) -> &IntCounter {
-        if reused {
-            &self.upstream_connections_reused
-        } else {
-            &self.upstream_connections_new
-        }
+    pub(crate) fn upstream_connections_counter(&self, reused: bool) -> &ShardedIntCounter {
+        self.upstream_connections.counter(reused)
     }
 }
 
