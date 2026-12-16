@@ -63,6 +63,7 @@ impl GatewayPlugin for TrafficMirrorPlugin {
                     target_url: request.target_url,
                     headers,
                     body: None,
+                    body_reservation: None,
                 });
             }
             Ok(PluginAction::Continue)
@@ -142,7 +143,7 @@ impl TrafficMirrorPlugin {
         match self.semaphore.clone().try_acquire_owned() {
             Ok(permit) => Some(permit),
             Err(_) => {
-                log::warn!("流量镜像并发任务达到上限, 跳过本次镜像请求: {}", target_url);
+                log::debug!("流量镜像并发任务达到上限, 跳过本次镜像请求: {}", target_url);
                 None
             }
         }
@@ -168,6 +169,7 @@ impl TrafficMirrorPlugin {
 
 impl MirrorPendingState {
     fn into_send_request(self, body: Option<Bytes>) -> MirrorSendRequest {
+        let body_reservation = body.as_ref().map(|_| self.collector.into_reservation());
         MirrorSendRequest {
             shutdown: self.shutdown,
             permit: self.permit,
@@ -176,6 +178,7 @@ impl MirrorPendingState {
             target_url: self.target_url,
             headers: self.headers,
             body,
+            body_reservation,
         }
     }
 }

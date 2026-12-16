@@ -1,6 +1,8 @@
 use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::PluginCtx;
-use crate::runtime::{BodyBudgetCell, PluginBuildContext, ServiceEndpointResolver};
+use crate::runtime::{
+    BodyBudgetCell, BodyMemoryReservation, PluginBuildContext, ServiceEndpointResolver,
+};
 use crate::traits::{GatewayPlugin, GatewayPluginWithConfig};
 use bytes::Bytes;
 pub use galax_plugin_schema::traffic_mirror::*;
@@ -58,6 +60,8 @@ struct MirrorSendRequest {
     target_url: String,
     headers: HeaderMap,
     body: Option<Bytes>,
+    /// 延续请求体在后台队列与异步发送期间的全局 `BodyMemoryBudget` 占用，防止脱离预算管控。
+    body_reservation: Option<BodyMemoryReservation>,
 }
 
 /// 流量镜像插件：将线上真实请求异步复制一份发送给影子服务。
@@ -194,11 +198,15 @@ impl TrafficMirrorPlugin {
                             tasks.abort_all();
                             break;
                         }
+                        Some(joined) = tasks.join_next(), if !tasks.is_empty() => {
+                            if let Err(err) = joined && err.is_panic() {
+                                log::error!("流量镜像后台发送任务发生 panic: {err}");
+                            }
+                        }
                         maybe_req = rx.recv() => {
                             let Some(request) = maybe_req else {
                                 break;
                             };
-                            while tasks.try_join_next().is_some() {}
                             let Ok(client) = shared_mirror_client() else {
                                 continue;
                             };
@@ -212,8 +220,10 @@ impl TrafficMirrorPlugin {
                                     target_url,
                                     mut headers,
                                     body,
+                                    body_reservation,
                                 } = request;
                                 let _permit = permit;
+                                let _body_reservation = body_reservation;
                                 headers.remove(http::header::CONTENT_LENGTH);
                                 headers.remove(http::header::TRANSFER_ENCODING);
                                 let mut req = client

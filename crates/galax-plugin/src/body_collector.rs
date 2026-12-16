@@ -185,6 +185,11 @@ impl BodyBufferCollector {
         Self::with_budget_and_capacity(max_size, budget, 0)
     }
 
+    /// 消费收集器并取出底层内存预算租约，便于在异步后台发送期间继续维持配额占用。
+    pub fn into_reservation(self) -> BodyMemoryReservation {
+        self.reservation
+    }
+
     /// 根据后续已知长度预留底层缓冲容量。
     ///
     /// 与构造期容量提示同口径：钳位到 `max_size` 与 [`MAX_PREALLOCATED_CAPACITY`]，预留容量
