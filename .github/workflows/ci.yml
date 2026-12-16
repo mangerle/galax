@@ -48,6 +48,9 @@ jobs:
       - name: 缓存 Rust 构建
         uses: Swatinem/rust-cache@v2
 
+      - name: 安装 Protobuf 编译器
+        run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+
       - name: 检查格式
         run: cargo fmt --all -- --check
 
