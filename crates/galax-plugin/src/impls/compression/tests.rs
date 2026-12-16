@@ -161,8 +161,10 @@ fn test_q_weight_overrides_configured_order_and_is_case_insensitive() {
 #[tokio::test]
 async fn test_compression_actually_compresses_when_downstream_module_initialized_with_zero() {
     use bytes::Bytes;
+    use flate2::read::GzDecoder;
     use pingora::modules::http::HttpModules;
     use pingora::modules::http::compression::ResponseCompressionBuilder;
+    use std::io::Read;
 
     // 1. 测试：客户端携带多种算法 (br, gzip)，插件仅允许 Gzip，且 Pingora 以 level=0 初始化上下文
     let plugin = CompressionPlugin::new(CompressionConfig {
@@ -201,13 +203,14 @@ async fn test_compression_actually_compresses_when_downstream_module_initialized
     resp_header
         .insert_header("Content-Length", raw_json.len().to_string())
         .unwrap();
+    resp_header.insert_header("ETag", "\"v1-strong\"").unwrap();
 
     let mut ctx = PluginCtx::with_active_slot(0);
     plugin
         .response_filter(&mut session, &mut resp_header, &mut ctx)
         .expect("response_filter 失败");
 
-    // 模拟 Pingora 在 ProxyHttp::response_filter 之后执行的下行压缩模块头部与 Body 过滤
+    // Pingora 下游模块不应二次压缩（已被关闭）
     session
         .downstream_modules_ctx
         .response_header_filter(&mut resp_header, false)
@@ -220,7 +223,7 @@ async fn test_compression_actually_compresses_when_downstream_module_initialized
             .get("Content-Encoding")
             .and_then(|v| v.to_str().ok()),
         Some("gzip"),
-        "即使 Pingora 以 level=0 初始化且请求头首项为 br，也应按插件配置完成 gzip 压缩"
+        "应由池化 Gzip 路径完成响应头改写"
     );
     assert!(resp_header.headers.get("Content-Length").is_none());
     assert_eq!(
@@ -230,12 +233,24 @@ async fn test_compression_actually_compresses_when_downstream_module_initialized
             .and_then(|v| v.to_str().ok()),
         Some("chunked")
     );
+    assert_eq!(
+        resp_header
+            .headers
+            .get("ETag")
+            .and_then(|v| v.to_str().ok()),
+        Some("W/\"v1-strong\""),
+        "强 ETag 应弱化为弱 ETag"
+    );
 
     let mut body = Some(Bytes::from(raw_json.clone()));
+    plugin
+        .response_body_filter(&mut session, &mut body, true, &mut ctx)
+        .expect("插件 response_body_filter 失败");
     session
         .downstream_modules_ctx
         .response_body_filter(&mut body, true)
-        .expect("response_body_filter 失败");
+        .expect("下游模块 response_body_filter 失败");
+
     let compressed = body.expect("压缩输出不能为空");
     assert!(
         compressed.starts_with(&[0x1f, 0x8b]),
@@ -246,5 +261,97 @@ async fn test_compression_actually_compresses_when_downstream_module_initialized
         "重复 JSON 压缩后体积应显著小于原文 ({} vs {})",
         compressed.len(),
         raw_json.len()
+    );
+
+    // 验证 Gzip 解压后与原文逐字节一致
+    let mut decoder = GzDecoder::new(&compressed[..]);
+    let mut decoded = String::new();
+    decoder.read_to_string(&mut decoded).expect("Gzip 解压失败");
+    assert_eq!(decoded, raw_json);
+    assert_eq!(plugin.gzip_pool.idle_len(), 1, "压缩完成后应立即归还对象池");
+}
+
+#[tokio::test]
+async fn test_gzip_pool_streaming_multichunk_reuse_and_early_drop_raii() {
+    use bytes::Bytes;
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+
+    let plugin = CompressionPlugin::new(CompressionConfig {
+        algorithms: vec![CompressionAlgo::Gzip],
+        min_length: 16,
+        content_types: vec!["text/".to_string()],
+        level: 4,
+    })
+    .expect("构造压缩插件失败");
+
+    let mut session = crate::impls::test_support::mock_session(
+        b"GET /stream HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n",
+    )
+    .await;
+
+    // 1. 多分片流式压缩 + 对象池跨请求复用验证
+    let chunks = [
+        "chunk-one-".repeat(20),
+        "chunk-two-".repeat(20),
+        "chunk-end".to_string(),
+    ];
+    let expected = chunks.concat();
+
+    for _ in 0..3 {
+        let mut resp_header = ResponseHeader::build(200, None).unwrap();
+        resp_header
+            .insert_header("Content-Type", "text/plain")
+            .unwrap();
+        let mut ctx = PluginCtx::with_active_slot(0);
+        plugin
+            .response_filter(&mut session, &mut resp_header, &mut ctx)
+            .expect("response_filter 失败");
+
+        let mut out = Vec::new();
+        for (i, ch) in chunks.iter().enumerate() {
+            let mut body = Some(Bytes::from(ch.clone()));
+            let eos = i + 1 == chunks.len();
+            plugin
+                .response_body_filter(&mut session, &mut body, eos, &mut ctx)
+                .expect("response_body_filter 失败");
+            if let Some(b) = body {
+                out.extend_from_slice(&b);
+            }
+        }
+
+        let mut decoder = GzDecoder::new(&out[..]);
+        let mut decoded = String::new();
+        decoder
+            .read_to_string(&mut decoded)
+            .expect("分片 Gzip 解压失败");
+        assert_eq!(decoded, expected);
+        assert_eq!(
+            plugin.gzip_pool.idle_len(),
+            1,
+            "连续串行请求应复用同一池化压缩器"
+        );
+    }
+
+    // 2. 客户端中途断连（未触发 end_of_stream）时，Drop 必须通过 RAII 自动归还压缩器
+    {
+        let mut resp_header = ResponseHeader::build(200, None).unwrap();
+        resp_header
+            .insert_header("Content-Type", "text/plain")
+            .unwrap();
+        let mut ctx = PluginCtx::with_active_slot(0);
+        plugin
+            .response_filter(&mut session, &mut resp_header, &mut ctx)
+            .expect("response_filter 失败");
+        assert_eq!(
+            plugin.gzip_pool.idle_len(),
+            0,
+            "请求持有期间池内空闲数应为 0"
+        );
+    }
+    assert_eq!(
+        plugin.gzip_pool.idle_len(),
+        1,
+        "PluginCtx 析构后压缩器必须通过 RAII 归还"
     );
 }

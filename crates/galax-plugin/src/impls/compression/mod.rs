@@ -1,10 +1,23 @@
-use crate::context::PluginCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginPhases};
+use std::sync::{Arc, OnceLock};
+
+use bytes::Bytes;
+use http::Version;
+use http::header::{
+    ACCEPT_ENCODING, ACCEPT_RANGES, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, ETAG,
+    HeaderValue, TRANSFER_ENCODING, VARY,
+};
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::modules::http::compression::ResponseCompression;
 use pingora::protocols::http::compression::Algorithm;
 use pingora::proxy::Session;
-use std::sync::{Arc, OnceLock};
+
+use crate::context::PluginCtx;
+use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginPhases, ResponseBodyAction};
+
+mod pool;
+
+use pool::GzipEncoderPool;
+pub(crate) use pool::GzipStreamState;
 
 pub use galax_plugin_schema::compression::*;
 
@@ -25,26 +38,39 @@ impl CompressionAlgoPingoraExt for CompressionAlgo {
     }
 }
 
-/// 响应压缩插件：根据客户端 Accept-Encoding 协商并配置 Pingora 原生下游流式压缩模块。
+/// 响应压缩插件：根据客户端 `Accept-Encoding` 协商最优算法并执行流式下行压缩。
 ///
-/// 通过 `session.downstream_modules_ctx.get_mut::<ResponseCompression>()` 动态调整压缩算法与等级，
-/// 由 Pingora 原生模块在流式下行路径完成压缩与头改写，不在同步 `response_body_filter` 中阻塞线程。
+/// # 设计原理（Why）
+/// 采用「Gzip 池化流式直压 + Brotli/Zstd 委托 Pingora 原生模块」双路径架构：
+/// - **Gzip 路径**：通过插件自持的有界 [`GzipEncoderPool`] 复用 `flate2::Compress` 状态
+///   （`deflateReset`），在 `response_filter` 改写响应头并挂载 [`GzipStreamState`]，在
+///   `response_body_filter` 完成分片流式压缩与 RFC 1952 尾标输出，彻底消除 Pingora 原生
+///   压缩模块每请求重建 ~256 KiB deflate 状态导致的 `memset` CPU 热点与 RSS 膨胀；
+/// - **Brotli / Zstd 路径**：保持委托 Pingora 原生 `ResponseCompression` 模块执行。
+///
+/// # 代价与局限（Trade-offs）
+/// - Gzip 路径会注册 `RESPONSE_BODY_FILTER` 阶段位；当路由未协商到 Gzip（如未满足
+///   `min_length` 或走 Brotli/Zstd）时，`response_body_filter` 仅做一次槽位判空即透传，
+///   额外开销可忽略。
 pub struct CompressionPlugin {
     algorithms: Vec<CompressionAlgo>,
     min_length: usize,
     content_types: Vec<String>,
     level: u32,
+    gzip_pool: Arc<GzipEncoderPool>,
 }
 
 impl CompressionPlugin {
     pub fn new(config: CompressionConfig) -> anyhow::Result<Self> {
         validate_compression_config(&config)?;
+        let safe_level = config.level.clamp(1, 6);
 
         Ok(Self {
             algorithms: config.algorithms,
             min_length: config.min_length,
             content_types: config.content_types,
-            level: config.level,
+            level: safe_level,
+            gzip_pool: GzipEncoderPool::new(safe_level),
         })
     }
 
@@ -112,66 +138,191 @@ impl CompressionPlugin {
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case(allowed))
         })
     }
+
+    /// 判断当前响应是否满足动态压缩前置条件。
+    fn should_compress(&self, session: &Session, upstream_response: &ResponseHeader) -> bool {
+        if session.req_header().method == http::Method::HEAD {
+            return false;
+        }
+        let status = upstream_response.status.as_u16();
+        if status == 101 || status == 204 || status == 304 || status == 206 {
+            return false;
+        }
+        if upstream_response.headers.get(CONTENT_ENCODING).is_some() {
+            return false;
+        }
+        let content_type = upstream_response
+            .headers
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        if !self.is_compressible_content_type(content_type) {
+            return false;
+        }
+        if let Some(content_length) = upstream_response
+            .headers
+            .get(CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<usize>().ok())
+            && content_length < self.min_length
+        {
+            return false;
+        }
+        true
+    }
 }
+
 impl GatewayPlugin for CompressionPlugin {
     fn name(&self) -> &'static str {
         META.name
     }
 
     fn phases(&self) -> PluginPhases {
-        PluginPhases::RESPONSE_FILTER
+        PluginPhases::RESPONSE_FILTER | PluginPhases::RESPONSE_BODY_FILTER
     }
 
     fn response_filter(
         &self,
         session: &mut Session,
         upstream_response: &mut ResponseHeader,
-        _ctx: &mut PluginCtx,
+        ctx: &mut PluginCtx,
     ) -> crate::PluginResult<()> {
         let chosen = if self.should_compress(session, upstream_response) {
             let accept_encoding = session
                 .req_header()
                 .headers
-                .get(http::header::ACCEPT_ENCODING)
+                .get(ACCEPT_ENCODING)
                 .and_then(|v| v.to_str().ok());
             self.negotiate_algorithm(accept_encoding)
         } else {
             None
         };
-        let safe_level = self.level.clamp(1, 6);
 
-        if let Some(compression) = session
-            .downstream_modules_ctx
-            .get_mut::<ResponseCompression>()
-        {
-            apply_negotiated_compression(compression, chosen, safe_level);
+        match chosen {
+            Some(CompressionAlgo::Gzip) => {
+                // 明确关闭 Pingora 原生压缩模块，防止二次压缩或额外分配 deflate 状态
+                if let Some(compression) = session
+                    .downstream_modules_ctx
+                    .get_mut::<ResponseCompression>()
+                {
+                    compression.adjust_level(0);
+                }
+                prepare_gzip_response_headers(upstream_response).map_err(|e| {
+                    crate::PluginError::execution(self.name(), "response_filter", e)
+                })?;
+                ctx.set_state(self.gzip_pool.acquire());
+            }
+            other => {
+                if let Some(compression) = session
+                    .downstream_modules_ctx
+                    .get_mut::<ResponseCompression>()
+                {
+                    apply_negotiated_compression(compression, other, self.level);
+                }
+            }
         }
 
         Ok(())
     }
+
+    fn response_body_filter(
+        &self,
+        _session: &mut Session,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+        ctx: &mut PluginCtx,
+    ) -> crate::PluginResult<ResponseBodyAction> {
+        let Some(state) = ctx.get_state_mut::<GzipStreamState>() else {
+            return Ok(ResponseBodyAction::Continue);
+        };
+
+        let input = body.as_deref().unwrap_or(&[]);
+        if input.is_empty() && !end_of_stream {
+            return Ok(ResponseBodyAction::Continue);
+        }
+
+        let compressed = state
+            .compress_chunk(input, end_of_stream)
+            .map_err(|e| crate::PluginError::execution(self.name(), "response_body_filter", e))?;
+        *body = compressed;
+
+        if end_of_stream {
+            let _ = ctx.take_state::<GzipStreamState>();
+        }
+        Ok(ResponseBodyAction::Continue)
+    }
 }
 
-static SYNTH_REQ_GZIP: OnceLock<Option<RequestHeader>> = OnceLock::new();
+/// 按 RFC 9110 规范改写 Gzip 响应头：设置 `Content-Encoding`、`Vary`、分块传输并弱化强 `ETag`。
+fn prepare_gzip_response_headers(upstream_response: &mut ResponseHeader) -> Result<(), String> {
+    upstream_response
+        .insert_header(CONTENT_ENCODING, HeaderValue::from_static("gzip"))
+        .map_err(|e| format!("设置 Content-Encoding 头失败: {e:?}"))?;
+    upstream_response.remove_header(&CONTENT_LENGTH);
+    upstream_response.remove_header(&ACCEPT_RANGES);
+
+    // 仅在 HTTP/1.1 下显式设置 Transfer-Encoding: chunked（RFC 9113 禁止 HTTP/2 携带该头）
+    if upstream_response.version == Version::HTTP_11 {
+        upstream_response
+            .insert_header(TRANSFER_ENCODING, HeaderValue::from_static("chunked"))
+            .map_err(|e| format!("设置 Transfer-Encoding 头失败: {e:?}"))?;
+    }
+
+    // 若现有 Vary 头未声明 Accept-Encoding，则追加以防代理缓存误复用
+    let has_vary_ae = upstream_response
+        .headers
+        .get_all(&VARY)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|v| {
+            v.split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("accept-encoding"))
+        });
+    if !has_vary_ae {
+        upstream_response
+            .append_header(VARY, HeaderValue::from_static("Accept-Encoding"))
+            .map_err(|e| format!("追加 Vary 头失败: {e:?}"))?;
+    }
+
+    // 内容编码变更后强 ETag 不再代表原字节序列，按 RFC 9110 §8.8.3 转为弱 ETag
+    if let Some(etag_str) = upstream_response
+        .headers
+        .get(&ETAG)
+        .and_then(|v| v.to_str().ok())
+        && !etag_str.starts_with("W/")
+        && etag_str.starts_with('"')
+    {
+        let mut weak = String::with_capacity(etag_str.len() + 2);
+        weak.push_str("W/");
+        weak.push_str(etag_str);
+        if let Ok(hv) = HeaderValue::from_str(&weak) {
+            let _ = upstream_response.insert_header(ETAG, hv);
+        }
+    }
+
+    Ok(())
+}
+
 static SYNTH_REQ_BROTLI: OnceLock<Option<RequestHeader>> = OnceLock::new();
 static SYNTH_REQ_ZSTD: OnceLock<Option<RequestHeader>> = OnceLock::new();
 
-/// 构造并缓存仅包含单个协商算法 `Accept-Encoding` 的只读请求头，消除压缩热路径堆分配。
+/// 构造并缓存仅包含单个协商算法 `Accept-Encoding` 的只读请求头，消除 Brotli/Zstd 热路径堆分配。
 fn synthetic_accept_encoding_request(algo: CompressionAlgo) -> Option<&'static RequestHeader> {
     let slot = match algo {
-        CompressionAlgo::Gzip => &SYNTH_REQ_GZIP,
         CompressionAlgo::Brotli => &SYNTH_REQ_BROTLI,
         CompressionAlgo::Zstd => &SYNTH_REQ_ZSTD,
+        CompressionAlgo::Gzip => return None,
     };
     slot.get_or_init(|| {
         let mut req = RequestHeader::build("GET", b"/", Some(1)).ok()?;
-        req.insert_header(http::header::ACCEPT_ENCODING, algo.encoding_name())
+        req.insert_header(ACCEPT_ENCODING, algo.encoding_name())
             .ok()?;
         Some(req)
     })
     .as_ref()
 }
 
-/// 将协商完成的压缩算法与等级同步写入 Pingora 原生下游压缩模块。
+/// 将协商完成的 Brotli/Zstd 算法与等级同步写入 Pingora 原生下游压缩模块。
 ///
 /// # 设计原理（Why）
 /// Pingora 默认通过 `ResponseCompressionBuilder::enable(0)` 初始化每请求上下文（全算法等级为 0），
@@ -191,44 +342,6 @@ fn apply_negotiated_compression(
         {
             compression.request_filter(req);
         }
-    }
-}
-
-impl CompressionPlugin {
-    /// 判断当前响应是否满足动态压缩前置条件。
-    fn should_compress(&self, session: &Session, upstream_response: &ResponseHeader) -> bool {
-        if session.req_header().method == http::Method::HEAD {
-            return false;
-        }
-        let status = upstream_response.status.as_u16();
-        if status == 101 || status == 204 || status == 304 || status == 206 {
-            return false;
-        }
-        if upstream_response
-            .headers
-            .get(http::header::CONTENT_ENCODING)
-            .is_some()
-        {
-            return false;
-        }
-        let content_type = upstream_response
-            .headers
-            .get(http::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default();
-        if !self.is_compressible_content_type(content_type) {
-            return false;
-        }
-        if let Some(content_length) = upstream_response
-            .headers
-            .get(http::header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<usize>().ok())
-            && content_length < self.min_length
-        {
-            return false;
-        }
-        true
     }
 }
 

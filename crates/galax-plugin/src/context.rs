@@ -2,7 +2,7 @@ use crate::body_collector::{BodyCollectStep, SharedRequestBody};
 use crate::impls::{
     adaptive_concurrency::AdaptiveConcurrencyGuard, api_signature::BodyDigestState,
     body_size_limit::BodySizeState, circuit_breaker::BreakerProbeState,
-    concurrency_limit::ConcurrencyGuard, debug_headers::DebugState,
+    compression::GzipStreamState, concurrency_limit::ConcurrencyGuard, debug_headers::DebugState,
     request_decompression::RequestDecompressState, request_transform::RequestTransformState,
     request_validator::ValidatorState, response_cache::PendingCacheState,
     response_transform::ResponseTransformState, traffic_mirror::MirrorPendingState,
@@ -32,6 +32,7 @@ pub(crate) enum SlotState {
     BreakerProbe(BreakerProbeState),
     Concurrency(ConcurrencyGuard),
     DebugHeaders(DebugState),
+    GzipStream(Box<GzipStreamState>),
     RequestDecompression(RequestDecompressState),
     RequestTransform(RequestTransformState),
     RequestValidator(ValidatorState),
@@ -145,6 +146,7 @@ impl_inline_slot_state!(
 
 impl_boxed_slot_state!(
     BodyDigestState => ApiSignatureBody,
+    GzipStreamState => GzipStream,
     PendingCacheState => ResponseCache,
     ResponseTransformState => ResponseTransform,
     MirrorPendingState => TrafficMirror,
