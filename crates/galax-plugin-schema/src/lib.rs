@@ -41,7 +41,6 @@ pub mod time_based_access;
 pub mod traffic_mirror;
 pub mod traffic_routing;
 pub mod transform_ops;
-pub mod transform_patch;
 pub mod waf_lite;
 
 /// serde 默认值辅助：布尔字段缺省为 true。
@@ -121,9 +120,13 @@ pub fn all_plugin_metas() -> &'static [PluginMeta] {
     })
 }
 
-/// 按插件名查找 schema 注册项。
+/// 按插件名在预排序缓存中二分查找 schema 注册项。
 pub fn find_plugin_schema(name: &str) -> Option<&'static PluginSchema> {
-    inventory::iter::<PluginSchema>().find(|schema| schema.meta.name == name)
+    let schemas = all_plugin_schemas();
+    schemas
+        .binary_search_by_key(&name, |schema| schema.meta.name)
+        .ok()
+        .map(|idx| &schemas[idx])
 }
 
 /// 校验指定插件名称的配置参数；管理端与插件工厂共用该入口。

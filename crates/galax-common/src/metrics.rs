@@ -65,59 +65,58 @@ pub struct RequestDurationMetric {
 
 /// 对聚合后的指标明细执行高基数封顶折叠。
 pub fn cap_system_metrics(metrics: &mut SystemMetrics) {
-    cap_request_metrics(&mut metrics.requests_total, MAX_METRIC_SERIES);
-    cap_upstream_error_metrics(&mut metrics.upstream_errors, MAX_METRIC_SERIES);
-    cap_plugin_short_circuit_metrics(&mut metrics.plugin_short_circuits, MAX_METRIC_SERIES);
-    cap_request_duration_metrics(&mut metrics.request_duration, MAX_METRIC_SERIES);
-}
-
-fn cap_request_metrics(items: &mut Vec<RequestMetric>, limit: usize) {
-    if items.len() <= limit || limit == 0 {
-        return;
-    }
-    items.sort_unstable_by_key(|item| Reverse(item.value));
-    let tail = items.split_off(limit - 1);
-    let tail_total: u64 = tail.into_iter().map(|item| item.value).sum();
-    if tail_total > 0 {
-        items.push(RequestMetric {
+    cap_value_metrics(
+        &mut metrics.requests_total,
+        MAX_METRIC_SERIES,
+        |item| item.value,
+        |value| RequestMetric {
             route: OTHER_BUCKET_LABEL.to_string(),
             method: OTHER_BUCKET_LABEL.to_string(),
             status: OTHER_BUCKET_LABEL.to_string(),
-            value: tail_total,
-        });
-    }
-}
-
-fn cap_upstream_error_metrics(items: &mut Vec<UpstreamErrorMetric>, limit: usize) {
-    if items.len() <= limit || limit == 0 {
-        return;
-    }
-    items.sort_unstable_by_key(|item| Reverse(item.value));
-    let tail = items.split_off(limit - 1);
-    let tail_total: u64 = tail.into_iter().map(|item| item.value).sum();
-    if tail_total > 0 {
-        items.push(UpstreamErrorMetric {
+            value,
+        },
+    );
+    cap_value_metrics(
+        &mut metrics.upstream_errors,
+        MAX_METRIC_SERIES,
+        |item| item.value,
+        |value| UpstreamErrorMetric {
             route: OTHER_BUCKET_LABEL.to_string(),
             error_type: OTHER_BUCKET_LABEL.to_string(),
-            value: tail_total,
-        });
-    }
-}
-
-fn cap_plugin_short_circuit_metrics(items: &mut Vec<PluginShortCircuitMetric>, limit: usize) {
-    if items.len() <= limit || limit == 0 {
-        return;
-    }
-    items.sort_unstable_by_key(|item| Reverse(item.value));
-    let tail = items.split_off(limit - 1);
-    let tail_total: u64 = tail.into_iter().map(|item| item.value).sum();
-    if tail_total > 0 {
-        items.push(PluginShortCircuitMetric {
+            value,
+        },
+    );
+    cap_value_metrics(
+        &mut metrics.plugin_short_circuits,
+        MAX_METRIC_SERIES,
+        |item| item.value,
+        |value| PluginShortCircuitMetric {
             route: OTHER_BUCKET_LABEL.to_string(),
             plugin: OTHER_BUCKET_LABEL.to_string(),
             status: OTHER_BUCKET_LABEL.to_string(),
-            value: tail_total,
-        });
+            value,
+        },
+    );
+    cap_request_duration_metrics(&mut metrics.request_duration, MAX_METRIC_SERIES);
+}
+
+/// 统一按值降序保留 Top-(limit-1)，并将长尾折叠为 `__other__` 桶，使用饱和加法防止计数溢出。
+fn cap_value_metrics<T>(
+    items: &mut Vec<T>,
+    limit: usize,
+    value_of: fn(&T) -> u64,
+    build_other: fn(u64) -> T,
+) {
+    if items.len() <= limit || limit == 0 {
+        return;
+    }
+    items.sort_unstable_by_key(|item| Reverse(value_of(item)));
+    let tail = items.split_off(limit - 1);
+    let tail_total = tail
+        .into_iter()
+        .fold(0_u64, |acc, item| acc.saturating_add(value_of(&item)));
+    if tail_total > 0 {
+        items.push(build_other(tail_total));
     }
 }
 
@@ -128,7 +127,7 @@ fn cap_request_duration_metrics(items: &mut Vec<RequestDurationMetric>, limit: u
     items.sort_unstable_by_key(|item| Reverse(item.count));
     let tail = items.split_off(limit - 1);
     let (tail_count, tail_sum) = tail.into_iter().fold((0_u64, 0.0_f64), |(c, s), item| {
-        (c + item.count, s + item.sum)
+        (c.saturating_add(item.count), s + item.sum)
     });
     if tail_count > 0 {
         items.push(RequestDurationMetric {
@@ -156,7 +155,17 @@ mod cap_tests {
             })
             .collect();
         let expected_sum: u64 = reqs.iter().map(|m| m.value).sum();
-        cap_request_metrics(&mut reqs, 50);
+        cap_value_metrics(
+            &mut reqs,
+            50,
+            |item| item.value,
+            |value| RequestMetric {
+                route: OTHER_BUCKET_LABEL.to_string(),
+                method: OTHER_BUCKET_LABEL.to_string(),
+                status: OTHER_BUCKET_LABEL.to_string(),
+                value,
+            },
+        );
         assert_eq!(reqs.len(), 50);
         assert_eq!(reqs[0].value, 250);
         assert_eq!(reqs.last().expect("应存在长尾桶").route, OTHER_BUCKET_LABEL);
