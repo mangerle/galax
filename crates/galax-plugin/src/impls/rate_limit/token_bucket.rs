@@ -1,9 +1,8 @@
-use std::sync::Arc;
 use std::time::Instant;
 
 use parking_lot::Mutex;
 
-use super::limiter::{RateLimitDecision, RateLimiter};
+use super::limiter::RateLimitDecision;
 
 #[derive(Clone, Copy)]
 struct TokenBucketParams {
@@ -50,8 +49,8 @@ impl TokenBucketLimiter {
     }
 }
 
-impl RateLimiter for TokenBucketLimiter {
-    fn try_acquire(&self) -> RateLimitDecision {
+impl TokenBucketLimiter {
+    pub(super) fn try_acquire(&self) -> RateLimitDecision {
         let p = self.params;
         let mut state = self.state.lock();
         let now = Instant::now();
@@ -78,15 +77,8 @@ impl RateLimiter for TokenBucketLimiter {
         }
     }
 
-    fn new_instance(&self) -> Arc<dyn RateLimiter> {
-        Arc::new(TokenBucketLimiter::with_params(
-            self.params,
-            self.params.capacity,
-        ))
-    }
-
-    fn algorithm(&self) -> &'static str {
-        "token_bucket"
+    pub(super) fn new_instance(&self) -> Self {
+        TokenBucketLimiter::with_params(self.params, self.params.capacity)
     }
 }
 

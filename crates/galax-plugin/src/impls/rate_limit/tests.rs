@@ -84,52 +84,22 @@ fn test_build_template_rejects_zero_window() {
     assert!(RateLimitPlugin::build_template(&spec).is_err());
 }
 
-/// 回归:超限状态下的空闲清理必须降频——若每请求全表 retain,
-/// 攻击者保持活跃 key 即可让每次请求触发全表遍历与日志刷屏(二次 DoS)。
+/// 回归:限流 Key 缓存必须严格受容量上限约束（通过 mini_moka O(1) 驱逐），
+/// 防止随机 Key 攻击导致内存无限膨胀或全表扫描阻塞 Tokio Worker。
 #[test]
-fn test_evict_idle_rate_limited() {
-    let base = Instant::now();
-    let template: Arc<dyn RateLimiter> = Arc::new(TokenBucketLimiter::new(10, 1.0));
-    let plugin = RateLimitPlugin {
-        runtime: RateLimitRuntimeConfig {
-            template: template.clone(),
-            mode: RateLimitMode::Global(template.new_instance()),
-            rejected_status: 429,
-            rejected_message: bytes::Bytes::from_static(b"x"),
-        },
-        created_at: base,
-        entries: DashMap::new(),
-        ip_entries: DashMap::new(),
-        entry_count: AtomicUsize::new(0),
-        last_evict: parking_lot::Mutex::new(None),
-    };
-    let now = base + Duration::from_secs(1000);
-    let idle_ms = 0u64; // 相当于 now - 1000s，安全超期
+fn test_bounded_cache_enforces_capacity_limit() {
+    use mini_moka::sync::ConcurrentCacheExt;
 
-    // 第一次触发:移除超时条目
-    plugin.entries.insert(
-        "a".to_string(),
-        Entry {
-            limiter: plugin.runtime.template.new_instance(),
-            last_access_ms: AtomicU64::new(idle_ms),
-        },
-    );
-    plugin.entry_count.store(1, Ordering::Relaxed);
-    plugin.evict_idle(now);
-    assert!(plugin.entries.is_empty(), "首次清理应移除超时条目");
-
-    // 间隔不足 EVICT_MIN_INTERVAL 的第二次触发:闸门跳过,条目保留
-    plugin.entries.insert(
-        "b".to_string(),
-        Entry {
-            limiter: plugin.runtime.template.new_instance(),
-            last_access_ms: AtomicU64::new(idle_ms),
-        },
-    );
-    plugin.evict_idle(now + Duration::from_millis(100));
+    let template = Limiter::TokenBucket(TokenBucketLimiter::new(10, 1.0));
+    let bounded: BoundedLimiterCache<String> = BoundedLimiterCache::new(16);
+    for i in 0..128 {
+        bounded.get_or_init(format!("k-{i}"), || template.new_instance());
+    }
+    bounded.cache.sync();
     assert!(
-        plugin.entries.contains_key("b"),
-        "未到最小间隔的清理应被闸门跳过,不得全表 retain"
+        bounded.cache.entry_count() <= 16,
+        "受限缓存条目数 ({}) 不得超过容量上限 16",
+        bounded.cache.entry_count()
     );
 }
 

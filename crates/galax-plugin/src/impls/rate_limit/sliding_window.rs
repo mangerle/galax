@@ -1,9 +1,8 @@
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-use super::limiter::{RateLimitDecision, RateLimiter};
+use super::limiter::RateLimitDecision;
 
 /// 分桶数量。
 ///
@@ -79,8 +78,8 @@ impl SlidingWindowLimiter {
     }
 }
 
-impl RateLimiter for SlidingWindowLimiter {
-    fn try_acquire(&self) -> RateLimitDecision {
+impl SlidingWindowLimiter {
+    pub(super) fn try_acquire(&self) -> RateLimitDecision {
         let p = self.params;
         let mut state = self.state.lock();
         let now = Instant::now();
@@ -144,12 +143,8 @@ impl RateLimiter for SlidingWindowLimiter {
         }
     }
 
-    fn new_instance(&self) -> Arc<dyn RateLimiter> {
-        Arc::new(SlidingWindowLimiter::with_params(self.params))
-    }
-
-    fn algorithm(&self) -> &'static str {
-        "sliding_window"
+    pub(super) fn new_instance(&self) -> Self {
+        SlidingWindowLimiter::with_params(self.params)
     }
 }
 
