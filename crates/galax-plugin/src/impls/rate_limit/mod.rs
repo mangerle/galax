@@ -255,7 +255,7 @@ impl GatewayPlugin for RateLimitPlugin {
     fn request_filter<'a>(
         &'a self,
         session: &'a mut Session,
-        _ctx: &'a mut PluginCtx,
+        ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
         HookOutput::Ready({
             let rt = &self.runtime;
@@ -277,6 +277,7 @@ impl GatewayPlugin for RateLimitPlugin {
                     } = spec
                         && let Some(ip) = crate::impls::client_ip::resolve_client_ip(
                             session,
+                            ctx,
                             *trust_x_forwarded_for,
                         ) {
                         if let Some(entry) = self.ip_entries.get(&ip) {
@@ -294,7 +295,7 @@ impl GatewayPlugin for RateLimitPlugin {
                             entry.limiter.clone()
                         }
                     } else {
-                        let key: Cow<'_, str> = extract_key(spec, session);
+                        let key: Cow<'_, str> = extract_key(spec, session, ctx);
                         // 命中已有 key 仅使用 DashMap::get 分片共享读锁 + AtomicU64 更新活跃时间
                         if let Some(entry) = self.entries.get(key.as_ref()) {
                             entry.last_access_ms.store(now_ms, Ordering::Relaxed);

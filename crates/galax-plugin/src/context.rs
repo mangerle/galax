@@ -210,8 +210,11 @@ struct RequestMeta {
     request_start: Option<Instant>,
     /// 全局唯一请求 ID（若已由客户端携带或生成）
     request_id: Option<String>,
-    /// 客户端真实 IP 地址（栈上 `IpAddr` 零堆分配存储）
+    /// 客户端真实 IP 地址（栈上 `IpAddr` 零堆分配存储，含非受信任 XFF 回落仅用于日志展示）
     client_ip_addr: Option<IpAddr>,
+    /// TCP 直连对端 IP（仅在 `early_request_filter` 由 `session.client_addr()` 写入，不可被代理头伪造，
+    /// 供安全/限流插件直接复用，避免每插件重复触发 `getpeername` 系统调用）
+    direct_client_ip: Option<IpAddr>,
     /// 非标准 IP 格式的 `X-Forwarded-For` 回落原始文本
     client_ip_raw: Option<String>,
     /// 路由内置 URI 改写前的原始路径
@@ -421,6 +424,19 @@ impl PluginCtx {
     #[inline]
     pub fn request_id_str(&self) -> &str {
         self.request.request_id.as_deref().unwrap_or("-")
+    }
+
+    /// 记录 TCP 直连对端 IP（同时同步至日志展示字段 `client_ip_addr`，零堆分配）。
+    #[inline]
+    pub fn set_direct_client_ip(&mut self, ip: IpAddr) {
+        self.request.direct_client_ip = Some(ip);
+        self.request.client_ip_addr = Some(ip);
+    }
+
+    /// 读取已缓存的 TCP 直连对端 IP（仅来自内核套接字对端地址，不受未受信任代理头影响）。
+    #[inline]
+    pub fn direct_client_ip(&self) -> Option<IpAddr> {
+        self.request.direct_client_ip
     }
 
     /// 记录解析后的标准客户端 IP 地址（零堆分配）。

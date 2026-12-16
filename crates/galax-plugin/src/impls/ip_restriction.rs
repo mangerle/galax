@@ -45,14 +45,15 @@ impl GatewayPlugin for IpRestrictionPlugin {
     fn request_filter<'a>(
         &'a self,
         session: &'a mut Session,
-        _ctx: &'a mut PluginCtx,
+        ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
         HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
             // 共享实现(与 rate_limit 的 KeySpec::Ip 同口径,见 impls/client_ip.rs):
             // 仅显式开启信任时读取代理头(X-Forwarded-For 首个 IP / X-Real-IP),
-            // 否则取 TCP 直连地址,客户端无法伪造绕过。
+            // 否则优先复用 PluginCtx 缓存的 TCP 直连地址,客户端无法伪造绕过。
             let client_ip = match crate::impls::client_ip::resolve_client_ip(
                 session,
+                ctx,
                 self.trust_x_forwarded_for,
             ) {
                 Some(ip) => ip,

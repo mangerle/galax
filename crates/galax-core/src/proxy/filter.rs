@@ -71,13 +71,13 @@ impl ProxyEngine {
             ctx.plugin.set_request_id(req_id.to_string());
         }
 
-        // 2. 提取客户端真实 IP 地址（优先使用栈上 IpAddr，零堆分配）
+        // 2. 提取客户端真实 IP 地址（优先使用栈上 IpAddr，零堆分配，并缓存直连对端 IP 供插件复用）
         if let Some(ip) = session
             .client_addr()
             .and_then(|addr| addr.as_inet())
             .map(|inet| inet.ip())
         {
-            ctx.plugin.set_client_ip_addr(ip);
+            ctx.plugin.set_direct_client_ip(ip);
         } else if let Some(raw_ip) = session
             .req_header()
             .headers

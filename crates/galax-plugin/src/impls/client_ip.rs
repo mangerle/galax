@@ -6,19 +6,22 @@ use std::net::IpAddr;
 
 use pingora::proxy::Session;
 
+use crate::context::PluginCtx;
 use crate::headers::{X_FORWARDED_FOR, X_REAL_IP};
 
 /// 解析请求的真实客户端 IP。
 ///
 /// `trust_x_forwarded_for` 为 false(默认)时仅取 TCP 直连地址(不可伪造);
-/// 为 true 时按序尝试 `X-Forwarded-For` 首个 IP、`X-Real-IP`,都无效再回落
-/// 直连地址。代理头值必须能解析为合法 [`IpAddr`]:
-/// - rate_limit 侧:垃圾 XFF 值(攻击者随机字符串)此前直接作为限流 key,
-///   攻击者可轮换值绕过单桶配额;校验后回落真实 IP 桶,配额按真实客户端生效;
-/// - ip_restriction 侧:解析失败即不命中,与直连地址行为一致。
+/// 为 true 时按序尝试 `X-Forwarded-For` 右起首个合法 IP、`X-Real-IP`,都无效再回落
+/// 直连地址。TCP 直连地址优先读取 `early_request_filter` 已缓存在 [`PluginCtx::direct_client_ip`]
+/// 中的值，避免多插件串联时每插件重复触发 `getpeername` 系统调用。
 ///
 /// 返回 `None`:直连地址不可用(非 IP 套接字等)且无有效代理头。
-pub fn resolve_client_ip(session: &Session, trust_x_forwarded_for: bool) -> Option<IpAddr> {
+pub fn resolve_client_ip(
+    session: &Session,
+    ctx: &PluginCtx,
+    trust_x_forwarded_for: bool,
+) -> Option<IpAddr> {
     if trust_x_forwarded_for {
         let headers = &session.req_header().headers;
         // X-Forwarded-For 形如 "client, proxy1, proxy2"；在信任代理模式下，
@@ -36,19 +39,22 @@ pub fn resolve_client_ip(session: &Session, trust_x_forwarded_for: bool) -> Opti
             .get(&X_REAL_IP)
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.trim().parse::<IpAddr>().ok());
-        forwarded.or(real_ip).or_else(|| direct_ip(session))
+        forwarded.or(real_ip).or_else(|| direct_ip(session, ctx))
     } else {
-        direct_ip(session)
+        direct_ip(session, ctx)
     }
 }
 
-/// TCP 直连地址的 IP 部分(Pingora 的 SocketAddr 是 Inet/Unix 枚举,
-/// `as_inet` 取出标准库 IP 套接字)。
-fn direct_ip(session: &Session) -> Option<IpAddr> {
-    session
-        .client_addr()
-        .and_then(|addr| addr.as_inet())
-        .map(|inet| inet.ip())
+/// TCP 直连地址的 IP 部分：优先复用 [`PluginCtx::direct_client_ip`] 缓存，
+/// 未命中（如单测直接构造 Session 未经 `early_request_filter`）时回落 `session.client_addr()`。
+#[inline]
+fn direct_ip(session: &Session, ctx: &PluginCtx) -> Option<IpAddr> {
+    ctx.direct_client_ip().or_else(|| {
+        session
+            .client_addr()
+            .and_then(|addr| addr.as_inet())
+            .map(|inet| inet.ip())
+    })
 }
 
 #[cfg(test)]

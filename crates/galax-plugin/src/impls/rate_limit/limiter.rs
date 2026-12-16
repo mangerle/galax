@@ -38,14 +38,18 @@ pub trait RateLimiter: Send + Sync {
     fn algorithm(&self) -> &'static str;
 }
 
-/// 从当前请求中提取限流 key（基于预编译 `HeaderName` 直接查表）。
-pub fn extract_key<'s>(spec: &CompiledKeySpec, session: &'s Session) -> Cow<'s, str> {
+/// 从当前请求中提取限流 key（基于预编译 `HeaderName` 与缓存客户端 IP 直接查表）。
+pub fn extract_key<'s>(
+    spec: &CompiledKeySpec,
+    session: &'s Session,
+    ctx: &crate::context::PluginCtx,
+) -> Cow<'s, str> {
     match spec {
         CompiledKeySpec::Ip {
             trust_x_forwarded_for,
         } => {
             if let Some(ip) =
-                crate::impls::client_ip::resolve_client_ip(session, *trust_x_forwarded_for)
+                crate::impls::client_ip::resolve_client_ip(session, ctx, *trust_x_forwarded_for)
             {
                 return Cow::Owned(ip.to_string());
             }

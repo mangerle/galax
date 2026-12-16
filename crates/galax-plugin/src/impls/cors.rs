@@ -6,7 +6,8 @@ use crate::traits::{
 use http::HeaderValue;
 use http::header::{
     ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
-    ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_MAX_AGE, VARY,
+    ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, ACCESS_CONTROL_MAX_AGE, HeaderName,
+    ORIGIN, VARY,
 };
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
@@ -16,23 +17,27 @@ use std::sync::Arc;
 
 pub use galax_plugin_schema::cors::*;
 
-/// 响应侧需要统一收口的 CORS 头(Origin 不被允许时逐一剥离)。
-/// 覆盖全部浏览器会读的 CORS 相关响应头,漏剥离任一个都可能构成绕过面。
-const CORS_RESPONSE_HEADERS: &[&str] = &[
-    "Access-Control-Allow-Origin",
-    "Access-Control-Allow-Credentials",
-    "Access-Control-Allow-Methods",
-    "Access-Control-Allow-Headers",
-    "Access-Control-Expose-Headers",
-    "Access-Control-Max-Age",
-    "Access-Control-Allow-Private-Network",
+/// 非标准 CORS 响应头常量（PNA 预检响应头）。
+const ACCESS_CONTROL_ALLOW_PRIVATE_NETWORK: HeaderName =
+    HeaderName::from_static("access-control-allow-private-network");
+
+/// 响应侧需要统一收口的预编译 CORS 头集合（Origin 不被允许时逐一剥离）。
+/// 覆盖全部浏览器会读的 CORS 相关响应头，采用编译期 `HeaderName` 常量避免每请求 `from_bytes`。
+static CORS_RESPONSE_HEADERS: [HeaderName; 7] = [
+    ACCESS_CONTROL_ALLOW_ORIGIN,
+    ACCESS_CONTROL_ALLOW_CREDENTIALS,
+    ACCESS_CONTROL_ALLOW_METHODS,
+    ACCESS_CONTROL_ALLOW_HEADERS,
+    ACCESS_CONTROL_EXPOSE_HEADERS,
+    ACCESS_CONTROL_MAX_AGE,
+    ACCESS_CONTROL_ALLOW_PRIVATE_NETWORK,
 ];
 
-/// 剥离上游响应中的全部 CORS 头(Origin 不被允许时调用)。
-/// 独立成函数以便单测覆盖剥离面(构造 Session 成本高,response_filter 不易直接测)。
+/// 剥离上游响应中的全部 CORS 头（Origin 不被允许时调用）。
+/// 独立成函数以便单测覆盖剥离面。
 fn strip_cors_headers(headers: &mut ResponseHeader) {
-    for name in CORS_RESPONSE_HEADERS {
-        headers.remove_header(*name);
+    for name in &CORS_RESPONSE_HEADERS {
+        headers.remove_header(name);
     }
 }
 
@@ -212,96 +217,101 @@ impl GatewayPlugin for CorsPlugin {
         let request_origin = session
             .req_header()
             .headers
-            .get(&http::header::ORIGIN)
+            .get(&ORIGIN)
             .and_then(|v| v.to_str().ok());
         let allowed_origin = self.resolve_allowed_origin(request_origin);
 
-        // 无论 Origin 是否命中,网关都必须是 CORS 响应头的唯一权威,先统一剥离
-        // 上游自带的全部 CORS 头再插入本插件的头:
-        // - Origin 不命中:上游可能自行返回 Access-Control-Allow-Origin: *(或
-        //   回显任意 Origin),不剥离则恶意站点发一个简单请求(无需预检)即可被
-        //   浏览器判定跨域放行,网关配置的 CORS 限制被完全绕过;
-        // - Origin 命中:insert_header 只覆盖同名头,上游未被我方配置覆盖的
-        //   Access-Control-Allow-Credentials: true / Expose-Headers / Max-Age
-        //   等会原样透传,浏览器按上游口径放行凭据跨域——与网关配置冲突。
-        strip_cors_headers(upstream_response);
+        // 网关是 CORS 响应头的唯一权威：
+        // - Origin 不命中：统一剥离上游自带的全部 7 个 CORS 响应头，防止恶意站点借上游头绕过；
+        // - Origin 命中：对本插件配置的头直接 `insert_header` 原子覆写，仅对未配置的其余 CORS
+        //   头执行 `remove_header`，相比“先全删 7 个再写 4 个”可减少近一半 HeaderMap 哈希操作。
+        let Some(origin_val) = allowed_origin else {
+            strip_cors_headers(upstream_response);
+            return Ok(());
+        };
 
-        if let Some(origin_val) = allowed_origin {
-            // 使用 insert_header 写入响应头，避免绕过 CaseMap 导致 panic
+        upstream_response
+            .insert_header(ACCESS_CONTROL_ALLOW_ORIGIN, origin_val)
+            .map_err(|e| {
+                crate::PluginError::execution(
+                    self.name(),
+                    "response_filter",
+                    format!("插入 Access-Control-Allow-Origin 失败: {e:?}"),
+                )
+            })?;
+
+        // Vary: Origin 防止代理/浏览器把 origin A 的响应缓存复用给 origin B。
+        // 用 append 而非 insert:上游可能已有 Vary(如 Accept-Encoding),
+        // insert 会整体覆盖丢失,append 多行 Vary 按 RFC 7231 等价于逗号合并
+        upstream_response
+            .append_header(VARY, HeaderValue::from_static("Origin"))
+            .map_err(|e| {
+                crate::PluginError::execution(
+                    self.name(),
+                    "response_filter",
+                    format!("追加 Vary: Origin 失败: {e:?}"),
+                )
+            })?;
+
+        if let Some(ref methods) = self.precompiled_allow_methods {
             upstream_response
-                .insert_header(http::header::ACCESS_CONTROL_ALLOW_ORIGIN, origin_val)
+                .insert_header(ACCESS_CONTROL_ALLOW_METHODS, methods.clone())
                 .map_err(|e| {
                     crate::PluginError::execution(
                         self.name(),
                         "response_filter",
-                        format!("插入 Access-Control-Allow-Origin 失败: {e:?}"),
+                        format!("插入 Access-Control-Allow-Methods 失败: {e:?}"),
                     )
                 })?;
-
-            // Vary: Origin 防止代理/浏览器把 origin A 的响应缓存复用给 origin B。
-            // 用 append 而非 insert:上游可能已有 Vary(如 Accept-Encoding),
-            // insert 会整体覆盖丢失,append 多行 Vary 按 RFC 7231 等价于逗号合并
-            upstream_response
-                .append_header(http::header::VARY, http::HeaderValue::from_static("Origin"))
-                .map_err(|e| {
-                    crate::PluginError::execution(
-                        self.name(),
-                        "response_filter",
-                        format!("追加 Vary: Origin 失败: {e:?}"),
-                    )
-                })?;
-
-            if let Some(ref methods) = self.precompiled_allow_methods {
-                upstream_response
-                    .insert_header(http::header::ACCESS_CONTROL_ALLOW_METHODS, methods.clone())
-                    .map_err(|e| {
-                        crate::PluginError::execution(
-                            self.name(),
-                            "response_filter",
-                            format!("插入 Access-Control-Allow-Methods 失败: {e:?}"),
-                        )
-                    })?;
-            }
-
-            if let Some(ref headers) = self.precompiled_allow_headers {
-                upstream_response
-                    .insert_header(http::header::ACCESS_CONTROL_ALLOW_HEADERS, headers.clone())
-                    .map_err(|e| {
-                        crate::PluginError::execution(
-                            self.name(),
-                            "response_filter",
-                            format!("插入 Access-Control-Allow-Headers 失败: {e:?}"),
-                        )
-                    })?;
-            }
-
-            if let Some(ref creds) = self.precompiled_allow_credentials {
-                upstream_response
-                    .insert_header(
-                        http::header::ACCESS_CONTROL_ALLOW_CREDENTIALS,
-                        creds.clone(),
-                    )
-                    .map_err(|e| {
-                        crate::PluginError::execution(
-                            self.name(),
-                            "response_filter",
-                            format!("插入 Access-Control-Allow-Credentials 失败: {e:?}"),
-                        )
-                    })?;
-            }
-
-            if let Some(ref max_age) = self.precompiled_max_age {
-                upstream_response
-                    .insert_header(http::header::ACCESS_CONTROL_MAX_AGE, max_age.clone())
-                    .map_err(|e| {
-                        crate::PluginError::execution(
-                            self.name(),
-                            "response_filter",
-                            format!("插入 Access-Control-Max-Age 失败: {e:?}"),
-                        )
-                    })?;
-            }
+        } else {
+            upstream_response.remove_header(&ACCESS_CONTROL_ALLOW_METHODS);
         }
+
+        if let Some(ref headers) = self.precompiled_allow_headers {
+            upstream_response
+                .insert_header(ACCESS_CONTROL_ALLOW_HEADERS, headers.clone())
+                .map_err(|e| {
+                    crate::PluginError::execution(
+                        self.name(),
+                        "response_filter",
+                        format!("插入 Access-Control-Allow-Headers 失败: {e:?}"),
+                    )
+                })?;
+        } else {
+            upstream_response.remove_header(&ACCESS_CONTROL_ALLOW_HEADERS);
+        }
+
+        if let Some(ref creds) = self.precompiled_allow_credentials {
+            upstream_response
+                .insert_header(ACCESS_CONTROL_ALLOW_CREDENTIALS, creds.clone())
+                .map_err(|e| {
+                    crate::PluginError::execution(
+                        self.name(),
+                        "response_filter",
+                        format!("插入 Access-Control-Allow-Credentials 失败: {e:?}"),
+                    )
+                })?;
+        } else {
+            upstream_response.remove_header(&ACCESS_CONTROL_ALLOW_CREDENTIALS);
+        }
+
+        if let Some(ref max_age) = self.precompiled_max_age {
+            upstream_response
+                .insert_header(ACCESS_CONTROL_MAX_AGE, max_age.clone())
+                .map_err(|e| {
+                    crate::PluginError::execution(
+                        self.name(),
+                        "response_filter",
+                        format!("插入 Access-Control-Max-Age 失败: {e:?}"),
+                    )
+                })?;
+        } else {
+            upstream_response.remove_header(&ACCESS_CONTROL_MAX_AGE);
+        }
+
+        // 本插件不接管的其余 CORS 响应头仍需剥离，避免上游凭据/暴露头冲突
+        upstream_response.remove_header(&ACCESS_CONTROL_EXPOSE_HEADERS);
+        upstream_response.remove_header(&ACCESS_CONTROL_ALLOW_PRIVATE_NETWORK);
 
         Ok(())
     }
@@ -334,8 +344,8 @@ mod tests {
     #[test]
     fn test_strip_cors_headers_removes_all_cors_headers() {
         let mut headers = ResponseHeader::build(200, None).unwrap();
-        for name in CORS_RESPONSE_HEADERS {
-            headers.insert_header(*name, "any").unwrap();
+        for name in &CORS_RESPONSE_HEADERS {
+            headers.insert_header(name.clone(), "any").unwrap();
         }
         // 非 CORS 头不受影响
         headers
@@ -345,9 +355,9 @@ mod tests {
 
         strip_cors_headers(&mut headers);
 
-        for name in CORS_RESPONSE_HEADERS {
+        for name in &CORS_RESPONSE_HEADERS {
             assert!(
-                headers.headers.get(*name).is_none(),
+                headers.headers.get(name).is_none(),
                 "CORS 头 [{}] 必须被剥离",
                 name
             );

@@ -180,7 +180,7 @@ impl GatewayPlugin for ConcurrencyLimitPlugin {
             let (counter, ip_info) = match self.key_type {
                 ConcurrencyKeyType::Global => (self.global_counter.clone(), None),
                 ConcurrencyKeyType::Ip => {
-                    let Some(client_ip) = resolve_client_ip(session, self.trust_xff) else {
+                    let Some(client_ip) = resolve_client_ip(session, ctx, self.trust_xff) else {
                         log::warn!(
                             "ConcurrencyLimit: 无法解析客户端 IP，直接拒绝请求以防共享未指定 IP 桶耗尽配额"
                         );
