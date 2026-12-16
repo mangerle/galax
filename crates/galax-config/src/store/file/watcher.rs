@@ -118,14 +118,20 @@ pub fn touches_target(events: &[DebouncedEvent], target_path: &Path) -> bool {
 pub struct FileChangeSource {
     path: PathBuf,
     revision_clock: RevisionClock,
+    active_emitter: Arc<parking_lot::Mutex<Option<ChangeEmitter>>>,
 }
 
 impl FileChangeSource {
-    /// 由 [`FileConfigStore::change_source`] 调用，共享同一文件路径与修订号时钟。
-    pub(crate) fn new_shared(path: PathBuf, revision_clock: RevisionClock) -> Self {
+    /// 由 [`FileConfigStore::change_source`] 调用，共享同一文件路径、修订号时钟与指纹发射器。
+    pub(crate) fn new_shared(
+        path: PathBuf,
+        revision_clock: RevisionClock,
+        active_emitter: Arc<parking_lot::Mutex<Option<ChangeEmitter>>>,
+    ) -> Self {
         Self {
             path,
             revision_clock,
+            active_emitter,
         }
     }
 }
@@ -133,6 +139,7 @@ impl FileChangeSource {
 #[async_trait]
 impl ConfigChangeSource for FileChangeSource {
     async fn start(&self, emitter: ChangeEmitter) -> ConfigStoreResult<ChangeSubscription> {
+        *self.active_emitter.lock() = Some(emitter.clone());
         let watcher = SingleFileWatcher::watch(&self.path, "动态配置文件")
             .map_err(|error| StoreError::from_anyhow("启动动态配置文件监听", error))?;
         let path = self.path.clone();

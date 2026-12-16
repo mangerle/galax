@@ -55,6 +55,12 @@ pub struct ChangeEmitter {
     inner: Arc<ChangeEmitterInner>,
 }
 
+impl std::fmt::Debug for ChangeEmitter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChangeEmitter").finish_non_exhaustive()
+    }
+}
+
 impl ChangeEmitter {
     /// 创建默认容量（64）的变更事件发射器。
     pub fn new() -> Self {

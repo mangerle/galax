@@ -1,6 +1,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -9,7 +10,7 @@ use async_trait::async_trait;
 use fs2::FileExt;
 use tokio::sync::Mutex;
 
-use super::super::change::RevisionClock;
+use super::super::change::{ChangeEmitter, RevisionClock};
 use crate::dynamic::deserialize_dynamic_config;
 use crate::parse_dynamic_config;
 
@@ -56,6 +57,8 @@ pub struct FileConfigStore {
     write_lock: Mutex<()>,
     /// 与同源变更监听共享的进程内单调修订号时钟
     revision_clock: RevisionClock,
+    /// 与 [`super::watcher::FileChangeSource`] 共享的活跃发射器，写成功后更新指纹跳过自写回环解析
+    active_emitter: Arc<parking_lot::Mutex<Option<ChangeEmitter>>>,
 }
 
 impl FileConfigStore {
@@ -83,6 +86,7 @@ impl FileConfigStore {
             lock_path,
             write_lock: Mutex::new(()),
             revision_clock: RevisionClock::new(),
+            active_emitter: Arc::new(parking_lot::Mutex::new(None)),
         })
     }
 
@@ -100,7 +104,11 @@ impl FileConfigStore {
     /// 修订号只在当前进程内单调；跨进程写入由唯一临时文件 + 排他文件锁串行化，
     /// 但仍要求所有写者通过本存储而不是绕过锁直接覆盖文件。
     pub fn change_source(&self) -> super::watcher::FileChangeSource {
-        super::watcher::FileChangeSource::new_shared(self.path.clone(), self.revision_clock.clone())
+        super::watcher::FileChangeSource::new_shared(
+            self.path.clone(),
+            self.revision_clock.clone(),
+            self.active_emitter.clone(),
+        )
     }
 
     pub(crate) fn read_content(path: &Path) -> Result<String> {
@@ -297,6 +305,7 @@ impl ConfigBackend for FileConfigStore {
         let lock_path = self.lock_path.clone();
         let path = self.path.clone();
         let revision_clock = self.revision_clock.clone();
+        let active_emitter = self.active_emitter.clone();
         tokio::task::spawn_blocking(move || -> ConfigStoreResult<VersionedConfig> {
             // 跨进程文件锁、读取、闭包修改、校验序列化与原子写全部收敛在单个阻塞任务中，
             // 锁守卫不会跨越任何异步 await 点，异常路径由 RAII 自动释放锁。
@@ -311,6 +320,9 @@ impl ConfigBackend for FileConfigStore {
             let revision = revision_clock.next_revision();
             Self::write_atomic(&path, &content)
                 .map_err(|error| StoreError::from_anyhow("写回配置", error))?;
+            if let Some(emitter) = active_emitter.lock().as_ref() {
+                emitter.mark_content_seen(&content);
+            }
             Ok(VersionedConfig::new(config, revision))
         })
         .await
