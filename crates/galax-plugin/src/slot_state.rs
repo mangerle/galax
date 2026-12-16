@@ -1,11 +1,19 @@
 use crate::impls::{
-    adaptive_concurrency::AdaptiveConcurrencyGuard, api_signature::BodyDigestState,
-    body_size_limit::BodySizeState, circuit_breaker::BreakerProbeState,
-    compression::GzipStreamState, concurrency_limit::ConcurrencyGuard, debug_headers::DebugState,
-    request_decompression::RequestDecompressState, request_transform::RequestTransformState,
-    request_validator::ValidatorState, response_cache::PendingCacheState,
-    response_transform::ResponseTransformState, traffic_mirror::MirrorPendingState,
-    traffic_routing::TrafficRoutingState, waf_lite::WafBodyState,
+    adaptive_concurrency::AdaptiveConcurrencyGuard,
+    api_signature::BodyDigestState,
+    body_size_limit::BodySizeState,
+    circuit_breaker::BreakerProbeState,
+    compression::{GzipStreamState, SmallGzipState},
+    concurrency_limit::ConcurrencyGuard,
+    debug_headers::DebugState,
+    request_decompression::RequestDecompressState,
+    request_transform::RequestTransformState,
+    request_validator::ValidatorState,
+    response_cache::PendingCacheState,
+    response_transform::ResponseTransformState,
+    traffic_mirror::MirrorPendingState,
+    traffic_routing::TrafficRoutingState,
+    waf_lite::WafBodyState,
 };
 
 /// 槽位隔离的强类型插件状态枚举（零 `unsafe`、零运行时 `TypeId` 擦除）。
@@ -30,6 +38,7 @@ pub(crate) enum SlotState {
     RequestValidator(ValidatorState),
     ResponseCache(Box<PendingCacheState>),
     ResponseTransform(Box<ResponseTransformState>),
+    SmallGzip(SmallGzipState),
     TrafficMirror(Box<MirrorPendingState>),
     TrafficRouting(TrafficRoutingState),
     WafBody(WafBodyState),
@@ -132,6 +141,7 @@ impl_inline_slot_state!(
     RequestDecompressState => RequestDecompression,
     RequestTransformState => RequestTransform,
     ValidatorState => RequestValidator,
+    SmallGzipState => SmallGzip,
     TrafficRoutingState => TrafficRouting,
     WafBodyState => WafBody,
 );

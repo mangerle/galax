@@ -268,7 +268,103 @@ async fn test_compression_actually_compresses_when_downstream_module_initialized
     let mut decoded = String::new();
     decoder.read_to_string(&mut decoded).expect("Gzip 解压失败");
     assert_eq!(decoded, raw_json);
-    assert_eq!(plugin.gzip_pool.idle_len(), 1, "压缩完成后应立即归还对象池");
+    assert_eq!(
+        plugin.gzip_pool.idle_len(),
+        0,
+        "已知 <= 4096 字节响应应走小响应快路径，不借用 zlib-ng 对象池"
+    );
+}
+
+#[tokio::test]
+async fn test_small_gzip_multichunk_and_overflow_fallback_to_pool() {
+    use bytes::Bytes;
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+
+    let plugin = CompressionPlugin::new(CompressionConfig {
+        algorithms: vec![CompressionAlgo::Gzip],
+        min_length: 16,
+        content_types: vec!["text/".to_string()],
+        level: 4,
+    })
+    .expect("构造压缩插件失败");
+
+    let mut session = crate::impls::test_support::mock_session(
+        b"GET /small HTTP/1.1\r\nHost: localhost\r\nAccept-Encoding: gzip\r\n\r\n",
+    )
+    .await;
+
+    // 1. 声明 Content-Length <= 4096 但分多个 chunk 下发：应累积至末尾并在小响应快速路径一次压缩
+    let part1 = "hello-small-".repeat(20);
+    let part2 = "world-small-".repeat(20);
+    let total_len = part1.len() + part2.len();
+    let mut resp_header = ResponseHeader::build(200, None).unwrap();
+    resp_header
+        .insert_header("Content-Type", "text/plain")
+        .unwrap();
+    resp_header
+        .insert_header("Content-Length", total_len.to_string())
+        .unwrap();
+
+    let mut ctx = PluginCtx::with_active_slot(0);
+    plugin
+        .response_filter(&mut session, &mut resp_header, &mut ctx)
+        .expect("response_filter 失败");
+
+    let mut b1 = Some(Bytes::from(part1.clone()));
+    plugin
+        .response_body_filter(&mut session, &mut b1, false, &mut ctx)
+        .expect("首分片处理失败");
+    assert!(b1.is_none(), "小响应多分片首包未结束前应暂缓输出");
+
+    let mut b2 = Some(Bytes::from(part2.clone()));
+    plugin
+        .response_body_filter(&mut session, &mut b2, true, &mut ctx)
+        .expect("尾分片处理失败");
+    let gz = b2.expect("尾分片必须输出完整 Gzip 数据");
+    let mut dec = GzDecoder::new(&gz[..]);
+    let mut decoded = String::new();
+    dec.read_to_string(&mut decoded).expect("解压失败");
+    assert_eq!(decoded, format!("{part1}{part2}"));
+    assert_eq!(plugin.gzip_pool.idle_len(), 0, "未溢出不应借用对象池");
+
+    // 2. 上游虚报 Content-Length=128，实际发来 > 4096 字节：必须透明切换至 zlib-ng 对象池
+    let mut fake_resp = ResponseHeader::build(200, None).unwrap();
+    fake_resp
+        .insert_header("Content-Type", "text/plain")
+        .unwrap();
+    fake_resp.insert_header("Content-Length", "128").unwrap();
+    let mut ctx2 = PluginCtx::with_active_slot(0);
+    plugin
+        .response_filter(&mut session, &mut fake_resp, &mut ctx2)
+        .expect("response_filter 失败");
+
+    let c1 = "overflow-chunk-one-".repeat(150); // 2850B
+    let c2 = "overflow-chunk-two-".repeat(150); // 2850B -> 累计 5700B > 4096
+    let c3 = "overflow-end".to_string();
+
+    let mut out = Vec::new();
+    for (i, s) in [&c1, &c2, &c3].iter().enumerate() {
+        let mut chunk = Some(Bytes::from((*s).clone()));
+        let eos = i == 2;
+        plugin
+            .response_body_filter(&mut session, &mut chunk, eos, &mut ctx2)
+            .expect("溢出分片处理失败");
+        if let Some(b) = chunk {
+            out.extend_from_slice(&b);
+        }
+    }
+
+    let mut dec2 = GzDecoder::new(&out[..]);
+    let mut decoded2 = String::new();
+    dec2.read_to_string(&mut decoded2)
+        .expect("溢出回落流解压失败");
+    assert_eq!(decoded2, format!("{c1}{c2}{c3}"));
+    assert_eq!(
+        plugin.gzip_pool.idle_len(),
+        1,
+        "溢出后必须已无缝切换至对象池并归还"
+    );
 }
 
 #[tokio::test]

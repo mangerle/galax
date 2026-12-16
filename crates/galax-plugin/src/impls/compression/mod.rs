@@ -14,8 +14,11 @@ use pingora::proxy::Session;
 use crate::context::PluginCtx;
 use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginPhases, ResponseBodyAction};
 
+mod fast_small;
 mod pool;
 
+use fast_small::SMALL_GZIP_MAX_LEN;
+pub(crate) use fast_small::SmallGzipState;
 use pool::GzipEncoderPool;
 pub(crate) use pool::GzipStreamState;
 
@@ -41,17 +44,13 @@ impl CompressionAlgoPingoraExt for CompressionAlgo {
 /// 响应压缩插件：根据客户端 `Accept-Encoding` 协商最优算法并执行流式下行压缩。
 ///
 /// # 设计原理（Why）
-/// 采用「Gzip 池化流式直压 + Brotli/Zstd 委托 Pingora 原生模块」双路径架构：
-/// - **Gzip 路径**：通过插件自持的有界 [`GzipEncoderPool`] 复用 `flate2::Compress` 状态
-///   （`deflateReset`），在 `response_filter` 改写响应头并挂载 [`GzipStreamState`]，在
-///   `response_body_filter` 完成分片流式压缩与 RFC 1952 尾标输出，彻底消除 Pingora 原生
-///   压缩模块每请求重建 ~256 KiB deflate 状态导致的 `memset` CPU 热点与 RSS 膨胀；
-/// - **Brotli / Zstd 路径**：保持委托 Pingora 原生 `ResponseCompression` 模块执行。
-///
-/// # 代价与局限（Trade-offs）
-/// - Gzip 路径会注册 `RESPONSE_BODY_FILTER` 阶段位；当路由未协商到 Gzip（如未满足
-///   `min_length` 或走 Brotli/Zstd）时，`response_body_filter` 仅做一次槽位判空即透传，
-///   额外开销可忽略。
+/// 采用「已知小响应零 `memset` 世代号 Gzip + 大/流式响应池化 Gzip + Brotli/Zstd 原生模块」三层分流架构：
+/// - **小响应 Gzip 路径（已知 `Content-Length <= 4096`）**：通过线程本地 8 KiB 世代号哈希表与
+///   RFC 1951 固定 Huffman（`BTYPE=01`）完成压缩，零每请求 `memset`、零 `build_tree`/`scan_tree`
+///   建树开销且无对象池锁竞争；
+/// - **大/流式 Gzip 路径（未知长度或 `> 4096`）**：通过有界 [`GzipEncoderPool`] 复用 `flate2::Compress`
+///   状态，消除每请求 ~256 KiB deflate 缓冲区分配；
+/// - **Brotli / Zstd 路径**：委托 Pingora 原生 `ResponseCompression` 模块执行。
 pub struct CompressionPlugin {
     algorithms: Vec<CompressionAlgo>,
     min_length: usize,
@@ -139,17 +138,21 @@ impl CompressionPlugin {
         })
     }
 
-    /// 判断当前响应是否满足动态压缩前置条件。
-    fn should_compress(&self, session: &Session, upstream_response: &ResponseHeader) -> bool {
+    /// 判断当前响应是否满足动态压缩前置条件；满足时顺带返回解析好的 `Content-Length` 供路由分流复用。
+    fn compression_candidate_length(
+        &self,
+        session: &Session,
+        upstream_response: &ResponseHeader,
+    ) -> Option<Option<usize>> {
         if session.req_header().method == http::Method::HEAD {
-            return false;
+            return None;
         }
         let status = upstream_response.status.as_u16();
         if status == 101 || status == 204 || status == 304 || status == 206 {
-            return false;
+            return None;
         }
         if upstream_response.headers.get(CONTENT_ENCODING).is_some() {
-            return false;
+            return None;
         }
         let content_type = upstream_response
             .headers
@@ -157,18 +160,19 @@ impl CompressionPlugin {
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default();
         if !self.is_compressible_content_type(content_type) {
-            return false;
+            return None;
         }
-        if let Some(content_length) = upstream_response
+        let content_length = upstream_response
             .headers
             .get(CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<usize>().ok())
-            && content_length < self.min_length
+            .and_then(|s| s.parse::<usize>().ok());
+        if let Some(len) = content_length
+            && len < self.min_length
         {
-            return false;
+            return None;
         }
-        true
+        Some(content_length)
     }
 }
 
@@ -187,16 +191,18 @@ impl GatewayPlugin for CompressionPlugin {
         upstream_response: &mut ResponseHeader,
         ctx: &mut PluginCtx,
     ) -> crate::PluginResult<()> {
-        let chosen = if self.should_compress(session, upstream_response) {
-            let accept_encoding = session
-                .req_header()
-                .headers
-                .get(ACCEPT_ENCODING)
-                .and_then(|v| v.to_str().ok());
-            self.negotiate_algorithm(accept_encoding)
-        } else {
-            None
-        };
+        let (chosen, content_length) =
+            match self.compression_candidate_length(session, upstream_response) {
+                Some(cl) => {
+                    let accept_encoding = session
+                        .req_header()
+                        .headers
+                        .get(ACCEPT_ENCODING)
+                        .and_then(|v| v.to_str().ok());
+                    (self.negotiate_algorithm(accept_encoding), cl)
+                }
+                None => (None, None),
+            };
 
         match chosen {
             Some(CompressionAlgo::Gzip) => {
@@ -210,7 +216,13 @@ impl GatewayPlugin for CompressionPlugin {
                 prepare_gzip_response_headers(upstream_response).map_err(|e| {
                     crate::PluginError::execution(self.name(), "response_filter", e)
                 })?;
-                ctx.set_state(self.gzip_pool.acquire());
+                if let Some(len) = content_length
+                    && len <= SMALL_GZIP_MAX_LEN
+                {
+                    ctx.set_state(SmallGzipState::new(len));
+                } else {
+                    ctx.set_state(self.gzip_pool.acquire());
+                }
             }
             other => {
                 if let Some(compression) = session
@@ -232,6 +244,10 @@ impl GatewayPlugin for CompressionPlugin {
         end_of_stream: bool,
         ctx: &mut PluginCtx,
     ) -> crate::PluginResult<ResponseBodyAction> {
+        if ctx.get_state_mut::<SmallGzipState>().is_some() {
+            return self.handle_small_gzip_body(body, end_of_stream, ctx);
+        }
+
         let Some(state) = ctx.get_state_mut::<GzipStreamState>() else {
             return Ok(ResponseBodyAction::Continue);
         };
@@ -248,6 +264,62 @@ impl GatewayPlugin for CompressionPlugin {
 
         if end_of_stream {
             let _ = ctx.take_state::<GzipStreamState>();
+        }
+        Ok(ResponseBodyAction::Continue)
+    }
+}
+
+impl CompressionPlugin {
+    /// 处理小响应 Gzip 快速路径：单分片零堆分配直压，多分片就地累积并在溢出时透明回落至对象池。
+    fn handle_small_gzip_body(
+        &self,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+        ctx: &mut PluginCtx,
+    ) -> crate::PluginResult<ResponseBodyAction> {
+        let input = body.as_deref().unwrap_or(&[]);
+        let Some(small) = ctx.get_state_mut::<SmallGzipState>() else {
+            return Ok(ResponseBodyAction::Continue);
+        };
+        if small.is_finished() {
+            return Ok(ResponseBodyAction::Continue);
+        }
+
+        // 快路径：上游单个分片即结束（HTTP 小响应最常见形态），零中间 Vec 分配直接压缩返回
+        if small.buffered_len() == 0 && end_of_stream {
+            *body = Some(small.finish_single_chunk(input));
+            let _ = ctx.take_state::<SmallGzipState>();
+            return Ok(ResponseBodyAction::Continue);
+        }
+
+        if input.is_empty() && !end_of_stream {
+            return Ok(ResponseBodyAction::Continue);
+        }
+
+        match small.push_or_overflow(input) {
+            Ok(()) => {
+                if end_of_stream {
+                    *body = Some(small.finish_buffered());
+                    let _ = ctx.take_state::<SmallGzipState>();
+                } else {
+                    *body = None;
+                }
+            }
+            Err(overflowed) => {
+                // 上游实际发送体量超过其声明的小 Content-Length：无缝升级至流式对象池
+                let mut stream_state = self.gzip_pool.acquire();
+                let compressed = stream_state
+                    .compress_chunk(&overflowed, end_of_stream)
+                    .map_err(|e| {
+                        crate::PluginError::execution(self.name(), "response_body_filter", e)
+                    })?;
+                *body = compressed;
+                if end_of_stream {
+                    let _ = ctx.take_state::<SmallGzipState>();
+                } else {
+                    ctx.set_state(stream_state);
+                }
+            }
         }
         Ok(ResponseBodyAction::Continue)
     }
