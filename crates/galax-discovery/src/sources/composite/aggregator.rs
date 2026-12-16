@@ -211,12 +211,15 @@ pub(crate) fn spawn_service_aggregator_task(
         let mut next_gen: u64 = 0;
         let mut reconnect_jitter = Jitter::from_entropy();
         let mut futs: FuturesUnordered<BoxedSourceFuture> = FuturesUnordered::new();
-        let mut cleanup_armed = false;
+        let mut cleanup_armed = entry.is_cleanup_armed();
 
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => {
                     break;
+                }
+                _ = entry.notified_cleanup(), if !cleanup_armed => {
+                    cleanup_armed = true;
                 }
                 _ = entry.tx.closed(), if cleanup_armed => {
                     if let Some(removed) = subscriptions.remove_if_idle(&svc, &entry) {
@@ -245,9 +248,6 @@ pub(crate) fn spawn_service_aggregator_task(
                         }
                         Some(WatchSourceCmd::Remove { cid }) => {
                             gauges.remove(&cid);
-                        }
-                        Some(WatchSourceCmd::ArmCleanup) => {
-                            cleanup_armed = true;
                         }
                         None => break,
                     }

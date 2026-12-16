@@ -5,7 +5,7 @@ use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinHandle;
 
 /// 单服务聚合转发协程的控制指令。
@@ -18,8 +18,6 @@ pub(crate) enum WatchSourceCmd {
     Remove {
         cid: String,
     },
-    /// 首个外部接收端订阅建立后，激活零接收端自动回收监控。
-    ArmCleanup,
 }
 
 /// 受单一互斥锁保护的聚合快照状态，消除 `cache` 与 `order` 双锁嵌套及锁序风险。
@@ -45,8 +43,9 @@ pub(crate) struct ServiceWatchEntry {
     pub aggregator_handle: Mutex<Option<JoinHandle<()>>>,
     /// 条目取消标记（回滚或 dispose 时置为 true）
     pub cancelled: Arc<AtomicBool>,
-    /// 是否已发送 ArmCleanup 指令激活零接收端自动回收，避免重复发送。
+    /// 是否已激活零接收端自动回收（与 `cleanup_notify` 配对，避免有界命令通道满时丢弃导致协程永久泄漏）。
     cleanup_armed: AtomicBool,
+    cleanup_notify: Notify,
 }
 
 impl WatchSender for ServiceWatchEntry {
@@ -71,6 +70,7 @@ impl ServiceWatchEntry {
             aggregator_handle: Mutex::new(None),
             cancelled: Arc::new(AtomicBool::new(false)),
             cleanup_armed: AtomicBool::new(false),
+            cleanup_notify: Notify::new(),
         };
         (entry, cmd_rx)
     }
@@ -104,14 +104,14 @@ impl ServiceWatchEntry {
         guard.cache.remove(client_id).is_some()
     }
 
-    /// 合并所有子发现源缓存的实例快照（按配置序首源胜出、按 instance_id 去重）并推送最新快照。
-    /// 原子合并所有子发现源缓存的实例快照并推送最新值。
+    /// 原子合并所有子发现源缓存的实例快照并在内容确实变化时推送最新值。
     ///
-    /// 在同一把 `state` 锁内完成合并与 `send_replace`，消除并发线程乱序覆盖新快照的竞态。
+    /// 在同一把 `state` 锁内完成合并与等价过滤推送，既消除并发乱序覆盖，又避免低优先级源
+    /// 被遮蔽或无关子源重连触发下游负载均衡器无效重建。
     pub fn publish(&self) {
         let guard = self.state.lock();
         let merged = Self::merge_locked(&guard);
-        self.tx.send_replace(merged);
+        crate::core::store::send_snapshot_if_changed(&self.tx, merged);
     }
 
     /// 按配置序合并各子发现源缓存快照（单源 O(1) 零分配直出，多源零字符串克隆去重）。
@@ -148,14 +148,27 @@ impl ServiceWatchEntry {
     }
 
     /// 在外部调用方建立首个 `watch::Receiver` 后，通知聚合协程激活零接收端自动回收。
+    ///
+    /// 使用 `Notify::notify_one()` 保存永久唤醒凭证，不受有界 `cmd_tx` 满载影响，杜绝协程泄漏。
     pub fn arm_cleanup(&self) {
         if self
             .cleanup_armed
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
-            let _ = self.cmd_tx.try_send(WatchSourceCmd::ArmCleanup);
+            self.cleanup_notify.notify_one();
         }
+    }
+
+    /// 返回是否已激活零接收端自动回收。
+    #[inline]
+    pub fn is_cleanup_armed(&self) -> bool {
+        self.cleanup_armed.load(Ordering::Acquire)
+    }
+
+    /// 等待清理激活信号（取消安全）。
+    pub async fn notified_cleanup(&self) {
+        self.cleanup_notify.notified().await;
     }
 
     /// 挂载单服务聚合转发协程句柄。
