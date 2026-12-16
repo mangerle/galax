@@ -21,16 +21,17 @@ CREATE TABLE IF NOT EXISTS console_users (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='控制台用户账号';
 
 CREATE TABLE IF NOT EXISTS console_audit_logs (
-    id          BIGINT       NOT NULL AUTO_INCREMENT PRIMARY KEY,
-    username    VARCHAR(64)  NOT NULL,
-    action      VARCHAR(128) NOT NULL,
-    method      VARCHAR(16)  NOT NULL,
-    path        VARCHAR(255) NOT NULL,
-    status_code INT          NOT NULL,
-    detail      VARCHAR(512) NOT NULL DEFAULT '',
-    created_at  BIGINT       NOT NULL,
+    id             BIGINT       NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    username       VARCHAR(64)  NOT NULL,
+    username_lower VARCHAR(64)  NOT NULL DEFAULT '',
+    action         VARCHAR(128) NOT NULL,
+    method         VARCHAR(16)  NOT NULL,
+    path           VARCHAR(255) NOT NULL,
+    status_code    INT          NOT NULL,
+    detail         VARCHAR(512) NOT NULL DEFAULT '',
+    created_at     BIGINT       NOT NULL,
     KEY idx_console_audit_created_at (created_at),
-    KEY idx_console_audit_username (username)
+    KEY idx_console_audit_username_lower_id (username_lower, id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin COMMENT='管理端操作审计日志';
 
 CREATE TABLE IF NOT EXISTS console_login_failures (

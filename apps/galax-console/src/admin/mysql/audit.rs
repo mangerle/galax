@@ -3,7 +3,7 @@
 use async_trait::async_trait;
 
 use super::{MysqlAdminStore, run_db, truncate_chars};
-use crate::admin::{AdminError, AuditLogEntry, AuditLogStore, NewAuditLog};
+use crate::admin::{AdminError, AuditLogEntry, AuditLogStore, NewAuditLog, normalize_username};
 
 type AuditRow = (i64, String, String, String, String, i32, String, i64);
 
@@ -11,14 +11,16 @@ type AuditRow = (i64, String, String, String, String, i32, String, i64);
 impl AuditLogStore for MysqlAdminStore {
     async fn record_audit(&self, entry: NewAuditLog) -> Result<(), AdminError> {
         let username = truncate_chars(&entry.username, 64);
+        let username_lower = normalize_username(&username);
         let action = truncate_chars(&entry.action, 128);
         let path = truncate_chars(&entry.path, 255);
         let detail = truncate_chars(&entry.detail, 512);
         run_db("写入审计日志", async {
             sqlx::query(
-                "INSERT INTO console_audit_logs (username, action, method, path, status_code, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO console_audit_logs (username, username_lower, action, method, path, status_code, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             )
             .bind(username)
+            .bind(username_lower)
             .bind(action)
             .bind(entry.method)
             .bind(path)
@@ -39,24 +41,26 @@ impl AuditLogStore for MysqlAdminStore {
         before_id: Option<i64>,
     ) -> Result<Vec<AuditLogEntry>, AdminError> {
         let limit = i64::from(limit.clamp(1, 500));
-        let username = username.map(str::trim).filter(|value| !value.is_empty());
+        let username_lower = username
+            .map(normalize_username)
+            .filter(|value| !value.is_empty());
         let rows: Vec<AuditRow> = run_db("查询审计日志", async {
-            match (username, before_id) {
-                (Some(username), Some(before_id)) => {
+            match (username_lower, before_id) {
+                (Some(username_lower), Some(before_id)) => {
                     sqlx::query_as(
-                        "SELECT id, username, action, method, path, status_code, detail, created_at FROM console_audit_logs WHERE LOWER(username) = LOWER(?) AND id < ? ORDER BY id DESC LIMIT ?",
+                        "SELECT id, username, action, method, path, status_code, detail, created_at FROM console_audit_logs WHERE username_lower = ? AND id < ? ORDER BY id DESC LIMIT ?",
                     )
-                    .bind(username)
+                    .bind(username_lower)
                     .bind(before_id)
                     .bind(limit)
                     .fetch_all(&self.pool)
                     .await
                 }
-                (Some(username), None) => {
+                (Some(username_lower), None) => {
                     sqlx::query_as(
-                        "SELECT id, username, action, method, path, status_code, detail, created_at FROM console_audit_logs WHERE LOWER(username) = LOWER(?) ORDER BY id DESC LIMIT ?",
+                        "SELECT id, username, action, method, path, status_code, detail, created_at FROM console_audit_logs WHERE username_lower = ? ORDER BY id DESC LIMIT ?",
                     )
-                    .bind(username)
+                    .bind(username_lower)
                     .bind(limit)
                     .fetch_all(&self.pool)
                     .await
