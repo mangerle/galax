@@ -6,6 +6,7 @@ fn cfg_with_port(port: u16) -> GatewayConfig {
     GatewayConfig {
         http: HttpConfig {
             enabled: true,
+            host: HttpConfig::default_host(),
             port,
         },
         tls: TlsConfig::default(),
@@ -30,6 +31,7 @@ fn console_server_cfg() -> ConsoleServerConfig {
         },
         log: LogConfig::default(),
         console: ConsoleAdminConfig {
+            host: ConsoleAdminConfig::default_host(),
             port: 39001,
             jwt_secret: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
                 .to_string()
@@ -486,6 +488,10 @@ console:
     let cfg: ConsoleServerConfig =
         yaml_serde::from_str(console_yaml).expect("管理端配置应可反序列化");
     assert_eq!(cfg.console.port, 9001);
+    assert!(
+        cfg.console.host.is_loopback(),
+        "管理端默认监听地址必须收敛到回环地址"
+    );
     assert!(cfg.validate().is_ok());
 
     let gateway_yaml = r#"
@@ -504,6 +510,10 @@ console:
     assert_eq!(
         gateway.console.url.as_deref(),
         Some("http://127.0.0.1:9001")
+    );
+    assert!(
+        gateway.observability.host.is_loopback(),
+        "可观测性端口默认监听地址必须收敛到回环地址"
     );
     assert!(
         yaml_serde::from_str::<GatewayConfig>(

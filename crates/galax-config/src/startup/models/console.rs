@@ -1,5 +1,7 @@
 //! 独立管理端进程配置模型。
 
+use std::net::{IpAddr, Ipv4Addr};
+
 use galax_model::SecretString;
 use serde::{Deserialize, Serialize};
 
@@ -46,6 +48,9 @@ pub struct NodeRegistrationConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConsoleAdminConfig {
+    /// 监听主机地址；默认仅绑定回环 `127.0.0.1`，避免管理端默认暴露到所有网卡。
+    #[serde(default = "ConsoleAdminConfig::default_host")]
+    pub host: IpAddr,
     #[serde(default = "ConsoleAdminConfig::default_port")]
     pub port: u16,
     #[serde(default)]
@@ -63,6 +68,11 @@ pub struct ConsoleAdminConfig {
 }
 
 impl ConsoleAdminConfig {
+    /// 管理端默认监听主机（仅回环）。
+    pub fn default_host() -> IpAddr {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    }
+
     /// 管理端默认监听端口。
     pub fn default_port() -> u16 {
         9001
@@ -72,6 +82,7 @@ impl ConsoleAdminConfig {
 impl Default for ConsoleAdminConfig {
     fn default() -> Self {
         Self {
+            host: Self::default_host(),
             port: Self::default_port(),
             jwt_secret: SecretString::default(),
             tls_cert: None,

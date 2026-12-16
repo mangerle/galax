@@ -34,12 +34,12 @@ fn setup_gateway_proxy(
     );
 
     if config.http.enabled {
-        let addr = format!("0.0.0.0:{}", config.http.port);
+        let addr = socket_addr_string(config.http.host, config.http.port);
         svc.add_tcp(&addr);
         info!("已启用 HTTP 监听: {}", addr);
     }
     if config.tls.enabled {
-        let addr = format!("0.0.0.0:{}", config.tls.port);
+        let addr = socket_addr_string(config.tls.host, config.tls.port);
         let acceptor = gateway.tls_acceptor();
         let callbacks: pingora::listeners::TlsAcceptCallbacks = Box::new(acceptor);
         let mut settings = pingora::listeners::tls::TlsSettings::with_callbacks(callbacks)?;
@@ -81,7 +81,7 @@ fn setup_observability(ctx: RuntimeServiceContext<'_>) -> Result<()> {
     let mut svc = Service::new("Observability".to_string(), app);
     // 健康/指标接口低并发,用 background_threads(避免全局 pingora.threads=4 放大)
     svc.threads = Some(ctx.config.background_threads);
-    let addr = format!("0.0.0.0:{}", ctx.config.observability.port);
+    let addr = socket_addr_string(ctx.config.observability.host, ctx.config.observability.port);
     svc.add_tcp(&addr);
     ctx.server.add_service(svc);
     info!(
@@ -136,24 +136,33 @@ fn build_node_heartbeat_task(
 /// 检查与实际绑定之间的竞态窗口(端口恰在探测后被占用)属固有残余,不影响
 /// 「启动时端口已占用」这一主要场景的拦截。
 fn preflight_bind_check(config: &GatewayConfig) -> Result<()> {
-    let mut listeners: Vec<(&str, u16)> = Vec::new();
+    let mut listeners: Vec<(&str, std::net::IpAddr, u16)> = Vec::new();
     if config.http.enabled {
-        listeners.push(("HTTP", config.http.port));
+        listeners.push(("HTTP", config.http.host, config.http.port));
     }
     if config.tls.enabled {
-        listeners.push(("TLS", config.tls.port));
+        listeners.push(("TLS", config.tls.host, config.tls.port));
     }
     if config.observability.enabled {
-        listeners.push(("可观测性", config.observability.port));
+        listeners.push((
+            "可观测性",
+            config.observability.host,
+            config.observability.port,
+        ));
     }
-    for (label, port) in listeners {
-        let addr = format!("0.0.0.0:{port}");
+    for (label, host, port) in listeners {
+        let addr = std::net::SocketAddr::new(host, port);
         // bind 成功即 drop:仅作可用性探测,实际监听由 pingora 接管
-        std::net::TcpListener::bind(&addr).map_err(|e| {
-            anyhow::anyhow!("{label} 监听端口 {port} 绑定失败: {e};请确认端口未被占用后重试")
+        std::net::TcpListener::bind(addr).map_err(|e| {
+            anyhow::anyhow!("{label} 监听地址 {addr} 绑定失败: {e};请确认端口未被占用后重试")
         })?;
     }
     Ok(())
+}
+
+/// 将监听主机与端口格式化为可交给 Pingora 监听的地址串（IPv6 自动带方括号）。
+fn socket_addr_string(host: std::net::IpAddr, port: u16) -> String {
+    std::net::SocketAddr::new(host, port).to_string()
 }
 
 pub fn assemble_server(

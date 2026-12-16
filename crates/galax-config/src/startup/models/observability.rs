@@ -1,5 +1,7 @@
 //! 可观测性配置模型。
 
+use std::net::{IpAddr, Ipv4Addr};
+
 use serde::{Deserialize, Serialize};
 
 /// 可观测性配置。
@@ -8,6 +10,9 @@ use serde::{Deserialize, Serialize};
 pub struct ObservabilityConfig {
     #[serde(default)]
     pub enabled: bool,
+    /// 监听主机地址；默认仅绑定回环 `127.0.0.1`，避免默认把 `/metrics` 与节点内部接口暴露到所有网卡。
+    #[serde(default = "ObservabilityConfig::default_host")]
+    pub host: IpAddr,
     #[serde(default = "ObservabilityConfig::default_port")]
     pub port: u16,
     #[serde(default = "ObservabilityConfig::default_metrics_path")]
@@ -21,6 +26,10 @@ pub struct ObservabilityConfig {
 }
 
 impl ObservabilityConfig {
+    pub fn default_host() -> IpAddr {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    }
+
     pub fn default_port() -> u16 {
         9000
     }
@@ -46,6 +55,7 @@ impl Default for ObservabilityConfig {
     fn default() -> Self {
         ObservabilityConfig {
             enabled: false,
+            host: Self::default_host(),
             port: Self::default_port(),
             metrics_path: Self::default_metrics_path(),
             live_path: Self::default_live_path(),

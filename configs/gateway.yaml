@@ -14,6 +14,8 @@
 # 静态配置,不支持热更新,修改后需重启生效。
 http:
   enabled: true
+  # 监听地址，默认 0.0.0.0 对外提供数据面服务；仅本机测试可改为 127.0.0.1
+  # host: "0.0.0.0"
   port: 8000
 
 # 下游 TLS 终止(HTTPS 监听)配置。
@@ -29,6 +31,7 @@ http:
 # 本仓库 configs/certs/server.crt 是自签名开发证书(仅本地测试,见 configs/certs/README.md),生产请替换。
 tls:
   enabled: true
+  # host: "0.0.0.0"
   port: 8443                  # TLS 监听端口,启用时必须与 http.port 和管理端口不同
   cert: "./configs/certs/server.crt"  # 完整证书链 PEM 路径(叶子 + 中间证书)
   key:  "./configs/certs/server.key"  # PEM 格式私钥路径
@@ -103,7 +106,10 @@ log:
 # 详细说明见 docs/observability_design.md。
 observability:
   enabled: true              # 是否启用管理端口
-  port: 9000                 # 管理端口,必须与业务 port 不同(监听地址固定 0.0.0.0)
+  # 默认仅监听回环 127.0.0.1，避免 /metrics 与节点内部接口暴露到所有网卡；
+  # 容器或跨主机采集场景需显式配置 host: "0.0.0.0"
+  # host: "127.0.0.1"
+  port: 9000                 # 管理端口,必须与业务 port 不同
 
 # 节点向独立管理端注册心跳（可选；管理端服务由 `galax-console` 独立二进制与 configs/console.yaml 提供）。
 # 数据面网关仅使用 console.url / console.token；管理端数据库与 JWT 配置请放在 configs/console.yaml。

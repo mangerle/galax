@@ -1,6 +1,6 @@
 //! 独立管理端 HTTP 服务启动与生命周期管理。
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use crate::admin::{
@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 use super::{AppState, AppStateInit, ConsoleMetrics};
 
 struct ConsoleServerParams {
+    host: IpAddr,
     port: u16,
     config_store: Arc<dyn ConfigRuntime>,
     admin_store: Arc<dyn AdminStore>,
@@ -35,6 +36,7 @@ async fn start_console_server(
     params: ConsoleServerParams,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let ConsoleServerParams {
+        host,
         port,
         config_store,
         admin_store,
@@ -77,7 +79,8 @@ async fn start_console_server(
 
     let app = build_app_router(state);
 
-    let addr = format!("0.0.0.0:{}", port);
+    let socket_addr = SocketAddr::new(host, port);
+    let addr = socket_addr.to_string();
     // into_make_service_with_connect_info:登录限流按客户端 IP 维度计数需要真实源地址
     let make_svc = app.into_make_service_with_connect_info::<SocketAddr>();
 
@@ -93,7 +96,6 @@ async fn start_console_server(
             let tls_config = axum_server::tls_rustls::RustlsConfig::from_pem_file(&cert, &key)
                 .await
                 .map_err(|e| format!("加载管理端 TLS 证书失败(cert={cert}): {e}"))?;
-            let socket_addr: SocketAddr = addr.parse()?;
             let handle = axum_server::Handle::<SocketAddr>::new();
             let handle_clone = handle.clone();
             let token_clone = shutdown_token.clone();
@@ -111,7 +113,7 @@ async fn start_console_server(
             res.map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
         }
         _ => {
-            let listener = tokio::net::TcpListener::bind(&addr).await?;
+            let listener = tokio::net::TcpListener::bind(socket_addr).await?;
             log::info!("管理端服务已成功启动，正在监听地址: http://{}", addr);
             let token_clone = shutdown_token.clone();
             axum::serve(listener, make_svc)
@@ -232,6 +234,7 @@ pub async fn run_standalone_console(
     let admin_store: Arc<dyn AdminStore> = admin_store;
     let metrics = Arc::new(ConsoleMetrics::try_new()?);
     start_console_server(ConsoleServerParams {
+        host: config.console.host,
         port: config.console.port,
         config_store: config.config_store,
         admin_store,

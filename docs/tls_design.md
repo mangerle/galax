@@ -72,11 +72,11 @@ TLS listener 与明文 HTTP listener 挂载到**同一个 `HttpProxyService`** �
 // apps/galax/src/lib.rs
 let mut gateway_service = http_proxy_service(&server.configuration, gateway.as_ref().clone());
 if config.http.enabled {
-    let http_addr = format!("0.0.0.0:{}", config.http.port);
+    let http_addr = SocketAddr::new(config.http.host, config.http.port).to_string();
     gateway_service.add_tcp(&http_addr);
 }
 if config.tls.enabled {
-    let tls_addr = format!("0.0.0.0:{}", config.tls.port);
+    let tls_addr = SocketAddr::new(config.tls.host, config.tls.port).to_string();
     let mut settings = TlsSettings::with_callbacks(gateway.tls_acceptor())?;
     if config.tls.h2 {
         settings.enable_h2();
