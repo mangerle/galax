@@ -400,9 +400,15 @@ impl LoadBalancerRegistry {
 
         if !self.is_current_cell(service_name, cell) {
             log::warn!(
-                "服务 [{}] 在初始化期间已被回收或替换,放弃本次构建",
+                "服务 [{}] 在初始化期间已被回收或替换,放弃本次构建并退订发现监听",
                 service_name
             );
+            drop(rx);
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                discovery_client.unwatch_service(service_name),
+            )
+            .await;
             return Err(LoadBalancerRegistryError::RemovedDuringInitialization {
                 service_name: service_name.to_string(),
             });
