@@ -1,8 +1,8 @@
 use crate::body_collector::{BodyCollectStep, SharedRequestBody};
 use crate::runtime::BodyMemoryBudget;
-use crate::slot_state::{PluginSlotState, SlotState};
 use bytes::Bytes;
 use galax_model::ServiceInstance;
+use std::any::Any;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::net::IpAddr;
@@ -51,8 +51,9 @@ impl std::fmt::Display for ClientIpDisplay<'_> {
 /// 插件执行上下文，在 Pingora 代理生命周期各插件钩子间传递最小必要的请求级状态。
 ///
 /// 通过将 `PluginCtx` 与网关引擎私有上下文 `ProxyCtx` 彻底隔离，消除插件层对路由树和
-/// 服务发现的反向依赖；同时采用编译期槽位索引 `slot_states` 替代 `TypeId` 哈希表，
-/// 彻底杜绝全局插件与路由插件挂载同类插件时互踩状态的高危缺陷并消灭每请求 `HashMap` 分配。
+/// 服务发现的反向依赖；同时采用编译期槽位索引 `slot_states` 替代每请求 `HashMap` 分配，
+/// 彻底杜绝全局插件与路由插件挂载同类插件时互踩状态的高危缺陷。槽位内容采用类型擦除
+/// `Box<dyn Any + Send>` 存储，使插件框架不再反向引用任何内置插件实现类型。
 ///
 /// 字段仅在 `galax-plugin` 内部可见，跨 crate 的内核读写统一经公开访问方法完成，
 /// 避免外部调用方直接依赖持续扩张的字段布局。
@@ -139,11 +140,13 @@ struct OutcomeMeta {
 /// 插件执行上下文，在 Pingora 代理生命周期各插件钩子间传递最小必要的请求级状态。
 ///
 /// 通过将 `PluginCtx` 与网关引擎私有上下文 `ProxyCtx` 彻底隔离，消除插件层对路由树和
-/// 服务发现的反向依赖；同时采用编译期槽位索引 `slot_states` 替代 `TypeId` 哈希表，
-/// 彻底杜绝全局插件与路由插件挂载同类插件时互踩状态的高危缺陷并消灭每请求 `HashMap` 分配。
+/// 服务发现的反向依赖；同时采用编译期槽位索引 `slot_states` 替代每请求 `HashMap` 分配，
+/// 彻底杜绝全局插件与路由插件挂载同类插件时互踩状态的高危缺陷。槽位内容采用类型擦除
+/// `Box<dyn Any + Send>` 存储，使插件框架不再反向引用任何内置插件实现类型。
 ///
 /// 内部字段按热/冷路径分离：热路径核心字段内联存储，Body 缓冲/JSON 缓存/gRPC 等冷路径字段
-/// 延迟装入 `cold: Option<Box<ColdPluginExt>>`。
+/// 延迟装入 `cold: Option<Box<ColdPluginExt>>`。有状态插件状态按槽位以类型擦除 `Any` 存储，
+/// 单次装箱换取插件框架与内置插件实现彻底解耦（新增有状态插件无需修改框架代码）。
 ///
 /// `slot_states` 底层缓冲通过线程本地有界池跨请求复用（见 [`SLOT_STATE_POOL_BUDGET`]），
 /// 避免高并发下有状态插件请求反复触发 `Vec` 扩容分配，同时保持 `PluginCtx` 本身体积不变。
@@ -158,7 +161,7 @@ pub struct PluginCtx {
     /// 当前正在执行钩子的插件在流水线中的编译期槽位索引；未由执行器设置时为 `None`
     current_slot: Option<usize>,
     /// 按插件实例槽位隔离的请求级私有状态（O(1) 存取，强类型枚举内联小对象并按需 Box 大状态）
-    slot_states: Vec<Option<SlotState>>,
+    slot_states: SlotStateBuffer,
     /// 冷路径按需扩展状态（零初始化堆分配）
     cold: Option<Box<ColdPluginExt>>,
 }
@@ -168,10 +171,15 @@ const SLOT_STATE_POOL_BUDGET: usize = 512;
 /// 每线程最多缓存的槽位状态缓冲数量。
 const SLOT_STATE_POOL_MAX_BUFFERS: usize = 32;
 
+/// 类型擦除的插件状态槽位载荷（按槽位隔离，框架不依赖具体插件状态类型）。
+type BoxedSlotState = Box<dyn Any + Send + Sync>;
+/// 请求级槽位状态缓冲。
+type SlotStateBuffer = Vec<Option<BoxedSlotState>>;
+
 /// 线程本地插件槽位状态缓冲池（有界容量，随线程生命周期自动回收）。
 #[derive(Default)]
 struct SlotStatePool {
-    buffers: Vec<Vec<Option<SlotState>>>,
+    buffers: Vec<SlotStateBuffer>,
     total_capacity: usize,
 }
 
@@ -180,7 +188,7 @@ thread_local! {
 }
 
 /// 从线程本地池取出可复用缓冲；线程析构阶段安全降级为空缓冲。
-fn take_slot_state_buffer() -> Vec<Option<SlotState>> {
+fn take_slot_state_buffer() -> SlotStateBuffer {
     SLOT_STATE_POOL
         .try_with(|pool| {
             let mut pool = pool.borrow_mut();
@@ -489,7 +497,7 @@ impl PluginCtx {
     /// 存入当前插件槽位对应的扩展状态（按槽位隔离，全局与路由同类插件互不覆盖）。
     ///
     /// 未设置活跃槽位时拒绝写入并记录错误日志，返回 `false`，避免所有插件静默共享槽位 0。
-    pub(crate) fn set_state<T: PluginSlotState>(&mut self, state: T) -> bool {
+    pub(crate) fn set_state<T: Any + Send + Sync>(&mut self, state: T) -> bool {
         let Some(slot) = self.current_slot else {
             log::error!("插件状态写入失败: 当前未设置活跃插件槽位");
             return false;
@@ -500,37 +508,34 @@ impl PluginCtx {
         if self.slot_states.len() <= slot {
             self.slot_states.resize_with(slot + 1, || None);
         }
-        self.slot_states[slot] = Some(state.into_slot_state());
+        self.slot_states[slot] = Some(Box::new(state));
         true
     }
 
     /// 获取当前插件槽位扩展状态的不可变引用；未设置活跃槽位时返回 `None`。
-    pub(crate) fn get_state<T: PluginSlotState>(&self) -> Option<&T> {
+    pub(crate) fn get_state<T: Any>(&self) -> Option<&T> {
         let slot = self.current_slot?;
-        self.slot_states
-            .get(slot)
-            .and_then(|opt| opt.as_ref())
-            .and_then(T::ref_from_slot_state)
+        self.slot_states.get(slot)?.as_deref()?.downcast_ref::<T>()
     }
 
     /// 获取当前插件槽位扩展状态的可变引用；未设置活跃槽位时返回 `None`。
-    pub(crate) fn get_state_mut<T: PluginSlotState>(&mut self) -> Option<&mut T> {
+    pub(crate) fn get_state_mut<T: Any>(&mut self) -> Option<&mut T> {
         let slot = self.current_slot?;
         self.slot_states
-            .get_mut(slot)
-            .and_then(|opt| opt.as_mut())
-            .and_then(T::mut_from_slot_state)
+            .get_mut(slot)?
+            .as_deref_mut()?
+            .downcast_mut::<T>()
     }
 
     /// 取出并移除当前插件槽位的扩展状态；未设置活跃槽位时返回 `None`。
-    pub(crate) fn take_state<T: PluginSlotState>(&mut self) -> Option<T> {
+    pub(crate) fn take_state<T: Any>(&mut self) -> Option<T> {
         let slot = self.current_slot?;
         let entry = self.slot_states.get_mut(slot)?.take()?;
-        T::take_from_slot_state(entry)
+        entry.downcast::<T>().ok().map(|boxed| *boxed)
     }
 
     /// 检查当前插件槽位是否存在指定类型的扩展状态。
-    pub(crate) fn has_state<T: PluginSlotState>(&self) -> bool {
+    pub(crate) fn has_state<T: Any>(&self) -> bool {
         self.get_state::<T>().is_some()
     }
 
@@ -771,11 +776,11 @@ mod tests {
     }
 
     #[test]
-    fn test_slot_state_size_remains_compact() {
+    fn test_boxed_slot_state_handle_stays_compact() {
         assert!(
-            std::mem::size_of::<SlotState>() <= 56,
-            "SlotState 体积应保持紧凑（大状态必须 Box 包装），实际为 {} 字节",
-            std::mem::size_of::<SlotState>()
+            std::mem::size_of::<Option<BoxedSlotState>>() <= 16,
+            "类型擦除槽位句柄应保持单指针体积，实际为 {} 字节",
+            std::mem::size_of::<Option<BoxedSlotState>>()
         );
     }
 
