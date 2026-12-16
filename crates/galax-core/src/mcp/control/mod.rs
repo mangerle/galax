@@ -5,7 +5,7 @@ mod sse;
 
 use crate::ProxyCtx;
 use crate::proxy::metrics_labels::record_request;
-use galax_mcp::McpRegistry;
+use galax_mcp::{McpGatewaySnapshot, McpRegistry, SessionRegistry};
 use galax_plugin::{ShortCircuitHeader, ShortCircuitHeaders};
 use http::HeaderValue;
 use http::header::{
@@ -14,7 +14,15 @@ use http::header::{
 };
 use pingora::Result;
 use pingora::proxy::Session;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
+
+/// 单次 MCP 控制面端点分派所需的共享上下文参数对象，避免在传输层处理函数之间平铺过长参数列表。
+pub(super) struct McpDispatchContext<'a> {
+    pub(super) gateway: &'a crate::ProxyEngine,
+    pub(super) mcp: Arc<McpGatewaySnapshot>,
+    pub(super) session_registry: Arc<SessionRegistry>,
+    pub(super) service_name: Option<String>,
+}
 
 /// MCP 指标 service 标签降基数:注册表中的服务 id 与聚合入口的固定标签
 /// ("aggregate")保留原名,其余(客户端伪造路径段)统一归并为 "unknown"。
@@ -177,42 +185,22 @@ impl McpControlPlane {
         }
 
         let method = session.req_header().method.clone();
+        let dispatch = McpDispatchContext {
+            gateway,
+            mcp: mcp.clone(),
+            session_registry,
+            service_name,
+        };
         match (method, &endpoint) {
             (http::Method::POST, galax_mcp::EndpointMatch::StreamableHttp { .. }) => {
-                Self::handle_streamable_post(
-                    gateway,
-                    session,
-                    ctx,
-                    mcp_registry,
-                    service_name,
-                    mcp.clone(),
-                )
-                .await
+                Self::handle_streamable_post(session, ctx, dispatch).await
             }
             (http::Method::GET, galax_mcp::EndpointMatch::Sse { .. }) => {
-                Self::handle_sse_get(
-                    session,
-                    ctx,
-                    &session_registry,
-                    mcp.path_prefix(),
-                    mcp.sse_endpoint_mode(),
-                    service_name,
-                    gateway.shutdown_token(),
-                )
-                .await
+                Self::handle_sse_get(session, ctx, dispatch).await
             }
             (http::Method::POST, galax_mcp::EndpointMatch::Sse { .. })
             | (http::Method::POST, galax_mcp::EndpointMatch::Messages { .. }) => {
-                Self::handle_sse_post(
-                    gateway,
-                    session,
-                    ctx,
-                    mcp_registry,
-                    &session_registry,
-                    service_name,
-                    mcp.clone(),
-                )
-                .await
+                Self::handle_sse_post(session, ctx, dispatch).await
             }
             (http::Method::OPTIONS, _) => {
                 // CORS 预检:405 分支广告的 Allow 头含 OPTIONS,若 OPTIONS 本身

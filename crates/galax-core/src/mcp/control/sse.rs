@@ -1,28 +1,69 @@
 use super::{
-    McpControlPlane, respond_mcp_short_circuit, respond_session_limit, session_id_from_query,
+    McpControlPlane, McpDispatchContext, respond_mcp_short_circuit, respond_session_limit,
+    session_id_from_query,
 };
 use crate::ProxyCtx;
 use crate::mcp::SseSessionGuard;
 use crate::proxy::metrics_labels::record_request;
 use bytes::Bytes;
-use galax_mcp::{McpRegistry, SessionRegistry, SseEvent};
+use galax_mcp::{SseEndpointMode, SseEvent};
 use pingora::Result;
 use pingora::proxy::Session;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio_util::sync::CancellationToken;
+
+/// 发送 SSE 长连接响应头并在首次建连时下发 `endpoint` 控制事件。
+async fn write_sse_stream_handshake(
+    session: &mut Session,
+    prefix: &str,
+    mode: SseEndpointMode,
+    service_name: Option<&str>,
+    session_id: &str,
+    reused: bool,
+) -> Result<()> {
+    let mut header = pingora::http::ResponseHeader::build(200, Some(16))
+        .map_err(|_| pingora::Error::new_str("HeaderBuildError"))?;
+    header.insert_header("Content-Type", "text/event-stream")?;
+    header.insert_header("Cache-Control", "no-cache")?;
+    header.insert_header("Connection", "keep-alive")?;
+    header.insert_header("X-Accel-Buffering", "no")?;
+    // 跨域 SSE 客户端要求响应带 ACAO，否则浏览器拦截事件流
+    header.insert_header("Access-Control-Allow-Origin", "*")?;
+    header.insert_header("Vary", "Origin")?;
+    session
+        .write_response_header(Box::new(header), false)
+        .await?;
+
+    // 仅首次建连下发 endpoint 事件：重连复用会话时客户端已持有该会话的
+    // endpoint（含 session_id），重复下发会使客户端误以为会话被重置。
+    if !reused {
+        let message_endpoint = galax_mcp::transport::sse::build_message_endpoint(
+            prefix,
+            service_name,
+            session_id,
+            mode,
+        );
+        let endpoint_event = SseEvent::new_event(session_id, "endpoint", &message_endpoint);
+        session
+            .write_response_body(Some(Bytes::from(endpoint_event.to_bytes())), false)
+            .await?;
+    }
+    Ok(())
+}
 
 impl McpControlPlane {
     /// SSE GET 处理
     pub(super) async fn handle_sse_get(
         session: &mut Session,
         ctx: &mut ProxyCtx,
-        session_registry: &Arc<SessionRegistry>,
-        prefix: &str,
-        mode: galax_mcp::SseEndpointMode,
-        service_name: Option<String>,
-        shutdown: CancellationToken,
+        dispatch: McpDispatchContext<'_>,
     ) -> Result<bool> {
+        let McpDispatchContext {
+            gateway,
+            mcp,
+            session_registry,
+            service_name,
+        } = dispatch;
+        let shutdown = gateway.shutdown_token();
         // 2024-11-05 SSE 规范:客户端断线重连时携带 ?session_id= 复用既有会话,
         // 服务端应复用其事件通道而非重新分配(否则重连后已推送事件与后续
         // POST 的会话关联全部断裂)。解析与 handle_sse_post 共用同一 helper。
@@ -58,33 +99,15 @@ impl McpControlPlane {
         // REQUEST_DURATION 直方图(连接时长会全部落进 +Inf 桶,扭曲统计)。
         ctx.is_long_connection = true;
 
-        let mut header = pingora::http::ResponseHeader::build(200, Some(16))
-            .map_err(|_| pingora::Error::new_str("HeaderBuildError"))?;
-        header.insert_header("Content-Type", "text/event-stream")?;
-        header.insert_header("Cache-Control", "no-cache")?;
-        header.insert_header("Connection", "keep-alive")?;
-        header.insert_header("X-Accel-Buffering", "no")?;
-        // 跨域 SSE 客户端要求响应带 ACAO,否则浏览器拦截事件流
-        header.insert_header("Access-Control-Allow-Origin", "*")?;
-        header.insert_header("Vary", "Origin")?;
-        session
-            .write_response_header(Box::new(header), false)
-            .await?;
-
-        // 仅首次建连下发 endpoint 事件:重连复用会话时客户端已持有该会话的
-        // endpoint(含 session_id),重复下发会使客户端误以为会话被重置。
-        if !reused {
-            let message_endpoint = galax_mcp::transport::sse::build_message_endpoint(
-                prefix,
-                service_name.as_deref(),
-                &session_id,
-                mode,
-            );
-            let endpoint_event = SseEvent::new_event(&session_id, "endpoint", &message_endpoint);
-            session
-                .write_response_body(Some(Bytes::from(endpoint_event.to_bytes())), false)
-                .await?;
-        }
+        write_sse_stream_handshake(
+            session,
+            mcp.path_prefix(),
+            mcp.sse_endpoint_mode(),
+            service_name.as_deref(),
+            &session_id,
+            reused,
+        )
+        .await?;
 
         ctx.plugin.mark_short_circuit(200, Some("MCP"), None);
 
@@ -148,14 +171,16 @@ impl McpControlPlane {
 
     /// SSE POST 处理
     pub(super) async fn handle_sse_post(
-        gateway: &crate::ProxyEngine,
         session: &mut Session,
         ctx: &mut ProxyCtx,
-        mcp_registry: &McpRegistry,
-        session_registry: &Arc<SessionRegistry>,
-        service_name: Option<String>,
-        mcp_snapshot: std::sync::Arc<galax_mcp::McpGatewaySnapshot>,
+        dispatch: McpDispatchContext<'_>,
     ) -> Result<bool> {
+        let McpDispatchContext {
+            gateway,
+            mcp: mcp_snapshot,
+            session_registry,
+            service_name,
+        } = dispatch;
         let session_id = session
             .req_header()
             .headers
@@ -189,7 +214,6 @@ impl McpControlPlane {
             gateway,
             session,
             ctx,
-            mcp_registry,
             service_name,
             session_id: Some(sid.clone()),
             mcp_snapshot,

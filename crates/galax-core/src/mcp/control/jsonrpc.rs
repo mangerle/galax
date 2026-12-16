@@ -1,8 +1,9 @@
 use super::{
-    McpControlPlane, metric_method_label, metric_service_label, respond_mcp_short_circuit,
+    McpControlPlane, McpDispatchContext, metric_method_label, metric_service_label,
+    respond_mcp_short_circuit,
 };
 use crate::ProxyCtx;
-use galax_mcp::{DispatchOutcome, McpRegistry, MethodDispatcher, SessionRegistry};
+use galax_mcp::{DispatchOutcome, MethodDispatcher, SessionRegistry};
 use pingora::Result;
 use pingora::proxy::Session;
 
@@ -11,7 +12,6 @@ pub(super) struct McpPostDispatch<'a> {
     pub(super) gateway: &'a crate::ProxyEngine,
     pub(super) session: &'a mut Session,
     pub(super) ctx: &'a mut ProxyCtx,
-    pub(super) mcp_registry: &'a McpRegistry,
     pub(super) service_name: Option<String>,
     pub(super) session_id: Option<String>,
     pub(super) mcp_snapshot: std::sync::Arc<galax_mcp::McpGatewaySnapshot>,
@@ -21,12 +21,9 @@ pub(super) struct McpPostDispatch<'a> {
 impl McpControlPlane {
     /// Streamable HTTP POST 处理
     pub(super) async fn handle_streamable_post(
-        gateway: &crate::ProxyEngine,
         session: &mut Session,
         ctx: &mut ProxyCtx,
-        mcp_registry: &McpRegistry,
-        service_name: Option<String>,
-        mcp_snapshot: std::sync::Arc<galax_mcp::McpGatewaySnapshot>,
+        dispatch: McpDispatchContext<'_>,
     ) -> Result<bool> {
         // §3.14 Accept 校验
         if let Some(accept) = session
@@ -68,11 +65,17 @@ impl McpControlPlane {
             .and_then(|v| v.to_str().ok())
             .map(String::from);
 
+        let McpDispatchContext {
+            gateway,
+            mcp: mcp_snapshot,
+            service_name,
+            ..
+        } = dispatch;
+
         Self::dispatch_and_respond_post(McpPostDispatch {
             gateway,
             session,
             ctx,
-            mcp_registry,
             service_name,
             session_id,
             mcp_snapshot,
@@ -87,7 +90,6 @@ impl McpControlPlane {
             gateway,
             session,
             ctx,
-            mcp_registry,
             service_name,
             session_id,
             mcp_snapshot,
@@ -99,8 +101,9 @@ impl McpControlPlane {
                 Some(v) => v,
                 None => return Ok(true),
             };
+        let mcp_registry = mcp_snapshot.registry();
         state.response_buffer_limit = mcp_snapshot.response_buffer_limit();
-        state.mcp_snapshot = Some(mcp_snapshot);
+        state.mcp_snapshot = Some(mcp_snapshot.clone());
         state.transport_mode = if sse_target.is_some() {
             galax_mcp::TransportMode::Sse
         } else {
