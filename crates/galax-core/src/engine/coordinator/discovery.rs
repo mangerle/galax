@@ -10,7 +10,7 @@ use galax_model::{DiscoveryConfig, ServiceName};
 use tokio_util::sync::CancellationToken;
 
 use super::{Gateway, build_dynamic_routes, collect_active_lb_services};
-use crate::engine::DynamicRoutesParams;
+use crate::engine::{DynamicRoutesParams, GenerationPatch, PolicySnapshot, RouteSnapshot};
 
 /// 动态路由锁外编译最大重试次数。
 const MAX_DYNAMIC_ROUTE_COMPILE_ATTEMPTS: usize = 3;
@@ -65,7 +65,7 @@ impl Gateway {
             .engine
             .state
             .load()
-            .control_meta
+            .control_meta()
             .discovery_sources
             .iter()
             .any(|current| current.id() == id && current.is_enabled() && current == source);
@@ -96,7 +96,7 @@ impl Gateway {
             .engine
             .state
             .load()
-            .control_meta
+            .control_meta()
             .discovery_sources
             .clone();
         let target_ids: HashSet<&str> = target_sources
@@ -155,7 +155,7 @@ impl Gateway {
     pub(super) async fn apply_discovery_source_events(&self, discovery: &DiscoveryDiff) -> bool {
         let _discovery_guard = self.control.discovery_write_lock.lock().await;
         let composite = self.engine.discovery_client_handle();
-        let current_meta = self.engine.state.load_full().control_meta.clone();
+        let current_meta = self.engine.state.load_full().control_meta().clone();
         let mut any_failed = false;
 
         for id in &discovery.deleted {
@@ -214,14 +214,14 @@ impl Gateway {
         let valid_services = Arc::new(validate_discovered_services(services));
         for _ in 0..MAX_DYNAMIC_ROUTE_COMPILE_ATTEMPTS {
             let prev = self.engine.state.load_full();
-            let control_meta = prev.control_meta.clone();
-            let route_registry = prev.route_registry.clone();
-            let global_timeouts = prev.global_timeouts.clone();
-            let global_plugin_chain = prev.global_plugin_chain.clone();
-            let lb_registry = prev.runtime.lb_registry.clone();
-            let prev_policy_slots = prev.policy_slots.clone();
+            let control_meta = prev.control_meta().clone();
+            let route_registry = prev.route_registry().clone();
+            let global_timeouts = prev.global_timeouts().clone();
+            let global_plugin_chain = prev.global_plugin_chain().clone();
+            let lb_registry = prev.runtime().lb_registry.clone();
+            let prev_policy_slots = prev.policy_slots().clone();
             let services_for_build = valid_services.clone();
-            let prev_dynamic_routes = prev.dynamic_routes.clone();
+            let prev_dynamic_routes = prev.dynamic_routes().clone();
             let compile_base = prev.clone();
             let build_result = tokio::task::spawn_blocking(move || {
                 let mut policy_slots = (*prev_policy_slots).clone();
@@ -260,23 +260,35 @@ impl Gateway {
                 continue;
             }
             let discovered_count = valid_services.len();
-            let mut next_state = (*compile_base).clone();
-            next_state.generation_id = next_state.generation_id.saturating_add(1);
-            next_state.policy_slots = policy_slots;
-            next_state.dynamic_routes = Arc::new(dynamic_routes);
-            next_state.service_policies = service_policies;
-            next_state.route_timeout_policies = route_timeout_policies;
-            let new_state = Arc::new(next_state);
+            let routes = RouteSnapshot::new(
+                compile_base.route_registry().clone(),
+                Arc::new(dynamic_routes),
+                compile_base.global_plugin_chain().clone(),
+            );
+            let policies = PolicySnapshot::new(
+                policy_slots,
+                service_policies,
+                route_timeout_policies,
+                compile_base.default_peer_policies().clone(),
+                compile_base.global_timeouts().clone(),
+            );
+            let new_state = Arc::new(
+                compile_base.derive(
+                    GenerationPatch::new()
+                        .with_routes(routes)
+                        .with_policies(policies),
+                ),
+            );
             let merged_count =
-                new_state.route_registry.route_count() + new_state.dynamic_routes.len();
-            let base_routes_count = new_state.route_registry.route_count();
+                new_state.route_registry().route_count() + new_state.dynamic_routes().len();
+            let base_routes_count = new_state.route_registry().route_count();
 
             self.control
                 .discovered_services
                 .store(valid_services.clone());
             self.engine.state.store(new_state.clone());
             let active_services = collect_active_lb_services(
-                &new_state.route_registry,
+                new_state.route_registry(),
                 &self.control.discovered_services.load(),
             );
             self.engine.lb_registry().gc_unused(&active_services);

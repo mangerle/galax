@@ -22,6 +22,6 @@ pub(crate) use route_compiler::{
     DynamicRoutesParams, RouteBuildContext, build_compiled_route_registry, build_dynamic_routes,
 };
 pub(crate) use state::{
-    CompiledGeneration, FullBuildParams, SelectiveRebuildParams, rebuild_state_with_timeouts,
+    CompiledGeneration, FullBuildParams, SelectiveRebuildParams, build_timeout_update_patch,
     try_build_state, try_rebuild_state_selective,
 };

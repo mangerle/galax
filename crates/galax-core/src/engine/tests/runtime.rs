@@ -144,15 +144,15 @@ fn test_gateway_instance_resources_and_generation_runtime_are_isolated() {
 
     let first_state = first.engine.state.load_full();
     let second_state = second.engine.state.load_full();
-    assert_eq!(first_state.generation_id, 1);
-    assert_eq!(second_state.generation_id, 1);
+    assert_eq!(first_state.generation_id(), 1);
+    assert_eq!(second_state.generation_id(), 1);
     assert!(!Arc::ptr_eq(
-        &first_state.runtime.lb_registry,
-        &second_state.runtime.lb_registry
+        &first_state.runtime().lb_registry,
+        &second_state.runtime().lb_registry
     ));
     assert!(!Arc::ptr_eq(
-        &first_state.runtime.session_registry,
-        &second_state.runtime.session_registry
+        &first_state.runtime().session_registry,
+        &second_state.runtime().session_registry
     ));
     assert!(!Arc::ptr_eq(
         &first.engine.resources.metrics,
@@ -168,4 +168,63 @@ fn test_gateway_instance_resources_and_generation_runtime_are_isolated() {
     assert_eq!(first.engine.resources.body_budget.used_bytes(), 1024);
     assert_eq!(second.engine.resources.body_budget.used_bytes(), 0);
     drop(first_reservation);
+}
+
+#[test]
+fn test_generation_derive_inherits_unchanged_dimensions_and_bumps_id_once() {
+    let gateway = Gateway::new(
+        Arc::new(LoadBalancerRegistry::default()),
+        RuntimeConfig::default(),
+        TimeoutConfig::default(),
+        None,
+    )
+    .expect("创建网关");
+    let base = gateway.engine.state.load_full();
+
+    let next_revision = base.derive(GenerationPatch::new().with_applied_local_revision(7));
+    assert_eq!(
+        next_revision.generation_id(),
+        base.generation_id().saturating_add(1),
+        "代际派生必须且只能递增一次代际编号"
+    );
+    assert_eq!(next_revision.applied_local_revision(), 7);
+    assert!(Arc::ptr_eq(
+        base.route_registry(),
+        next_revision.route_registry()
+    ));
+    assert!(Arc::ptr_eq(
+        base.dynamic_routes(),
+        next_revision.dynamic_routes()
+    ));
+    assert!(Arc::ptr_eq(base.mcp(), next_revision.mcp()));
+    assert!(Arc::ptr_eq(
+        base.tls_cert_manager(),
+        next_revision.tls_cert_manager()
+    ));
+    assert!(Arc::ptr_eq(
+        base.control_meta(),
+        next_revision.control_meta()
+    ));
+    assert!(
+        std::ptr::eq(base.runtime(), next_revision.runtime()),
+        "未声明补丁维度必须共享旧代际运行组件"
+    );
+
+    let replacement_mcp = Arc::new(galax_mcp::McpGatewaySnapshot::default());
+    let next_mcp = base.derive(GenerationPatch::new().with_mcp(Arc::clone(&replacement_mcp)));
+    assert_eq!(
+        next_mcp.generation_id(),
+        base.generation_id().saturating_add(1)
+    );
+    assert_eq!(
+        next_mcp.applied_local_revision(),
+        base.applied_local_revision(),
+        "未设置修订号补丁时必须继承旧代际本地修订号"
+    );
+    assert!(Arc::ptr_eq(next_mcp.mcp(), &replacement_mcp));
+    assert!(Arc::ptr_eq(
+        base.route_registry(),
+        next_mcp.route_registry()
+    ));
+    assert!(Arc::ptr_eq(base.control_meta(), next_mcp.control_meta()));
 }

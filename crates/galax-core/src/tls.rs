@@ -264,7 +264,7 @@ impl TlsAccept for GatewayTlsAcceptor {
         // 不能再跨 set_ssl_context 的 &mut 借用引用它——成功日志在可变借用前
         // 打完;set_ssl_context 失败是罕见路径(上下文不匹配),失败日志省略
         // 域名(前一行 debug 已记录,可关联排查)。
-        let ctx = name.and_then(|n| current_state.tls_cert_manager.find_context(n));
+        let ctx = name.and_then(|n| current_state.tls_cert_manager().find_context(n));
         let mut matched = false;
         if let Some(ctx) = ctx {
             if let Some(n) = name {
@@ -278,7 +278,7 @@ impl TlsAccept for GatewayTlsAcceptor {
         }
 
         // 2. 如果 SNI 匹配失败或者无 SNI，回落到默认的 fallback 证书
-        if !matched && let Some(default_ctx) = &current_state.tls_cert_manager.default_context {
+        if !matched && let Some(default_ctx) = &current_state.tls_cert_manager().default_context {
             debug!("使用默认证书上下文进行 TLS 握手兜底");
             if let Err(e) = ssl.set_ssl_context(default_ctx) {
                 error!("动态切换默认证书上下文失败: {:?}", e);

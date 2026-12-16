@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering;
 use galax_model::{ServiceName, UpstreamTarget};
 use galax_router::RouteRegistry;
 
-use super::{CompiledRoute, Gateway, build_dynamic_routes};
+use super::{CompiledRoute, Gateway, GenerationPatch, build_dynamic_routes};
 
 mod apply;
 mod discovery;
@@ -36,10 +36,9 @@ impl Gateway {
             return;
         }
         self.engine.state.rcu(|state| {
-            let mut next = (**state).clone();
-            next.generation_id = next.generation_id.saturating_add(1);
-            next.applied_local_revision = local_revision;
-            Arc::new(next)
+            Arc::new(
+                state.derive(GenerationPatch::new().with_applied_local_revision(local_revision)),
+            )
         });
         self.engine
             .resources

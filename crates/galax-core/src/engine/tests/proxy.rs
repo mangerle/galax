@@ -346,11 +346,21 @@ fn test_plugin_instance_cache_isolated_between_gateways() {
     .unwrap();
 
     assert_eq!(
-        gw1.engine.state.load().runtime.plugin_instance_cache.len(),
+        gw1.engine
+            .state
+            .load()
+            .runtime()
+            .plugin_instance_cache
+            .len(),
         1
     );
     assert_eq!(
-        gw2.engine.state.load().runtime.plugin_instance_cache.len(),
+        gw2.engine
+            .state
+            .load()
+            .runtime()
+            .plugin_instance_cache
+            .len(),
         0
     );
 
@@ -358,11 +368,16 @@ fn test_plugin_instance_cache_isolated_between_gateways() {
     gw2.engine
         .state
         .load()
-        .runtime
+        .runtime()
         .plugin_instance_cache
         .cleanup_orphans(&HashSet::new());
     assert_eq!(
-        gw1.engine.state.load().runtime.plugin_instance_cache.len(),
+        gw1.engine
+            .state
+            .load()
+            .runtime()
+            .plugin_instance_cache
+            .len(),
         1,
         "gw2 的 GC 不得误删 gw1 的插件实例"
     );

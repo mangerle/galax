@@ -150,7 +150,7 @@ impl McpControlPlane {
         let (mcp, endpoint) = match ctx.take_mcp_dispatch() {
             Some(cached) => cached,
             None => {
-                let mcp = gateway.state.load().mcp.clone();
+                let mcp = gateway.state.load().mcp().clone();
                 let endpoint = mcp.match_endpoint(session.req_header().uri.path());
                 (mcp, endpoint)
             }

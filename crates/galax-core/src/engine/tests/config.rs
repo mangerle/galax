@@ -43,7 +43,7 @@ async fn test_gateway_new_and_atomic_apply() {
     assert!(gw.is_ready(), "首期 apply 后置就绪");
     let state_after_apply = gw.engine.state.load_full();
     assert_eq!(
-        state_after_apply.route_registry.route_count(),
+        state_after_apply.route_registry().route_count(),
         2,
         "显式路由快照必须同步提交"
     );
@@ -57,14 +57,14 @@ async fn test_gateway_new_and_atomic_apply() {
     .expect("超时更新应构建成功");
     let after_timeout_update = gw.engine.state.load_full();
     assert_eq!(
-        after_timeout_update.global_timeouts.connect,
+        after_timeout_update.global_timeouts().connect,
         Some(std::time::Duration::from_secs(3)),
         "全局超时必须随路由快照一次提交"
     );
     assert!(
         Arc::ptr_eq(
-            &before_timeout_update.control_meta,
-            &after_timeout_update.control_meta
+            before_timeout_update.control_meta(),
+            after_timeout_update.control_meta()
         ),
         "仅更新超时不得替换控制面元信息快照"
     );
@@ -128,9 +128,9 @@ async fn test_dynamic_discovery_rejects_invalid_service_names() {
     );
 
     let state = gateway.engine.state.load_full();
-    assert!(state.dynamic_routes.contains_key("valid-service"));
+    assert!(state.dynamic_routes().contains_key("valid-service"));
     assert!(
-        !state.dynamic_routes.contains_key("invalid/service"),
+        !state.dynamic_routes().contains_key("invalid/service"),
         "非法服务名不得进入动态路由索引"
     );
 }
@@ -170,11 +170,11 @@ async fn test_apply_config_events_service_change_rebuilds_routes() {
         .await;
     let state_v1 = gw.engine.state.load_full();
     assert!(
-        Arc::ptr_eq(&state_v0.route_registry, &state_v1.route_registry),
+        Arc::ptr_eq(state_v0.route_registry(), state_v1.route_registry()),
         "动态发现服务变化不得重建显式路由树"
     );
     let route1 = state_v1
-        .dynamic_routes
+        .dynamic_routes()
         .get("svc1")
         .expect("发现服务应生成动态兜底路由");
     assert_eq!(
@@ -197,7 +197,7 @@ async fn test_apply_config_events_service_change_rebuilds_routes() {
 
     let state_v2 = gw.engine.state.load_full();
     let route2 = state_v2
-        .dynamic_routes
+        .dynamic_routes()
         .get("svc1")
         .expect("重建后兜底路由仍存在");
     assert_eq!(
@@ -271,7 +271,7 @@ async fn test_apply_config_events_service_timeout_rebuilds_explicit_route_policy
 
     let after = gw.engine.state.load_full();
     assert!(
-        Arc::ptr_eq(&before.route_registry, &after.route_registry),
+        Arc::ptr_eq(before.route_registry(), after.route_registry()),
         "仅变更服务级超时时，显式路由注册表指针必须保持不变（零重建）"
     );
     assert_eq!(
@@ -336,10 +336,10 @@ async fn test_stale_config_local_revision_does_not_overwrite_newer_runtime_state
     assert_eq!(gw.route_count(), 1);
     let state = gw.engine.state.load_full();
     assert!(
-        state.route_registry.entries().contains_key("new-route"),
+        state.route_registry().entries().contains_key("new-route"),
         "晚到的旧配置不得覆盖已应用的新配置"
     );
-    assert!(!state.route_registry.entries().contains_key("stale-route"));
+    assert!(!state.route_registry().entries().contains_key("stale-route"));
 }
 
 #[test]
@@ -380,7 +380,7 @@ async fn test_update_global_timeouts_keeps_route_registry_unchanged() {
     let gw = Gateway::new(lb, config, TimeoutConfig::default(), None).unwrap();
     let before = gw.engine.state.load_full();
     assert_eq!(
-        before.default_peer_policies.http.read_timeout,
+        before.default_peer_policies().http.read_timeout,
         std::time::Duration::from_secs(30)
     );
 
@@ -394,15 +394,15 @@ async fn test_update_global_timeouts_keeps_route_registry_unchanged() {
 
     let after = gw.engine.state.load_full();
     assert!(
-        Arc::ptr_eq(&before.route_registry, &after.route_registry),
+        Arc::ptr_eq(before.route_registry(), after.route_registry()),
         "全局超时更新不得重建显式路由注册表"
     );
     assert!(
-        Arc::ptr_eq(&before.dynamic_routes, &after.dynamic_routes),
+        Arc::ptr_eq(before.dynamic_routes(), after.dynamic_routes()),
         "全局超时更新不得重建动态路由映射"
     );
     assert_eq!(
-        after.default_peer_policies.http.read_timeout,
+        after.default_peer_policies().http.read_timeout,
         std::time::Duration::from_secs(12)
     );
     assert_eq!(
@@ -469,7 +469,7 @@ async fn test_failed_compile_does_not_pollute_policy_slots_or_plugin_cache() {
     let gw = Gateway::new(lb, initial, TimeoutConfig::default(), None).unwrap();
     let before = gw.engine.state.load_full();
     let before_slot = before
-        .route_registry
+        .route_registry()
         .entries()
         .get("r-keep")
         .unwrap()
@@ -481,7 +481,7 @@ async fn test_failed_compile_does_not_pollute_policy_slots_or_plugin_cache() {
         .unwrap()
         .http
         .read_timeout;
-    let before_cache_len = before.runtime.plugin_instance_cache.len();
+    let before_cache_len = before.runtime().plugin_instance_cache.len();
 
     // 构造一个会修改 r-keep 超时与插件、但第二条路由插件非法导致编译失败的配置
     let mut broken = RuntimeConfig::default();
@@ -544,7 +544,7 @@ async fn test_failed_compile_does_not_pollute_policy_slots_or_plugin_cache() {
         "编译失败后不得清空或污染旧路由的自定义超时槽位"
     );
     assert_eq!(
-        after.runtime.plugin_instance_cache.len(),
+        after.runtime().plugin_instance_cache.len(),
         before_cache_len,
         "编译失败后不得向共享插件缓存写入未提交的派生实例"
     );
@@ -609,7 +609,7 @@ async fn test_route_timeout_premerged_slot_updates_with_service_without_rebuildi
     let gw = Gateway::new(lb, config.clone(), TimeoutConfig::default(), None).unwrap();
     let before = gw.engine.state.load_full();
     let entry = before
-        .route_registry
+        .route_registry()
         .entries()
         .get("r-custom-timeout")
         .expect("路由必须存在");
@@ -639,7 +639,7 @@ async fn test_route_timeout_premerged_slot_updates_with_service_without_rebuildi
     .await;
 
     let after = gw.engine.state.load_full();
-    assert!(Arc::ptr_eq(&before.route_registry, &after.route_registry));
+    assert!(Arc::ptr_eq(before.route_registry(), after.route_registry()));
     let updated = after
         .route_timeout_policy_by_slot(timeout_slot)
         .expect("更新后预合并槽位必须同步刷新");

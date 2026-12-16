@@ -11,8 +11,8 @@ use galax_config::{ChangeMask, DiscoveryDiff};
 use galax_model::{RuntimeConfig, ServiceName};
 
 use super::super::{
-    CompiledGeneration, Gateway, GatewayGeneration, PrefetchedOpenapi, SelectiveRebuildParams,
-    collect_active_plugin_keys, try_rebuild_state_selective,
+    CompiledGeneration, Gateway, GatewayGeneration, GenerationPatch, PrefetchedOpenapi,
+    SelectiveRebuildParams, collect_active_plugin_keys, try_rebuild_state_selective,
 };
 use super::collect_active_lb_services;
 use super::plan::{
@@ -24,6 +24,16 @@ use super::plan::{
 ///
 /// 编译在状态锁外执行；若编译期间运行快照发生变化，则丢弃旧结果并基于新快照重编译。
 const MAX_FULL_COMPILE_ATTEMPTS: usize = 3;
+
+/// 持 `state_mutex` 的代际提交参数（收敛多参列表）。
+struct CommitGenerationParams<'a> {
+    base: &'a GatewayGeneration,
+    compiled: CompiledGeneration,
+    lb_configs: Option<LbConfigMaps>,
+    applied_revision: u64,
+    cleanup_plugins: bool,
+    config: &'a RuntimeConfig,
+}
 
 /// 增量配置原子提交结果。
 enum IncrementalCommitOutcome {
@@ -49,8 +59,8 @@ impl Gateway {
         prefetched: Arc<PrefetchedOpenapi>,
     ) -> anyhow::Result<CompiledGeneration> {
         let default_paths = self.control.default_cert_paths.clone();
-        let instance_cache = prev.runtime.plugin_instance_cache.clone();
-        let lb_registry = prev.runtime.lb_registry.clone();
+        let instance_cache = prev.runtime().plugin_instance_cache.clone();
+        let lb_registry = prev.runtime().lb_registry.clone();
         tokio::task::spawn_blocking(move || {
             let default_paths = default_paths
                 .as_ref()
@@ -67,7 +77,7 @@ impl Gateway {
                 global_plugins_unchanged: plan.global_plugins_unchanged,
                 prefetched: &prefetched,
                 instance_cache: &instance_cache,
-                global_timeouts: &prev.global_timeouts,
+                global_timeouts: prev.global_timeouts(),
                 lb_registry: &lb_registry,
             })
         })
@@ -93,14 +103,11 @@ impl Gateway {
         };
         let mut updated = false;
         self.engine.state.rcu(|current| {
-            let Some(mcp) = current.mcp.update_tools(service_id, pairs.clone()) else {
+            let Some(mcp) = current.mcp().update_tools(service_id, pairs.clone()) else {
                 return current.clone();
             };
             updated = true;
-            let mut next_state = (**current).clone();
-            next_state.generation_id = next_state.generation_id.saturating_add(1);
-            next_state.mcp = mcp;
-            Arc::new(next_state)
+            Arc::new(current.derive(GenerationPatch::new().with_mcp(mcp)))
         });
         updated
     }
@@ -124,7 +131,7 @@ impl Gateway {
         let lb_configs = extract_lb_configs(&config);
         for _ in 0..MAX_FULL_COMPILE_ATTEMPTS {
             let prev = self.engine.state.load_full();
-            if local_revision != 0 && local_revision < prev.applied_local_revision {
+            if local_revision != 0 && local_revision < prev.applied_local_revision() {
                 return Ok(());
             }
             let discovered = self.control.discovered_services.load_full();
@@ -156,15 +163,14 @@ impl Gateway {
                 drop(_guard);
                 continue;
             }
-            let merged_count = self
-                .commit_generation_under_lock(
-                    new_state,
-                    Some(lb_configs.clone()),
-                    current_local_revision.max(local_revision),
-                    true,
-                    &config,
-                )
-                .await;
+            let merged_count = self.commit_generation_under_lock(CommitGenerationParams {
+                base: &compile_base,
+                compiled: new_state,
+                lb_configs: Some(lb_configs.clone()),
+                applied_revision: current_local_revision.max(local_revision),
+                cleanup_plugins: true,
+                config: &config,
+            });
             *self.control.pending_dirty_mask.lock() = ChangeMask::DISCOVERY;
             drop(_guard);
 
@@ -282,11 +288,11 @@ impl Gateway {
         };
 
         let prev = self.engine.state.load_full();
-        if local_revision != 0 && local_revision < prev.applied_local_revision {
+        if local_revision != 0 && local_revision < prev.applied_local_revision() {
             log::debug!(
                 "忽略晚到的增量配置事件 [local_revision={}，current={}]",
                 local_revision,
-                prev.applied_local_revision
+                prev.applied_local_revision()
             );
             return None;
         }
@@ -303,7 +309,7 @@ impl Gateway {
             return None;
         }
 
-        let global_plugins_unchanged = prev.control_meta.global_plugins == config.global_plugins;
+        let global_plugins_unchanged = prev.control_meta().global_plugins == config.global_plugins;
         let plan = RebuildPlan::from_mask(effective_mask, global_plugins_unchanged);
         let discovered = self.control.discovered_services.load_full();
         let ctx = IncrementalApplyCtx {
@@ -345,15 +351,14 @@ impl Gateway {
             *self.control.pending_dirty_mask.lock() |= ctx.effective_mask | effective_mask_now;
             return IncrementalCommitOutcome::ConflictRetry;
         }
-        let merged_count = self
-            .commit_generation_under_lock(
-                compiled,
-                lb_configs,
-                current_local_revision.max(ctx.local_revision),
-                ctx.plan.need_route,
-                &ctx.config,
-            )
-            .await;
+        let merged_count = self.commit_generation_under_lock(CommitGenerationParams {
+            base: &ctx.prev,
+            compiled,
+            lb_configs,
+            applied_revision: current_local_revision.max(ctx.local_revision),
+            cleanup_plugins: ctx.plan.need_route,
+            config: &ctx.config,
+        });
         let needs_full_discovery_sync = ctx.is_full_reload
             || (ctx.effective_mask.contains(ChangeMask::DISCOVERY) && ctx.discovery.is_empty());
         update_pending_discovery_mask(
@@ -368,45 +373,47 @@ impl Gateway {
     }
 
     /// 在持 `state_mutex` 的前提下原子发布新代际快照，并同步 LB 策略、提交插件暂存集、回收未用服务与孤儿插件。
-    async fn commit_generation_under_lock(
-        &self,
-        compiled: CompiledGeneration,
-        lb_configs: Option<LbConfigMaps>,
-        applied_revision: u64,
-        cleanup_plugins: bool,
-        config: &RuntimeConfig,
-    ) -> usize {
+    fn commit_generation_under_lock(&self, params: CommitGenerationParams<'_>) -> usize {
+        let CommitGenerationParams {
+            base,
+            compiled,
+            lb_configs,
+            applied_revision,
+            cleanup_plugins,
+            config,
+        } = params;
         let CompiledGeneration {
-            generation: mut new_state,
+            patch,
             staged_plugins,
         } = compiled;
-        let merged_count = new_state.route_registry.route_count() + new_state.dynamic_routes.len();
+        let new_state = base.derive(patch.with_applied_local_revision(applied_revision));
+        let merged_count =
+            new_state.route_registry().route_count() + new_state.dynamic_routes().len();
         if let Some((policies, health_checks)) = lb_configs {
-            let lb_registry = new_state.runtime.lb_registry.clone();
+            let lb_registry = new_state.runtime().lb_registry.clone();
             lb_registry.apply_policies(policies);
             lb_registry.apply_health_check_configs(health_checks);
         }
-        new_state.applied_local_revision = applied_revision;
         let new_state = Arc::new(new_state);
         new_state
-            .runtime
+            .runtime()
             .plugin_instance_cache
             .commit_staged(staged_plugins);
         self.engine
             .resources
             .metrics
-            .set_applied_local_revision(new_state.applied_local_revision);
+            .set_applied_local_revision(new_state.applied_local_revision());
         self.engine.state.store(new_state.clone());
         let active_services = collect_active_lb_services(
-            &new_state.route_registry,
+            new_state.route_registry(),
             &self.control.discovered_services.load(),
         );
         self.engine.lb_registry().gc_unused(&active_services);
         if cleanup_plugins {
             let active_keys =
-                collect_active_plugin_keys(&config.global_plugins, &new_state.route_registry);
+                collect_active_plugin_keys(&config.global_plugins, new_state.route_registry());
             new_state
-                .runtime
+                .runtime()
                 .plugin_instance_cache
                 .cleanup_orphans(&active_keys);
         }

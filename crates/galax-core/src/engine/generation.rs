@@ -56,10 +56,10 @@ pub struct CompiledRoute {
     pub executor: RouteExecutor,
     pub plugins: PluginChain,
     pub direct_target: Option<CompiledDirectTarget>,
-    /// `LoadBalance` 目标在 [`GatewayGeneration::service_policies`] 中的永久槽位，
+    /// `LoadBalance` 目标在 [`PolicySnapshot::service_policies`] 中的永久槽位，
     /// 热路径通过 O(1) 切片索引直取，彻底消除每请求 `HashMap<String, _>` 查表。
     pub service_slot: Option<u32>,
-    /// 显式配置了 `route.timeout` 的路由在 [`GatewayGeneration::route_timeout_policies`]
+    /// 显式配置了 `route.timeout` 的路由在 [`PolicySnapshot::route_timeout_policies`]
     /// 中的预合并超时槽位，避免在数据面现场重算四级超时。
     pub timeout_slot: Option<u32>,
     pub metrics: RouteMetricCache,
@@ -209,55 +209,328 @@ impl ControlConfigSnapshot {
     }
 }
 
-/// 数据面代际快照：封装了路由树、动态兜底路由、编译期服务策略、TLS、MCP、
-/// 全局默认 Peer 策略、控制面元信息以及实例内本地修订号。
-/// 请求一次 load 后固定使用同代际组件，避免热更新撕裂窗口。
+/// 路由表子快照：显式路由树、自动发现兜底路由与全局插件链。
+///
+/// # 设计原理（Why）
+/// 三者由控制面同批编译并随同一代际发布，收敛为独立值类型后，`GatewayGeneration`
+/// 只负责组合子快照；热更新路径通过 [`GenerationPatch`] 声明替换维度，未声明维度由
+/// [`GatewayGeneration::derive`] 统一继承，避免新增代际字段时在多个手写构造点遗漏。
 #[derive(Clone)]
-pub(crate) struct GatewayGeneration {
-    /// 当前数据面代际编号，仅用于观测和测试，不参与配置回滚。
-    pub(crate) generation_id: u64,
-    /// 本代际共享的 LB、发现、插件缓存与 MCP 会话组件。
-    pub(crate) runtime: Arc<GatewayGenerationRuntime>,
-    /// 本代际不可变的服务与自定义路由超时槽位表（随代际原子发布，无锁查询且天然支持编译失败回滚）。
-    pub(crate) policy_slots: Arc<PolicySlotTable>,
-    pub(crate) route_registry: Arc<RouteRegistry<CompiledRoute>>,
+pub(crate) struct RouteSnapshot {
+    pub(crate) registry: Arc<RouteRegistry<CompiledRoute>>,
     /// 自动发现衍生的兜底路由（`service_name -> 编译期路由条目`），与显式路由树分离，服务上下线不触发主路由树重建
     pub(crate) dynamic_routes: Arc<HashMap<ServiceName, Arc<RouteEntry<CompiledRoute>>>>,
+    /// 仅含全局插件的预编译流水线，供自动发现兜底路由共享
+    pub(crate) global_plugin_chain: PluginChain,
+}
+
+impl RouteSnapshot {
+    /// 构造新的路由表子快照。
+    ///
+    /// # 设计原理（Why）
+    /// 槽位索引（`CompiledRoute.service_slot` / `timeout_slot`）在路由编译期写入路由条目，
+    /// 必须与同代际 [`PolicySnapshot`] 的槽位表严格对齐；子快照值类型保证调用方始终
+    /// 成组替换路由表与策略，避免只更新其中一半导致索引错位。
+    pub(crate) fn new(
+        registry: Arc<RouteRegistry<CompiledRoute>>,
+        dynamic_routes: Arc<HashMap<ServiceName, Arc<RouteEntry<CompiledRoute>>>>,
+        global_plugin_chain: PluginChain,
+    ) -> Self {
+        Self {
+            registry,
+            dynamic_routes,
+            global_plugin_chain,
+        }
+    }
+}
+
+/// 策略子快照：服务槽位表、服务运行时策略切片、路由级超时策略与全局超时基线。
+///
+/// # 不变式（Invariants）
+/// - `service_policies.len() == slots.service_count()`
+/// - `route_timeout_policies.len() == slots.route_timeout_count()`
+/// - `route_timeout_policies` 已基于 `slots`、`service_policies` 与 `global_timeouts` 预合并
+///
+/// 构造器通过 `debug_assert!` 在调试构建期捕获槽位与切片错位，生产路径保持零开销。
+#[derive(Clone)]
+pub(crate) struct PolicySnapshot {
+    /// 本代际不可变的服务与自定义路由超时槽位表（随代际原子发布，无锁查询且天然支持编译失败回滚）。
+    pub(crate) slots: Arc<PolicySlotTable>,
     /// 按永久 `service_slot` 连续切片索引的编译期运行时策略（LB 绑定与三协议预计算超时），与路由树正交解耦
     pub(crate) service_policies: Arc<[ServiceRuntimePolicy]>,
     /// 按永久 `timeout_slot` 连续切片索引的路由级覆盖超时预合并策略
     pub(crate) route_timeout_policies: Arc<[ProtocolPeerPolicies]>,
     /// 全局默认三协议 Peer 策略快照
     pub(crate) default_peer_policies: DefaultPeerPolicies,
-    /// 仅含全局插件的预编译流水线，供自动发现兜底路由共享
-    pub(crate) global_plugin_chain: PluginChain,
-    pub(crate) tls_cert_manager: Arc<TlsCertificateManager>,
-    /// MCP 注册表、自定义路径、统一前缀与 SSE 模式的单一不可变快照。
-    pub(crate) mcp: Arc<McpGatewaySnapshot>,
-    /// 与当前路由快照同版本的轻量化控制面元信息（不含全量 `routes` 列表）。
-    pub(crate) control_meta: Arc<ControlConfigSnapshot>,
-    /// 与当前路由快照同版本的全局超时基线。
+    /// 与当前路由快照同版本的全局超时基线
     pub(crate) global_timeouts: GlobalTimeouts,
+}
+
+impl PolicySnapshot {
+    /// 构造策略子快照并校验槽位与策略切片长度对齐。
+    pub(crate) fn new(
+        slots: Arc<PolicySlotTable>,
+        service_policies: Arc<[ServiceRuntimePolicy]>,
+        route_timeout_policies: Arc<[ProtocolPeerPolicies]>,
+        default_peer_policies: DefaultPeerPolicies,
+        global_timeouts: GlobalTimeouts,
+    ) -> Self {
+        debug_assert_eq!(
+            slots.service_count(),
+            service_policies.len(),
+            "服务槽位总数必须与服务策略切片长度一致"
+        );
+        debug_assert_eq!(
+            slots.route_timeout_count(),
+            route_timeout_policies.len(),
+            "路由超时槽位总数必须与预合并超时策略切片长度一致"
+        );
+        Self {
+            slots,
+            service_policies,
+            route_timeout_policies,
+            default_peer_policies,
+            global_timeouts,
+        }
+    }
+}
+
+/// 初始代际的子快照组合，仅供首次完整构建使用。
+pub(crate) struct GenerationParts {
+    pub(crate) routes: RouteSnapshot,
+    pub(crate) policies: PolicySnapshot,
+    pub(crate) tls_cert_manager: Arc<TlsCertificateManager>,
+    pub(crate) mcp: Arc<McpGatewaySnapshot>,
+    pub(crate) control_meta: Arc<ControlConfigSnapshot>,
+}
+
+/// 代际派生补丁：仅声明需要替换的子快照或字段，未声明维度由
+/// [`GatewayGeneration::derive`] 统一从旧代际继承。
+///
+/// # 设计原理（Why）
+/// 全量重建、选择性重建、超时基线更新、发现路由重建、MCP 工具刷新与修订号推进
+/// 共享同一补丁协议：`generation_id` 递增与未变维度的继承收敛到 `derive` 唯一实现，
+/// 新增代际维度只需扩展本类型，避免多处手写构造点字段漂移。
+#[derive(Default)]
+pub(crate) struct GenerationPatch {
+    routes: Option<RouteSnapshot>,
+    policies: Option<PolicySnapshot>,
+    tls_cert_manager: Option<Arc<TlsCertificateManager>>,
+    mcp: Option<Arc<McpGatewaySnapshot>>,
+    control_meta: Option<Arc<ControlConfigSnapshot>>,
+    applied_local_revision: Option<u64>,
+}
+
+impl GenerationPatch {
+    /// 创建空补丁（所有维度继承旧代际）。
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// 替换路由表子快照。
+    pub(crate) fn with_routes(mut self, routes: RouteSnapshot) -> Self {
+        self.routes = Some(routes);
+        self
+    }
+
+    /// 替换策略子快照。
+    pub(crate) fn with_policies(mut self, policies: PolicySnapshot) -> Self {
+        self.policies = Some(policies);
+        self
+    }
+
+    /// 替换 TLS 证书管理器。
+    pub(crate) fn with_tls_cert_manager(
+        mut self,
+        tls_cert_manager: Arc<TlsCertificateManager>,
+    ) -> Self {
+        self.tls_cert_manager = Some(tls_cert_manager);
+        self
+    }
+
+    /// 替换 MCP 运行快照。
+    pub(crate) fn with_mcp(mut self, mcp: Arc<McpGatewaySnapshot>) -> Self {
+        self.mcp = Some(mcp);
+        self
+    }
+
+    /// 替换控制面元信息快照。
+    pub(crate) fn with_control_meta(mut self, control_meta: Arc<ControlConfigSnapshot>) -> Self {
+        self.control_meta = Some(control_meta);
+        self
+    }
+
+    /// 设置随本次提交生效的实例内本地修订号。
+    pub(crate) fn with_applied_local_revision(mut self, revision: u64) -> Self {
+        self.applied_local_revision = Some(revision);
+        self
+    }
+}
+
+/// 数据面代际快照：封装了路由表、策略、TLS、MCP、控制面元信息以及实例内本地修订号。
+///
+/// 请求一次 load 后固定使用同代际组件，避免热更新撕裂窗口。字段保持私有并通过
+/// 只读访问方法暴露，使“代际只能经 [`GatewayGeneration::initial`] 首次构造或经
+/// [`GatewayGeneration::derive`] 派生”成为类型层面可依赖的不变式。
+#[derive(Clone)]
+pub(crate) struct GatewayGeneration {
+    /// 当前数据面代际编号，仅用于观测和测试，不参与配置回滚。
+    generation_id: u64,
+    /// 本代际共享的 LB、发现、插件缓存与 MCP 会话组件。
+    runtime: Arc<GatewayGenerationRuntime>,
+    routes: RouteSnapshot,
+    policies: PolicySnapshot,
+    tls_cert_manager: Arc<TlsCertificateManager>,
+    /// MCP 注册表、自定义路径、统一前缀与 SSE 模式的单一不可变快照。
+    mcp: Arc<McpGatewaySnapshot>,
+    /// 与当前路由快照同版本的轻量化控制面元信息（不含全量 `routes` 列表）。
+    control_meta: Arc<ControlConfigSnapshot>,
     /// 当前运行快照已应用的实例内本地修订号；0 表示尚未消费带序号的外部事件。
-    pub(crate) applied_local_revision: u64,
+    applied_local_revision: u64,
 }
 
 impl GatewayGeneration {
+    /// 构造首个运行代际（代际编号固定为 1，本地修订号为 0）。
+    pub(crate) fn initial(runtime: Arc<GatewayGenerationRuntime>, parts: GenerationParts) -> Self {
+        Self {
+            generation_id: 1,
+            runtime,
+            routes: parts.routes,
+            policies: parts.policies,
+            tls_cert_manager: parts.tls_cert_manager,
+            mcp: parts.mcp,
+            control_meta: parts.control_meta,
+            applied_local_revision: 0,
+        }
+    }
+
+    /// 基于当前代际与补丁派生下一代快照。
+    ///
+    /// # 设计原理（Why）
+    /// 未在补丁中声明的维度统一克隆旧代际的共享句柄（`Arc` 浅拷贝），既保证同代际
+    /// 组件一致性，又避免热更新路径手写十余个字段的复制逻辑；代际编号仅在此处统一
+    /// 递增，杜绝多处 `saturating_add(1)` 遗漏或重复。
+    pub(crate) fn derive(&self, patch: GenerationPatch) -> Self {
+        Self {
+            generation_id: self.generation_id.saturating_add(1),
+            runtime: Arc::clone(&self.runtime),
+            routes: patch.routes.unwrap_or_else(|| self.routes.clone()),
+            policies: patch.policies.unwrap_or_else(|| self.policies.clone()),
+            tls_cert_manager: patch
+                .tls_cert_manager
+                .unwrap_or_else(|| Arc::clone(&self.tls_cert_manager)),
+            mcp: patch.mcp.unwrap_or_else(|| Arc::clone(&self.mcp)),
+            control_meta: patch
+                .control_meta
+                .unwrap_or_else(|| Arc::clone(&self.control_meta)),
+            applied_local_revision: patch
+                .applied_local_revision
+                .unwrap_or(self.applied_local_revision),
+        }
+    }
+
+    /// 当前代际编号（仅测试观测使用；生产路径通过日志与指标版本观测）。
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn generation_id(&self) -> u64 {
+        self.generation_id
+    }
+
+    /// 跨代际共享的运行时组件。
+    #[inline]
+    pub(crate) fn runtime(&self) -> &GatewayGenerationRuntime {
+        &self.runtime
+    }
+
+    /// 路由表子快照中的显式路由注册表。
+    #[inline]
+    pub(crate) fn route_registry(&self) -> &Arc<RouteRegistry<CompiledRoute>> {
+        &self.routes.registry
+    }
+
+    /// 路由表子快照中的自动发现兜底路由映射。
+    #[inline]
+    pub(crate) fn dynamic_routes(
+        &self,
+    ) -> &Arc<HashMap<ServiceName, Arc<RouteEntry<CompiledRoute>>>> {
+        &self.routes.dynamic_routes
+    }
+
+    /// 路由表子快照中的全局插件流水线。
+    #[inline]
+    pub(crate) fn global_plugin_chain(&self) -> &PluginChain {
+        &self.routes.global_plugin_chain
+    }
+
+    /// 策略子快照中的槽位表。
+    #[inline]
+    pub(crate) fn policy_slots(&self) -> &Arc<PolicySlotTable> {
+        &self.policies.slots
+    }
+
+    /// 策略子快照中的服务运行时策略切片。
+    #[inline]
+    pub(crate) fn service_policies(&self) -> &Arc<[ServiceRuntimePolicy]> {
+        &self.policies.service_policies
+    }
+
+    /// 策略子快照中的路由级预合并超时策略切片。
+    #[inline]
+    pub(crate) fn route_timeout_policies(&self) -> &Arc<[ProtocolPeerPolicies]> {
+        &self.policies.route_timeout_policies
+    }
+
+    /// 策略子快照中的全局默认 Peer 策略。
+    #[inline]
+    pub(crate) fn default_peer_policies(&self) -> &DefaultPeerPolicies {
+        &self.policies.default_peer_policies
+    }
+
+    /// 策略子快照中的全局超时基线。
+    #[inline]
+    pub(crate) fn global_timeouts(&self) -> &GlobalTimeouts {
+        &self.policies.global_timeouts
+    }
+
+    /// 当前代际的 TLS 证书管理器。
+    #[inline]
+    pub(crate) fn tls_cert_manager(&self) -> &Arc<TlsCertificateManager> {
+        &self.tls_cert_manager
+    }
+
+    /// 当前代际的 MCP 运行快照。
+    #[inline]
+    pub(crate) fn mcp(&self) -> &Arc<McpGatewaySnapshot> {
+        &self.mcp
+    }
+
+    /// 当前代际的轻量化控制面元信息快照。
+    #[inline]
+    pub(crate) fn control_meta(&self) -> &Arc<ControlConfigSnapshot> {
+        &self.control_meta
+    }
+
+    /// 当前运行快照已应用的实例内本地修订号。
+    #[inline]
+    pub(crate) fn applied_local_revision(&self) -> u64 {
+        self.applied_local_revision
+    }
+
     /// 按 `CompiledRoute.service_slot` 执行 O(1) 无锁切片查找服务运行时策略。
     #[inline]
     pub(crate) fn service_policy_by_slot(&self, slot: u32) -> Option<&ServiceRuntimePolicy> {
-        self.service_policies.get(slot as usize)
+        self.policies.service_policies.get(slot as usize)
     }
 
     /// 按 `CompiledRoute.timeout_slot` 执行 O(1) 无锁切片查找路由级预合并超时策略。
     #[inline]
     pub(crate) fn route_timeout_policy_by_slot(&self, slot: u32) -> Option<&ProtocolPeerPolicies> {
-        self.route_timeout_policies.get(slot as usize)
+        self.policies.route_timeout_policies.get(slot as usize)
     }
 
     /// 按服务名查找当前代际服务策略（供 MCP 动态选点及控制面/测试检查复用）。
     pub(crate) fn service_policy_by_name(&self, name: &str) -> Option<&ServiceRuntimePolicy> {
-        let slot = self.policy_slots.service_slot(name)?;
+        let slot = self.policies.slots.service_slot(name)?;
         self.service_policy_by_slot(slot)
     }
 }

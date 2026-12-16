@@ -306,7 +306,7 @@ impl RouteExecutor {
         {
             svc.peer_policy_for(protocol, is_ws)
         } else {
-            state.default_peer_policies.for_protocol(protocol, is_ws)
+            state.default_peer_policies().for_protocol(protocol, is_ws)
         };
         peer_policy.apply_to(&mut peer);
         // 仅允许请求级超时（如 gRPC grpc-timeout）向更短方向收紧读超时，防止外部请求绕过网关上限
@@ -487,15 +487,15 @@ pub(crate) fn match_mcp_fallback_route(
     std::sync::Arc<RouteEntry<CompiledRoute>>,
     galax_mcp::EndpointMatch,
 )> {
-    if state.mcp.registry().is_empty() {
+    if state.mcp().registry().is_empty() {
         return None;
     }
-    let endpoint = state.mcp.match_endpoint(req_path);
+    let endpoint = state.mcp().match_endpoint(req_path);
     if matches!(endpoint, galax_mcp::EndpointMatch::NoMatch) {
         return None;
     }
     let entry = state
-        .route_registry
+        .route_registry()
         .entries()
         .get(crate::engine::MCP_ROUTE_ID)
         .cloned()?;

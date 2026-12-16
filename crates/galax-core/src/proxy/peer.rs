@@ -421,10 +421,10 @@ impl ProxyEngine {
 
         let fallback_guard;
         let global_timeouts = match ctx.generation() {
-            Some(snapshot) => &snapshot.global_timeouts,
+            Some(snapshot) => snapshot.global_timeouts(),
             None => {
                 fallback_guard = self.state.load();
-                &fallback_guard.global_timeouts
+                fallback_guard.global_timeouts()
             }
         };
         peer.options.connection_timeout = Some(resolve_connect_timeout(

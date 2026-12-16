@@ -13,11 +13,23 @@ use super::{
 };
 use crate::engine::{
     ControlConfigSnapshot, DefaultPeerPolicies, GatewayGeneration, GatewayGenerationRuntime,
+    GenerationParts, GenerationPatch, PolicySnapshot, RouteSnapshot,
 };
 use crate::proxy::timeout::GlobalTimeouts;
 
-/// 锁外编译产物：封装待发布的不可变代际快照与待原子提交的插件派生暂存集。
+/// 锁外增量编译产物：待应用到基础代际的代际补丁与待原子提交的插件派生暂存集。
+///
+/// # 设计原理（Why）
+/// 编译阶段只产出“变更了哪些维度”的 [`GenerationPatch`]，最终代际由提交阶段基于
+/// 锁内复核通过的基础快照统一 `derive` 生成：代际编号递增、未变维度继承与本地修订号
+/// 写入收敛到单一提交点，避免编译产物携带半成品快照在并发冲突时产生字段漂移。
 pub(crate) struct CompiledGeneration {
+    pub patch: GenerationPatch,
+    pub staged_plugins: PluginCacheStaged,
+}
+
+/// 首次完整构建产物：初始运行代际与待原子提交的插件派生暂存集。
+pub(crate) struct InitialGeneration {
     pub generation: GatewayGeneration,
     pub staged_plugins: PluginCacheStaged,
 }
@@ -37,7 +49,7 @@ pub(crate) struct FullBuildParams<'a> {
     pub runtime: Arc<GatewayGenerationRuntime>,
 }
 
-pub(crate) fn try_build_state(params: FullBuildParams<'_>) -> Result<(CompiledGeneration, usize)> {
+pub(crate) fn try_build_state(params: FullBuildParams<'_>) -> Result<(InitialGeneration, usize)> {
     let FullBuildParams {
         base_config,
         discovered,
@@ -85,29 +97,36 @@ pub(crate) fn try_build_state(params: FullBuildParams<'_>) -> Result<(CompiledGe
         default_cert_paths,
     )?;
 
+    let routes = RouteSnapshot::new(
+        route_registry,
+        Arc::new(dynamic_routes),
+        global_plugin_chain,
+    );
+    let policies = PolicySnapshot::new(
+        Arc::new(policy_slots),
+        service_policies,
+        route_timeout_policies,
+        default_peer_policies,
+        global_timeouts.clone(),
+    );
+    let generation = GatewayGeneration::initial(
+        runtime,
+        GenerationParts {
+            routes,
+            policies,
+            tls_cert_manager: Arc::new(tls_cert_manager),
+            mcp: Arc::new(galax_mcp::McpGatewaySnapshot::build(
+                &base.mcp,
+                &base.services,
+                &base.mcp_services,
+                prefetched,
+            )),
+            control_meta: Arc::new(ControlConfigSnapshot::from_runtime_config(base)),
+        },
+    );
     Ok((
-        CompiledGeneration {
-            generation: GatewayGeneration {
-                generation_id: 1,
-                runtime,
-                policy_slots: Arc::new(policy_slots),
-                route_registry,
-                dynamic_routes: Arc::new(dynamic_routes),
-                service_policies,
-                route_timeout_policies,
-                default_peer_policies,
-                global_plugin_chain,
-                tls_cert_manager: Arc::new(tls_cert_manager),
-                mcp: Arc::new(galax_mcp::McpGatewaySnapshot::build(
-                    &base.mcp,
-                    &base.services,
-                    &base.mcp_services,
-                    prefetched,
-                )),
-                control_meta: Arc::new(ControlConfigSnapshot::from_runtime_config(base)),
-                global_timeouts: global_timeouts.clone(),
-                applied_local_revision: 0,
-            },
+        InitialGeneration {
+            generation,
             staged_plugins,
         },
         merged_count,
@@ -154,15 +173,16 @@ pub(crate) fn try_rebuild_state_selective(
         lb_registry,
     } = params;
     let base = base_config.as_ref();
-    let compact_slots = need_route && prev.policy_slots.should_compact();
+    let prev_slots = prev.policy_slots();
+    let compact_slots = need_route && prev_slots.should_compact();
     let mut policy_slots = if compact_slots {
         log::info!(
             "路由超时槽位空洞占比超过压缩阈值，触发紧凑重排 (原槽位数: {})",
-            prev.policy_slots.route_timeout_count()
+            prev_slots.route_timeout_count()
         );
         PolicySlotTable::default()
     } else {
-        (*prev.policy_slots).clone()
+        (**prev_slots).clone()
     };
     let mut staged_plugins = PluginCacheStaged::default();
     let route_registry = if need_route {
@@ -171,7 +191,7 @@ pub(crate) fn try_rebuild_state_selective(
             staged_plugins: &mut staged_plugins,
             policy_slots: Some(&mut policy_slots),
         };
-        let prev_for_route = (!compact_slots).then_some(&prev.route_registry);
+        let prev_for_route = (!compact_slots).then_some(prev.route_registry());
         build_compiled_route_registry(
             base,
             &mut build_ctx,
@@ -179,10 +199,10 @@ pub(crate) fn try_rebuild_state_selective(
             global_plugins_unchanged && !compact_slots,
         )?
     } else {
-        prev.route_registry.clone()
+        prev.route_registry().clone()
     };
     let global_plugin_chain = if !need_route || global_plugins_unchanged {
-        prev.global_plugin_chain.clone()
+        prev.global_plugin_chain().clone()
     } else {
         build_global_plugin_chain(&base.global_plugins, instance_cache, &mut staged_plugins)?
     };
@@ -192,14 +212,15 @@ pub(crate) fn try_rebuild_state_selective(
             services: &base.services,
             discovered,
             global_plugin_chain: &global_plugin_chain,
-            prev_dynamic_routes: Some(prev.dynamic_routes.as_ref()),
+            prev_dynamic_routes: Some(prev.dynamic_routes().as_ref()),
             policy_slots: Some(&mut policy_slots),
         }))
     } else {
-        prev.dynamic_routes.clone()
+        prev.dynamic_routes().clone()
     };
     let service_policies =
-        if compact_slots || need_lb || prev.service_policies.len() < policy_slots.service_count() {
+        if compact_slots || need_lb || prev.service_policies().len() < policy_slots.service_count()
+        {
             policy_slots.ensure_and_build_service_policies(
                 &base.services,
                 discovered,
@@ -207,25 +228,25 @@ pub(crate) fn try_rebuild_state_selective(
                 global_timeouts,
             )
         } else {
-            prev.service_policies.clone()
+            prev.service_policies().clone()
         };
     let route_timeout_policies = if compact_slots
         || need_lb
         || need_route
-        || prev.route_timeout_policies.len() < policy_slots.route_timeout_count()
+        || prev.route_timeout_policies().len() < policy_slots.route_timeout_count()
     {
         policy_slots.build_route_timeout_policies(&service_policies, global_timeouts)
     } else {
-        prev.route_timeout_policies.clone()
+        prev.route_timeout_policies().clone()
     };
     let tls_cert_manager = if need_tls {
-        Arc::new(prev.tls_cert_manager.rebuild_incremental(
+        Arc::new(prev.tls_cert_manager().rebuild_incremental(
             &base.certificates,
             &base.domains,
             default_cert_paths,
         )?)
     } else {
-        prev.tls_cert_manager.clone()
+        prev.tls_cert_manager().clone()
     };
     let mcp = if need_mcp {
         Arc::new(galax_mcp::McpGatewaySnapshot::build(
@@ -235,42 +256,44 @@ pub(crate) fn try_rebuild_state_selective(
             prefetched,
         ))
     } else {
-        prev.mcp.clone()
+        prev.mcp().clone()
     };
     let next_policy_slots = if !need_route && !need_lb && !compact_slots {
-        prev.policy_slots.clone()
+        prev.policy_slots().clone()
     } else {
         Arc::new(policy_slots)
     };
+    let routes = RouteSnapshot::new(route_registry, dynamic_routes, global_plugin_chain);
+    let policies = PolicySnapshot::new(
+        next_policy_slots,
+        service_policies,
+        route_timeout_policies,
+        prev.default_peer_policies().clone(),
+        global_timeouts.clone(),
+    );
+    let patch = GenerationPatch::new()
+        .with_routes(routes)
+        .with_policies(policies)
+        .with_tls_cert_manager(tls_cert_manager)
+        .with_mcp(mcp)
+        .with_control_meta(Arc::new(ControlConfigSnapshot::from_runtime_config(base)));
     Ok(CompiledGeneration {
-        generation: GatewayGeneration {
-            generation_id: prev.generation_id.saturating_add(1),
-            runtime: prev.runtime.clone(),
-            policy_slots: next_policy_slots,
-            route_registry,
-            dynamic_routes,
-            service_policies,
-            route_timeout_policies,
-            default_peer_policies: prev.default_peer_policies.clone(),
-            global_plugin_chain,
-            tls_cert_manager,
-            mcp,
-            control_meta: Arc::new(ControlConfigSnapshot::from_runtime_config(base)),
-            global_timeouts: global_timeouts.clone(),
-            applied_local_revision: prev.applied_local_revision,
-        },
+        patch,
         staged_plugins,
     })
 }
 
-/// 使用新全局超时基线重建服务与默认 Peer 策略快照，无需触发显式/动态路由重编译。
-pub(crate) fn rebuild_state_with_timeouts(
-    current: Arc<GatewayGeneration>,
+/// 使用新全局超时基线构建策略子快照补丁，无需触发显式/动态路由重编译。
+///
+/// 返回的 [`GenerationPatch`] 仅替换策略维度，路由表、TLS、MCP 与控制面元信息由
+/// [`GatewayGeneration::derive`] 统一继承旧代际。
+pub(crate) fn build_timeout_update_patch(
+    current: &GatewayGeneration,
     new_global: GlobalTimeouts,
-) -> Result<GatewayGeneration> {
-    let control_meta = current.control_meta.clone();
-    let lb_registry = current.runtime.lb_registry.as_ref();
-    let policy_slots = current.policy_slots.as_ref();
+) -> GenerationPatch {
+    let control_meta = current.control_meta().clone();
+    let lb_registry = current.runtime().lb_registry.as_ref();
+    let policy_slots = current.policy_slots();
     let service_policies = policy_slots.build_service_policies_readonly(
         &control_meta.services,
         lb_registry,
@@ -278,21 +301,12 @@ pub(crate) fn rebuild_state_with_timeouts(
     );
     let route_timeout_policies =
         policy_slots.build_route_timeout_policies(&service_policies, &new_global);
-
-    Ok(GatewayGeneration {
-        generation_id: current.generation_id.saturating_add(1),
-        runtime: current.runtime.clone(),
-        policy_slots: current.policy_slots.clone(),
-        route_registry: current.route_registry.clone(),
-        dynamic_routes: current.dynamic_routes.clone(),
+    let policies = PolicySnapshot::new(
+        policy_slots.clone(),
         service_policies,
         route_timeout_policies,
-        default_peer_policies: DefaultPeerPolicies::from_global(&new_global),
-        global_plugin_chain: current.global_plugin_chain.clone(),
-        tls_cert_manager: current.tls_cert_manager.clone(),
-        mcp: current.mcp.clone(),
-        control_meta,
-        global_timeouts: new_global,
-        applied_local_revision: current.applied_local_revision,
-    })
+        DefaultPeerPolicies::from_global(&new_global),
+        new_global,
+    );
+    GenerationPatch::new().with_policies(policies)
 }

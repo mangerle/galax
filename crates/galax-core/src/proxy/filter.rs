@@ -217,24 +217,24 @@ impl ProxyEngine {
         let method = req_header.method.as_str();
 
         let (entry, mcp_dispatch) = if let Some(entry) = state
-            .route_registry
+            .route_registry()
             .match_route_fast_entry(path, method, req_header.uri.query(), |name, cb| {
                 lookup_route_header(req_header, name, cb)
             }) {
             let mcp_hint = if matches!(entry.payload.executor, crate::engine::RouteExecutor::Mcp) {
-                Some((state.mcp.clone(), state.mcp.match_endpoint(path)))
+                Some((state.mcp().clone(), state.mcp().match_endpoint(path)))
             } else {
                 None
             };
             (entry.clone(), mcp_hint)
-        } else if !state.dynamic_routes.is_empty()
+        } else if !state.dynamic_routes().is_empty()
             && let Some(first_seg) = path.split('/').find(|s| !s.is_empty())
-            && let Some(dyn_entry) = state.dynamic_routes.get(first_seg)
+            && let Some(dyn_entry) = state.dynamic_routes().get(first_seg)
         {
             (dyn_entry.clone(), None)
         } else {
             let (entry, endpoint) = handler::match_mcp_fallback_route(&state, path)?;
-            (entry, Some((state.mcp.clone(), endpoint)))
+            (entry, Some((state.mcp().clone(), endpoint)))
         };
 
         ctx.set_generation(Arc::clone(&state));

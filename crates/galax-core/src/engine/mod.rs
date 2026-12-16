@@ -36,7 +36,8 @@ pub(crate) use builder::{
 pub use generation::{CompiledDirectTarget, CompiledLbBinding, CompiledRoute, RouteExecutor};
 pub(crate) use generation::{
     ControlConfigSnapshot, DefaultPeerPolicies, GatewayGeneration, GatewayGenerationRuntime,
-    MCP_ROUTE_ID, ProtocolPeerPolicies, ServiceRuntimePolicy,
+    GenerationParts, GenerationPatch, MCP_ROUTE_ID, PolicySnapshot, ProtocolPeerPolicies,
+    RouteSnapshot, ServiceRuntimePolicy,
 };
 pub use lifecycle::LifecycleState;
 
@@ -74,17 +75,17 @@ pub struct ProxyEngine {
 impl ProxyEngine {
     /// 返回当前代际的负载均衡注册表句柄。
     pub(crate) fn lb_registry(&self) -> Arc<LoadBalancerRegistry> {
-        self.state.load().runtime.lb_registry.clone()
+        self.state.load().runtime().lb_registry.clone()
     }
 
     /// 返回当前代际的 MCP 会话注册表句柄。
     pub(crate) fn session_registry(&self) -> Arc<galax_mcp::SessionRegistry> {
-        self.state.load().runtime.session_registry.clone()
+        self.state.load().runtime().session_registry.clone()
     }
 
     /// 返回当前代际的发现客户端句柄。
     pub(crate) fn discovery_client_handle(&self) -> Arc<CompositeDiscoveryClient> {
-        self.state.load().runtime.discovery.clone()
+        self.state.load().runtime().discovery.clone()
     }
 
     /// 获取网关根停机取消令牌的克隆句柄。
@@ -162,7 +163,7 @@ impl Gateway {
         let initial_config = Arc::new(initial_config);
         let discovered = HashSet::new();
         let prefetched = PrefetchedOpenapi::new();
-        let (compiled, route_count) = try_build_state(FullBuildParams {
+        let (initial, route_count) = try_build_state(FullBuildParams {
             base_config: initial_config,
             discovered: &discovered,
             default_cert_paths: default_paths,
@@ -172,8 +173,8 @@ impl Gateway {
             lb_registry: &lb_registry,
             runtime,
         })?;
-        plugin_instance_cache.commit_staged(compiled.staged_plugins);
-        let state = compiled.generation;
+        plugin_instance_cache.commit_staged(initial.staged_plugins);
+        let state = initial.generation;
         resources.metrics.routes_count.set(route_count as i64);
         resources.metrics.set_applied_local_revision(0);
 
@@ -240,18 +241,20 @@ impl Gateway {
         let _guard = self.control.state_mutex.lock().await;
         let new_global = GlobalTimeouts::from_config(tc);
         let current = self.engine.state.load_full();
+        let current_for_derive = current.clone();
         let rebuild_result = tokio::task::spawn_blocking(move || {
-            builder::rebuild_state_with_timeouts(current, new_global)
+            builder::build_timeout_update_patch(&current, new_global)
         })
         .await;
-        let next = match rebuild_result {
-            Ok(Ok(next)) => next,
-            Ok(Err(error)) => return Err(error),
+        let patch = match rebuild_result {
+            Ok(patch) => patch,
             Err(error) => {
-                return Err(anyhow::anyhow!("全局超时路由重建任务 join 失败: {error}"));
+                return Err(anyhow::anyhow!("全局超时策略编译任务 join 失败: {error}"));
             }
         };
-        self.engine.state.store(Arc::new(next));
+        self.engine
+            .state
+            .store(Arc::new(current_for_derive.derive(patch)));
         Ok(())
     }
 
@@ -283,17 +286,17 @@ impl Gateway {
     /// 当前生效路由总数
     pub fn route_count(&self) -> usize {
         let state = self.engine.state.load();
-        state.route_registry.route_count() + state.dynamic_routes.len()
+        state.route_registry().route_count() + state.dynamic_routes().len()
     }
 
     /// 返回当前运行快照已应用的实例内本地修订号。
     pub fn applied_local_revision(&self) -> u64 {
-        self.engine.state.load().applied_local_revision
+        self.engine.state.load().applied_local_revision()
     }
 
     /// 返回当前 MCP 只读快照。
     pub fn mcp_snapshot(&self) -> Arc<McpGatewaySnapshot> {
-        self.engine.state.load().mcp.clone()
+        self.engine.state.load().mcp().clone()
     }
 
     /// 汇总当前网关实例的 Prometheus 指标。
@@ -316,6 +319,6 @@ impl Gateway {
 
     /// 返回当前运行态轻量化控制面元信息快照。
     pub(crate) fn control_meta(&self) -> Arc<ControlConfigSnapshot> {
-        self.engine.state.load().control_meta.clone()
+        self.engine.state.load().control_meta().clone()
     }
 }
