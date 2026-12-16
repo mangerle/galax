@@ -110,6 +110,8 @@ pub struct EtcdConfigStore {
     key: String,
     /// 进程内写操作互斥锁，与 etcd 跨进程 CAS 共同保证读改写顺序执行。
     write_lock: Mutex<()>,
+    /// 与 [`EtcdChangeSource`] 共享的活跃发射器引用，写成功后推进内容指纹以跳过自写回环重解析。
+    active_emitter: Arc<parking_lot::Mutex<Option<ChangeEmitter>>>,
 }
 
 impl EtcdConfigStore {
@@ -132,6 +134,7 @@ impl EtcdConfigStore {
             client,
             key,
             write_lock: Mutex::new(()),
+            active_emitter: Arc::new(parking_lot::Mutex::new(None)),
         })
     }
 
@@ -140,6 +143,7 @@ impl EtcdConfigStore {
         EtcdChangeSource {
             client: self.client.clone(),
             key: self.key.clone(),
+            active_emitter: self.active_emitter.clone(),
         }
     }
 
@@ -175,6 +179,9 @@ impl EtcdConfigStore {
             validate_and_serialize_yaml_blocking(config, &serialize_operation).await?;
         let revision =
             commit_with_cas(&self.client, &self.key, &new_content, expected_mod_revision).await?;
+        if let Some(emitter) = self.active_emitter.lock().as_ref() {
+            emitter.mark_content_seen(&new_content);
+        }
         log::info!(
             "已发布动态配置到 etcd [key={}, revision={}]",
             self.key,
@@ -204,11 +211,13 @@ pub(super) fn revision_from_i64(revision: i64) -> ConfigRevision {
 pub struct EtcdChangeSource {
     client: Client,
     key: String,
+    active_emitter: Arc<parking_lot::Mutex<Option<ChangeEmitter>>>,
 }
 
 #[async_trait]
 impl ConfigChangeSource for EtcdChangeSource {
     async fn start(&self, emitter: ChangeEmitter) -> ConfigStoreResult<ChangeSubscription> {
+        *self.active_emitter.lock() = Some(emitter.clone());
         let state = fetch_key_state(&self.client, &self.key).await?;
         if let Some(value) = state.value {
             // 记录初始观测内容，避免 Watch 首个事件或重连对账重复广播未变化内容。

@@ -25,6 +25,19 @@ use super::plan::{
 /// 编译在状态锁外执行；若编译期间运行快照发生变化，则丢弃旧结果并基于新快照重编译。
 const MAX_FULL_COMPILE_ATTEMPTS: usize = 3;
 
+/// 增量配置原子提交结果。
+enum IncrementalCommitOutcome {
+    /// 已成功发布新代际快照。
+    Committed {
+        merged_count: usize,
+        needs_full_discovery_sync: bool,
+    },
+    /// 当前事件已过时，直接忽略。
+    Stale,
+    /// 编译期间运行态快照或待重试维度发生变化，需基于最新快照重编译。
+    ConflictRetry,
+}
+
 impl Gateway {
     /// 在阻塞线程池中基于不可变配置与前置代际编译新运行快照。
     async fn compile_selective_state(
@@ -171,6 +184,9 @@ impl Gateway {
     }
 
     /// 按 [`ChangeMask`] 细粒度增量应用配置变更（零深拷贝消费 `Arc<RuntimeConfig>`）。
+    ///
+    /// 若锁外乐观编译期间运行态快照或待重试维度被并发更新，则在本地最多重试 3 次，
+    /// 避免直接丢弃结果并空等控制面 5 秒兜底对账。
     pub(crate) async fn apply_config_events(
         &self,
         config_arc: Arc<RuntimeConfig>,
@@ -178,38 +194,65 @@ impl Gateway {
         discovery: &DiscoveryDiff,
         local_revision: u64,
     ) {
-        let Some((ctx, prefetched)) = self
-            .prepare_incremental_ctx(config_arc, mask, discovery.clone(), local_revision)
-            .await
-        else {
-            return;
-        };
+        const MAX_CONFLICT_RETRIES: usize = 3;
 
-        let new_state = match self
-            .compile_selective_state(
-                ctx.config.clone(),
-                ctx.discovered.clone(),
-                ctx.prev.clone(),
-                ctx.plan,
-                Arc::new(prefetched),
-            )
-            .await
-        {
-            Ok(state) => state,
-            Err(error) => {
-                *self.control.pending_dirty_mask.lock() |= ctx.effective_mask;
-                self.handle_rebuild_failure("动态配置(增量)", &error);
+        for attempt in 0..=MAX_CONFLICT_RETRIES {
+            let Some((ctx, prefetched)) = self
+                .prepare_incremental_ctx(
+                    config_arc.clone(),
+                    mask,
+                    discovery.clone(),
+                    local_revision,
+                )
+                .await
+            else {
                 return;
-            }
-        };
+            };
 
-        let Some((merged_count, needs_full_discovery_sync)) =
-            self.commit_incremental_ctx(&ctx, new_state).await
-        else {
-            return;
-        };
-        self.finish_incremental_ctx(ctx, merged_count, needs_full_discovery_sync)
-            .await;
+            let new_state = match self
+                .compile_selective_state(
+                    ctx.config.clone(),
+                    ctx.discovered.clone(),
+                    ctx.prev.clone(),
+                    ctx.plan,
+                    Arc::new(prefetched),
+                )
+                .await
+            {
+                Ok(state) => state,
+                Err(error) => {
+                    *self.control.pending_dirty_mask.lock() |= ctx.effective_mask;
+                    self.handle_rebuild_failure("动态配置(增量)", &error);
+                    return;
+                }
+            };
+
+            match self.commit_incremental_ctx(&ctx, new_state).await {
+                IncrementalCommitOutcome::Committed {
+                    merged_count,
+                    needs_full_discovery_sync,
+                } => {
+                    self.finish_incremental_ctx(ctx, merged_count, needs_full_discovery_sync)
+                        .await;
+                    return;
+                }
+                IncrementalCommitOutcome::Stale => return,
+                IncrementalCommitOutcome::ConflictRetry => {
+                    if attempt < MAX_CONFLICT_RETRIES {
+                        log::debug!(
+                            "增量配置提交发生并发快照冲突，立即执行第 {}/{} 次局部重试",
+                            attempt + 1,
+                            MAX_CONFLICT_RETRIES
+                        );
+                    } else {
+                        log::warn!(
+                            "增量配置连续 {} 次并发冲突仍未提交，已保留 pending_dirty_mask 交由兜底对账收敛",
+                            MAX_CONFLICT_RETRIES
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// 步骤 1：校验修订号、预取远程 OpenAPI 并推导 [`RebuildPlan`]。
@@ -282,7 +325,7 @@ impl Gateway {
         &self,
         ctx: &IncrementalApplyCtx,
         compiled: CompiledGeneration,
-    ) -> Option<(usize, bool)> {
+    ) -> IncrementalCommitOutcome {
         let lb_configs = ctx.plan.need_lb.then(|| extract_lb_configs(&ctx.config));
         let _guard = self.control.state_mutex.lock().await;
         let current_local_revision = self.applied_local_revision();
@@ -293,15 +336,14 @@ impl Gateway {
                 ctx.local_revision,
                 current_local_revision
             );
-            return None;
+            return IncrementalCommitOutcome::Stale;
         }
         let effective_mask_now = ctx.mask | pending_dirty;
         if effective_mask_now != ctx.effective_mask
             || !Arc::ptr_eq(&self.engine.state.load_full(), &ctx.prev)
         {
             *self.control.pending_dirty_mask.lock() |= ctx.effective_mask | effective_mask_now;
-            log::debug!("配置编译期间运行快照或待重试维度已变化，丢弃旧编译结果并等待下一次重试");
-            return None;
+            return IncrementalCommitOutcome::ConflictRetry;
         }
         let merged_count = self
             .commit_generation_under_lock(
@@ -319,7 +361,10 @@ impl Gateway {
             needs_full_discovery_sync,
             &ctx.discovery,
         );
-        Some((merged_count, needs_full_discovery_sync))
+        IncrementalCommitOutcome::Committed {
+            merged_count,
+            needs_full_discovery_sync,
+        }
     }
 
     /// 在持 `state_mutex` 的前提下原子发布新代际快照，并同步 LB 策略、提交插件暂存集、回收未用服务与孤儿插件。

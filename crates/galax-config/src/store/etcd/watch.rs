@@ -292,12 +292,21 @@ async fn run_watch_loop(ctx: EtcdWatchContext, start_revision: i64, policy: Watc
                 }
                 log::warn!("etcd 配置监听中断({reason})，重新同步 [key={}]", ctx.key);
                 match ctx.resync().await {
-                    Ok(header_revision) => next_revision = watch_start_revision(header_revision),
-                    Err(error) => log::warn!(
-                        "etcd 配置重新同步失败，保留旧快照并稍后重试 [key={}, error={}]",
-                        ctx.key,
-                        error
-                    ),
+                    Ok(header_revision) => {
+                        next_revision = watch_start_revision(header_revision);
+                        // 重新同步成功说明服务端已恢复，重置退避并立即重建监听流，避免无谓空等
+                        backoff.reset();
+                        continue;
+                    }
+                    Err(error) => {
+                        // 清除可能已被 etcd 压缩的旧修订号，防止下次重连继续触发 compacted Canceled 循环
+                        next_revision = 0;
+                        log::warn!(
+                            "etcd 配置重新同步失败，重置监听起点并稍后重试 [key={}, error={}]",
+                            ctx.key,
+                            error
+                        );
+                    }
                 }
                 let delay = backoff.next_delay();
                 if !sleep_or_shutdown(&ctx.shutdown, delay).await {
