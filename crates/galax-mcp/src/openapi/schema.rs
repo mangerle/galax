@@ -4,6 +4,8 @@ use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 const MAX_REF_DEPTH: usize = 64;
+/// 单个顶层 Schema 展开允许访问的最大节点数，防止无环 DAG 指数爆炸（Billion Laughs）。
+const MAX_EXPANDED_SCHEMA_NODES: usize = 10_000;
 
 /// 在文档的 `components.schemas` 与 Swagger 2 `definitions` 中只读检索 `$ref` 目标（零克隆）。
 pub(super) fn lookup_ref<'a>(spec: &'a OpenApiSpec, ref_path: &str) -> Option<&'a Value> {
@@ -17,13 +19,34 @@ pub(super) fn lookup_ref<'a>(spec: &'a OpenApiSpec, ref_path: &str) -> Option<&'
         .or_else(|| spec.definitions.as_ref().and_then(|d| d.get(name)))
 }
 
-/// 递归解析 OpenAPI Schema（展开 `$ref`、合并 `allOf`、`properties`/`items`/`oneOf`/`anyOf`）。
+/// 递归解析 OpenAPI Schema（展开 `$ref`、合并 `allOf`、`properties`/`items`/`oneOf`/`anyOf`），
+/// 附带深度与总展开节点双预算防止循环引用与无环 DAG 指数爆炸。
 pub(super) fn resolve_schema(
     spec: &OpenApiSpec,
     schema: &Value,
     visited: &mut HashSet<String>,
     depth: usize,
 ) -> Value {
+    let mut remaining_nodes = MAX_EXPANDED_SCHEMA_NODES;
+    resolve_schema_inner(spec, schema, visited, depth, &mut remaining_nodes)
+}
+
+fn resolve_schema_inner(
+    spec: &OpenApiSpec,
+    schema: &Value,
+    visited: &mut HashSet<String>,
+    depth: usize,
+    remaining_nodes: &mut usize,
+) -> Value {
+    if *remaining_nodes == 0 {
+        log::warn!(
+            "OpenAPI schema 展开节点数超出上限 {}，已截断为 object（防止无环 DAG 指数爆炸）",
+            MAX_EXPANDED_SCHEMA_NODES
+        );
+        return serde_json::json!({ "type": "object" });
+    }
+    *remaining_nodes -= 1;
+
     if depth > MAX_REF_DEPTH {
         log::warn!(
             "OpenAPI schema 嵌套深度超过 {} 层(触发于第 {} 层),已截断为 object——\
@@ -39,7 +62,7 @@ pub(super) fn resolve_schema(
             return serde_json::json!({ "type": "object" });
         }
         let mut result = match lookup_ref(spec, ref_path) {
-            Some(target) => resolve_schema(spec, target, visited, depth + 1),
+            Some(target) => resolve_schema_inner(spec, target, visited, depth + 1, remaining_nodes),
             None => {
                 log::warn!("OpenAPI schema 未找到 $ref 目标 [{ref_path}]，已按空对象回退");
                 serde_json::json!({})
@@ -63,21 +86,22 @@ pub(super) fn resolve_schema(
 
     if let Some(props) = obj.get_mut("properties").and_then(|v| v.as_object_mut()) {
         for prop_schema in props.values_mut() {
-            *prop_schema = resolve_schema(spec, prop_schema, visited, depth + 1);
+            *prop_schema =
+                resolve_schema_inner(spec, prop_schema, visited, depth + 1, remaining_nodes);
         }
     }
     if let Some(items) = obj.get_mut("items") {
-        *items = resolve_schema(spec, items, visited, depth + 1);
+        *items = resolve_schema_inner(spec, items, visited, depth + 1, remaining_nodes);
     }
     if let Some(all_of) = obj.remove("allOf")
         && let Value::Array(sub_schemas) = all_of
     {
-        merge_all_of_schemas(spec, obj, &sub_schemas, visited, depth);
+        merge_all_of_schemas(spec, obj, &sub_schemas, visited, depth, remaining_nodes);
     }
     for key in ["oneOf", "anyOf"] {
         if let Some(arr) = obj.get_mut(key).and_then(|v| v.as_array_mut()) {
             for item in arr.iter_mut() {
-                *item = resolve_schema(spec, item, visited, depth + 1);
+                *item = resolve_schema_inner(spec, item, visited, depth + 1, remaining_nodes);
             }
         }
     }
@@ -91,6 +115,7 @@ fn merge_all_of_schemas(
     sub_schemas: &[Value],
     visited: &mut HashSet<String>,
     depth: usize,
+    remaining_nodes: &mut usize,
 ) {
     let mut merged_props = match obj.remove("properties") {
         Some(Value::Object(map)) => map,
@@ -109,7 +134,7 @@ fn merge_all_of_schemas(
     }
 
     for sub in sub_schemas {
-        let resolved_sub = resolve_schema(spec, sub, visited, depth + 1);
+        let resolved_sub = resolve_schema_inner(spec, sub, visited, depth + 1, remaining_nodes);
         if let Some(Value::Object(sub_props)) = resolved_sub.get("properties") {
             for (k, v) in sub_props {
                 merged_props.insert(k.clone(), v.clone());
