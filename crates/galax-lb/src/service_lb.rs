@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
@@ -18,20 +18,36 @@ mod outlier;
 use active_health::{ActiveHealthTracker, HealthCheckSlotGuard};
 use outlier::PassiveOutlierTracker;
 
+/// 非当前基准策略视图的空闲驱逐 TTL（秒）。
+///
+/// 旧运行代际在配置切换后通常在数秒至数分钟内排空，超过该空闲窗口未再被访问的
+/// 历史策略视图将在下次快照刷新时自动驱逐，避免长跑后持续重编已淘汰策略视图。
+const POLICY_VIEW_TTL_SECS: u64 = 300;
+
+/// 缓存的非基准策略视图条目，记录最近访问时间以支持 TTL 自动驱逐。
+struct PolicyViewEntry {
+    view: Arc<CompiledBackendSet>,
+    /// 相对 `ServiceLoadBalancer::created_at` 的最近访问单调秒数
+    last_access_secs: AtomicU64,
+}
+
 /// 单个服务的负载均衡器容器。
 ///
 /// 职责收口于无锁主选点快照（`compiled: ArcSwap<CompiledBackendSet>`）与多代际策略视图协调；
 /// 主动探活状态机由 [`ActiveHealthTracker`] 承载，被动 Outlier 摘除由 [`PassiveOutlierTracker`] 承载。
 pub struct ServiceLoadBalancer {
     service_name: String,
+    created_at: Instant,
     all_nodes: ArcSwap<Vec<Arc<LbNode>>>,
     /// 热路径唯一读取的编译期后端快照（健康节点切片 + 预编译选择器 + track_conns）。
     compiled: ArcSwap<CompiledBackendSet>,
-    /// 非当前基准策略的选择器视图，供旧运行代际在策略切换后继续使用其固定策略。
-    policy_views: DashMap<LbPolicy, Arc<CompiledBackendSet>>,
+    /// 非当前基准策略的选择器视图，供旧运行代际在策略切换后继续使用其固定策略（带 TTL 自动驱逐）。
+    policy_views: DashMap<LbPolicy, PolicyViewEntry>,
     active_health: ActiveHealthTracker,
     passive_outlier: PassiveOutlierTracker,
     write_lock: Mutex<()>,
+    /// 被动健康检查状态变更待合并刷新标记，避免多 Worker 在 `write_lock` 上排队重编快照
+    passive_refresh_dirty: AtomicBool,
     metrics: Arc<LoadBalancerMetrics>,
     /// 服务发现订阅是否已终止；终止后旧绑定不可继续复用，需由注册表懒加载重建
     watch_closed: AtomicBool,
@@ -73,12 +89,14 @@ impl ServiceLoadBalancer {
         let compiled = CompiledBackendSet::compile(nodes.clone(), policy);
         Self {
             service_name,
+            created_at: Instant::now(),
             all_nodes: ArcSwap::new(Arc::new(nodes)),
             compiled: ArcSwap::new(Arc::new(compiled)),
             policy_views: DashMap::new(),
             active_health,
             passive_outlier: PassiveOutlierTracker::new(),
             write_lock: Mutex::new(()),
+            passive_refresh_dirty: AtomicBool::new(false),
             metrics,
             watch_closed: AtomicBool::new(false),
         }
@@ -150,6 +168,11 @@ impl ServiceLoadBalancer {
         self.compiled_for_policy_slow(policy)
     }
 
+    #[inline]
+    fn elapsed_secs(&self) -> u64 {
+        self.created_at.elapsed().as_secs()
+    }
+
     /// 策略切换过渡期慢路径：按需编译并缓存非当前基准策略的选择器视图。
     ///
     /// # 设计原理（Why）
@@ -157,35 +180,61 @@ impl ServiceLoadBalancer {
     /// 后再编译并写入缓存，避免与 `publish_healthy_snapshot` 的视图刷新交错，导致基于旧节点
     /// 集合编译的视图覆盖刷新后的新视图。
     fn compiled_for_policy_slow(&self, policy: LbPolicy) -> Arc<CompiledBackendSet> {
-        if let Some(view) = self.policy_views.get(&policy) {
-            return view.clone();
+        let now_secs = self.elapsed_secs();
+        if let Some(entry) = self.policy_views.get(&policy) {
+            entry.last_access_secs.store(now_secs, Ordering::Relaxed);
+            return entry.view.clone();
         }
         let _write_guard = self.write_lock.lock();
         let latest = self.compiled.load_full();
         if latest.policy == policy {
             return latest;
         }
-        if let Some(view) = self.policy_views.get(&policy) {
-            return view.clone();
+        if let Some(entry) = self.policy_views.get(&policy) {
+            entry.last_access_secs.store(now_secs, Ordering::Relaxed);
+            return entry.view.clone();
         }
         let view = Arc::new(CompiledBackendSet::compile(latest.nodes.to_vec(), policy));
-        self.policy_views.insert(policy, view.clone());
+        self.policy_views.insert(
+            policy,
+            PolicyViewEntry {
+                view: view.clone(),
+                last_access_secs: AtomicU64::new(now_secs),
+            },
+        );
         view
     }
 
-    /// 节点或健康状态变化后，同步刷新所有仍被旧代际使用的策略视图。
+    /// 节点或健康状态变化后，先驱逐超过 TTL 未访问的历史视图，再刷新活跃的旧代际策略视图。
     fn refresh_policy_views(&self, nodes: &[Arc<LbNode>]) {
-        let policies: Vec<LbPolicy> = self.policy_views.iter().map(|entry| *entry.key()).collect();
-        for policy in policies {
+        let now_secs = self.elapsed_secs();
+        let mut expired = Vec::new();
+        let mut active = Vec::new();
+        for entry in self.policy_views.iter() {
+            let last_access = entry.value().last_access_secs.load(Ordering::Relaxed);
+            if now_secs.saturating_sub(last_access) >= POLICY_VIEW_TTL_SECS {
+                expired.push(*entry.key());
+            } else {
+                active.push((*entry.key(), last_access));
+            }
+        }
+        for policy in expired {
+            self.policy_views.remove(&policy);
+        }
+        for (policy, last_access) in active {
             self.policy_views.insert(
                 policy,
-                Arc::new(CompiledBackendSet::compile(nodes.to_vec(), policy)),
+                PolicyViewEntry {
+                    view: Arc::new(CompiledBackendSet::compile(nodes.to_vec(), policy)),
+                    last_access_secs: AtomicU64::new(last_access),
+                },
             );
         }
     }
 
     /// 在持有 `write_lock` 的前提下基于节点集合重编健康快照并刷新策略视图。
     fn publish_healthy_snapshot(&self, nodes: &[Arc<LbNode>]) {
+        self.passive_refresh_dirty.store(false, Ordering::Release);
         let active_healthy = self.active_health.filter_healthy(nodes);
         let healthy_nodes = self
             .passive_outlier
@@ -196,6 +245,29 @@ impl ServiceLoadBalancer {
             policy,
         )));
         self.refresh_policy_views(&healthy_nodes);
+    }
+
+    /// 非阻塞合并刷新被动健康检查变更，避免多 Worker 在 `write_lock` 上排队重编快照。
+    ///
+    /// # 设计原理（Why）
+    /// 采用 `dirty 标记 + try_lock + 释放后复检` 协议：若其他线程已持有 `write_lock`，
+    /// 当前 Worker 直接返回不阻塞数据面；持锁方在释放锁前与释放锁后会复检 `dirty` 标记
+    /// 并合并执行一次最新快照重编，既保证最终一致性又消除锁竞争尾延迟抖动。
+    fn try_flush_passive_refresh(&self) {
+        loop {
+            let Some(guard) = self.write_lock.try_lock() else {
+                return;
+            };
+            if !self.passive_refresh_dirty.swap(false, Ordering::AcqRel) {
+                return;
+            }
+            let latest = self.all_nodes.load();
+            self.publish_healthy_snapshot(&latest);
+            drop(guard);
+            if !self.passive_refresh_dirty.load(Ordering::Acquire) {
+                return;
+            }
+        }
     }
 
     /// 返回当前全量实例快照（供控制台只读查询）。
@@ -223,9 +295,8 @@ impl ServiceLoadBalancer {
             .passive_outlier
             .record_outcome(&self.service_name, instance_id, success)
         {
-            let _write_guard = self.write_lock.lock();
-            let latest = self.all_nodes.load();
-            self.publish_healthy_snapshot(&latest);
+            self.passive_refresh_dirty.store(true, Ordering::Release);
+            self.try_flush_passive_refresh();
         }
     }
 
@@ -284,6 +355,10 @@ impl ServiceLoadBalancer {
         self.passive_outlier.retain_nodes(&next_nodes);
         self.passive_outlier.reset_instances(&endpoint_changed_ids);
         self.publish_healthy_snapshot(&next_nodes);
+        drop(_write_guard);
+        if self.passive_refresh_dirty.load(Ordering::Acquire) {
+            self.try_flush_passive_refresh();
+        }
     }
 
     /// 原位热更新负载均衡策略。
@@ -312,6 +387,10 @@ impl ServiceLoadBalancer {
         self.active_health
             .reconfigure(&self.service_name, &all_nodes, config);
         self.publish_healthy_snapshot(&all_nodes);
+        drop(_write_guard);
+        if self.passive_refresh_dirty.load(Ordering::Acquire) {
+            self.try_flush_passive_refresh();
+        }
     }
 
     /// 无锁前置门控：检查健康检查是否启用、间隔是否到期并抢占执行槽位。
@@ -339,10 +418,14 @@ impl ServiceLoadBalancer {
             .run_probe_acquired(&nodes, &self.metrics)
             .await
         {
-            let _write_guard = self.write_lock.lock();
+            let write_guard = self.write_lock.lock();
             if self.active_health.is_enabled() {
                 let latest = self.all_nodes.load();
                 self.publish_healthy_snapshot(&latest);
+            }
+            drop(write_guard);
+            if self.passive_refresh_dirty.load(Ordering::Acquire) {
+                self.try_flush_passive_refresh();
             }
         }
     }
@@ -555,5 +638,67 @@ mod tests {
             2,
             "实例端点变化后旧端点的被动摘除状态应被清除"
         );
+    }
+
+    #[test]
+    fn test_policy_views_ttl_eviction() {
+        let mut lb = ServiceLoadBalancer::new(
+            "svc".to_string(),
+            vec![mk_inst("a", 8081), mk_inst("b", 8082)],
+            LbPolicy::RoundRobin,
+            None,
+        );
+        // 回拨 created_at 制造充足的单调时钟窗口，便于测试 TTL 过期驱逐
+        lb.created_at = Instant::now()
+            .checked_sub(std::time::Duration::from_secs(POLICY_VIEW_TTL_SECS + 60))
+            .expect("测试单调时钟回拨应成功");
+
+        let _ = lb.healthy_nodes_for_policy(LbPolicy::Random);
+        let _ = lb.healthy_nodes_for_policy(LbPolicy::ConsistentHash);
+        assert_eq!(lb.policy_views.len(), 2);
+
+        // 将 Random 视图标记为早已过期，ConsistentHash 保持活跃
+        if let Some(entry) = lb.policy_views.get(&LbPolicy::Random) {
+            entry.last_access_secs.store(0, Ordering::Relaxed);
+        }
+
+        // 触发快照刷新，过期的 Random 视图应被驱逐，活跃的 ConsistentHash 应保留
+        lb.update_instances_snapshot(&[Arc::new(mk_inst("a", 8081))]);
+        assert!(
+            !lb.policy_views.contains_key(&LbPolicy::Random),
+            "超过 TTL 的历史策略视图应在刷新时被驱逐"
+        );
+        assert!(
+            lb.policy_views.contains_key(&LbPolicy::ConsistentHash),
+            "活跃的旧代际策略视图应保留"
+        );
+    }
+
+    #[test]
+    fn test_passive_refresh_coalescing_does_not_block_or_lose_update() {
+        let lb = ServiceLoadBalancer::new(
+            "svc".to_string(),
+            vec![mk_inst("a", 8081), mk_inst("b", 8082)],
+            LbPolicy::RoundRobin,
+            None,
+        );
+        // 模拟控制面或其他 Worker 正持有 write_lock
+        let guard = lb.write_lock.lock();
+        for _ in 0..PASSIVE_FAILURE_THRESHOLD {
+            // 同线程持锁时调用 record_passive_outcome：若为阻塞 lock() 会立即死锁；
+            // 非阻塞合并刷新应直接置位 dirty 并立即返回
+            lb.record_passive_outcome("a", false);
+        }
+        assert!(
+            lb.passive_refresh_dirty.load(Ordering::Acquire),
+            "持锁期间触发的被动摘除应置位 dirty 标记"
+        );
+        drop(guard);
+
+        // 释放锁后由接力刷新一次性合并生效
+        lb.try_flush_passive_refresh();
+        let healthy = lb.healthy_instances();
+        assert_eq!(healthy.len(), 1);
+        assert_eq!(healthy[0].instance_id, "b");
     }
 }
