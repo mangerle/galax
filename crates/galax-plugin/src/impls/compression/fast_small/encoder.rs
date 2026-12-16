@@ -1,32 +1,11 @@
-//! 面向小体积已知长度响应的零 `memset` 世代号 Gzip 快速编码器。
-//!
-//! # 设计原理（Why）
-//! `libz-ng-sys` (`zlib-ng`) 将匹配哈希表硬编码为 65,536 个槽位（128 KiB），即便借助
-//! 对象池复用压缩器，每次 `zng_deflateReset()` 仍会调用 `lm_init -> CLEAR_HASH` 对全部
-//! 128 KiB 执行一次 `memset(0)`，并伴随动态哈夫曼树构建（`build_tree` / `scan_tree`）。
-//! 在中小响应（如 `<= 4 KiB`）高并发场景下，清零 128 KiB 的内存写开销占总 CPU 近 10%。
-//!
-//! 本模块针对已知 `Content-Length <= SMALL_GZIP_MAX_LEN`（4 KiB）的响应实现专用编码路径：
-//! 1. **世代号（Epoch）哈希表（`2048` 槽位 × 4B = `8 KiB`，常驻 L1 数据缓存）**：每槽记录
-//!    `(epoch: u16, pos: u16)`。每次请求仅执行 `epoch = epoch.wrapping_add(1)`，彻底实现
-//!    **单次请求 0 字节 `memset`**；仅当 `epoch` 每 65,535 次请求回绕归零时才清零一次。
-//! 2. **RFC 1951 固定 Huffman 编码（`BFINAL=1, BTYPE=01`）**：使用编译期反转生成的静态
-//!    码表，彻底跳过 `build_tree` 与 `scan_tree` 统计/建树阶段。
-//! 3. **线程本地无锁 Scratch**：仅在同步 `response_body_filter` 内瞬间借用，零锁争用与堆分配；
-//!    CRC32 直接复用 `flate2::Crc`（底层为硬件加速 `crc32fast`）。
-//!
-//! # 代价与局限（Trade-offs）
-//! - 采用单槽直接映射与固定 Huffman 表，面对超大或高度特异的载荷压缩率略低于 `zlib-ng`
-//!   动态树，因此严格限定仅用于 `<= 4096` 字节的小响应；流式未知长度与 `> 4096` 字节响应
-//!   仍继续由 `GzipEncoderPool`（`zlib-ng`）处理。
+//! 快速 Gzip 编码器核心：位打包状态机、世代号哈希表与固定 Huffman LZ77 编码。
 
 use std::cell::RefCell;
 
 use bytes::Bytes;
 use flate2::Crc;
 
-/// 走小响应快速 Gzip 路径的最大响应体字节数（4 KiB）。
-pub(crate) const SMALL_GZIP_MAX_LEN: usize = 4096;
+use super::SMALL_GZIP_MAX_LEN;
 
 /// RFC 1952 标准 10 字节 Gzip 文件头（ID1=0x1f, ID2=0x8b, CM=8 deflate, OS=255 unknown）。
 const GZIP_HEADER: [u8; 10] = [0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff];
@@ -42,71 +21,6 @@ const MAX_MATCH: usize = 258;
 /// 预分配输出缓冲容量：覆盖 4 KiB 不可压缩最坏膨胀（~4.6 KiB）与 Gzip 头尾开销。
 const SCRATCH_OUT_CAP: usize = 5120;
 
-/// 绑定单次小响应生命周期的轻量流式状态（可内联于 `SlotState` 枚举，仅 32 字节）。
-///
-/// 绝大多数 `<= 4 KiB` 响应在首次 `response_body_filter` 即携带 `end_of_stream=true`，
-/// 此时全程不分配内部 `Vec` 缓冲；仅当上游拆分成多个小分片下发时按需累积至完整后一次性压缩。
-pub(crate) struct SmallGzipState {
-    buf: Vec<u8>,
-    expected_len: u16,
-    finished: bool,
-}
-
-impl SmallGzipState {
-    #[inline]
-    pub(crate) fn new(expected_len: usize) -> Self {
-        Self {
-            buf: Vec::new(),
-            expected_len: expected_len.min(SMALL_GZIP_MAX_LEN) as u16,
-            finished: false,
-        }
-    }
-
-    #[inline]
-    pub(crate) fn is_finished(&self) -> bool {
-        self.finished
-    }
-
-    /// 缓冲分片；若总字节数超出 [`SMALL_GZIP_MAX_LEN`]（上游虚报 `Content-Length`），
-    /// 返回 `Err` 并将累计数据归还调用方，以便透明回落至流式 `GzipEncoderPool`。
-    pub(crate) fn push_or_overflow(&mut self, chunk: &[u8]) -> Result<(), Vec<u8>> {
-        let next_len = self.buf.len().saturating_add(chunk.len());
-        if next_len > SMALL_GZIP_MAX_LEN {
-            let mut prev = std::mem::take(&mut self.buf);
-            prev.extend_from_slice(chunk);
-            self.finished = true;
-            return Err(prev);
-        }
-        if self.buf.is_empty() && !chunk.is_empty() {
-            let cap = (self.expected_len as usize).max(next_len);
-            self.buf.reserve(cap);
-        }
-        self.buf.extend_from_slice(chunk);
-        Ok(())
-    }
-
-    #[inline]
-    pub(crate) fn buffered_len(&self) -> usize {
-        self.buf.len()
-    }
-
-    /// 标记完成并消费已缓冲字节执行单次快速 Gzip 压缩。
-    #[inline]
-    pub(crate) fn finish_buffered(&mut self) -> Bytes {
-        self.finished = true;
-        let compressed = compress_small_gzip(&self.buf);
-        self.buf = Vec::new();
-        compressed
-    }
-
-    /// 标记完成并对单分片输入直接执行压缩（零中间 `Vec` 堆分配）。
-    #[inline]
-    pub(crate) fn finish_single_chunk(&mut self, input: &[u8]) -> Bytes {
-        self.finished = true;
-        compress_small_gzip(input)
-    }
-}
-
 /// 哈希表槽位：记录该槽最近写入时的世代号与起始下标（4 字节对齐）。
 #[derive(Clone, Copy)]
 struct HashEntry {
@@ -119,15 +33,15 @@ impl HashEntry {
 }
 
 /// 线程本地复用的快速 Gzip 工作区（无锁、零每请求 `memset`）。
-struct SmallGzipScratch {
-    epoch: u16,
+pub(super) struct SmallGzipScratch {
+    pub(super) epoch: u16,
     hash_table: Box<[HashEntry; HASH_SLOTS]>,
     crc: Crc,
     out_buf: Vec<u8>,
 }
 
 impl SmallGzipScratch {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             epoch: 0,
             hash_table: Box::new([HashEntry::EMPTY; HASH_SLOTS]),
@@ -165,7 +79,7 @@ pub(crate) fn compress_small_gzip(input: &[u8]) -> Bytes {
 }
 
 /// 在指定工作区内执行 RFC 1952 Gzip 编码。
-fn compress_with_scratch(scratch: &mut SmallGzipScratch, input: &[u8]) -> Bytes {
+pub(super) fn compress_with_scratch(scratch: &mut SmallGzipScratch, input: &[u8]) -> Bytes {
     let epoch = scratch.next_epoch();
     scratch.crc.reset();
     scratch.out_buf.clear();
@@ -423,7 +337,7 @@ const LENGTH_SLOT: [u8; 259] = {
     slots
 };
 
-const DIST_BASE: [u16; 30] = [
+pub(super) const DIST_BASE: [u16; 30] = [
     1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
     2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
 ];
@@ -435,7 +349,7 @@ const DIST_EXTRA_BITS: [u8; 30] = [
 
 /// 4 KiB 距离内（`1..=4096`）O(1) 分组查表（256 字节小表，热点直算）。
 #[inline]
-fn distance_slot(distance: usize) -> usize {
+pub(super) fn distance_slot(distance: usize) -> usize {
     if distance <= 256 {
         usize::from(DIST_SLOT_LOW[distance])
     } else {
@@ -472,84 +386,3 @@ const DIST_SLOT_HIGH: [u8; 256] = {
     }
     arr
 };
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use flate2::read::GzDecoder;
-    use proptest::prelude::*;
-    use std::io::Read;
-
-    fn gunzip(compressed: &[u8]) -> Vec<u8> {
-        let mut dec = GzDecoder::new(compressed);
-        let mut out = Vec::new();
-        dec.read_to_end(&mut out).expect("Gzip 解压失败");
-        out
-    }
-
-    #[test]
-    fn test_distance_slot_matches_rfc1951_table_for_all_small_distances() {
-        for d in 1..=SMALL_GZIP_MAX_LEN {
-            let mut expected = 0usize;
-            while expected + 1 < 30 && (DIST_BASE[expected + 1] as usize) <= d {
-                expected += 1;
-            }
-            assert_eq!(distance_slot(d), expected, "distance={} 映射错误", d);
-        }
-    }
-
-    #[test]
-    fn test_small_gzip_edge_lengths_and_patterns() {
-        let cases: Vec<Vec<u8>> = vec![
-            vec![],
-            vec![b'a'],
-            vec![b'a', b'b'],
-            vec![b'a', b'b', b'c'],
-            vec![b'x'; 64],
-            vec![b'x'; 256],
-            vec![b'x'; 4096],
-            (0..=255u8).cycle().take(1500).collect(),
-            b"{\"id\":1,\"items\":[\"hello-world\",\"hello-world\",\"hello-world\"]}".to_vec(),
-            (0..4096u32)
-                .map(|i| ((i.wrapping_mul(1103515245).wrapping_add(12345)) >> 16) as u8)
-                .collect(),
-        ];
-
-        for raw in cases {
-            let gz = compress_small_gzip(&raw);
-            assert!(gz.starts_with(&[0x1f, 0x8b]), "必须带 Gzip 魔数");
-            assert_eq!(
-                gunzip(&gz),
-                raw,
-                "解压结果必须与原始输入一致 (len={})",
-                raw.len()
-            );
-        }
-    }
-
-    #[test]
-    fn test_epoch_wraparound_resets_safely_without_stale_matches() {
-        let mut scratch = SmallGzipScratch::new();
-        // 预先压入一批与后续无关的数据，并将 epoch 推至回绕边界
-        let _ = compress_with_scratch(&mut scratch, b"stale-prefix-pattern-stale-prefix");
-        scratch.epoch = u16::MAX;
-
-        let target = b"wraparound-clean-payload-wraparound-clean-payload";
-        let gz = compress_with_scratch(&mut scratch, target);
-        assert_eq!(scratch.epoch, 1);
-        assert_eq!(gunzip(&gz), target);
-
-        // 回绕后紧接另一组全不同数据，验证哈希表已完整清空无陈旧误匹配
-        let next_payload: Vec<u8> = (0..512u16).map(|i| (i % 251) as u8).collect();
-        let gz2 = compress_with_scratch(&mut scratch, &next_payload);
-        assert_eq!(gunzip(&gz2), next_payload);
-    }
-
-    proptest! {
-        #[test]
-        fn prop_small_gzip_roundtrip_arbitrary_bytes(data in proptest::collection::vec(any::<u8>(), 0..=SMALL_GZIP_MAX_LEN)) {
-            let gz = compress_small_gzip(&data);
-            prop_assert_eq!(gunzip(&gz), data);
-        }
-    }
-}
