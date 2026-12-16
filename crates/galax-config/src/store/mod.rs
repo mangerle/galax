@@ -4,6 +4,7 @@ pub mod contracts;
 pub mod etcd;
 mod factory;
 pub mod file;
+mod metrics;
 pub mod mysql;
 pub mod nacos;
 pub mod view_handle;

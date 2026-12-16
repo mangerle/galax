@@ -1,0 +1,467 @@
+use super::*;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use tokio_util::sync::CancellationToken;
+
+use crate::store::change::{ChangeEmitter, ChangeSubscription, ConfigChangeSource};
+use crate::store::{ConfigBackend, StoreError, VersionedConfig};
+use galax_model::RouteDefinition;
+
+/// 用于确定性阻塞后端 I/O 的测试闸门。
+struct IoGate {
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl IoGate {
+    fn new() -> Self {
+        Self {
+            started: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct MemoryStore {
+    config: Mutex<DynamicConfig>,
+    revision: AtomicU64,
+    load_failures_remaining: AtomicUsize,
+    load_gate: Mutex<Option<Arc<IoGate>>>,
+    modify_gate: Mutex<Option<Arc<IoGate>>>,
+}
+
+#[async_trait::async_trait]
+impl ConfigBackend for MemoryStore {
+    async fn load_config(&self) -> ConfigStoreResult<VersionedConfig> {
+        let mut current = self.load_failures_remaining.load(Ordering::Acquire);
+        while let Some(next) = current.checked_sub(1) {
+            match self.load_failures_remaining.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Err(StoreError::Backend("测试注入的配置加载失败".to_string())),
+                Err(actual) => current = actual,
+            }
+        }
+        let gate = self.load_gate.lock().take();
+        if let Some(gate) = gate {
+            gate.started.notify_one();
+            gate.release.notified().await;
+        }
+        let config = self.config.lock().clone();
+        let revision = self.revision.load(Ordering::Acquire);
+        Ok(VersionedConfig::new(config, revision))
+    }
+
+    async fn modify_all(&self, modify: ConfigModify) -> ConfigStoreResult<VersionedConfig> {
+        let gate = self.modify_gate.lock().take();
+        if let Some(gate) = gate {
+            gate.started.notify_one();
+            gate.release.notified().await;
+        }
+        let mut config = self.config.lock();
+        modify(&mut config).map_err(|error| StoreError::from_anyhow("测试配置修改", error))?;
+        config
+            .validate()
+            .map_err(super::super::map_validation_error)?;
+        let revision = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+        Ok(VersionedConfig::new(config.clone(), revision))
+    }
+}
+
+#[derive(Default)]
+struct ManualChangeSource {
+    emitter: Mutex<Option<ChangeEmitter>>,
+    shutdown: Mutex<Option<CancellationToken>>,
+}
+
+impl ManualChangeSource {
+    fn emitter(&self) -> ChangeEmitter {
+        self.emitter
+            .lock()
+            .clone()
+            .expect("变更源应已启动并保存 emitter")
+    }
+
+    fn shutdown_token(&self) -> CancellationToken {
+        self.shutdown
+            .lock()
+            .clone()
+            .expect("变更源应已启动并保存取消令牌")
+    }
+}
+
+#[async_trait::async_trait]
+impl ConfigChangeSource for ManualChangeSource {
+    async fn start(&self, emitter: ChangeEmitter) -> ConfigStoreResult<ChangeSubscription> {
+        *self.emitter.lock() = Some(emitter);
+        let shutdown = CancellationToken::new();
+        *self.shutdown.lock() = Some(shutdown.clone());
+        let task = tokio::spawn(async {});
+        Ok(ChangeSubscription::new("测试配置变更源", shutdown, task))
+    }
+}
+
+async fn new_store(
+    backend: Arc<MemoryStore>,
+    source: Arc<ManualChangeSource>,
+) -> Arc<CachedConfigStore> {
+    CachedConfigStore::new(backend, source)
+        .await
+        .expect("构造快照仓库")
+}
+
+#[tokio::test]
+async fn invalidated_backend_reload_retries_until_snapshot_committed() {
+    let backend = Arc::new(MemoryStore::default());
+    let source = Arc::new(ManualChangeSource::default());
+    let store = new_store(backend.clone(), source.clone()).await;
+
+    backend
+        .config
+        .lock()
+        .routes
+        .push(RouteDefinition::new("retry-route", "lb://retry-svc"));
+    backend.revision.fetch_add(1, Ordering::AcqRel);
+    backend.load_failures_remaining.store(1, Ordering::Release);
+    source.emitter().emit_invalidated();
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        store.snapshot().routes.is_empty(),
+        "首次重载失败时不得提前提交新快照"
+    );
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if store.snapshot().routes.len() == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("退避重试后应成功提交快照");
+    assert_eq!(store.current_local_revision(), 1);
+}
+
+#[tokio::test]
+async fn write_commits_snapshot_and_notification_immediately() {
+    let backend = Arc::new(MemoryStore::default());
+    let source = Arc::new(ManualChangeSource::default());
+    let store = new_store(backend, source).await;
+    let mut rx = store.subscribe().await.expect("订阅事件");
+    store
+        .modify_all(Box::new(|config| {
+            config.routes.push(RouteDefinition::new("r1", "lb://svc"));
+            Ok(())
+        }))
+        .await
+        .expect("写入成功");
+    let snapshot = store.snapshot();
+    assert_eq!(snapshot.routes.len(), 1);
+    let notification = rx.recv().await.expect("写后通知");
+    assert!(notification.mask.contains(super::super::ChangeMask::ROUTES));
+    assert_eq!(notification.config.routes.len(), 1);
+    assert_eq!(
+        store.current_local_revision(),
+        1,
+        "写入成功后应暴露权威修订号"
+    );
+    store.metrics.last_success_timestamp.set(0);
+    store
+        .modify_all(Box::new(|config| {
+            config.routes[0] = RouteDefinition::new("r1", "lb://svc-v2");
+            Ok(())
+        }))
+        .await
+        .expect("二次写入成功");
+    assert!(
+        store.metrics.last_success_timestamp.get() > 0,
+        "本地写提交成功后应刷新最近成功提交时间指标"
+    );
+}
+
+#[tokio::test]
+async fn invalidated_backend_event_reloads_authoritative_latest_config() {
+    let backend = Arc::new(MemoryStore::default());
+    let source = Arc::new(ManualChangeSource::default());
+    let store = new_store(backend.clone(), source.clone()).await;
+    let mut rx = store.subscribe().await.expect("订阅事件");
+
+    backend
+        .config
+        .lock()
+        .routes
+        .push(RouteDefinition::new("r-external", "lb://svc"));
+    backend.revision.fetch_add(1, Ordering::AcqRel);
+    source.emitter().emit_invalidated();
+
+    let notification = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("应在超时内收到重载通知")
+        .expect("广播通道应保持打开");
+    assert_eq!(notification.config.routes.len(), 1);
+    assert_eq!(store.snapshot().routes.len(), 1);
+}
+
+#[tokio::test]
+async fn stale_external_snapshot_cannot_overwrite_newer_state() {
+    let backend = Arc::new(MemoryStore::default());
+    backend
+        .config
+        .lock()
+        .routes
+        .push(RouteDefinition::new("initial-new", "lb://new"));
+    backend.revision.store(5, Ordering::Release);
+    let source = Arc::new(ManualChangeSource::default());
+    let store = new_store(backend, source.clone()).await;
+    let applied = store.applied_revision.load(Ordering::Acquire);
+    assert_eq!(applied, 5, "初始快照安装后应记录其后端修订号");
+    store.metrics.last_success_timestamp.set(123);
+    let stale_before = store.metrics.stale_snapshots.get();
+
+    let mut stale = DynamicConfig::default();
+    stale
+        .routes
+        .push(RouteDefinition::new("stale-old", "lb://old"));
+    source
+        .emitter()
+        .emit_versioned(VersionedConfig::new(stale, 3));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        store.snapshot().routes[0].id,
+        "initial-new",
+        "修订号更小的晚到旧快照必须被拒绝"
+    );
+    assert_eq!(
+        store.current_local_revision(),
+        0,
+        "被拒绝的旧快照不得产生通知修订号"
+    );
+    assert_eq!(store.applied_revision.load(Ordering::Acquire), 5);
+    assert_eq!(
+        store.metrics.stale_snapshots.get(),
+        stale_before + 1,
+        "旧快照被丢弃应累计到 stale_snapshots 指标"
+    );
+    assert_eq!(
+        store.metrics.last_success_timestamp.get(),
+        123,
+        "旧快照被丢弃不得刷新最近成功提交时间"
+    );
+
+    let mut newer = DynamicConfig::default();
+    newer
+        .routes
+        .push(RouteDefinition::new("newer", "lb://newer"));
+    source
+        .emitter()
+        .emit_versioned(VersionedConfig::new(newer, 6));
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if store.snapshot().routes[0].id == "newer" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("修订号更高的快照应正常提交");
+    assert_eq!(store.applied_revision.load(Ordering::Acquire), 6);
+
+    // 相同修订号但内容不同的异常事件同样不得覆盖已安装快照。
+    let mut same_revision = DynamicConfig::default();
+    same_revision
+        .routes
+        .push(RouteDefinition::new("same-rev-other", "lb://other"));
+    source
+        .emitter()
+        .emit_versioned(VersionedConfig::new(same_revision, 6));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(store.snapshot().routes[0].id, "newer");
+}
+
+#[tokio::test]
+async fn backend_io_does_not_hold_snapshot_commit_lock() {
+    let backend = Arc::new(MemoryStore::default());
+    backend.revision.store(1, Ordering::Release);
+    let source = Arc::new(ManualChangeSource::default());
+    let store = new_store(backend.clone(), source.clone()).await;
+
+    let modify_gate = Arc::new(IoGate::new());
+    *backend.modify_gate.lock() = Some(modify_gate.clone());
+    let modifying_store = store.clone();
+    let modify_task = tokio::spawn(async move {
+        modifying_store
+            .modify_all(Box::new(|config| {
+                config
+                    .routes
+                    .push(RouteDefinition::new("local-write", "lb://local"));
+                Ok(())
+            }))
+            .await
+    });
+    modify_gate.started.notified().await;
+
+    // 慢写进行期间，外部快照必须能够立即进入短临界区完成安装。
+    let mut external = DynamicConfig::default();
+    external
+        .routes
+        .push(RouteDefinition::new("external-new", "lb://external"));
+    source
+        .emitter()
+        .emit_versioned(VersionedConfig::new(external, 5));
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if store
+                .snapshot()
+                .routes
+                .first()
+                .map(|route| route.id.as_str())
+                == Some("external-new")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("后端写 I/O 进行期间外部快照不应被提交锁阻塞");
+
+    modify_gate.release.notify_one();
+    modify_task
+        .await
+        .expect("写任务不应 panic")
+        .expect("写操作应返回成功");
+    assert_eq!(
+        store.snapshot().routes[0].id,
+        "external-new",
+        "晚到的较旧写入结果不得覆盖已安装的新外部快照"
+    );
+    assert_eq!(store.applied_revision.load(Ordering::Acquire), 5);
+}
+
+#[tokio::test]
+async fn reload_io_does_not_hold_snapshot_commit_lock() {
+    let backend = Arc::new(MemoryStore::default());
+    backend.revision.store(1, Ordering::Release);
+    let source = Arc::new(ManualChangeSource::default());
+    let store = new_store(backend.clone(), source.clone()).await;
+
+    backend
+        .config
+        .lock()
+        .routes
+        .push(RouteDefinition::new("backend-reload", "lb://backend"));
+    backend.revision.store(2, Ordering::Release);
+    let load_gate = Arc::new(IoGate::new());
+    *backend.load_gate.lock() = Some(load_gate.clone());
+    let reload_store = store.clone();
+    let reload_task = tokio::spawn(async move { reload_store.reload_pending().await });
+    load_gate.started.notified().await;
+
+    // 后端重载 I/O 尚未返回时，外部新快照仍应立即提交。
+    let mut newer = DynamicConfig::default();
+    newer
+        .routes
+        .push(RouteDefinition::new("external-newer", "lb://newer"));
+    source
+        .emitter()
+        .emit_versioned(VersionedConfig::new(newer, 3));
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if store
+                .snapshot()
+                .routes
+                .first()
+                .map(|route| route.id.as_str())
+                == Some("external-newer")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("后端重载 I/O 进行期间外部快照不应被提交锁阻塞");
+
+    load_gate.release.notify_one();
+    reload_task
+        .await
+        .expect("重载任务不应 panic")
+        .expect("重载应返回成功");
+    assert_eq!(
+        store.snapshot().routes[0].id,
+        "external-newer",
+        "晚到的较旧重载结果不得覆盖已安装的新外部快照"
+    );
+    assert_eq!(store.applied_revision.load(Ordering::Acquire), 3);
+}
+
+#[tokio::test]
+async fn shutdown_cancels_change_source_subscription() {
+    let backend = Arc::new(MemoryStore::default());
+    let source = Arc::new(ManualChangeSource::default());
+    let store = new_store(backend, source.clone()).await;
+    let token = source.shutdown_token();
+    store.shutdown();
+    assert!(token.is_cancelled(), "快照仓库停机应级联取消变更源后台任务");
+}
+
+struct ImmediatePushSource {
+    config: DynamicConfig,
+    revision: ConfigRevision,
+}
+
+#[async_trait::async_trait]
+impl ConfigChangeSource for ImmediatePushSource {
+    async fn start(&self, emitter: ChangeEmitter) -> ConfigStoreResult<ChangeSubscription> {
+        emitter.emit_versioned(VersionedConfig::new(self.config.clone(), self.revision));
+        let task = tokio::spawn(async {});
+        Ok(ChangeSubscription::new(
+            "启动窗口推送测试源",
+            CancellationToken::new(),
+            task,
+        ))
+    }
+}
+
+#[tokio::test]
+async fn startup_window_push_event_is_not_dropped() {
+    let backend = Arc::new(MemoryStore::default());
+    backend.revision.store(1, Ordering::Release);
+    let mut pushed = DynamicConfig::default();
+    pushed.routes.push(RouteDefinition::new(
+        "from-startup-window",
+        "http://127.0.0.1:8080",
+    ));
+    let source = Arc::new(ImmediatePushSource {
+        config: pushed,
+        revision: 2,
+    });
+    let store = CachedConfigStore::new(backend, source)
+        .await
+        .expect("构造权威快照仓库应成功");
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if store
+                .snapshot()
+                .routes
+                .first()
+                .map(|route| route.id.as_str())
+                == Some("from-startup-window")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("启动窗口期内推送的配置变更事件不得被 resubscribe 丢弃");
+    assert_eq!(store.applied_revision.load(Ordering::Acquire), 2);
+}
