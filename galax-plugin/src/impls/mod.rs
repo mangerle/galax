@@ -259,7 +259,7 @@ pub(super) fn strip_query_credentials(
 ) {
     let uri = session.req_header().uri.clone();
     if let Some(query) = uri.query() {
-        ctx.original_query.get_or_insert_with(|| query.to_string());
+        ctx.ensure_original_query(query);
         if let Some(filtered) = strip_query_keys(query, names)
             && let Some(new_uri) = rebuild_uri_with_query(&uri, &filtered)
         {
@@ -268,15 +268,8 @@ pub(super) fn strip_query_credentials(
     }
 }
 
-/// 校验并解析 HTTP 请求/响应头名（统一配置期解析与中文错误信息）。
-pub(super) fn parse_header_name(
-    raw: &str,
-    label: &str,
-) -> anyhow::Result<http::header::HeaderName> {
-    use std::str::FromStr;
-    http::header::HeaderName::from_str(raw)
-        .map_err(|error| anyhow::anyhow!("无效的{label} [{}]: {}", raw, error))
-}
+/// 统一复用 schema 层的 HTTP 头名解析实现，消除插件侧重复解析与错误文案分叉。
+pub(super) use galax_plugin_schema::parse_header_name;
 
 /// 插件单元测试共用脚手架（收敛各插件测试中重复的 `tokio::io::duplex` + `Session::new_h1` 样板）。
 #[cfg(test)]

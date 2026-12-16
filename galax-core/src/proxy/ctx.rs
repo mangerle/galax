@@ -163,7 +163,7 @@ impl ProxyCtx {
         guard: Option<InFlightGuard>,
     ) {
         self.in_flight_guard = guard;
-        self.plugin.target_instance = Some(instance);
+        self.plugin.set_target_instance(instance);
     }
 
     /// 显式释放当前请求的在途连接守卫（幂等）。

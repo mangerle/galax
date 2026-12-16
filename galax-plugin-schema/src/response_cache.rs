@@ -1,11 +1,9 @@
 //! ResponseCache 插件配置类型、展示元数据与纯配置校验模块。
 
-use std::str::FromStr;
-
 use http::header::HeaderName;
 use serde::Deserialize;
 
-use crate::{PluginMeta, parse_plugin_config};
+use crate::{PluginMeta, parse_header_name, parse_plugin_config};
 
 /// ResponseCache 插件展示元数据。
 pub const META: PluginMeta = PluginMeta {
@@ -103,14 +101,7 @@ pub fn parse_vary_headers(raw_headers: &[String]) -> anyhow::Result<Vec<HeaderNa
         if trimmed.is_empty() {
             continue;
         }
-        let header_name = HeaderName::from_str(trimmed).map_err(|e| {
-            anyhow::anyhow!(
-                "ResponseCache vary_headers 包含非法 HTTP 头名 [{}]: {}",
-                raw,
-                e
-            )
-        })?;
-        vary_headers.push(header_name);
+        vary_headers.push(parse_header_name(trimmed, "ResponseCache vary_headers")?);
     }
     Ok(vary_headers)
 }
@@ -129,7 +120,7 @@ pub fn validate_response_cache_config(config: &ResponseCacheConfig) -> anyhow::R
 /// # Errors
 /// JSON 结构不符合配置 Schema 或语义校验失败时返回中文错误。
 pub fn validate_config_args(args: Option<&serde_json::Value>) -> anyhow::Result<()> {
-    let config: ResponseCacheConfig = parse_plugin_config(META.name, args)?;
+    let config: ResponseCacheConfig = parse_plugin_config(args)?;
     validate_response_cache_config(&config)
 }
 

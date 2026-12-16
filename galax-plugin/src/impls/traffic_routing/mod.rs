@@ -178,7 +178,7 @@ impl TrafficRoutingPlugin {
 
 impl GatewayPlugin for TrafficRoutingPlugin {
     fn name(&self) -> &'static str {
-        "TrafficRouting"
+        META.name
     }
 
     fn phases(&self) -> PluginPhases {
@@ -262,12 +262,10 @@ fn instance_matches_tag(
 impl GatewayPluginWithConfig for TrafficRoutingPlugin {
     type Config = TrafficRoutingConfig;
 
-    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        validate_traffic_routing_config(&config).map_err(crate::PluginError::from)
-    }
-
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
-        Ok(Arc::new(TrafficRoutingPlugin::new(config)?))
+        Ok(Arc::new(TrafficRoutingPlugin::new(config).map_err(
+            |error| crate::PluginError::construction(META.name, error),
+        )?))
     }
 }
 

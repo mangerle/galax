@@ -51,7 +51,7 @@ pub fn validate_config(config: &RedirectConfig) -> anyhow::Result<()> {
 /// # Errors
 /// JSON 结构不合法或状态码、Location 校验失败时返回中文错误。
 pub fn validate_config_args(args: Option<&Value>) -> anyhow::Result<()> {
-    let config = crate::parse_plugin_config::<RedirectConfig>(META.name, args)?;
+    let config = crate::parse_plugin_config::<RedirectConfig>(args)?;
     validate_config(&config)
 }
 

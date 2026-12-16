@@ -1,4 +1,5 @@
 use crate::body_collector::BodyBufferCollector;
+use crate::impls::strip_prefix_ignore_case;
 use bytes::Bytes;
 use mini_moka::sync::Cache;
 use std::sync::Arc;
@@ -147,18 +148,6 @@ pub(super) fn contains_ascii_ignore_case(haystack: &str, needle_lower: &str) -> 
     h.windows(n.len()).any(|win| win.eq_ignore_ascii_case(n))
 }
 
-/// 零堆分配剥离 ASCII 大小写不敏感前缀。
-#[inline]
-fn strip_prefix_ascii_ignore_case<'a>(s: &'a str, prefix_lower: &str) -> Option<&'a str> {
-    let sb = s.as_bytes();
-    let pb = prefix_lower.as_bytes();
-    if sb.len() >= pb.len() && sb[..pb.len()].eq_ignore_ascii_case(pb) {
-        Some(&s[pb.len()..])
-    } else {
-        None
-    }
-}
-
 /// 检查请求端 Cache-Control 是否包含强制刷新指令 (no-cache, no-store, max-age=0)
 pub(super) fn should_bypass_cache(cc_header: &str) -> bool {
     for directive in cc_header.split(',') {
@@ -166,7 +155,7 @@ pub(super) fn should_bypass_cache(cc_header: &str) -> bool {
         if part.eq_ignore_ascii_case("no-cache") || part.eq_ignore_ascii_case("no-store") {
             return true;
         }
-        if let Some(val) = strip_prefix_ascii_ignore_case(part, "max-age=")
+        if let Some(val) = strip_prefix_ignore_case(part, "max-age=")
             && let Ok(secs) = val.trim().parse::<u64>()
             && secs == 0
         {
@@ -194,12 +183,12 @@ pub(super) fn parse_cache_control(cc_header: Option<&str>, default_ttl: u64) -> 
     let mut ttl_secs = default_ttl;
     for directive in cc.split(',') {
         let part = directive.trim();
-        if let Some(val) = strip_prefix_ascii_ignore_case(part, "s-maxage=") {
+        if let Some(val) = strip_prefix_ignore_case(part, "s-maxage=") {
             if let Ok(secs) = val.trim().parse::<u64>() {
                 ttl_secs = secs;
                 break;
             }
-        } else if let Some(val) = strip_prefix_ascii_ignore_case(part, "max-age=")
+        } else if let Some(val) = strip_prefix_ignore_case(part, "max-age=")
             && let Ok(secs) = val.trim().parse::<u64>()
         {
             ttl_secs = secs;

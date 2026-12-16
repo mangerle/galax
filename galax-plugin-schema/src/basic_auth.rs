@@ -1,11 +1,8 @@
 //! BasicAuth 插件配置类型、展示元数据与纯配置校验。
 
-use std::str::FromStr;
-
-use http::header::HeaderName;
 use serde::Deserialize;
 
-use crate::{PluginMeta, parse_plugin_config};
+use crate::{PluginMeta, parse_header_name, parse_plugin_config};
 
 /// BasicAuth realm 默认值。
 pub fn default_realm() -> String {
@@ -76,12 +73,10 @@ pub fn validate_config_fields(config: &BasicAuthConfig) -> anyhow::Result<()> {
         anyhow::bail!("BasicAuth realm 不能包含双引号或 CR/LF 字符");
     }
     if let Some(ref h_name) = config.inject_user_header {
-        HeaderName::from_str(h_name)
-            .map_err(|e| anyhow::anyhow!("无效的注入 Header 名称 [{}]: {}", h_name, e))?;
+        let _ = parse_header_name(h_name, "注入 Header 名称")?;
     }
     if let Some(ref h_name) = config.inject_client_header {
-        HeaderName::from_str(h_name)
-            .map_err(|e| anyhow::anyhow!("无效的注入 Header 名称 [{}]: {}", h_name, e))?;
+        let _ = parse_header_name(h_name, "注入 Header 名称")?;
     }
     Ok(())
 }
@@ -91,7 +86,7 @@ pub fn validate_config_fields(config: &BasicAuthConfig) -> anyhow::Result<()> {
 /// # Errors
 /// 配置反序列化失败或语义校验失败时返回中文错误。
 pub fn validate_config_args(args: Option<&serde_json::Value>) -> anyhow::Result<()> {
-    let config: BasicAuthConfig = parse_plugin_config::<BasicAuthConfig>(META.name, args)?;
+    let config: BasicAuthConfig = parse_plugin_config::<BasicAuthConfig>(args)?;
     validate_config_fields(&config)
 }
 

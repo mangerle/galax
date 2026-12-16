@@ -35,7 +35,7 @@ pub fn validate_config(_config: &BodySizeLimitConfig) -> anyhow::Result<()> {
 /// # Errors
 /// JSON 结构不合法时返回中文解析错误。
 pub fn validate_config_args(args: Option<&Value>) -> anyhow::Result<()> {
-    let config = crate::parse_plugin_config::<BodySizeLimitConfig>(META.name, args)?;
+    let config = crate::parse_plugin_config::<BodySizeLimitConfig>(args)?;
     validate_config(&config)
 }
 

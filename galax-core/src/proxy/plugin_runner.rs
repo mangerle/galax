@@ -63,7 +63,7 @@ pub(crate) async fn run_request_filters(
             Err(error) => {
                 if entry
                     .plugin
-                    .error_policy(PluginPhase::Request)
+                    .error_policy(PluginPhase::RequestFilter)
                     .should_abort()
                 {
                     return RequestPluginOutcome::Failed {
@@ -118,7 +118,7 @@ pub(crate) async fn run_request_body_filters(
             Err(error) => {
                 if entry
                     .plugin
-                    .error_policy(PluginPhase::RequestBody)
+                    .error_policy(PluginPhase::RequestBodyFilter)
                     .should_abort()
                 {
                     return RequestPluginOutcome::Failed {
@@ -152,7 +152,7 @@ pub(crate) async fn run_response_filters(
         {
             if entry
                 .plugin
-                .error_policy(PluginPhase::ResponseHeader)
+                .error_policy(PluginPhase::ResponseFilter)
                 .should_abort()
             {
                 log::error!(
@@ -206,7 +206,7 @@ pub(crate) fn run_response_body_filters(
             Err(error) => {
                 if entry
                     .plugin
-                    .error_policy(PluginPhase::ResponseBody)
+                    .error_policy(PluginPhase::ResponseBodyFilter)
                     .should_abort()
                 {
                     log::error!(

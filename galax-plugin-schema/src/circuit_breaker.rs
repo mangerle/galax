@@ -129,7 +129,7 @@ pub fn validate_circuit_breaker_config(config: &CircuitBreakerConfig) -> anyhow:
 /// # Errors
 /// JSON 结构不符合配置 Schema 或语义校验失败时返回中文错误。
 pub fn validate_config_args(args: Option<&serde_json::Value>) -> anyhow::Result<()> {
-    let config: CircuitBreakerConfig = parse_plugin_config(META.name, args)?;
+    let config: CircuitBreakerConfig = parse_plugin_config(args)?;
     validate_circuit_breaker_config(&config)
 }
 

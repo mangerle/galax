@@ -259,7 +259,7 @@ galax/
 ├── galax-discovery/           # 多源服务发现抽象与 Static / Nacos / Eureka / DNS 实现
 ├── galax-lb/                  # 7 种负载均衡选择器、主动健康检查与无锁实例视图
 ├── galax-plugin-schema/       # 插件配置结构、元数据与纯校验契约层（不依赖 Pingora）
-├── galax-plugin/              # 插件 SPI 契约、编译期注册表与 29 个内置插件运行时
+├── galax-plugin/              # 内置插件内部契约、编译期注册表与 29 个内置插件运行时
 ├── galax-mcp/                 # OpenAPI 解析器、MCP 协议分发与会话调度
 ├── galax-config/              # 启动配置校验、File / MySQL / Nacos / etcd 存储与权威缓存
 ├── galax-model/               # 共享领域模型、序列化契约与实体校验器

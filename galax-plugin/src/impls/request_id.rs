@@ -8,8 +8,8 @@ use crate::context::PluginCtx;
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
-use std::str::FromStr;
 
+use galax_plugin_schema::parse_header_name;
 pub use galax_plugin_schema::request_id::*;
 
 /// 按配置算法生成全局唯一请求 ID（UUID 生成属于运行期行为，保留在插件侧）。
@@ -36,7 +36,7 @@ pub struct RequestIdPlugin {
 
 impl RequestIdPlugin {
     pub fn new(header_name: String, algorithm: IdAlgorithm) -> anyhow::Result<Self> {
-        let h_name = http::header::HeaderName::from_str(&header_name)?;
+        let h_name = parse_header_name(&header_name, "RequestId header_name")?;
         Ok(Self {
             header_name: h_name,
             algorithm,
@@ -45,7 +45,7 @@ impl RequestIdPlugin {
 }
 impl GatewayPlugin for RequestIdPlugin {
     fn name(&self) -> &'static str {
-        "RequestId"
+        META.name
     }
 
     fn phases(&self) -> PluginPhases {
@@ -75,7 +75,13 @@ impl GatewayPlugin for RequestIdPlugin {
             session
                 .req_header_mut()
                 .insert_header(self.header_name.clone(), new_id.as_str())
-                .map_err(|e| anyhow::anyhow!("RequestId 插件注入请求头失败: {:?}", e))?;
+                .map_err(|e| {
+                    crate::PluginError::execution(
+                        self.name(),
+                        "request_filter",
+                        format!("RequestId 插件注入请求头失败: {e:?}"),
+                    )
+                })?;
 
             Ok(PluginAction::Continue)
         })())
@@ -96,7 +102,15 @@ impl GatewayPlugin for RequestIdPlugin {
             .and_then(|v| v.to_str().ok())
             && let Ok(hv) = HeaderValue::from_str(id)
         {
-            upstream_response.insert_header(self.header_name.clone(), hv)?;
+            upstream_response
+                .insert_header(self.header_name.clone(), hv)
+                .map_err(|e| {
+                    crate::PluginError::execution(
+                        self.name(),
+                        "response_filter",
+                        format!("RequestId 插件注入响应头失败: {e:?}"),
+                    )
+                })?;
         }
         Ok(())
     }
@@ -105,17 +119,16 @@ impl GatewayPlugin for RequestIdPlugin {
 impl GatewayPluginWithConfig for RequestIdPlugin {
     type Config = RequestIdConfig;
 
-    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        galax_plugin_schema::request_id::validate_config(&config).map_err(crate::PluginError::from)
-    }
-
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
-        Ok(Arc::new(RequestIdPlugin::new(
-            config
-                .header_name
-                .unwrap_or_else(|| "X-Request-ID".to_string()),
-            config.algorithm.unwrap_or_default(),
-        )?))
+        Ok(Arc::new(
+            RequestIdPlugin::new(
+                config
+                    .header_name
+                    .unwrap_or_else(|| "X-Request-ID".to_string()),
+                config.algorithm.unwrap_or_default(),
+            )
+            .map_err(|error| crate::PluginError::construction(META.name, error))?,
+        ))
     }
 }
 

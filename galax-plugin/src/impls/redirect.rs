@@ -29,7 +29,7 @@ impl RedirectPlugin {
 }
 impl GatewayPlugin for RedirectPlugin {
     fn name(&self) -> &'static str {
-        "Redirect"
+        META.name
     }
 
     fn phases(&self) -> PluginPhases {
@@ -61,13 +61,13 @@ impl GatewayPlugin for RedirectPlugin {
 impl GatewayPluginWithConfig for RedirectPlugin {
     type Config = RedirectConfig;
 
-    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        galax_plugin_schema::redirect::validate_config(&config).map_err(crate::PluginError::from)
-    }
-
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
-        let status = validate_redirect_config(&config)?;
-        Ok(Arc::new(RedirectPlugin::try_new(status, &config.location)?))
+        let status = validate_redirect_config(&config)
+            .map_err(|error| crate::PluginError::validation(META.name, error))?;
+        Ok(Arc::new(
+            RedirectPlugin::try_new(status, &config.location)
+                .map_err(|error| crate::PluginError::construction(META.name, error))?,
+        ))
     }
 }
 

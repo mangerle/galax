@@ -75,7 +75,7 @@ async fn test_compression_skips_head_request() {
         .unwrap();
     resp_header.insert_header("Content-Length", "100").unwrap();
 
-    let mut ctx = PluginCtx::default();
+    let mut ctx = PluginCtx::with_active_slot(0);
     plugin
         .response_filter(&mut session, &mut resp_header, &mut ctx)
         .unwrap();
@@ -117,7 +117,7 @@ async fn test_compression_skips_206_partial_content() {
         .insert_header("Content-Range", "bytes 0-499/10000")
         .unwrap();
 
-    let mut ctx = PluginCtx::default();
+    let mut ctx = PluginCtx::with_active_slot(0);
     plugin
         .response_filter(&mut session, &mut resp_header, &mut ctx)
         .unwrap();
@@ -202,7 +202,7 @@ async fn test_compression_actually_compresses_when_downstream_module_initialized
         .insert_header("Content-Length", raw_json.len().to_string())
         .unwrap();
 
-    let mut ctx = PluginCtx::default();
+    let mut ctx = PluginCtx::with_active_slot(0);
     plugin
         .response_filter(&mut session, &mut resp_header, &mut ctx)
         .expect("response_filter 失败");

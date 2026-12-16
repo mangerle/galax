@@ -35,7 +35,7 @@ impl IpRestrictionPlugin {
 }
 impl GatewayPlugin for IpRestrictionPlugin {
     fn name(&self) -> &'static str {
-        "IPRestriction"
+        META.name
     }
 
     fn phases(&self) -> PluginPhases {
@@ -116,14 +116,9 @@ impl GatewayPlugin for IpRestrictionPlugin {
 impl GatewayPluginWithConfig for IpRestrictionPlugin {
     type Config = IpRestrictionConfig;
 
-    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        galax_plugin_schema::ip_restriction::parse_ip_lists(&config)
-            .map(|_| ())
-            .map_err(crate::PluginError::from)
-    }
-
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
-        let (allow_list, deny_list) = parse_ip_lists(&config)?;
+        let (allow_list, deny_list) = parse_ip_lists(&config)
+            .map_err(|error| crate::PluginError::validation(META.name, error))?;
 
         Ok(Arc::new(IpRestrictionPlugin::new(
             allow_list,

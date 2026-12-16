@@ -43,9 +43,7 @@ fn redact_header_for_log<'a>(name: &str, value: &'a str) -> Cow<'a, str> {
 /// 根据请求 `Content-Type` 选择最匹配的请求体规范化模式，避免对 JSON 与纯文本正文误用表单 `+` 解码。
 fn select_body_decode_mode(content_type: &str) -> DecodeMode {
     let media_type = content_type.split(';').next().unwrap_or("").trim();
-    if media_type.eq_ignore_ascii_case("application/json")
-        || media_type.len() > 5 && media_type[media_type.len() - 5..].eq_ignore_ascii_case("+json")
-    {
+    if crate::is_json_media_type(content_type) {
         DecodeMode::JsonEscaped
     } else if media_type.is_empty()
         || media_type.eq_ignore_ascii_case("application/x-www-form-urlencoded")
@@ -180,7 +178,7 @@ impl WafLitePlugin {
 }
 impl GatewayPlugin for WafLitePlugin {
     fn name(&self) -> &'static str {
-        "WafLite"
+        META.name
     }
 
     fn phases(&self) -> PluginPhases {
@@ -348,13 +346,10 @@ impl GatewayPlugin for WafLitePlugin {
 impl GatewayPluginWithConfig for WafLitePlugin {
     type Config = WafLiteConfig;
 
-    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        galax_plugin_schema::waf_lite::validate_waf_lite_config(&config)
-            .map_err(crate::PluginError::from)
-    }
-
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
-        Ok(Arc::new(Self::new(config)?))
+        Ok(Arc::new(Self::new(config).map_err(|error| {
+            crate::PluginError::construction(META.name, error)
+        })?))
     }
 }
 

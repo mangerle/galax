@@ -62,7 +62,7 @@ impl BodySizeLimitPlugin {
 }
 impl GatewayPlugin for BodySizeLimitPlugin {
     fn name(&self) -> &'static str {
-        "BodySizeLimit"
+        META.name
     }
 
     fn phases(&self) -> PluginPhases {
@@ -78,7 +78,7 @@ impl GatewayPlugin for BodySizeLimitPlugin {
 
     fn error_policy(&self, phase: PluginPhase) -> PluginErrorPolicy {
         match phase {
-            PluginPhase::ResponseBody => PluginErrorPolicy::FailClosed,
+            PluginPhase::ResponseBodyFilter => PluginErrorPolicy::FailClosed,
             _ => phase.default_error_policy(),
         }
     }
@@ -91,14 +91,9 @@ impl GatewayPlugin for BodySizeLimitPlugin {
         HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
             // 有 Content-Length 时预判早拦(413);chunked 在 request_body_filter 流式累计
             if let Some(max) = self.max_request_size {
-                let content_length = session
-                    .req_header()
-                    .headers
-                    .get("Content-Length")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.parse::<u64>().ok());
+                let content_length = crate::parse_content_length(&session.req_header().headers);
                 if let Some(size) = content_length
-                    && size > max
+                    && u64::try_from(size).unwrap_or(u64::MAX) > max
                 {
                     log::warn!(
                         "BodySizeLimit 插件拦截: 请求体 Content-Length [{}] 超出最大限制 [{}] 字节",
@@ -183,11 +178,6 @@ impl GatewayPlugin for BodySizeLimitPlugin {
 
 impl GatewayPluginWithConfig for BodySizeLimitPlugin {
     type Config = BodySizeLimitConfig;
-
-    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        galax_plugin_schema::body_size_limit::validate_config(&config)
-            .map_err(crate::PluginError::from)
-    }
 
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
         Ok(Arc::new(BodySizeLimitPlugin::new(

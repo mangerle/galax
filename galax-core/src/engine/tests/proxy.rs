@@ -183,7 +183,7 @@ async fn test_encoded_path_traversal_is_rejected_without_waf_plugin() {
         .expect("请求过滤不应返回内部错误");
 
     assert!(short_circuited, "编码路径穿越必须在前置路由阶段短路");
-    assert_eq!(ctx.plugin.upstream_status, Some(400));
+    assert_eq!(ctx.plugin.upstream_status(), Some(400));
 }
 
 #[test]

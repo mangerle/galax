@@ -72,7 +72,7 @@ impl FaultInjectionPlugin {
 
 impl GatewayPlugin for FaultInjectionPlugin {
     fn name(&self) -> &'static str {
-        "FaultInjection"
+        META.name
     }
 
     fn phases(&self) -> PluginPhases {
@@ -169,12 +169,10 @@ impl GatewayPlugin for FaultInjectionPlugin {
 impl GatewayPluginWithConfig for FaultInjectionPlugin {
     type Config = FaultInjectionConfig;
 
-    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        validate_config_fields(&config).map_err(crate::PluginError::from)
-    }
-
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
-        Ok(Arc::new(Self::new(config)?))
+        Ok(Arc::new(Self::new(config).map_err(|error| {
+            crate::PluginError::construction(META.name, error)
+        })?))
     }
 }
 

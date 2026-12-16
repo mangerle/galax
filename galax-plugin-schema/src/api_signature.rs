@@ -32,11 +32,32 @@ pub const META: crate::PluginMeta = crate::PluginMeta {
     category: "auth",
 };
 
-/// 校验 API 签名插件配置（当前仅由反序列化约束字段类型，无额外语义校验）。
+/// 校验 API 签名插件配置的语义合法性。
 ///
 /// # Errors
-/// 当前实现不产生语义错误，保留统一校验入口供后续扩展。
-pub fn validate_config(_config: &ApiSignatureConfig) -> anyhow::Result<()> {
+/// `app_secrets` 为空、AppKey/AppSecret 为空白、`clock_skew_seconds` 或
+/// `max_body_buffer_bytes` 为 0 时返回中文错误。
+pub fn validate_config(config: &ApiSignatureConfig) -> anyhow::Result<()> {
+    if config.app_secrets.is_empty() {
+        anyhow::bail!("ApiSignature 插件必须包含至少一条 app_secrets 配置");
+    }
+    for (app_key, app_secret) in &config.app_secrets {
+        if app_key.trim().is_empty() {
+            anyhow::bail!("ApiSignature 配置中的 AppKey 不能为空白");
+        }
+        if app_secret.trim().is_empty() {
+            anyhow::bail!(
+                "ApiSignature 配置中 AppKey [{}] 的 AppSecret 不能为空",
+                app_key
+            );
+        }
+    }
+    if config.clock_skew_seconds == Some(0) {
+        anyhow::bail!("ApiSignature clock_skew_seconds 必须大于 0");
+    }
+    if config.max_body_buffer_bytes == Some(0) {
+        anyhow::bail!("ApiSignature max_body_buffer_bytes 必须大于 0");
+    }
     Ok(())
 }
 
@@ -45,7 +66,7 @@ pub fn validate_config(_config: &ApiSignatureConfig) -> anyhow::Result<()> {
 /// # Errors
 /// JSON 结构不合法时返回中文解析错误。
 pub fn validate_config_args(args: Option<&Value>) -> anyhow::Result<()> {
-    let config = crate::parse_plugin_config::<ApiSignatureConfig>(META.name, args)?;
+    let config = crate::parse_plugin_config::<ApiSignatureConfig>(args)?;
     validate_config(&config)
 }
 

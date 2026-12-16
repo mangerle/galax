@@ -195,11 +195,15 @@ impl ApiSignaturePlugin {
 }
 impl GatewayPlugin for ApiSignaturePlugin {
     fn name(&self) -> &'static str {
-        "ApiSignature"
+        META.name
     }
 
     fn phases(&self) -> PluginPhases {
         PluginPhases::REQUEST_FILTER | PluginPhases::REQUEST_BODY_FILTER
+    }
+
+    fn needs_original_path(&self) -> bool {
+        true
     }
 
     fn attach_build_context(&self, context: &PluginBuildContext) {
@@ -250,7 +254,7 @@ impl GatewayPlugin for ApiSignaturePlugin {
             // 网关快照(见 PluginCtx::original_path),无改写时保持 None 回落当前路径。
             let req_header = session.req_header();
             let req_uri = &req_header.uri;
-            let sign_path = ctx.original_path.as_deref().unwrap_or(req_uri.path());
+            let sign_path = ctx.original_path().unwrap_or(req_uri.path());
             let body_sha256 = req_header
                 .headers
                 .get("X-Body-Sha256")
@@ -290,8 +294,7 @@ impl GatewayPlugin for ApiSignaturePlugin {
             // 当前 query 已与客户端签名时的材料不一致,必现 401。剥离插件在
             // 动手前快照原始 query 到 ctx.original_query(见 PluginCtx)。
             let sign_query = ctx
-                .original_query
-                .as_deref()
+                .original_query()
                 .unwrap_or(req_uri.query().unwrap_or(""));
             mac.update(sign_query.as_bytes());
             if let Some(h) = body_sha256 {
@@ -318,7 +321,7 @@ impl GatewayPlugin for ApiSignaturePlugin {
             }
 
             // 6.5 防重放:同一 (app_key, timestamp, signature) 在时钟偏差窗口内只放行
-            // 一次。旧实现只做时间戳新鲜度校验,捕获一次有效签名请求即可在窗口内
+            // 一次。若只做时间戳新鲜度校验,捕获一次有效签名请求即可在窗口内
             // 任意重放(对写接口等于重复执行同一笔操作)。缓存键含完整签名——只有
             // 验签通过的请求才入缓存,攻击者无法用伪造请求预填;客户端重试须换新
             // 时间戳重新签名(与常见云厂商签名协议一致)。
@@ -334,7 +337,7 @@ impl GatewayPlugin for ApiSignaturePlugin {
                 ));
             }
 
-            ctx.has_auth_credentials = true;
+            ctx.set_has_auth_credentials(true);
 
             // 7. require_body_sha256 开启时:带 body 的方法必须声明 X-Body-Sha256。
             //    默认关闭(兼容既有客户端——body 摘要本就是可选的签名材料);开启后
@@ -433,12 +436,9 @@ impl GatewayPlugin for ApiSignaturePlugin {
 impl GatewayPluginWithConfig for ApiSignaturePlugin {
     type Config = ApiSignatureConfig;
 
-    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        galax_plugin_schema::api_signature::validate_config(&config)
-            .map_err(crate::PluginError::from)
-    }
-
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
+        validate_config(&config)
+            .map_err(|error| crate::PluginError::validation(META.name, error))?;
         Ok(Arc::new(ApiSignaturePlugin::new(
             config.clock_skew_seconds.unwrap_or(300),
             config.app_secrets,

@@ -214,7 +214,7 @@ impl ProxyEngine {
                 {
                     if entry
                         .plugin
-                        .error_policy(PluginPhase::UpstreamPeer)
+                        .error_policy(PluginPhase::UpstreamPeerFilter)
                         .should_abort()
                     {
                         error!(

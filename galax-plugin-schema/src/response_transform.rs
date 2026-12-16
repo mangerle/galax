@@ -70,7 +70,7 @@ pub fn validate_config_fields(config: &ResponseTransformConfig) -> anyhow::Resul
 
 /// 从 JSON 参数反序列化配置并执行纯配置校验。
 pub fn validate_config_args(args: Option<&serde_json::Value>) -> anyhow::Result<()> {
-    let config = crate::parse_plugin_config::<ResponseTransformConfig>(META.name, args)?;
+    let config = crate::parse_plugin_config::<ResponseTransformConfig>(args)?;
     validate_config_fields(&config)
 }
 

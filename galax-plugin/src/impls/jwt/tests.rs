@@ -1,4 +1,10 @@
 use super::*;
+
+fn parse_query_value(query: &str, name: &str) -> Option<String> {
+    query_values(query, name, false)
+        .next()
+        .map(std::borrow::Cow::into_owned)
+}
 use crate::impls::{rebuild_uri_with_query, strip_query_keys};
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde_json::json;
@@ -133,7 +139,7 @@ fn test_strip_query_param() {
 }
 
 /// 回归:query 凭证值须「先解码后 trim」(与 api_key 同口径)。
-/// 旧实现 trim 在解码前,`?token=%20abc%20`(percent 编码的空格)解码出
+/// 若 trim 在解码前，`?token=%20abc%20`(percent 编码的空格)解码出
 /// " abc ",验签必失败;解码后 trim 应得到 "abc"。
 #[test]
 fn test_parse_query_value_decodes_then_trims() {
@@ -210,7 +216,7 @@ async fn test_jwt_inject_non_ascii_claims() {
     );
     let mut session = crate::impls::test_support::mock_session(req_str.as_bytes()).await;
 
-    let mut ctx = PluginCtx::default();
+    let mut ctx = PluginCtx::with_active_slot(0);
 
     let act = plugin
         .request_filter(&mut session, &mut ctx)
@@ -263,7 +269,7 @@ async fn test_extract_token_caps_query_candidates_to_prevent_dos() {
         "候选令牌数应被严格截断为 MAX_TOKEN_CANDIDATES"
     );
 
-    let mut ctx = PluginCtx::default();
+    let mut ctx = PluginCtx::with_active_slot(0);
     let act = plugin
         .request_filter(&mut session, &mut ctx)
         .resolve()
@@ -314,7 +320,7 @@ async fn test_jwt_rejects_unknown_crit_header_and_type_confused_claims() {
         "GET /test HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {crit_token}\r\n\r\n"
     );
     let mut session = crate::impls::test_support::mock_session(req_crit.as_bytes()).await;
-    let mut ctx = PluginCtx::default();
+    let mut ctx = PluginCtx::with_active_slot(0);
     let act = plugin
         .request_filter(&mut session, &mut ctx)
         .resolve()
@@ -341,7 +347,7 @@ async fn test_jwt_rejects_unknown_crit_header_and_type_confused_claims() {
         "GET /test HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {confused_token}\r\n\r\n"
     );
     let mut session = crate::impls::test_support::mock_session(req_confused.as_bytes()).await;
-    let mut ctx = PluginCtx::default();
+    let mut ctx = PluginCtx::with_active_slot(0);
     let act = plugin
         .request_filter(&mut session, &mut ctx)
         .resolve()

@@ -15,19 +15,30 @@ pub fn is_no_body_method(method: &http::Method) -> bool {
     )
 }
 
-/// 零堆分配判定 `Content-Type` 是否为 JSON 类型（支持 `application/json`、`application/problem+json` 及 `*+json`）。
+/// 零堆分配判定 `Content-Type` 头值是否为 JSON 媒体类型（忽略参数与大小写）。
+///
+/// 支持 `application/json` 与任意 `*+json` 结构化后缀类型（如 `application/problem+json`）。
+#[inline]
+pub fn is_json_media_type(content_type: &str) -> bool {
+    let media_type = content_type.split(';').next().unwrap_or("").trim();
+    if media_type.eq_ignore_ascii_case("application/json") {
+        return true;
+    }
+    if media_type.len() <= 5 {
+        return false;
+    }
+    media_type
+        .get(media_type.len() - 5..)
+        .is_some_and(|suffix| suffix.eq_ignore_ascii_case("+json"))
+}
+
+/// 零堆分配判定 `Content-Type` 是否为 JSON 类型（支持 `application/json` 与 `*+json`）。
 #[inline]
 pub fn is_json_content_type(headers: &http::HeaderMap) -> bool {
-    let Some(ct) = headers
+    headers
         .get(http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-    else {
-        return false;
-    };
-    let bytes = ct.as_bytes();
-    (bytes.len() >= 16 && bytes[..16].eq_ignore_ascii_case(b"application/json"))
-        || (bytes.len() >= 24 && bytes[..24].eq_ignore_ascii_case(b"application/problem+json"))
-        || ct.contains("+json")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(is_json_media_type)
 }
 
 /// 判断是否存在非 `identity` 的 `Content-Encoding`（如 gzip/br/zstd 压缩体）。
@@ -54,13 +65,11 @@ pub fn parse_content_length(headers: &http::HeaderMap) -> Option<usize> {
 
 /// 在请求头阶段基于 `Content-Length` 预检是否超出插件体大小上限；超限时返回 413 短路动作。
 pub fn check_content_length_limit(
-    plugin_name: &str,
     headers: &http::HeaderMap,
     max_body_size: usize,
 ) -> Option<PluginAction> {
     let content_length = parse_content_length(headers)?;
     if content_length > max_body_size {
-        let _ = plugin_name;
         Some(PluginAction::reject(
             413,
             "Payload Too Large",
@@ -112,6 +121,13 @@ pub enum BufferResult {
     BudgetExhausted,
 }
 
+/// 单次根据 `Content-Length` 提示预分配的最大容量（64KiB）。
+///
+/// `Content-Length` 属于客户端可控输入，若按提示直接预分配可达 `max_size` 的缓冲，
+/// 攻击者可通过伪造大 `Content-Length` + 极小实际 body 绕过全局内存预算；因此预分配
+/// 统一封顶，并且预分配容量必须先通过 `BodyMemoryBudget` 申请租约，预算不足时退化为零初始容量。
+pub(crate) const MAX_PREALLOCATED_CAPACITY: usize = 64 * 1024;
+
 /// 通用流式 Body 缓冲防护收集器。
 ///
 /// 专为需要全量 Body 语义的插件（如 JSON Schema 校验、WAF 规则扫描、JSON 转换、请求体解压缩等）设计：
@@ -119,7 +135,9 @@ pub enum BufferResult {
 ///    确保未经验证或转换的数据块绝不提前泄漏给下游或上游后端；
 /// 2. **内存有界防护（DoS Prevention）**：在追加每个分块前执行边界检查，一旦累积字节超过 `max_size` 立即返回 `BufferResult::Exceeded`，
 ///    从根源上杜绝恶意构造的大 Payload 撑爆网关内存引发 OOM；
-/// 3. **安全交付与重放**：到达 `end_of_stream` 时无缝移交完整的 `Bytes`，插件校验或转换通过后可一次性写回 `*body = Some(...)`。
+/// 3. **预算记账**：预分配容量与实际缓冲字节共用全局 `BodyMemoryBudget` 租约，且预分配容量封顶
+///    `MAX_PREALLOCATED_CAPACITY`，不会重复计费同一容量区间；
+/// 4. **安全交付与重放**：到达 `end_of_stream` 时无缝移交完整的 `Bytes`，插件校验或转换通过后可一次性写回 `*body = Some(...)`。
 #[derive(Debug)]
 pub struct BodyBufferCollector {
     buffer: Vec<u8>,
@@ -138,14 +156,23 @@ impl BodyBufferCollector {
     }
 
     /// 使用指定网关实例预算与容量提示创建收集器，避免多 chunk 场景反复扩容。
+    ///
+    /// 预分配容量自动钳位到 `max_size` 与 [`MAX_PREALLOCATED_CAPACITY`]，并且必须先通过
+    /// `BodyMemoryBudget` 申请到租约；预算不足时不预分配，后续按实际分块渐进申请配额。
     pub fn with_budget_and_capacity(
         max_size: usize,
         budget: BodyMemoryBudget,
         capacity_hint: usize,
     ) -> Self {
-        let reservation = BodyMemoryReservation::new(budget);
+        let target = prealloc_target(capacity_hint, max_size);
+        let mut reservation = BodyMemoryReservation::new(budget);
+        let allocated_capacity = if target > 0 && reservation.try_grow(target) {
+            target
+        } else {
+            0
+        };
         Self {
-            buffer: Vec::with_capacity(capacity_hint.min(max_size)),
+            buffer: Vec::with_capacity(allocated_capacity),
             max_size,
             exceeded: false,
             retained_len: 0,
@@ -158,12 +185,38 @@ impl BodyBufferCollector {
         Self::with_budget_and_capacity(max_size, budget, 0)
     }
 
-    /// 根据后续已知长度预留底层缓冲容量（自动钳位到 `max_size` 以防恶意超大 `Content-Length` OOM）。
+    /// 根据后续已知长度预留底层缓冲容量。
+    ///
+    /// 与构造期容量提示同口径：钳位到 `max_size` 与 [`MAX_PREALLOCATED_CAPACITY`]，预留容量
+    /// 纳入 `BodyMemoryReservation` 记账；预算不足时放弃本次容量预留（不分配额外内存），
+    /// 后续仍按实际数据渐进申请配额。实际已计入预算的容量区间不会被重复计费。
     pub fn reserve_hint(&mut self, hint: usize) {
-        let target = hint.min(self.max_size);
-        if target > self.buffer.len() {
+        if self.exceeded {
+            return;
+        }
+        let target = prealloc_target(hint, self.max_size);
+        let required_reservation = target.max(self.buffer.len());
+        let current_reservation = self.reservation.bytes();
+        if required_reservation > current_reservation
+            && !self
+                .reservation
+                .try_grow(required_reservation - current_reservation)
+        {
+            return;
+        }
+        if target > self.buffer.capacity() {
             self.buffer.reserve(target - self.buffer.len());
         }
+    }
+
+    /// 确保当前实际缓冲字节数已纳入全局预算；已有预分配容量覆盖的部分不重复扣费。
+    fn ensure_reserved_for_len(&mut self, required_len: usize) -> bool {
+        let current_reservation = self.reservation.bytes();
+        if required_len <= current_reservation {
+            return true;
+        }
+        self.reservation
+            .try_grow(required_len - current_reservation)
     }
 
     /// 收紧允许缓冲的最大字节数（用于同一请求上多个共享收集器的插件取最小上限）。
@@ -188,7 +241,7 @@ impl BodyBufferCollector {
     /// - 当 `end_of_stream` 为 `true` 时，若未超限则返回完整的 `BufferResult::Completed`。
     pub fn collect_chunk(&mut self, body: &mut Option<Bytes>, end_of_stream: bool) -> BufferResult {
         let taken = body.take();
-        let result = self.handle_chunk_inner(taken.as_ref(), end_of_stream, |chunk| chunk.clone());
+        let result = self.handle_chunk_inner(taken.as_ref(), end_of_stream);
         if matches!(result, BufferResult::Buffering) {
             *body = Some(Bytes::new());
         }
@@ -200,16 +253,11 @@ impl BodyBufferCollector {
     /// 复用与 [`collect_chunk`] 完全一致的 `max_size` 边界保护与超限内存释放机制，
     /// 但保留原分块数据继续向下游或上游透传。
     pub fn tap_chunk(&mut self, body: Option<&Bytes>, end_of_stream: bool) -> BufferResult {
-        self.handle_chunk_inner(body, end_of_stream, |chunk| chunk.clone())
+        self.handle_chunk_inner(body, end_of_stream)
     }
 
     /// 统一处理单块直通、超限检查与多块累积逻辑，消除 `collect_chunk` 与 `tap_chunk` 的重复骨架。
-    fn handle_chunk_inner(
-        &mut self,
-        chunk: Option<&Bytes>,
-        end_of_stream: bool,
-        into_bytes: impl FnOnce(&Bytes) -> Bytes,
-    ) -> BufferResult {
+    fn handle_chunk_inner(&mut self, chunk: Option<&Bytes>, end_of_stream: bool) -> BufferResult {
         if self.exceeded {
             let current = self
                 .retained_len
@@ -230,10 +278,10 @@ impl BodyBufferCollector {
                     }
                 }
                 Some(c) => {
-                    if !self.reservation.try_grow(c.len()) {
+                    if !self.ensure_reserved_for_len(c.len()) {
                         return BufferResult::BudgetExhausted;
                     }
-                    BufferResult::Completed(into_bytes(c))
+                    BufferResult::Completed(c.clone())
                 }
                 None => BufferResult::Completed(Bytes::new()),
             };
@@ -255,7 +303,7 @@ impl BodyBufferCollector {
                     limit: self.max_size,
                 };
             }
-            if !self.reservation.try_grow(chunk.len()) {
+            if !self.ensure_reserved_for_len(new_len) {
                 self.exceeded = true;
                 self.retained_len = self.buffer.len();
                 let _ = std::mem::take(&mut self.buffer);
@@ -284,10 +332,11 @@ impl BodyBufferCollector {
         self.exceeded
     }
 
-    /// 重置收集器状态。
+    /// 重置收集器状态并释放底层缓冲分配及预算租约。
     pub fn reset(&mut self) {
-        self.buffer.clear();
+        self.buffer = Vec::new();
         self.exceeded = false;
+        self.retained_len = 0;
         self.reservation.clear();
     }
 
@@ -311,6 +360,11 @@ impl BodyBufferCollector {
             BufferResult::Completed(full_bytes) => BodyCollectStep::Completed(full_bytes),
         }
     }
+}
+
+/// 将容量提示钳位到插件缓冲上限与预分配封顶值。
+fn prealloc_target(hint: usize, max_size: usize) -> usize {
+    hint.min(max_size).min(MAX_PREALLOCATED_CAPACITY)
 }
 
 /// 请求级共享完整 Body 缓冲协调器。
@@ -523,5 +577,85 @@ mod budget_tests {
             BufferResult::Completed(_)
         ));
         assert_eq!(collector.reservation.bytes(), 13);
+    }
+
+    #[test]
+    fn preallocation_is_capped_and_charged() {
+        let budget = BodyMemoryBudget::new(128 * 1024);
+        let collector =
+            BodyBufferCollector::with_budget_and_capacity(1024 * 1024, budget.clone(), 1024 * 1024);
+        assert_eq!(
+            collector.buffer.capacity(),
+            MAX_PREALLOCATED_CAPACITY,
+            "容量提示必须按 64KiB 上限封顶预分配"
+        );
+        assert_eq!(budget.used_bytes(), MAX_PREALLOCATED_CAPACITY);
+        assert_eq!(collector.reservation.bytes(), MAX_PREALLOCATED_CAPACITY);
+        drop(collector);
+        assert_eq!(budget.used_bytes(), 0);
+    }
+
+    #[test]
+    fn preallocation_falls_back_when_budget_insufficient() {
+        let budget = BodyMemoryBudget::new(1024);
+        let mut collector =
+            BodyBufferCollector::with_budget_and_capacity(4096, budget.clone(), 4096);
+        assert_eq!(collector.buffer.capacity(), 0);
+        assert_eq!(collector.reservation.bytes(), 0);
+        assert_eq!(budget.used_bytes(), 0);
+
+        // reserve_hint 同样受预算约束，预算不足时不分配也不记账
+        collector.reserve_hint(4096);
+        assert_eq!(collector.buffer.capacity(), 0);
+        assert_eq!(collector.reservation.bytes(), 0);
+        assert_eq!(budget.used_bytes(), 0);
+
+        // 小分块仍可按实际字节渐进申请预算
+        let mut chunk = Some(Bytes::from_static(b"12345"));
+        assert_eq!(
+            collector.collect_chunk(&mut chunk, false),
+            BufferResult::Buffering
+        );
+        assert_eq!(budget.used_bytes(), 5);
+        assert_eq!(collector.reservation.bytes(), 5);
+    }
+
+    #[test]
+    fn reserve_hint_charges_budget_without_double_counting_payload() {
+        let budget = BodyMemoryBudget::new(128 * 1024);
+        let mut collector = BodyBufferCollector::with_budget(1024 * 1024, budget.clone());
+        collector.reserve_hint(1024 * 1024);
+        assert_eq!(collector.buffer.capacity(), MAX_PREALLOCATED_CAPACITY);
+        assert_eq!(budget.used_bytes(), MAX_PREALLOCATED_CAPACITY);
+
+        // 实际数据小于预分配容量时不得重复扣费
+        let mut small = Some(Bytes::from_static(b"0123456789"));
+        assert_eq!(
+            collector.collect_chunk(&mut small, false),
+            BufferResult::Buffering
+        );
+        assert_eq!(budget.used_bytes(), MAX_PREALLOCATED_CAPACITY);
+
+        // 实际数据超过已预分配容量后，仅补差额
+        let oversized = Bytes::from(vec![b'a'; MAX_PREALLOCATED_CAPACITY + 1024]);
+        let mut chunk = Some(oversized);
+        assert_eq!(
+            collector.collect_chunk(&mut chunk, false),
+            BufferResult::Buffering
+        );
+        assert_eq!(budget.used_bytes(), 10 + MAX_PREALLOCATED_CAPACITY + 1024);
+        assert_eq!(
+            collector.reservation.bytes(),
+            10 + MAX_PREALLOCATED_CAPACITY + 1024
+        );
+    }
+
+    #[test]
+    fn reserve_hint_clamps_to_max_size() {
+        let budget = BodyMemoryBudget::new(128 * 1024);
+        let mut collector = BodyBufferCollector::with_budget(100, budget.clone());
+        collector.reserve_hint(1024 * 1024);
+        assert_eq!(collector.buffer.capacity(), 100);
+        assert_eq!(budget.used_bytes(), 100);
     }
 }

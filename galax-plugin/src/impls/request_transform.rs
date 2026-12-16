@@ -2,7 +2,7 @@ use super::transform_ops::{CompiledTransformOp, compile_transforms};
 use super::transform_patch::{StreamingPatchPlan, apply_patch_or_dom};
 use crate::context::PluginCtx;
 use crate::impls::body_pipeline::{
-    JsonBodyChunkOutcome, JsonBodyPreflightOptions, drive_shared_json_body_chunk,
+    JsonBodyPreflightOptions, SharedBodyChunkOutcome, drive_shared_body_chunk,
     prepare_json_body_pipeline,
 };
 use crate::runtime::{BodyBudgetCell, PluginBuildContext};
@@ -65,7 +65,7 @@ impl RequestTransformPlugin {
 
 impl GatewayPlugin for RequestTransformPlugin {
     fn name(&self) -> &'static str {
-        "RequestTransform"
+        META.name
     }
 
     fn attach_build_context(&self, context: &PluginBuildContext) {
@@ -86,7 +86,6 @@ impl GatewayPlugin for RequestTransformPlugin {
                 session,
                 ctx,
                 JsonBodyPreflightOptions {
-                    plugin_name: "RequestTransform",
                     max_body_size: self.max_body_size,
                     skip_non_identity_encoding: true,
                     strip_content_length: true,
@@ -112,7 +111,7 @@ impl GatewayPlugin for RequestTransformPlugin {
         if !ctx.has_state::<RequestTransformState>() {
             return HookOutput::Ready(Ok(PluginAction::Continue));
         }
-        let full_bytes = match drive_shared_json_body_chunk(
+        let full_bytes = match drive_shared_body_chunk(
             "RequestTransform",
             self.max_body_size,
             &self.body_budget,
@@ -120,13 +119,13 @@ impl GatewayPlugin for RequestTransformPlugin {
             body,
             end_of_stream,
         ) {
-            JsonBodyChunkOutcome::Buffering | JsonBodyChunkOutcome::Empty => {
+            SharedBodyChunkOutcome::Buffering | SharedBodyChunkOutcome::Empty => {
                 return HookOutput::Ready(Ok(PluginAction::Continue));
             }
-            JsonBodyChunkOutcome::ShortCircuit(action) => {
+            SharedBodyChunkOutcome::ShortCircuit(action) => {
                 return HookOutput::Ready(Ok(action));
             }
-            JsonBodyChunkOutcome::Ready(bytes) => bytes,
+            SharedBodyChunkOutcome::Ready(bytes) => bytes,
         };
 
         let cached_dom = ctx.take_cached_request_json_if_matches(&full_bytes);
@@ -166,12 +165,10 @@ impl GatewayPlugin for RequestTransformPlugin {
 impl GatewayPluginWithConfig for RequestTransformPlugin {
     type Config = RequestTransformConfig;
 
-    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        validate_config_fields(&config).map_err(crate::PluginError::from)
-    }
-
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
-        Ok(Arc::new(Self::new(config)?))
+        Ok(Arc::new(Self::new(config).map_err(|error| {
+            crate::PluginError::construction(META.name, error)
+        })?))
     }
 }
 
@@ -226,7 +223,7 @@ mod tests {
         let plugin = RequestTransformPlugin::new(config).unwrap();
 
         let mut session = crate::impls::test_support::mock_empty_session();
-        let mut ctx = PluginCtx::default();
+        let mut ctx = PluginCtx::with_active_slot(0);
         ctx.set_state(RequestTransformState);
 
         // 块 1: 扣留为占位空 Bytes
@@ -261,7 +258,7 @@ mod tests {
             max_body_size: 10,
         })
         .unwrap();
-        let mut ctx_overflow = PluginCtx::default();
+        let mut ctx_overflow = PluginCtx::with_active_slot(0);
         ctx_overflow.set_state(RequestTransformState);
         let mut big = Some(Bytes::from_static(b"123456789012345"));
         let act_overflow = small_plugin

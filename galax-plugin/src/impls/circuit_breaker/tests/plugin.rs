@@ -161,13 +161,13 @@ async fn test_plugin_on_proxy_error_triggers_open() {
 
     // 连续触发 4 次 on_proxy_error 代理错误 (100% 失败率)
     for _ in 0..4 {
-        let mut ctx = PluginCtx::default();
+        let mut ctx = PluginCtx::with_active_slot(0);
         plugin.on_proxy_error(&mut ctx).unwrap();
     }
 
     // 检查熔断器是否已变迁为 Open 并拦截后续请求
     let mut session = crate::impls::test_support::mock_empty_session();
-    let mut ctx = PluginCtx::default();
+    let mut ctx = PluginCtx::with_active_slot(0);
 
     let action = plugin
         .request_filter(&mut session, &mut ctx)
@@ -209,7 +209,7 @@ async fn test_plugin_on_proxy_error_in_half_open_reopens() {
 
     // request_filter 放行半开探测请求
     let mut session = crate::impls::test_support::mock_empty_session();
-    let mut ctx = PluginCtx::default();
+    let mut ctx = PluginCtx::with_active_slot(0);
 
     let action = plugin
         .request_filter(&mut session, &mut ctx)

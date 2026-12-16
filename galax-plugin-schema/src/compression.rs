@@ -95,7 +95,7 @@ pub fn validate_compression_config(config: &CompressionConfig) -> anyhow::Result
 /// # Errors
 /// JSON 结构不符合配置 Schema 或语义校验失败时返回中文错误。
 pub fn validate_config_args(args: Option<&serde_json::Value>) -> anyhow::Result<()> {
-    let config: CompressionConfig = parse_plugin_config(META.name, args)?;
+    let config: CompressionConfig = parse_plugin_config(args)?;
     validate_compression_config(&config)
 }
 

@@ -53,7 +53,7 @@ impl ResponseTransformPlugin {
 }
 impl GatewayPlugin for ResponseTransformPlugin {
     fn name(&self) -> &'static str {
-        "ResponseTransform"
+        META.name
     }
 
     fn attach_build_context(&self, context: &PluginBuildContext) {
@@ -66,7 +66,7 @@ impl GatewayPlugin for ResponseTransformPlugin {
 
     fn error_policy(&self, phase: PluginPhase) -> PluginErrorPolicy {
         match phase {
-            PluginPhase::ResponseBody => PluginErrorPolicy::FailClosed,
+            PluginPhase::ResponseBodyFilter => PluginErrorPolicy::FailClosed,
             _ => phase.default_error_policy(),
         }
     }
@@ -270,12 +270,10 @@ impl GatewayPlugin for ResponseTransformPlugin {
 impl GatewayPluginWithConfig for ResponseTransformPlugin {
     type Config = ResponseTransformConfig;
 
-    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        validate_config_fields(&config).map_err(crate::PluginError::from)
-    }
-
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
-        Ok(Arc::new(Self::new(config)?))
+        Ok(Arc::new(Self::new(config).map_err(|error| {
+            crate::PluginError::construction(META.name, error)
+        })?))
     }
 }
 
@@ -330,7 +328,7 @@ mod tests {
         let plugin = ResponseTransformPlugin::new(config).unwrap();
 
         let mut session = crate::impls::test_support::mock_empty_session();
-        let mut ctx = PluginCtx::default();
+        let mut ctx = PluginCtx::with_active_slot(0);
         ctx.set_state(ResponseTransformState {
             collector: BodyBufferCollector::new(1024),
         });
@@ -362,7 +360,7 @@ mod tests {
         let plugin = ResponseTransformPlugin::new(config).unwrap();
 
         let mut session = crate::impls::test_support::mock_empty_session();
-        let mut ctx = PluginCtx::default();
+        let mut ctx = PluginCtx::with_active_slot(0);
         ctx.set_state(ResponseTransformState {
             collector: BodyBufferCollector::new(30),
         });
@@ -387,7 +385,7 @@ mod tests {
         assert_eq!(parsed["ok"], true);
 
         // 超限截断测试
-        let mut ctx_overflow = PluginCtx::default();
+        let mut ctx_overflow = PluginCtx::with_active_slot(0);
         ctx_overflow.set_state(ResponseTransformState {
             collector: BodyBufferCollector::new(10),
         });
@@ -425,7 +423,7 @@ mod tests {
             .unwrap();
         resp_pt.insert_header("Content-Length", "1024").unwrap();
 
-        let mut ctx_pt = PluginCtx::default();
+        let mut ctx_pt = PluginCtx::with_active_slot(0);
         pt_plugin
             .response_filter(&mut session, &mut resp_pt, &mut ctx_pt)
             .unwrap();
@@ -457,7 +455,7 @@ mod tests {
             .unwrap();
         resp_blk.insert_header("Content-Length", "1024").unwrap();
 
-        let mut ctx_blk = PluginCtx::default();
+        let mut ctx_blk = PluginCtx::with_active_slot(0);
         blk_plugin
             .response_filter(&mut session, &mut resp_blk, &mut ctx_blk)
             .unwrap();
@@ -490,7 +488,7 @@ mod tests {
         resp.insert_header("Content-Length", "128").unwrap();
         resp.insert_header("Accept-Ranges", "bytes").unwrap();
 
-        let mut ctx = PluginCtx::default();
+        let mut ctx = PluginCtx::with_active_slot(0);
         plugin
             .response_filter(&mut get_session, &mut resp, &mut ctx)
             .unwrap();
@@ -516,7 +514,7 @@ mod tests {
             .unwrap();
         head_resp.insert_header("Content-Length", "128").unwrap();
 
-        let mut head_ctx = PluginCtx::default();
+        let mut head_ctx = PluginCtx::with_active_slot(0);
         plugin
             .response_filter(&mut head_session, &mut head_resp, &mut head_ctx)
             .unwrap();
@@ -555,7 +553,7 @@ mod tests {
 
         let input = br#"{"user":{"name":"alice","secret":"xyz"},"items":[1,2,3]}"#;
         let mut session = crate::impls::test_support::mock_empty_session();
-        let mut ctx = PluginCtx::default();
+        let mut ctx = PluginCtx::with_active_slot(0);
         ctx.set_state(ResponseTransformState {
             collector: BodyBufferCollector::new(4096),
         });
@@ -579,7 +577,7 @@ mod tests {
             fail_strategy: FailStrategy::Block500,
         })
         .unwrap();
-        let mut ctx_blk = PluginCtx::default();
+        let mut ctx_blk = PluginCtx::with_active_slot(0);
         ctx_blk.set_state(ResponseTransformState {
             collector: BodyBufferCollector::new(4096),
         });

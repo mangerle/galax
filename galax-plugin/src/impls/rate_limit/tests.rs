@@ -89,14 +89,14 @@ fn test_build_template_rejects_zero_window() {
 #[test]
 fn test_evict_idle_rate_limited() {
     let base = Instant::now();
+    let template: Arc<dyn RateLimiter> = Arc::new(TokenBucketLimiter::new(10, 1.0));
     let plugin = RateLimitPlugin {
         runtime: RateLimitRuntimeConfig {
-            template: Arc::new(TokenBucketLimiter::new(10, 1.0)),
-            key_spec: None,
+            template: template.clone(),
+            mode: RateLimitMode::Global(template.new_instance()),
             rejected_status: 429,
             rejected_message: bytes::Bytes::from_static(b"x"),
         },
-        shared_limiter: None,
         created_at: base,
         entries: DashMap::new(),
         ip_entries: DashMap::new(),
@@ -206,7 +206,7 @@ async fn test_long_header_key_deterministic_hash() {
             format!("GET /api HTTP/1.1\r\nHost: localhost\r\nx-long-key: {long_val}\r\n\r\n");
         let mut session = crate::impls::test_support::mock_session(req_bytes.as_bytes()).await;
 
-        let mut ctx = PluginCtx::default();
+        let mut ctx = PluginCtx::with_active_slot(0);
         let action = plugin
             .request_filter(&mut session, &mut ctx)
             .resolve()
@@ -245,7 +245,7 @@ async fn test_new_config_generation_does_not_mutate_old_instance() {
             let req_bytes =
                 format!("GET /api HTTP/1.1\r\nHost: localhost\r\nx-user: {user}\r\n\r\n");
             let mut session = crate::impls::test_support::mock_session(req_bytes.as_bytes()).await;
-            let mut ctx = PluginCtx::default();
+            let mut ctx = PluginCtx::with_active_slot(0);
             plugin
                 .request_filter(&mut session, &mut ctx)
                 .resolve()

@@ -69,7 +69,7 @@ impl DebugHeadersPlugin {
 }
 impl GatewayPlugin for DebugHeadersPlugin {
     fn name(&self) -> &'static str {
-        "DebugHeaders"
+        META.name
     }
 
     fn phases(&self) -> PluginPhases {
@@ -116,10 +116,10 @@ impl GatewayPlugin for DebugHeadersPlugin {
 
         // 3. 注入已匹配插件列表
         if self.include_plugins
-            && let Some(ref names) = ctx.plugin_names_header
+            && let Some(names) = ctx.plugin_names_header()
             && !names.is_empty()
         {
-            let _ = upstream_response.insert_header("X-Debug-Plugins", names.as_ref());
+            let _ = upstream_response.insert_header("X-Debug-Plugins", names);
         }
 
         // 4. 注入节点标识
@@ -129,7 +129,7 @@ impl GatewayPlugin for DebugHeadersPlugin {
 
         // 5. 注入上游目标地址
         if self.include_upstream
-            && let Some(ref inst) = ctx.target_instance
+            && let Some(inst) = ctx.target_instance()
         {
             let upstream_addr = format!("{}:{}", inst.ip, inst.port);
             let _ = upstream_response.insert_header("X-Debug-Upstream", upstream_addr);
@@ -142,13 +142,10 @@ impl GatewayPlugin for DebugHeadersPlugin {
 impl GatewayPluginWithConfig for DebugHeadersPlugin {
     type Config = DebugHeadersConfig;
 
-    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        galax_plugin_schema::debug_headers::validate_config(&config)
-            .map_err(crate::PluginError::from)
-    }
-
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
-        Ok(Arc::new(Self::new(config)?))
+        Ok(Arc::new(Self::new(config).map_err(|error| {
+            crate::PluginError::construction(META.name, error)
+        })?))
     }
 }
 

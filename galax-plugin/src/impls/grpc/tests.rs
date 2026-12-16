@@ -51,14 +51,17 @@ async fn test_grpc_governance_applies_grpc_timeout_to_ctx() {
         b"POST /pkg.Svc/Call HTTP/1.1\r\nHost: localhost\r\ngrpc-timeout: 750m\r\n\r\n",
     )
     .await;
-    let mut ctx = PluginCtx::default();
+    let mut ctx = PluginCtx::with_active_slot(0);
     let action = plugin
         .request_filter(&mut session, &mut ctx)
         .resolve()
         .await
         .unwrap();
     assert_eq!(action, PluginAction::Continue);
-    assert_eq!(ctx.upstream_read_timeout, Some(Duration::from_millis(750)));
+    assert_eq!(
+        ctx.upstream_read_timeout(),
+        Some(Duration::from_millis(750))
+    );
 }
 
 #[tokio::test]
@@ -74,7 +77,7 @@ async fn test_grpc_governance_status_mapping() {
     resp.insert_header("grpc-message", "Service%20Unavailable")
         .unwrap();
 
-    let mut ctx = PluginCtx::default();
+    let mut ctx = PluginCtx::with_active_slot(0);
     let mut session =
         crate::impls::test_support::mock_session(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .await;
@@ -85,7 +88,7 @@ async fn test_grpc_governance_status_mapping() {
 
     // 验证状态码被转换为 HTTP 503
     assert_eq!(resp.status.as_u16(), 503);
-    let grpc = ctx.grpc_status.as_ref().expect("应已写入 grpc_status");
-    assert_eq!(grpc.status, 14);
-    assert_eq!(grpc.message.as_deref(), Some("Service Unavailable"));
+    let grpc = ctx.grpc_status().expect("应已写入 grpc_status");
+    assert_eq!(grpc.status(), 14);
+    assert_eq!(grpc.message(), Some("Service Unavailable"));
 }

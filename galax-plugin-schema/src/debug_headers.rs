@@ -1,11 +1,10 @@
 //! 调试响应头注入插件配置类型、展示元数据与纯配置校验。
 
-use std::str::FromStr;
-
-use anyhow::anyhow;
 use http::header::HeaderName;
 use serde::Deserialize;
 use serde_json::Value;
+
+use crate::parse_header_name;
 
 fn default_trigger_header() -> String {
     "X-Debug".to_string()
@@ -59,8 +58,7 @@ pub fn compile_trigger_header(config: &DebugHeadersConfig) -> anyhow::Result<Hea
     if trimmed.is_empty() {
         anyhow::bail!("DebugHeaders 插件 trigger_header 不能为空");
     }
-    HeaderName::from_str(trimmed)
-        .map_err(|e| anyhow!("DebugHeaders trigger_header [{}] 非法: {}", trimmed, e))
+    parse_header_name(trimmed, "DebugHeaders trigger_header")
 }
 
 /// 校验调试响应头插件的配置约束。
@@ -77,7 +75,7 @@ pub fn validate_config(config: &DebugHeadersConfig) -> anyhow::Result<()> {
 /// # Errors
 /// JSON 结构不合法或触发头配置非法时返回中文错误。
 pub fn validate_config_args(args: Option<&Value>) -> anyhow::Result<()> {
-    let config = crate::parse_plugin_config::<DebugHeadersConfig>(META.name, args)?;
+    let config = crate::parse_plugin_config::<DebugHeadersConfig>(args)?;
     validate_config(&config)
 }
 

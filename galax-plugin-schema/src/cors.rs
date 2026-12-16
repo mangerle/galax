@@ -1,5 +1,6 @@
 //! Cors 插件配置类型、展示元数据与纯配置校验。
 
+use http::HeaderValue;
 use serde::Deserialize;
 
 use crate::{PluginMeta, parse_plugin_config};
@@ -25,7 +26,8 @@ pub const META: PluginMeta = PluginMeta {
 /// 校验 Cors 配置合法性。
 ///
 /// # Errors
-/// `allow_origins` 含通配符 `*` 且同时开启 `allow_credentials` 时返回中文错误。
+/// `allow_origins` 含通配符 `*` 且同时开启 `allow_credentials`，或
+/// `allow_methods` / `allow_headers` 包含非法 Header 值时返回中文错误。
 pub fn validate_cors_config(config: &CorsConfig) -> anyhow::Result<()> {
     // `*` 与 allow_credentials 是危险组合:resolve_allowed_origin 会把任意 Origin
     // 原样回显并携带 Access-Control-Allow-Credentials: true(规范禁止通配符+凭据,
@@ -36,6 +38,20 @@ pub fn validate_cors_config(config: &CorsConfig) -> anyhow::Result<()> {
             "Cors 插件配置非法:allow_origins 含通配符 * 时不允许同时开启 allow_credentials,请显式枚举来源域名"
         );
     }
+    for (label, values) in [
+        ("allow_methods", &config.allow_methods),
+        ("allow_headers", &config.allow_headers),
+    ] {
+        for value in values {
+            HeaderValue::from_str(value).map_err(|error| {
+                anyhow::anyhow!(
+                    "Cors 插件配置非法:{label} 中的值 [{}] 不是合法 Header 值: {}",
+                    value,
+                    error
+                )
+            })?;
+        }
+    }
     Ok(())
 }
 
@@ -44,7 +60,7 @@ pub fn validate_cors_config(config: &CorsConfig) -> anyhow::Result<()> {
 /// # Errors
 /// 配置反序列化失败或语义校验失败时返回中文错误。
 pub fn validate_config_args(args: Option<&serde_json::Value>) -> anyhow::Result<()> {
-    let config: CorsConfig = parse_plugin_config::<CorsConfig>(META.name, args)?;
+    let config: CorsConfig = parse_plugin_config::<CorsConfig>(args)?;
     validate_cors_config(&config)
 }
 

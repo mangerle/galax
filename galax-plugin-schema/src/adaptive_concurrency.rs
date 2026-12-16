@@ -1,9 +1,9 @@
 //! AdaptiveConcurrency 插件配置结构、展示元数据与纯配置校验。
 
-use std::str::FromStr;
-
 use http::header::HeaderName;
 use serde::Deserialize;
+
+use crate::parse_header_name;
 
 /// 最小并发下限默认值。
 pub fn default_min_concurrency() -> usize {
@@ -122,12 +122,15 @@ pub fn validate_config_fields(config: &AdaptiveConcurrencyConfig) -> anyhow::Res
     if !(400..=599).contains(&config.reject_status) {
         anyhow::bail!("reject_status 必须在 400..=599 之间");
     }
-    Ok(HeaderName::from_str(&config.priority_header)?)
+    parse_header_name(
+        &config.priority_header,
+        "AdaptiveConcurrency priority_header",
+    )
 }
 
 /// 从 JSON 参数反序列化配置并执行纯配置校验。
 pub fn validate_config_args(args: Option<&serde_json::Value>) -> anyhow::Result<()> {
-    let config = crate::parse_plugin_config::<AdaptiveConcurrencyConfig>(META.name, args)?;
+    let config = crate::parse_plugin_config::<AdaptiveConcurrencyConfig>(args)?;
     validate_config_fields(&config).map(|_| ())
 }
 

@@ -3,11 +3,8 @@ use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
     ShortCircuitHeader,
 };
-use http::HeaderValue;
-use http::header::{CONTENT_TYPE, HeaderName};
 use pingora::proxy::Session;
 use std::borrow::Cow;
-use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,25 +31,8 @@ impl MockPlugin {
     pub fn new(config: MockConfig) -> anyhow::Result<Self> {
         validate_config_fields(&config)?;
         let status = config.status.unwrap_or(200);
-
-        // 合并响应头:content_type 作为 Content-Type 默认值,headers 中已存在的同名键优先保留
-        let content_type = config
-            .content_type
-            .unwrap_or_else(|| "application/json".to_string());
-        let raw_headers = config.headers.unwrap_or_default();
-        let mut headers: Vec<ShortCircuitHeader> = Vec::with_capacity(raw_headers.len() + 1);
-        for (k, v) in raw_headers {
-            let name = HeaderName::from_str(&k)
-                .map_err(|e| anyhow::anyhow!("Mock 响应头名称 [{}] 非法: {}", k, e))?;
-            let val = HeaderValue::from_str(&v)
-                .map_err(|e| anyhow::anyhow!("Mock 响应头 [{}] 的值非法: {}", k, e))?;
-            headers.push((name, val));
-        }
-        if !headers.iter().any(|(k, _)| k == CONTENT_TYPE) {
-            let val = HeaderValue::from_str(&content_type)
-                .map_err(|e| anyhow::anyhow!("Mock content_type [{}] 非法: {}", content_type, e))?;
-            headers.push((CONTENT_TYPE, val));
-        }
+        // 响应头合并与校验统一复用 schema 层实现，确保预检与实例化判据完全一致。
+        let headers: Vec<ShortCircuitHeader> = compile_response_headers(&config)?;
 
         Ok(Self {
             status,
@@ -65,7 +45,7 @@ impl MockPlugin {
 
 impl GatewayPlugin for MockPlugin {
     fn name(&self) -> &'static str {
-        "Mock"
+        META.name
     }
 
     fn phases(&self) -> PluginPhases {
@@ -99,12 +79,10 @@ impl GatewayPlugin for MockPlugin {
 impl GatewayPluginWithConfig for MockPlugin {
     type Config = MockConfig;
 
-    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        validate_config_fields(&config).map_err(crate::PluginError::from)
-    }
-
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
-        Ok(Arc::new(MockPlugin::new(config)?))
+        Ok(Arc::new(MockPlugin::new(config).map_err(|error| {
+            crate::PluginError::construction(META.name, error)
+        })?))
     }
 }
 
@@ -113,6 +91,7 @@ crate::register_plugin!(MockPlugin, galax_plugin_schema::mock::META);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http::header::CONTENT_TYPE;
 
     #[test]
     fn test_mock_status_and_content_type_default() {

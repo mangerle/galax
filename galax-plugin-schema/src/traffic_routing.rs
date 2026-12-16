@@ -1,12 +1,11 @@
 //! TrafficRouting 插件配置类型、展示元数据与纯配置校验模块。
 
 use std::collections::HashMap;
-use std::str::FromStr;
 
 use http::header::HeaderName;
 use serde::Deserialize;
 
-use crate::{PluginMeta, parse_plugin_config};
+use crate::{PluginMeta, parse_header_name, parse_plugin_config};
 
 /// TrafficRouting 插件展示元数据。
 pub const META: PluginMeta = PluginMeta {
@@ -111,7 +110,10 @@ pub fn validate_and_parse_headers(
         if trimmed.is_empty() {
             anyhow::bail!("TrafficRouting: routing_headers 不能包含空名称");
         }
-        parsed_headers.push(HeaderName::from_str(trimmed)?);
+        parsed_headers.push(parse_header_name(
+            trimmed,
+            "TrafficRouting routing_headers",
+        )?);
     }
     Ok(parsed_headers)
 }
@@ -129,7 +131,7 @@ pub fn validate_traffic_routing_config(config: &TrafficRoutingConfig) -> anyhow:
 /// # Errors
 /// JSON 结构不符合配置 Schema 或语义校验失败时返回错误。
 pub fn validate_config_args(args: Option<&serde_json::Value>) -> anyhow::Result<()> {
-    let config: TrafficRoutingConfig = parse_plugin_config(META.name, args)?;
+    let config: TrafficRoutingConfig = parse_plugin_config(args)?;
     validate_traffic_routing_config(&config)
 }
 

@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 impl GatewayPlugin for ResponseCachePlugin {
     fn name(&self) -> &'static str {
-        "ResponseCache"
+        META.name
     }
 
     fn attach_build_context(&self, context: &PluginBuildContext) {
@@ -35,7 +35,9 @@ impl GatewayPlugin for ResponseCachePlugin {
 
     fn error_policy(&self, phase: PluginPhase) -> PluginErrorPolicy {
         match phase {
-            PluginPhase::ResponseHeader | PluginPhase::ResponseBody => PluginErrorPolicy::FailOpen,
+            PluginPhase::ResponseFilter | PluginPhase::ResponseBodyFilter => {
+                PluginErrorPolicy::FailOpen
+            }
             _ => phase.default_error_policy(),
         }
     }
@@ -52,7 +54,8 @@ impl GatewayPlugin for ResponseCachePlugin {
         }
         Ok(Some(Arc::new(Self {
             cache: self.cache.fork_shared(),
-            runtime: build_runtime(&config)?,
+            runtime: build_runtime(&config)
+                .map_err(|error| crate::PluginError::construction(META.name, error))?,
             max_memory_bytes: config.max_memory_bytes,
             max_entries: config.max_entries,
             body_budget: self.body_budget.clone(),
@@ -256,8 +259,8 @@ impl ResponseCachePlugin {
 fn request_has_auth_credentials(request: &RequestHeader, ctx: &PluginCtx) -> bool {
     request.headers.contains_key(http::header::AUTHORIZATION)
         || request.headers.contains_key(http::header::COOKIE)
-        || ctx.has_auth_credentials
-        || ctx.original_query.is_some()
+        || ctx.has_auth_credentials()
+        || ctx.original_query().is_some()
 }
 
 fn authenticated_cache_entry_can_serve(

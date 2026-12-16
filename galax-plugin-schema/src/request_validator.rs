@@ -74,7 +74,7 @@ pub const META: PluginMeta = PluginMeta {
 /// # Errors
 /// 配置反序列化失败或 Schema 校验规则不合法时返回中文错误。
 pub fn validate_config_args(args: Option<&serde_json::Value>) -> anyhow::Result<()> {
-    let config: RequestValidatorConfig = parse_plugin_config(META.name, args)?;
+    let config: RequestValidatorConfig = parse_plugin_config(args)?;
     validate_config_fields(&config)
 }
 

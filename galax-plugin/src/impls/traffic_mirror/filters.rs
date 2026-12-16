@@ -9,7 +9,7 @@ use std::str::FromStr;
 
 impl GatewayPlugin for TrafficMirrorPlugin {
     fn name(&self) -> &'static str {
-        "TrafficMirror"
+        META.name
     }
 
     fn phases(&self) -> PluginPhases {
@@ -22,7 +22,9 @@ impl GatewayPlugin for TrafficMirrorPlugin {
 
     fn error_policy(&self, phase: PluginPhase) -> PluginErrorPolicy {
         match phase {
-            PluginPhase::Request | PluginPhase::RequestBody => PluginErrorPolicy::FailOpen,
+            PluginPhase::RequestFilter | PluginPhase::RequestBodyFilter => {
+                PluginErrorPolicy::FailOpen
+            }
             _ => phase.default_error_policy(),
         }
     }
@@ -40,7 +42,7 @@ impl GatewayPlugin for TrafficMirrorPlugin {
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
         HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
-            if ctx.is_websocket || !self.should_sample() {
+            if ctx.is_websocket() || !self.should_sample() {
                 return Ok(PluginAction::Continue);
             }
             let Some(request) = self.build_mirror_request(session) else {

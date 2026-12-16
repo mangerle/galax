@@ -7,7 +7,6 @@ use pingora::proxy::Session;
 
 /// JSON 请求体流式收集前置预检参数。
 pub(super) struct JsonBodyPreflightOptions {
-    pub plugin_name: &'static str,
     pub max_body_size: usize,
     pub skip_non_identity_encoding: bool,
     pub strip_content_length: bool,
@@ -29,15 +28,14 @@ pub(super) fn prepare_json_body_pipeline(
     let req_header = session.req_header();
     if crate::is_no_body_method(&req_header.method)
         || (opts.skip_non_identity_encoding
-            && !ctx.strip_upstream_content_encoding
+            && !ctx.strip_upstream_content_encoding()
             && crate::is_non_identity_content_encoding(&req_header.headers))
         || !crate::is_json_content_type(&req_header.headers)
     {
         return Ok(false);
     }
 
-    if let Some(reject) =
-        crate::check_content_length_limit(opts.plugin_name, &req_header.headers, opts.max_body_size)
+    if let Some(reject) = crate::check_content_length_limit(&req_header.headers, opts.max_body_size)
     {
         return Err(reject);
     }
@@ -51,7 +49,7 @@ pub(super) fn prepare_json_body_pipeline(
         ctx.hint_request_body_capacity(hint);
     }
     if opts.strip_content_length {
-        ctx.strip_upstream_content_length = true;
+        ctx.mark_strip_upstream_content_length();
     }
 
     Ok(true)
@@ -64,8 +62,6 @@ pub(super) enum SharedBodyChunkOutcome {
     ShortCircuit(PluginAction),
     Ready(Bytes),
 }
-
-pub(super) type JsonBodyChunkOutcome = SharedBodyChunkOutcome;
 
 /// 统一驱动请求级共享 `SharedRequestBody`，并将中间块/空 Body/拒断归口处理。
 pub(super) fn drive_shared_body_chunk(
@@ -90,19 +86,6 @@ pub(super) fn drive_shared_body_chunk(
     }
 }
 
-/// JSON 请求体流式收集别名（复用 [`drive_shared_body_chunk`] 消除重名逻辑）。
-#[inline]
-pub(super) fn drive_shared_json_body_chunk(
-    plugin_name: &'static str,
-    max_body_size: usize,
-    budget: &BodyBudgetCell,
-    ctx: &mut PluginCtx,
-    body: &mut Option<Bytes>,
-    end_of_stream: bool,
-) -> JsonBodyChunkOutcome {
-    drive_shared_body_chunk(plugin_name, max_body_size, budget, ctx, body, end_of_stream)
-}
-
 /// 统一处理异步 `request_body_filter` 插件的阻塞线程池卸载（`spawn_blocking`）与本地快路径执行。
 ///
 /// 收敛 `WafLite`、`RequestValidator`、`RequestTransform`、`RequestDecompression` 中重复的
@@ -121,9 +104,9 @@ where
 {
     if offload {
         return HookOutput::pending(async move {
-            let result = tokio::task::spawn_blocking(work).await.map_err(|error| {
-                crate::PluginError::from_anyhow(plugin_name, op_label, anyhow::Error::new(error))
-            })?;
+            let result = tokio::task::spawn_blocking(work)
+                .await
+                .map_err(|error| crate::PluginError::execution(plugin_name, op_label, error))?;
             Ok(apply(result))
         });
     }
@@ -202,7 +185,7 @@ mod tests {
         // 构造真实 POST JSON 请求头：验证不篡改下游 Content-Length，同时共享单份 BodyBufferCollector 与配额
         let raw_req = b"POST /api/users HTTP/1.1\r\nHost: example.com\r\nContent-Type: application/json\r\nContent-Length: 16\r\n\r\n";
         let mut session = crate::impls::test_support::mock_session(raw_req).await;
-        let mut pctx = PluginCtx::default();
+        let mut pctx = PluginCtx::with_active_slot(0);
 
         for (slot, plugin) in [
             &waf as &dyn GatewayPlugin,
@@ -228,7 +211,7 @@ mod tests {
                 .is_some(),
             "不得从下游 Session 删除 Content-Length，避免破坏 Pingora BodyReader"
         );
-        assert!(pctx.strip_upstream_content_length);
+        assert!(pctx.strip_upstream_content_length());
 
         // 分块 1：由第一个插件（WafLite）收入共享缓冲器，后序插件见到占位空 Bytes 且零重复分配/扣费
         let mut body = Some(Bytes::from_static(b"{\"name\":"));
@@ -254,8 +237,8 @@ mod tests {
         }
         assert_eq!(
             budget.used_bytes(),
-            8,
-            "三插件共享缓冲，仅按单份字节占用全局预算"
+            16,
+            "共享缓冲按 Content-Length 容量提示预分配 16 字节并计入全局预算，后续分块不重复扣费"
         );
 
         // 分块 2（EOF）：WafLite 扫描 -> Validator 校验并缓存 DOM -> Transform 零重解析写回
@@ -279,7 +262,7 @@ mod tests {
         assert_eq!(
             budget.used_bytes(),
             16,
-            "流结束时三插件合计仍只占用单份请求体全局内存配额"
+            "流结束时三插件合计仍只占用单份请求体全局内存配额，不因分块追加重复计费"
         );
         let parsed: serde_json::Value = serde_json::from_slice(body.as_ref().unwrap()).unwrap();
         assert_eq!(parsed["name"], "alice");

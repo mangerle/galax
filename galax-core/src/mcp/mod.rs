@@ -173,8 +173,8 @@ impl McpSessionHandler {
         end_of_stream: bool,
         ctx: &mut ProxyCtx,
     ) {
-        let status = ctx.plugin.upstream_status.unwrap_or(200);
-        let start = ctx.plugin.upstream_start.or(ctx.plugin.request_start);
+        let status = ctx.plugin.upstream_status().unwrap_or(200);
+        let start = ctx.plugin.upstream_start().or(ctx.plugin.request_start());
         let Some(state) = ctx.mcp_ctx_mut() else {
             return;
         };

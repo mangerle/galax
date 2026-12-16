@@ -36,7 +36,7 @@ pub fn validate_config(_config: &GrpcGovernanceConfig) -> anyhow::Result<()> {
 /// # Errors
 /// JSON 结构不合法时返回中文解析错误。
 pub fn validate_config_args(args: Option<&Value>) -> anyhow::Result<()> {
-    let config = crate::parse_plugin_config::<GrpcGovernanceConfig>(META.name, args)?;
+    let config = crate::parse_plugin_config::<GrpcGovernanceConfig>(args)?;
     validate_config(&config)
 }
 

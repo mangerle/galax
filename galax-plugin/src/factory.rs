@@ -76,7 +76,7 @@ impl PluginRegistry {
         })?;
         let plugin = creator
             .create(args)
-            .map_err(|error| error.with_plugin(name).with_operation("创建"))?;
+            .map_err(|error| error.with_plugin(name))?;
         plugin.attach_build_context(context);
         Ok(plugin)
     }
@@ -94,7 +94,7 @@ impl PluginRegistry {
         })?;
         creator
             .validate(def.args.as_ref())
-            .map_err(|error| error.with_plugin(name).with_operation("校验配置"))
+            .map_err(|error| error.with_plugin(name))
     }
 }
 
@@ -109,7 +109,9 @@ pub(crate) fn registry() -> &'static PluginRegistry {
     REGISTRY.get_or_init(PluginRegistry::new)
 }
 
-/// 插件工厂统一入口。外部通过该入口无感实现动态插件创建。
+/// 内置插件工厂统一入口，按配置动态创建已编译进网关二进制内的内置插件实例。
+///
+/// 本入口不支持运行期加载外部插件；`GatewayPlugin` 属于内置插件内部契约，不是稳定第三方 SPI。
 pub fn create_plugin(def: &galax_model::PluginDefinition) -> PluginResult<Arc<dyn GatewayPlugin>> {
     registry().create(def)
 }
@@ -171,7 +173,7 @@ mod tests {
             &self,
             _args: Option<&serde_json::Value>,
         ) -> PluginResult<Arc<dyn GatewayPlugin>> {
-            Err(anyhow::anyhow!("故意失败").into())
+            Err(PluginError::construction("Failing", "故意失败"))
         }
     }
 
@@ -301,6 +303,51 @@ mod tests {
         assert!(
             err_msg.contains("missing field"),
             "期望提示 missing field, 实际: {err_msg}"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_mock_invalid_headers_via_schema_registry() {
+        let def = PluginDefinition {
+            name: "Mock".to_string(),
+            args: Some(serde_json::json!({
+                "status": 200,
+                "body": "ok",
+                "headers": {"bad header": "v"}
+            })),
+            order: 0,
+        };
+        let err = validate_plugin(&def).unwrap_err();
+        assert!(
+            matches!(err, PluginError::ConfigValidationFailed { .. }),
+            "工厂预检必须复用 schema 校验并归入配置校验失败类别，实际: {err:?}"
+        );
+        let build_err = match create_plugin(&def) {
+            Err(error) => error,
+            Ok(_) => panic!("非法 Mock 响应头应导致插件创建失败"),
+        };
+        assert!(
+            matches!(build_err, PluginError::ConstructionFailed { .. }),
+            "实例化期配置失败应归入插件创建失败类别，实际: {build_err:?}"
+        );
+    }
+
+    #[test]
+    fn create_reports_config_parse_failure_category() {
+        let def = PluginDefinition {
+            name: "ApiKey".to_string(),
+            args: Some(serde_json::json!({
+                "keys": "not-an-array"
+            })),
+            order: 0,
+        };
+        let err = match create_plugin(&def) {
+            Err(error) => error,
+            Ok(_) => panic!("非法 ApiKey 配置应导致配置解析失败"),
+        };
+        assert!(
+            matches!(err, PluginError::ConfigParseFailed { .. }),
+            "配置反序列化失败应归入配置解析失败类别，实际: {err:?}"
         );
     }
 

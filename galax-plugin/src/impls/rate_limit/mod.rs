@@ -64,11 +64,19 @@ const EVICT_MIN_INTERVAL: Duration = Duration::from_secs(1);
 ///
 /// 设计为同步决策:单机限流是纯内存操作。未来若引入分布式限流(Redis 等),
 /// 其状态存储与算法实现本质不同,应独立建模,不应强行塞入本插件。
+/// 限流模式：全局总量单桶与按 key 分桶互斥，由枚举在编译期保证非法组合不可表示。
+enum RateLimitMode {
+    /// `key: None`（总量限流）：所有请求共用一个桶，热路径绕过 DashMap 与淘汰逻辑。
+    Global(Arc<dyn RateLimiter>),
+    /// 按 `key` 维度分别计数：每个 key 从模板限流器派生独立实例。
+    Keyed(CompiledKeySpec),
+}
+
 struct RateLimitRuntimeConfig {
     /// 模板限流器,用于为新 key 克隆出配置相同、状态独立的实例。
     template: Arc<dyn RateLimiter>,
-    /// 限流 key 维度。`None` 表示不区分请求方,所有请求共用一个桶。
-    key_spec: Option<CompiledKeySpec>,
+    /// 互斥限流模式。
+    mode: RateLimitMode,
     /// 被限流时返回的状态码。
     rejected_status: u16,
     /// 被限流时返回的响应体(构建期预构建为 Bytes, 拒绝路径共享只读配置，零拷贝)。
@@ -78,8 +86,6 @@ struct RateLimitRuntimeConfig {
 pub struct RateLimitPlugin {
     /// 当前插件代际独占的不可变运行配置。
     runtime: RateLimitRuntimeConfig,
-    /// `key: None`（总量限流）专用单桶直连实例，热路径完全绕过 DashMap 与淘汰逻辑。
-    shared_limiter: Option<Arc<dyn RateLimiter>>,
     /// 插件创建时刻基准（用于将单调时间戳编码为 `AtomicU64` 毫秒）。
     created_at: Instant,
     /// key → 限流条目并发分片映射 (DashMap)。热路径通过 `get()` 分片读锁访问。
@@ -93,40 +99,34 @@ pub struct RateLimitPlugin {
 }
 
 impl RateLimitPlugin {
-    /// 根据算法规格构造模板限流器,同时完成参数合法性校验。
+    /// 根据算法规格构造模板限流器（参数校验统一委托 schema 层，避免双处维护）。
+    #[cfg(test)]
     fn build_template(spec: &AlgorithmSpec) -> anyhow::Result<Arc<dyn RateLimiter>> {
+        validate_algorithm_spec(spec)?;
+        Ok(Self::build_template_unchecked(spec))
+    }
+
+    /// 在调用方已完成配置校验的前提下直接构造算法模板。
+    fn build_template_unchecked(spec: &AlgorithmSpec) -> Arc<dyn RateLimiter> {
         match spec {
             AlgorithmSpec::TokenBucket {
                 capacity,
                 refill_rate,
-            } => {
-                if *capacity == 0 {
-                    anyhow::bail!("令牌桶 capacity 必须大于 0");
-                }
-                if *refill_rate == 0 {
-                    anyhow::bail!("令牌桶 refill_rate 必须大于 0");
-                }
-                Ok(Arc::new(TokenBucketLimiter::new(
-                    *capacity,
-                    *refill_rate as f64,
-                )))
-            }
+            } => Arc::new(TokenBucketLimiter::new(*capacity, *refill_rate as f64)),
             AlgorithmSpec::SlidingWindow {
                 window_ms,
                 max_requests,
-            } => {
-                if *window_ms == 0 {
-                    anyhow::bail!("滑动窗口 window_ms 必须大于 0");
-                }
-                if *max_requests == 0 {
-                    anyhow::bail!("滑动窗口 max_requests 必须大于 0");
-                }
-                Ok(Arc::new(SlidingWindowLimiter::new(
-                    Duration::from_millis(*window_ms),
-                    *max_requests,
-                )))
-            }
+            } => Arc::new(SlidingWindowLimiter::new(
+                Duration::from_millis(*window_ms),
+                *max_requests,
+            )),
         }
+    }
+
+    /// 将单调时钟时刻转换为相对插件创建时刻的毫秒时间戳。
+    #[inline]
+    fn elapsed_ms(&self, ts: Instant) -> u64 {
+        u64::try_from(ts.saturating_duration_since(self.created_at).as_millis()).unwrap_or(u64::MAX)
     }
 
     /// 懒清理:移除超过 `IDLE_TTL` 未活动的 entry。
@@ -135,11 +135,6 @@ impl RateLimitPlugin {
     /// 降频到 [`EVICT_MIN_INTERVAL`] 一次——若每请求都执行,攻击者只需保持
     /// 超过 `MAX_ENTRIES` 的活跃 key,就能让每个请求触发全表 retain(遍历全部
     /// 分片且无清理收益)与日志刷屏,在被限流保护的路径上叠加第二次 DoS。
-    #[inline]
-    fn elapsed_ms(&self, ts: Instant) -> u64 {
-        u64::try_from(ts.saturating_duration_since(self.created_at).as_millis()).unwrap_or(u64::MAX)
-    }
-
     fn evict_idle(&self, now: Instant) {
         // 非阻塞 try_lock: 已有并发线程正在执行驱逐时当前请求立即放行，消除请求线程阻塞排队。
         let Some(mut last) = self.last_evict.try_lock() else {
@@ -250,7 +245,7 @@ impl RateLimitPlugin {
 }
 impl GatewayPlugin for RateLimitPlugin {
     fn name(&self) -> &'static str {
-        "RateLimit"
+        META.name
     }
 
     fn phases(&self) -> PluginPhases {
@@ -264,62 +259,60 @@ impl GatewayPlugin for RateLimitPlugin {
     ) -> HookOutput<'a, PluginAction> {
         HookOutput::Ready({
             let rt = &self.runtime;
-            // 快路径：总量限流（key: None）直连单桶，零 DashMap 锁与时钟开销
-            let (key_label, decision) = if let Some(ref shared) = self.shared_limiter {
-                ("all", shared.try_acquire())
-            } else {
-                let spec = rt
-                    .key_spec
-                    .as_ref()
-                    .expect("非总量限流模式必定持有 key_spec");
-                let key_label = spec.label();
-                let now = Instant::now();
-                let now_ms = self.elapsed_ms(now);
+            // 模式由枚举表达：总量限流直连单桶，按 key 模式走分片映射与淘汰逻辑。
+            let (key_label, decision) = match &rt.mode {
+                RateLimitMode::Global(limiter) => ("all", limiter.try_acquire()),
+                RateLimitMode::Keyed(spec) => {
+                    let key_label = spec.label();
+                    let now = Instant::now();
+                    let now_ms = self.elapsed_ms(now);
 
-                if self.entry_count.load(Ordering::Relaxed) > MAX_ENTRIES {
-                    self.evict_idle(now);
+                    if self.entry_count.load(Ordering::Relaxed) > MAX_ENTRIES {
+                        self.evict_idle(now);
+                    }
+
+                    // IP 模式快路径：直接以栈值 `IpAddr` 查表，零 `ip.to_string()` 堆分配
+                    let limiter = if let CompiledKeySpec::Ip {
+                        trust_x_forwarded_for,
+                    } = spec
+                        && let Some(ip) = crate::impls::client_ip::resolve_client_ip(
+                            session,
+                            *trust_x_forwarded_for,
+                        ) {
+                        if let Some(entry) = self.ip_entries.get(&ip) {
+                            entry.last_access_ms.store(now_ms, Ordering::Relaxed);
+                            entry.limiter.clone()
+                        } else {
+                            let entry = self.ip_entries.entry(ip).or_insert_with(|| {
+                                self.entry_count.fetch_add(1, Ordering::Relaxed);
+                                Entry {
+                                    limiter: rt.template.new_instance(),
+                                    last_access_ms: AtomicU64::new(now_ms),
+                                }
+                            });
+                            entry.last_access_ms.store(now_ms, Ordering::Relaxed);
+                            entry.limiter.clone()
+                        }
+                    } else {
+                        let key: Cow<'_, str> = extract_key(spec, session);
+                        // 命中已有 key 仅使用 DashMap::get 分片共享读锁 + AtomicU64 更新活跃时间
+                        if let Some(entry) = self.entries.get(key.as_ref()) {
+                            entry.last_access_ms.store(now_ms, Ordering::Relaxed);
+                            entry.limiter.clone()
+                        } else {
+                            let entry = self.entries.entry(key.into_owned()).or_insert_with(|| {
+                                self.entry_count.fetch_add(1, Ordering::Relaxed);
+                                Entry {
+                                    limiter: rt.template.new_instance(),
+                                    last_access_ms: AtomicU64::new(now_ms),
+                                }
+                            });
+                            entry.last_access_ms.store(now_ms, Ordering::Relaxed);
+                            entry.limiter.clone()
+                        }
+                    };
+                    (key_label, limiter.try_acquire())
                 }
-
-                // IP 模式快路径：直接以栈值 `IpAddr` 查表，零 `ip.to_string()` 堆分配
-                let limiter = if let CompiledKeySpec::Ip {
-                    trust_x_forwarded_for,
-                } = spec
-                    && let Some(ip) =
-                        crate::impls::client_ip::resolve_client_ip(session, *trust_x_forwarded_for)
-                {
-                    if let Some(entry) = self.ip_entries.get(&ip) {
-                        entry.last_access_ms.store(now_ms, Ordering::Relaxed);
-                        entry.limiter.clone()
-                    } else {
-                        let entry = self.ip_entries.entry(ip).or_insert_with(|| {
-                            self.entry_count.fetch_add(1, Ordering::Relaxed);
-                            Entry {
-                                limiter: rt.template.new_instance(),
-                                last_access_ms: AtomicU64::new(now_ms),
-                            }
-                        });
-                        entry.last_access_ms.store(now_ms, Ordering::Relaxed);
-                        entry.limiter.clone()
-                    }
-                } else {
-                    let key: Cow<'_, str> = extract_key(spec, session);
-                    // 命中已有 key 仅使用 DashMap::get 分片共享读锁 + AtomicU64 更新活跃时间
-                    if let Some(entry) = self.entries.get(key.as_ref()) {
-                        entry.last_access_ms.store(now_ms, Ordering::Relaxed);
-                        entry.limiter.clone()
-                    } else {
-                        let entry = self.entries.entry(key.into_owned()).or_insert_with(|| {
-                            self.entry_count.fetch_add(1, Ordering::Relaxed);
-                            Entry {
-                                limiter: rt.template.new_instance(),
-                                last_access_ms: AtomicU64::new(now_ms),
-                            }
-                        });
-                        entry.last_access_ms.store(now_ms, Ordering::Relaxed);
-                        entry.limiter.clone()
-                    }
-                };
-                (key_label, limiter.try_acquire())
             };
 
             match decision {
@@ -367,30 +360,24 @@ impl GatewayPlugin for RateLimitPlugin {
 impl GatewayPluginWithConfig for RateLimitPlugin {
     type Config = RateLimitConfig;
 
-    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        validate_rate_limit_config(&config).map_err(crate::PluginError::from)
-    }
-
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
-        validate_rate_limit_config(&config)?;
-        let template = Self::build_template(&config.algorithm)?;
-        let key_spec = match &config.key {
-            Some(spec) => Some(spec.compile()?),
-            None => None,
-        };
-        let shared_limiter = if key_spec.is_none() {
-            Some(template.new_instance())
-        } else {
-            None
+        validate_rate_limit_config(&config)
+            .map_err(|error| crate::PluginError::validation(META.name, error))?;
+        let template = Self::build_template_unchecked(&config.algorithm);
+        let mode = match &config.key {
+            Some(spec) => RateLimitMode::Keyed(
+                spec.compile()
+                    .map_err(|error| crate::PluginError::validation(META.name, error))?,
+            ),
+            None => RateLimitMode::Global(template.new_instance()),
         };
         Ok(Arc::new(RateLimitPlugin {
             runtime: RateLimitRuntimeConfig {
                 template,
-                key_spec,
+                mode,
                 rejected_status: config.rejected_status,
                 rejected_message: bytes::Bytes::from(config.rejected_message),
             },
-            shared_limiter,
             created_at: Instant::now(),
             entries: DashMap::new(),
             ip_entries: DashMap::new(),

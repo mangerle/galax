@@ -1,11 +1,10 @@
 //! FaultInjection 插件配置结构、展示元数据与纯配置校验。
 
-use std::str::FromStr;
-
 use http::header::HeaderName;
 use serde::Deserialize;
 
 pub use crate::mock::DelaySpec;
+use crate::parse_header_name;
 
 /// 故障注入插件配置。
 #[derive(Debug, Clone, Deserialize)]
@@ -68,9 +67,7 @@ pub const META: crate::PluginMeta = crate::PluginMeta {
 
 /// 校验并解析 Header 匹配规则中的头名称，供预检与运行时构建共用。
 pub fn parse_match_header_name(name: &str) -> anyhow::Result<HeaderName> {
-    HeaderName::from_str(name).map_err(|error| {
-        anyhow::anyhow!("match_header.name [{name}] 不是合法的 HTTP 头名: {error}")
-    })
+    parse_header_name(name, "FaultInjection match_header.name")
 }
 
 /// 校验 FaultInjection 配置字段合法性（无副作用）。
@@ -111,7 +108,7 @@ pub fn validate_config_fields(config: &FaultInjectionConfig) -> anyhow::Result<(
 
 /// 从 JSON 参数反序列化配置并执行纯配置校验。
 pub fn validate_config_args(args: Option<&serde_json::Value>) -> anyhow::Result<()> {
-    let config = crate::parse_plugin_config::<FaultInjectionConfig>(META.name, args)?;
+    let config = crate::parse_plugin_config::<FaultInjectionConfig>(args)?;
     validate_config_fields(&config)
 }
 

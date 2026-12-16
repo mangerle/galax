@@ -28,7 +28,7 @@ pub(crate) struct ProxyErrorInfo<'a> {
 
 /// 注入 DNS 发现源的真实域名 Host 头。
 fn apply_dns_host_header(upstream_request: &mut RequestHeader, ctx: &ProxyCtx) {
-    if let Some(inst) = &ctx.plugin.target_instance
+    if let Some(inst) = ctx.plugin.target_instance()
         && let Some(domain) = inst.sni_host.as_deref()
     {
         let _ = upstream_request.insert_header("Host", domain);
@@ -101,10 +101,10 @@ impl RouteExecutor {
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
         apply_dns_host_header(upstream_request, ctx);
-        if ctx.plugin.strip_upstream_content_length {
+        if ctx.plugin.strip_upstream_content_length() {
             let _ = upstream_request.remove_header(http::header::CONTENT_LENGTH.as_str());
         }
-        if ctx.plugin.strip_upstream_content_encoding {
+        if ctx.plugin.strip_upstream_content_encoding() {
             let _ = upstream_request.remove_header(http::header::CONTENT_ENCODING.as_str());
         }
         if matches!(self, Self::Mcp) {
@@ -122,12 +122,12 @@ impl RouteExecutor {
     ) -> pingora::Result<()> {
         match self {
             Self::Http => {
-                if ctx.plugin.is_websocket
-                    && ctx.plugin.upstream_status == Some(101)
-                    && !ctx.plugin.has_incremented_ws_active
+                if ctx.plugin.is_websocket()
+                    && ctx.plugin.upstream_status() == Some(101)
+                    && !ctx.plugin.has_incremented_ws_active()
                 {
                     ctx.metrics.ws_active_connections.inc();
-                    ctx.plugin.has_incremented_ws_active = true;
+                    ctx.plugin.mark_ws_active_incremented();
                 }
             }
             Self::Mcp => McpSessionHandler::on_response_filter(ctx, upstream_response),
@@ -276,7 +276,7 @@ impl RouteExecutor {
         };
         peer_policy.apply_to(&mut peer);
         // 仅允许请求级超时（如 gRPC grpc-timeout）向更短方向收紧读超时，防止外部请求绕过网关上限
-        if let Some(override_read) = ctx.plugin.upstream_read_timeout {
+        if let Some(override_read) = ctx.plugin.upstream_read_timeout() {
             peer.options.read_timeout = Some(match peer.options.read_timeout {
                 Some(configured) => configured.min(override_read),
                 None => override_read,
@@ -352,10 +352,7 @@ impl RouteExecutor {
             request_id,
             plugin.name(),
             short_circuit.status,
-            ctx.plugin
-                .short_circuit_reason
-                .as_deref()
-                .unwrap_or("未提供详情")
+            ctx.plugin.short_circuit_reason().unwrap_or("未提供详情")
         );
         Err(pingora::Error::new(pingora::ErrorType::ReadError))
     }
@@ -431,10 +428,10 @@ impl RouteExecutor {
             })
             .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
         *body = None;
-        let status = ctx.plugin.upstream_status.unwrap_or(502);
+        let status = ctx.plugin.upstream_status().unwrap_or(502);
         ctx.plugin
             .mark_short_circuit(status, Some(plugin.name()), Some(failure.reason));
-        ctx.plugin.response_body_truncated = true;
+        ctx.plugin.mark_response_body_truncated();
         record_plugin_short_circuit(ctx, session, plugin.as_ref(), status);
         let request_id = ctx.plugin.ensure_request_id().to_string();
         log::warn!(
@@ -442,10 +439,7 @@ impl RouteExecutor {
             request_id,
             plugin.name(),
             status,
-            ctx.plugin
-                .short_circuit_reason
-                .as_deref()
-                .unwrap_or("未提供详情")
+            ctx.plugin.short_circuit_reason().unwrap_or("未提供详情")
         );
         Err(pingora::Error::new(pingora::ErrorType::ReadError))
     }

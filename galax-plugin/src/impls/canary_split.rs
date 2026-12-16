@@ -30,7 +30,7 @@ impl CanarySplitPlugin {
 }
 impl GatewayPlugin for CanarySplitPlugin {
     fn name(&self) -> &'static str {
-        "CanarySplit"
+        META.name
     }
 
     fn phases(&self) -> PluginPhases {
@@ -114,12 +114,10 @@ impl CanarySplitPlugin {
 impl GatewayPluginWithConfig for CanarySplitPlugin {
     type Config = CanarySplitConfig;
 
-    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        validate_canary_split_config(&config).map_err(crate::PluginError::from)
-    }
-
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
-        Ok(Arc::new(Self::new(config)?))
+        Ok(Arc::new(Self::new(config).map_err(|error| {
+            crate::PluginError::construction(META.name, error)
+        })?))
     }
 }
 
@@ -189,7 +187,7 @@ mod tests {
             sni_host: None,
         });
 
-        // 陈旧测试修复:旧实现在此复制了一份 retain+backup 逻辑(而非调用
+        // 验证调用同一份 retain+backup 逻辑(而非复制实现
         // 被测的 split()),复制版缺少实现中「baseline_count>0 才 retain」
         // 的分支,被测代码与断言脱节。直接调用 split() 与被测实现对齐。
         let raw = [inst1, inst2];

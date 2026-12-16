@@ -56,7 +56,7 @@ pub fn validate_canary_split_config(config: &CanarySplitConfig) -> anyhow::Resul
 /// # Errors
 /// JSON 结构不符合配置 Schema 或语义校验失败时返回中文错误。
 pub fn validate_config_args(args: Option<&serde_json::Value>) -> anyhow::Result<()> {
-    let config: CanarySplitConfig = parse_plugin_config(META.name, args)?;
+    let config: CanarySplitConfig = parse_plugin_config(args)?;
     validate_canary_split_config(&config)
 }
 

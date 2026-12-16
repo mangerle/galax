@@ -195,7 +195,7 @@ impl AdaptiveConcurrencyPlugin {
 
 impl GatewayPlugin for AdaptiveConcurrencyPlugin {
     fn name(&self) -> &'static str {
-        "AdaptiveConcurrency"
+        META.name
     }
 
     fn phases(&self) -> PluginPhases {
@@ -250,14 +250,10 @@ impl GatewayPlugin for AdaptiveConcurrencyPlugin {
 impl GatewayPluginWithConfig for AdaptiveConcurrencyPlugin {
     type Config = AdaptiveConcurrencyConfig;
 
-    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        validate_config_fields(&config)
-            .map(|_| ())
-            .map_err(crate::PluginError::from)
-    }
-
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
-        Ok(Arc::new(Self::new(config)?))
+        Ok(Arc::new(Self::new(config).map_err(|error| {
+            crate::PluginError::construction(META.name, error)
+        })?))
     }
 }
 

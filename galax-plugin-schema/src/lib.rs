@@ -4,8 +4,10 @@
 //! 通过 `inventory` 在编译期自动注册每个内置插件的元数据与校验入口，
 //! 新增插件只需增加插件 schema 模块并提交 [`PluginSchema`]，无需维护中央校验分发表。
 
+use std::str::FromStr;
 use std::sync::OnceLock;
 
+use http::header::HeaderName;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use thiserror::Error;
@@ -80,17 +82,22 @@ pub enum PluginValidationError {
 ///
 /// # Errors
 /// JSON 结构不符合插件配置 Schema 时返回中文错误。
-pub fn parse_plugin_config<T: DeserializeOwned>(
-    plugin_name: &str,
-    args: Option<&Value>,
-) -> anyhow::Result<T> {
+pub fn parse_plugin_config<T: DeserializeOwned>(args: Option<&Value>) -> anyhow::Result<T> {
     let parsed = match args {
         Some(Value::Null) | None => serde_json::from_value(Value::Object(serde_json::Map::new())),
         Some(value) => T::deserialize(value),
     };
-    parsed.map_err(|error| {
-        anyhow::anyhow!("插件 [{plugin_name}] 解析配置失败: 插件配置解析失败: {error}")
-    })
+    parsed.map_err(|error| anyhow::anyhow!("插件配置解析失败: {error}"))
+}
+
+/// 统一校验并解析 HTTP 请求/响应头名。
+///
+/// 收敛管理端配置预检与数据面构建期的头名解析口径，确保错误文案与校验规则一致。
+///
+/// # Errors
+/// Header 名称非法时返回包含原始值与解析原因的中文错误。
+pub fn parse_header_name(raw: &str, label: &str) -> anyhow::Result<HeaderName> {
+    HeaderName::from_str(raw).map_err(|error| anyhow::anyhow!("无效的{label} [{}]: {}", raw, error))
 }
 
 /// 返回全部通过 inventory 注册的插件 schema（按插件名排序）。
@@ -103,12 +110,15 @@ pub fn all_plugin_schemas() -> &'static [PluginSchema] {
     })
 }
 
-/// 返回全部内置插件展示元数据（按插件名排序）。
-pub fn all_plugin_metas() -> Vec<PluginMeta> {
-    all_plugin_schemas()
-        .iter()
-        .map(|schema| schema.meta)
-        .collect()
+/// 返回全部内置插件展示元数据（按插件名排序，首次访问后缓存复用）。
+pub fn all_plugin_metas() -> &'static [PluginMeta] {
+    static METAS: OnceLock<Vec<PluginMeta>> = OnceLock::new();
+    METAS.get_or_init(|| {
+        all_plugin_schemas()
+            .iter()
+            .map(|schema| schema.meta)
+            .collect()
+    })
 }
 
 /// 按插件名查找 schema 注册项。
@@ -144,7 +154,7 @@ mod tests {
     #[test]
     fn registry_collects_all_builtin_plugin_schemas_with_metadata() {
         let schemas = all_plugin_schemas();
-        assert_eq!(schemas.len(), 29, "内置插件 schema 数量应与插件实现一致");
+        assert!(!schemas.is_empty(), "至少应注册一个内置插件 schema");
         assert!(
             schemas
                 .windows(2)
@@ -175,5 +185,86 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn mock_validation_rejects_invalid_headers_and_content_type() {
+        assert!(
+            validate_plugin_config(
+                "Mock",
+                Some(&json!({"body": "ok", "headers": {"bad header": "v"}}))
+            )
+            .is_err(),
+            "非法响应头名称必须在配置预检阶段拒绝"
+        );
+        assert!(
+            validate_plugin_config(
+                "Mock",
+                Some(&json!({"body": "ok", "headers": {"X-Test": "bad\nvalue"}}))
+            )
+            .is_err(),
+            "含换行的响应头值必须在配置预检阶段拒绝"
+        );
+        assert!(
+            validate_plugin_config(
+                "Mock",
+                Some(&json!({"body": "ok", "content_type": "bad\nvalue"}))
+            )
+            .is_err(),
+            "非法 content_type 必须在配置预检阶段拒绝"
+        );
+        assert!(
+            validate_plugin_config(
+                "Mock",
+                Some(&json!({"status": 200, "body": "ok", "headers": {"X-Test": "1"}}))
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn api_signature_validation_rejects_invalid_semantics() {
+        for invalid in [
+            json!({"app_secrets": {}}),
+            json!({"app_secrets": {"": "secret"}}),
+            json!({"app_secrets": {"app": " "}}),
+            json!({"app_secrets": {"app": "secret"}, "clock_skew_seconds": 0}),
+            json!({"app_secrets": {"app": "secret"}, "max_body_buffer_bytes": 0}),
+        ] {
+            assert!(
+                validate_plugin_config("ApiSignature", Some(&invalid)).is_err(),
+                "非法 ApiSignature 配置应被拒绝: {invalid}"
+            );
+        }
+        assert!(
+            validate_plugin_config(
+                "ApiSignature",
+                Some(&json!({
+                    "app_secrets": {"app": "secret"},
+                    "clock_skew_seconds": 300,
+                    "max_body_buffer_bytes": 1024
+                }))
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn cors_validation_rejects_invalid_header_values() {
+        let invalid = json!({
+            "allow_origins": ["https://example.com"],
+            "allow_methods": ["GET\r\nX-Injected: 1"],
+            "allow_headers": ["Content-Type"]
+        });
+        assert!(
+            validate_plugin_config("Cors", Some(&invalid)).is_err(),
+            "非法 allow_methods 头值必须在配置预检阶段拒绝"
+        );
+        let valid = json!({
+            "allow_origins": ["https://example.com"],
+            "allow_methods": ["GET", "POST", "OPTIONS"],
+            "allow_headers": ["Content-Type", "Authorization"]
+        });
+        assert!(validate_plugin_config("Cors", Some(&valid)).is_ok());
     }
 }

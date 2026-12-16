@@ -205,7 +205,7 @@ impl RequestDecompressionPlugin {
 
 impl GatewayPlugin for RequestDecompressionPlugin {
     fn name(&self) -> &'static str {
-        "RequestDecompression"
+        META.name
     }
 
     fn attach_build_context(&self, context: &PluginBuildContext) {
@@ -273,8 +273,8 @@ impl GatewayPlugin for RequestDecompressionPlugin {
             ctx.hint_request_body_capacity(hint);
         }
         // 延迟到 upstream_request_filter 移除上游头部，避免破坏 Pingora 下游 BodyReader 长度计算
-        ctx.strip_upstream_content_encoding = true;
-        ctx.strip_upstream_content_length = true;
+        ctx.mark_strip_upstream_content_encoding();
+        ctx.mark_strip_upstream_content_length();
 
         ctx.set_state(RequestDecompressState {
             algo,
@@ -337,13 +337,10 @@ impl GatewayPlugin for RequestDecompressionPlugin {
 impl GatewayPluginWithConfig for RequestDecompressionPlugin {
     type Config = RequestDecompressionConfig;
 
-    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        galax_plugin_schema::request_decompression::validate_config_fields(&config)
-            .map_err(crate::PluginError::from)
-    }
-
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
-        Ok(Arc::new(Self::new(config)?))
+        Ok(Arc::new(Self::new(config).map_err(|error| {
+            crate::PluginError::construction(META.name, error)
+        })?))
     }
 }
 
@@ -408,7 +405,7 @@ mod tests {
         let plugin = RequestDecompressionPlugin::new(config).unwrap();
 
         let mut session = crate::impls::test_support::mock_empty_session();
-        let mut ctx = PluginCtx::default();
+        let mut ctx = PluginCtx::with_active_slot(0);
         ctx.set_state(RequestDecompressState {
             algo: DecompressAlgo::Gzip,
             decompressed_reservation: None,
@@ -450,7 +447,7 @@ mod tests {
 
         let mut session = crate::impls::test_support::mock_empty_session();
         {
-            let mut ctx = PluginCtx::default();
+            let mut ctx = PluginCtx::with_active_slot(0);
             ctx.set_state(RequestDecompressState {
                 algo: DecompressAlgo::Gzip,
                 decompressed_reservation: None,

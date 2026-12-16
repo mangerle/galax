@@ -151,7 +151,7 @@ fn test_waf_lite_body_chunk_buffering_and_blocking() {
     })
     .unwrap();
 
-    let mut ctx = PluginCtx::default();
+    let mut ctx = PluginCtx::with_active_slot(0);
     ctx.set_state(WafBodyState::default());
 
     // 构造两个分块的恶意请求：chunk1 = "user=admin' ", chunk2 = "OR 1=1 --"
@@ -181,7 +181,7 @@ fn test_waf_lite_body_chunk_buffering_and_blocking() {
     }
 
     // 测试正常分块请求完整放行
-    let mut ctx_safe = PluginCtx::default();
+    let mut ctx_safe = PluginCtx::with_active_slot(0);
     ctx_safe.set_state(WafBodyState::default());
 
     let mut safe_chunk1 = Some(Bytes::from_static(b"user=alice&"));
@@ -214,7 +214,7 @@ fn test_waf_lite_body_chunk_buffering_and_blocking() {
         body_limit: 10,
     })
     .unwrap();
-    let mut ctx_overflow = PluginCtx::default();
+    let mut ctx_overflow = PluginCtx::with_active_slot(0);
     ctx_overflow.set_state(WafBodyState::default());
     let mut big_chunk = Some(Bytes::from_static(b"123456789012345"));
     let act_overflow = small_waf

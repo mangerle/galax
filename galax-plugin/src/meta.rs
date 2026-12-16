@@ -1,42 +1,49 @@
-//! 内置插件元数据与注册描述符单一事实来源。
+//! 内置插件运行期注册描述符。
 //!
-//! 各插件通过 [`crate::register_plugin!`] 宏在编译期向 `inventory` 统一提交
-//! [`PluginDescriptor`]，同时注册创建器与展示元数据，彻底消除清单双源维护与漂移。
-
-use std::sync::OnceLock;
+//! 展示元数据与配置校验的单一事实源位于 `galax-plugin-schema`；本模块仅收集各插件通过
+//! [`crate::register_plugin!`] 在编译期提交的 [`PluginDescriptor`]（运行期创建器），
+//! 不再保存第二份元数据副本。
 
 use crate::traits::PluginCreator;
 
 pub use galax_plugin_schema::PluginMeta;
 
-/// 统一插件注册描述符（单一事实源：展示元数据 + 创建器）。
+/// 内置插件运行期创建器注册描述符。
 pub struct PluginDescriptor {
-    pub meta: PluginMeta,
     pub creator: &'static dyn PluginCreator,
 }
 
 inventory::collect!(PluginDescriptor);
 
-/// 返回系统内置全部插件元数据切片（由 `inventory` 在首次访问时收集并按名称排序）。
+/// 返回系统内置全部插件元数据切片（直接复用 `galax-plugin-schema` 的元数据注册表）。
 pub fn all_plugin_metas() -> &'static [PluginMeta] {
-    static METAS: OnceLock<Vec<PluginMeta>> = OnceLock::new();
-    METAS.get_or_init(|| {
-        let mut metas: Vec<PluginMeta> = inventory::iter::<PluginDescriptor>()
-            .map(|d| d.meta)
-            .collect();
-        metas.sort_by_key(|m| m.name);
-        metas
-    })
+    galax_plugin_schema::all_plugin_metas()
 }
 
 #[cfg(test)]
 mod tests {
     #[test]
-    fn plugin_metadata_matches_schema_registry() {
+    fn runtime_creator_names_match_schema_registry() {
+        let mut runtime_names: Vec<&str> = inventory::iter::<crate::PluginDescriptor>()
+            .map(|descriptor| descriptor.creator.plugin_name())
+            .collect();
+        runtime_names.sort_unstable();
+        let mut unique_names = runtime_names.clone();
+        unique_names.dedup();
         assert_eq!(
-            crate::all_plugin_metas(),
-            galax_plugin_schema::all_plugin_metas().as_slice(),
-            "插件运行时元数据必须与 galax-plugin-schema 注册元数据一致"
+            unique_names.len(),
+            runtime_names.len(),
+            "运行期插件创建器名称不得重复注册"
+        );
+
+        let mut schema_names: Vec<&str> = galax_plugin_schema::all_plugin_metas()
+            .iter()
+            .map(|meta| meta.name)
+            .collect();
+        schema_names.sort_unstable();
+        assert_eq!(
+            runtime_names, schema_names,
+            "插件运行期创建器必须与 galax-plugin-schema 注册元数据一一对应"
         );
     }
 }

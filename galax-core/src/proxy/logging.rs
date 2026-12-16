@@ -24,10 +24,10 @@ impl ProxyEngine {
 
     /// 回收活跃连接计数并记录请求次数与端到端耗时指标，返回已采集耗时供访问日志复用。
     fn record_logging_metrics(session: &Session, ctx: &mut ProxyCtx) -> Option<f64> {
-        if ctx.plugin.request_start.is_some() {
+        if ctx.plugin.request_start().is_some() {
             ctx.metrics.active_requests.dec();
         }
-        if ctx.plugin.has_incremented_ws_active {
+        if ctx.plugin.has_incremented_ws_active() {
             ctx.metrics.ws_active_connections.dec();
         }
 
@@ -40,20 +40,20 @@ impl ProxyEngine {
                 &entry.payload.metrics
             });
 
-        if !ctx.plugin.short_circuited {
+        if !ctx.plugin.is_short_circuited() {
             // fail_to_proxy 已在 logging 前设置 upstream_status;
             // 但若 fail_to_proxy 自身写响应失败,upstream_status 可能仍为 None。
             // 回退 502 而非 0:status=0 是无意义标签,污染监控面板,
             // 502(Bad Gateway)是「上游无响应」最接近的语义。
-            let status = ctx.plugin.upstream_status.unwrap_or(502);
+            let status = ctx.plugin.upstream_status().unwrap_or(502);
             metric_cache.record_request(&ctx.metrics, route, method, status);
         }
 
         // 长连接(WS/SSE GET)不记 REQUEST_DURATION:连接时长语义不符,
         // 最坏 30 分钟全部落进上限 10s 直方图的 +Inf 桶,扭曲请求耗时统计。
-        if !ctx.plugin.is_websocket
-            && !ctx.plugin.is_long_connection
-            && let Some(start) = ctx.plugin.request_start
+        if !ctx.plugin.is_websocket()
+            && !ctx.plugin.is_long_connection()
+            && let Some(start) = ctx.plugin.request_start()
         {
             let elapsed = start.elapsed().as_secs_f64();
             metric_cache.observe_duration(&ctx.metrics, route, method, elapsed);
@@ -76,9 +76,9 @@ impl ProxyEngine {
         }
 
         if let Some(lb) = ctx.resolved_lb()
-            && let Some(ref inst) = ctx.plugin.target_instance
+            && let Some(inst) = ctx.plugin.target_instance()
         {
-            let ok = e.is_none() && ctx.plugin.upstream_status.is_none_or(|s| s < 500);
+            let ok = e.is_none() && ctx.plugin.upstream_status().is_none_or(|s| s < 500);
             lb.record_passive_outcome(&inst.instance_id, ok);
         }
     }
@@ -101,23 +101,31 @@ impl ProxyEngine {
         ctx.plugin.ensure_request_id();
         let req_id = ctx.plugin.request_id_str();
         let target_service = Self::resolve_target_service(ctx);
-        let target_peer = PeerDisplay(ctx.plugin.target_instance.as_deref());
+        let target_peer = PeerDisplay(ctx.plugin.target_instance());
         let latency_ms = recorded_elapsed_secs
-            .or_else(|| ctx.plugin.request_start.map(|s| s.elapsed().as_secs_f64()))
+            .or_else(|| {
+                ctx.plugin
+                    .request_start()
+                    .map(|s| s.elapsed().as_secs_f64())
+            })
             .unwrap_or(0.0)
             * 1000.0;
         let upstream_latency_ms = ctx
             .plugin
-            .upstream_start
+            .upstream_start()
             .map(|s| s.elapsed().as_secs_f64() * 1000.0);
-        let final_status = ctx
-            .plugin
-            .upstream_status
-            .unwrap_or(if ctx.plugin.short_circuited { 200 } else { 502 });
-        let upstream_status = if ctx.plugin.short_circuited {
+        let final_status =
+            ctx.plugin
+                .upstream_status()
+                .unwrap_or(if ctx.plugin.is_short_circuited() {
+                    200
+                } else {
+                    502
+                });
+        let upstream_status = if ctx.plugin.is_short_circuited() {
             None
         } else {
-            ctx.plugin.upstream_status
+            ctx.plugin.upstream_status()
         };
 
         let client_ip = ctx.plugin.client_ip_display();
@@ -129,24 +137,17 @@ impl ProxyEngine {
             .map(|pq| pq.as_str())
             .unwrap_or_else(|| session.req_header().uri.path());
         let uri = access_log_uri(raw_uri);
-        let upstream_uri = match ctx.plugin.upstream_uri.as_deref() {
+        let upstream_uri = match ctx.plugin.upstream_uri() {
             Some(saved) => access_log_uri(saved),
             None => Cow::Borrowed(uri.as_ref()),
         };
         let route_id = ctx.route_id();
-        let grpc_status = ctx.plugin.grpc_status.as_ref().map(|g| g.status);
-        let grpc_message = ctx
-            .plugin
-            .grpc_status
-            .as_ref()
-            .and_then(|g| g.message.as_deref());
+        let grpc_status_state = ctx.plugin.grpc_status();
+        let grpc_status = grpc_status_state.map(|state| state.status());
+        let grpc_message = grpc_status_state.and_then(|state| state.message());
 
-        if let Some(ref plugin) = ctx.plugin.short_circuit_plugin {
-            let reason = ctx
-                .plugin
-                .short_circuit_reason
-                .as_deref()
-                .unwrap_or("已短路拦截");
+        if let Some(plugin) = ctx.plugin.short_circuit_plugin() {
+            let reason = ctx.plugin.short_circuit_reason().unwrap_or("已短路拦截");
             tracing::info!(
                 target: "access",
                 request_id = %req_id,
@@ -193,7 +194,7 @@ impl ProxyEngine {
         const MAX_CONNECT_RETRIES: u8 = 2;
 
         if ctx.upstream_retry_count < MAX_CONNECT_RETRIES
-            && let Some(inst) = ctx.plugin.target_instance.take()
+            && let Some(inst) = ctx.plugin.take_target_instance()
         {
             if let Some(lb) = ctx.resolved_lb() {
                 lb.record_passive_outcome(&inst.instance_id, false);
@@ -223,13 +224,13 @@ impl ProxyEngine {
         e: &pingora::Error,
         ctx: &mut ProxyCtx,
     ) -> pingora::proxy::FailToProxy {
-        if ctx.plugin.short_circuited {
+        if ctx.plugin.is_short_circuited() {
             // 插件已在请求过滤阶段完整写完短路响应(如请求体大小限制/认证 401/
             // 限流 429/CORS 预检),短路响应由 respond_short_circuit 统一写出完整
             // Content-Length + end_of_stream,连接处于可复用状态(can_reuse_downstream: true)；
             // 若为响应体过滤阶段短路截断(response_body_truncated),下游已收到部分损坏流,
             // 必须强制关闭连接(can_reuse_downstream: false),防止 HTTP/1.1 长连接串流错位。
-            let can_reuse = !ctx.plugin.response_body_truncated;
+            let can_reuse = !ctx.plugin.is_response_body_truncated();
             return pingora::proxy::FailToProxy {
                 error_code: 0,
                 can_reuse_downstream: can_reuse,
@@ -241,7 +242,7 @@ impl ProxyEngine {
         // 捕获「响应头是否已到达」:
         // - 若上游从未响应(responded=false)，记录上游错误指标并将 upstream_status 置为 502/503/504；
         // - 若响应头已成功到达(responded=true)，保留上游真实状态码(如 200)，避免因下游断开被错误覆写为 502。
-        let responded = ctx.plugin.upstream_status.is_some();
+        let responded = ctx.plugin.upstream_status().is_some();
 
         if !responded {
             let error_type = match status_code {
@@ -257,7 +258,7 @@ impl ProxyEngine {
                     &entry.payload.metrics
                 });
             metric_cache.record_upstream_error(&ctx.metrics, ctx.route_id(), error_type);
-            ctx.plugin.upstream_status = Some(status_code);
+            ctx.plugin.set_upstream_status(status_code);
         }
 
         if let Err(error) = self

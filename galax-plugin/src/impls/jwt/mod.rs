@@ -105,7 +105,7 @@ impl JwtPlugin {
 }
 impl GatewayPlugin for JwtPlugin {
     fn name(&self) -> &'static str {
-        "Jwt"
+        META.name
     }
 
     fn phases(&self) -> PluginPhases {
@@ -129,7 +129,7 @@ impl GatewayPlugin for JwtPlugin {
                 log::warn!("Jwt 插件拦截: 未提供 JWT 凭证");
                 return Ok(PluginAction::reject(401, "Unauthorized", "缺少 JWT 凭证"));
             }
-            ctx.has_auth_credentials = true;
+            ctx.set_has_auth_credentials(true);
 
             // 2. 逐个候选解码:任一通过即放行(重复参数/多来源下首个失效不再误拒)。
             //    快路径: 无 inject_claims 时用 IgnoredAny 零 JSON AST 堆内存分配验证;
@@ -207,12 +207,10 @@ impl GatewayPlugin for JwtPlugin {
 impl GatewayPluginWithConfig for JwtPlugin {
     type Config = JwtConfig;
 
-    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        galax_plugin_schema::jwt::validate_jwt_config(&config).map_err(crate::PluginError::from)
-    }
-
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
-        Ok(Arc::new(JwtPlugin::new(config)?))
+        Ok(Arc::new(JwtPlugin::new(config).map_err(|error| {
+            crate::PluginError::construction(META.name, error)
+        })?))
     }
 }
 
@@ -220,7 +218,7 @@ crate::register_plugin!(JwtPlugin, galax_plugin_schema::jwt::META);
 
 /// 从请求头(优先)或 query 参数提取 JWT。header 取值时剥离指定前缀(如 `Bearer `)。
 /// 返回全部候选 (token, 来源):header 至多一个 + query 的**所有同名取值**,
-/// 供验签阶段逐个尝试——旧实现只取第一个 query 值,重复参数(?token=stale&
+/// 供验签阶段逐个尝试——只取第一个 query 值会在重复参数(?token=stale&
 /// token=valid)时首个失效即误判 401,合法客户端或被复写 query 的代理被拒绝。
 fn extract_token(
     session: &Session,
@@ -262,13 +260,6 @@ fn extract_token(
         }
     }
     candidates
-}
-
-#[cfg(test)]
-fn parse_query_value(query: &str, name: &str) -> Option<String> {
-    query_values(query, name, false)
-        .next()
-        .map(std::borrow::Cow::into_owned)
 }
 
 /// 将 claim 值转为可注入 header 的字符串。数组取字符串元素逗号拼接(常用于 groups/roles),

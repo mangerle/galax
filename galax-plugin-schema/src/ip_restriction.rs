@@ -148,7 +148,7 @@ pub const META: PluginMeta = PluginMeta {
 /// # Errors
 /// 配置反序列化失败或名单解析校验失败时返回中文错误。
 pub fn validate_config_args(args: Option<&serde_json::Value>) -> anyhow::Result<()> {
-    let config: IpRestrictionConfig = parse_plugin_config::<IpRestrictionConfig>(META.name, args)?;
+    let config: IpRestrictionConfig = parse_plugin_config::<IpRestrictionConfig>(args)?;
     let _ = parse_ip_lists(&config)?;
     Ok(())
 }

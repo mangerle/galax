@@ -7,6 +7,8 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+use galax_plugin_schema::PluginValidationError;
+
 use crate::context::PluginCtx;
 use crate::runtime::PluginBuildContext;
 
@@ -50,25 +52,55 @@ impl<'a, T> HookOutput<'a, T> {
 }
 
 /// 插件生命周期阶段。
+///
+/// 与 [`PluginPhases`] 位掩码一一对应：`PluginPhase::bit()` 是唯一的阶段到阶段位映射，
+/// 位掩码常量均由该方法派生，避免两套阶段表达在命名与位定义上再次漂移。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PluginPhase {
-    Request,
-    RequestBody,
-    UpstreamPeer,
-    ResponseHeader,
-    ResponseBody,
-    ProxyError,
+    RequestFilter,
+    RequestBodyFilter,
+    UpstreamPeerFilter,
+    ResponseFilter,
+    ResponseBodyFilter,
+    OnProxyError,
     Logging,
 }
 
 impl PluginPhase {
+    /// 全部阶段，按生命周期顺序排列。
+    pub const ALL: [Self; 7] = [
+        Self::RequestFilter,
+        Self::UpstreamPeerFilter,
+        Self::RequestBodyFilter,
+        Self::ResponseFilter,
+        Self::ResponseBodyFilter,
+        Self::OnProxyError,
+        Self::Logging,
+    ];
+
+    /// 返回该阶段对应的阶段位标志（阶段到掩码的唯一映射）。
+    pub const fn bit(self) -> PluginPhases {
+        PluginPhases(match self {
+            Self::RequestFilter => 1 << 0,
+            Self::UpstreamPeerFilter => 1 << 1,
+            Self::RequestBodyFilter => 1 << 2,
+            Self::ResponseFilter => 1 << 3,
+            Self::ResponseBodyFilter => 1 << 4,
+            Self::OnProxyError => 1 << 5,
+            Self::Logging => 1 << 6,
+        })
+    }
+
     /// 返回该阶段默认错误策略。
     pub const fn default_error_policy(self) -> PluginErrorPolicy {
         match self {
-            Self::Request | Self::RequestBody | Self::UpstreamPeer | Self::ResponseHeader => {
-                PluginErrorPolicy::FailClosed
+            Self::RequestFilter
+            | Self::RequestBodyFilter
+            | Self::UpstreamPeerFilter
+            | Self::ResponseFilter => PluginErrorPolicy::FailClosed,
+            Self::ResponseBodyFilter | Self::OnProxyError | Self::Logging => {
+                PluginErrorPolicy::FailOpen
             }
-            Self::ResponseBody | Self::ProxyError | Self::Logging => PluginErrorPolicy::FailOpen,
         }
     }
 }
@@ -95,18 +127,23 @@ pub struct PluginPhases(u8);
 
 impl PluginPhases {
     pub const EMPTY: Self = Self(0);
-    pub const REQUEST_FILTER: Self = Self(1 << 0);
-    pub const UPSTREAM_PEER_FILTER: Self = Self(1 << 1);
-    pub const REQUEST_BODY_FILTER: Self = Self(1 << 2);
-    pub const RESPONSE_FILTER: Self = Self(1 << 3);
-    pub const RESPONSE_BODY_FILTER: Self = Self(1 << 4);
-    pub const ON_PROXY_ERROR: Self = Self(1 << 5);
-    pub const LOGGING: Self = Self(1 << 6);
+    pub const REQUEST_FILTER: Self = PluginPhase::RequestFilter.bit();
+    pub const UPSTREAM_PEER_FILTER: Self = PluginPhase::UpstreamPeerFilter.bit();
+    pub const REQUEST_BODY_FILTER: Self = PluginPhase::RequestBodyFilter.bit();
+    pub const RESPONSE_FILTER: Self = PluginPhase::ResponseFilter.bit();
+    pub const RESPONSE_BODY_FILTER: Self = PluginPhase::ResponseBodyFilter.bit();
+    pub const ON_PROXY_ERROR: Self = PluginPhase::OnProxyError.bit();
+    pub const LOGGING: Self = PluginPhase::Logging.bit();
     pub const ALL: Self = Self(0b0111_1111);
 
     /// 判断当前位掩码是否包含指定阶段标志。
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
+    }
+
+    /// 判断当前位掩码是否包含指定生命周期阶段。
+    pub const fn contains_phase(self, phase: PluginPhase) -> bool {
+        self.contains(phase.bit())
     }
 
     /// 合并两个阶段位掩码。
@@ -212,7 +249,12 @@ impl PluginAction {
     }
 }
 
-/// 统一的网关插件特征，提供与 Pingora 代理执行阶段对应的 7 个切面回调。
+/// 统一的网关内置插件特征，提供与 Pingora 代理执行阶段对应的 7 个切面回调。
+///
+/// # 稳定性边界
+/// 本特征是 `galax-plugin` **内置插件框架**的内部扩展契约，不是对外稳定 SPI：钩子直接暴露
+/// Pingora `Session` / `ResponseHeader` 与流控类型，且请求状态槽位为 crate 内闭集枚举。
+/// 外部扩展能力将通过独立的领域协议层另行设计，禁止直接依赖或复制本 trait 作为第三方接口。
 ///
 /// `request_filter` 与 `request_body_filter` 采用 [`HookOutput`] 同步优先返回值；
 /// 其余 5 个阶段全同步执行（`response_body_filter` 与 Pingora 0.9 `ProxyHttp` 同步流式契约对齐），
@@ -227,6 +269,14 @@ pub trait GatewayPlugin: Send + Sync {
     /// 声明插件实际参与的代理生命周期阶段位掩码。
     fn phases(&self) -> PluginPhases {
         PluginPhases::EMPTY
+    }
+
+    /// 声明插件是否依赖路由内置路径改写前的原始路径与 query（如 API 签名校验）。
+    ///
+    /// 默认关闭；由流水线编译期汇总为 [`CompiledPluginPipeline::needs_original_path`]，
+    /// 避免不需要原始路径的请求产生无谓字符串分配，并消除对具体插件名称的硬编码判断。
+    fn needs_original_path(&self) -> bool {
+        false
     }
 
     /// 返回插件在指定阶段的错误策略；默认由阶段安全边界决定。
@@ -258,6 +308,11 @@ pub trait GatewayPlugin: Send + Sync {
         _session: &'a mut Session,
         _ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
+        debug_assert!(
+            !self.phases().contains_phase(PluginPhase::RequestFilter),
+            "插件 [{}] 在 phases 中声明了 request_filter 阶段但未覆写对应钩子",
+            self.name()
+        );
         HookOutput::Ready(Ok(PluginAction::Continue))
     }
 
@@ -269,6 +324,11 @@ pub trait GatewayPlugin: Send + Sync {
         _end_of_stream: bool,
         _ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
+        debug_assert!(
+            !self.phases().contains_phase(PluginPhase::RequestBodyFilter),
+            "插件 [{}] 在 phases 中声明了 request_body_filter 阶段但未覆写对应钩子",
+            self.name()
+        );
         HookOutput::Ready(Ok(PluginAction::Continue))
     }
 
@@ -279,6 +339,13 @@ pub trait GatewayPlugin: Send + Sync {
         _candidates: &mut PeerCandidates<'_>,
         _ctx: &mut PluginCtx,
     ) -> PluginResult<()> {
+        debug_assert!(
+            !self
+                .phases()
+                .contains_phase(PluginPhase::UpstreamPeerFilter),
+            "插件 [{}] 在 phases 中声明了 upstream_peer_filter 阶段但未覆写对应钩子",
+            self.name()
+        );
         Ok(())
     }
 
@@ -289,6 +356,11 @@ pub trait GatewayPlugin: Send + Sync {
         _upstream_response: &mut ResponseHeader,
         _ctx: &mut PluginCtx,
     ) -> PluginResult<()> {
+        debug_assert!(
+            !self.phases().contains_phase(PluginPhase::ResponseFilter),
+            "插件 [{}] 在 phases 中声明了 response_filter 阶段但未覆写对应钩子",
+            self.name()
+        );
         Ok(())
     }
 
@@ -300,16 +372,34 @@ pub trait GatewayPlugin: Send + Sync {
         _end_of_stream: bool,
         _ctx: &mut PluginCtx,
     ) -> PluginResult<ResponseBodyAction> {
+        debug_assert!(
+            !self
+                .phases()
+                .contains_phase(PluginPhase::ResponseBodyFilter),
+            "插件 [{}] 在 phases 中声明了 response_body_filter 阶段但未覆写对应钩子",
+            self.name()
+        );
         Ok(ResponseBodyAction::Continue)
     }
 
     /// 6. 代理异常阶段通知（洋葱模型逆序退栈）。
     fn on_proxy_error(&self, _ctx: &mut PluginCtx) -> PluginResult<()> {
+        debug_assert!(
+            !self.phases().contains_phase(PluginPhase::OnProxyError),
+            "插件 [{}] 在 phases 中声明了 on_proxy_error 阶段但未覆写对应钩子",
+            self.name()
+        );
         Ok(())
     }
 
     /// 7. 请求结束阶段回调（洋葱模型逆序退栈）。
-    fn logging(&self, _session: &mut Session, _ctx: &mut PluginCtx) {}
+    fn logging(&self, _session: &mut Session, _ctx: &mut PluginCtx) {
+        debug_assert!(
+            !self.phases().contains_phase(PluginPhase::Logging),
+            "插件 [{}] 在 phases 中声明了 logging 阶段但未覆写对应钩子",
+            self.name()
+        );
+    }
 }
 
 /// 插件创建器特征，用于在工厂和注册表中校验或实例化特定插件。
@@ -326,22 +416,14 @@ pub trait PluginCreator: Send + Sync {
     fn create(&self, args: Option<&serde_json::Value>) -> PluginResult<Arc<dyn GatewayPlugin>>;
 }
 
-/// 具有强类型配置的插件特征。
+/// 具有强类型配置的内置插件特征。
+///
+/// 配置解析与语义校验统一由 `galax-plugin-schema` 的校验注册表负责
+/// （见 [`galax_plugin_schema::validate_plugin_config`]），本特征只保留运行期实例构造职责，
+/// 避免插件侧与 schema 侧维护两套校验逻辑。
 pub trait GatewayPluginWithConfig: GatewayPlugin {
     /// 插件对应的配置结构体。
     type Config: serde::de::DeserializeOwned + Send + Sync;
-
-    /// 纯配置校验。
-    ///
-    /// 默认实现不实例化插件，避免预检触发缓存、线程、网络客户端等真实副作用；
-    /// 具有语义约束的插件必须显式覆写并只做解析与规则检查。
-    fn validate_config(config: Self::Config) -> PluginResult<()>
-    where
-        Self: Sized,
-    {
-        let _ = config;
-        Ok(())
-    }
 
     /// 基于强类型配置创建插件实例。
     fn create_with_config(config: Self::Config) -> PluginResult<Arc<dyn GatewayPlugin>>
@@ -355,24 +437,13 @@ pub struct AutoPluginCreator<F> {
     _marker: std::marker::PhantomData<F>,
 }
 
-/// 零克隆反序列化插件配置（直接从 `&serde_json::Value` 解析，未提供或为 `Null` 时按空对象 `{}` 解析）。
+/// 零克隆反序列化插件配置（复用 `galax-plugin-schema` 的单一解析实现，并补充插件领域错误上下文）。
 pub fn parse_plugin_config<T: serde::de::DeserializeOwned>(
     plugin_name: &str,
     args: Option<&serde_json::Value>,
 ) -> PluginResult<T> {
-    let parsed = match args {
-        Some(serde_json::Value::Null) | None => {
-            serde_json::from_value(serde_json::Value::Object(serde_json::Map::new()))
-        }
-        Some(v) => T::deserialize(v),
-    };
-    parsed.map_err(|error| {
-        PluginError::from_anyhow(
-            plugin_name,
-            "解析配置",
-            anyhow::anyhow!("插件配置解析失败: {error}"),
-        )
-    })
+    galax_plugin_schema::parse_plugin_config(args)
+        .map_err(|error| PluginError::config_parse(plugin_name, error))
 }
 
 impl<F> AutoPluginCreator<F> {
@@ -403,40 +474,36 @@ where
     }
 
     fn validate(&self, args: Option<&serde_json::Value>) -> PluginResult<()> {
-        let config = self.parse_config(args)?;
-        F::validate_config(config)
-            .map_err(|error| error.with_plugin(self.name).with_operation("校验配置"))
+        // 配置校验唯一事实源为 galax-plugin-schema，避免插件侧与 schema 侧双轨校验漂移。
+        galax_plugin_schema::validate_plugin_config(self.name, args).map_err(|error| match error {
+            PluginValidationError::UnknownPlugin { plugin } => {
+                PluginError::UnknownPlugin { plugin }
+            }
+            PluginValidationError::InvalidConfig { message, .. } => {
+                PluginError::validation(self.name, message)
+            }
+        })
     }
 
     fn create(&self, args: Option<&serde_json::Value>) -> PluginResult<Arc<dyn GatewayPlugin>> {
         let config = self.parse_config(args)?;
-        F::create_with_config(config)
-            .map_err(|error| error.with_plugin(self.name).with_operation("创建"))
+        F::create_with_config(config).map_err(|error| error.with_plugin(self.name))
     }
 }
 
-/// 声明式向全局 `inventory` 注册一个实现 [`GatewayPluginWithConfig`] 的插件及其元数据。
+/// 声明式向全局 `inventory` 注册一个实现 [`GatewayPluginWithConfig`] 的内置插件创建器。
+///
+/// 展示元数据与配置校验统一由 `galax-plugin-schema` 持有，宏仅读取传入的 schema `META.name`
+/// 作为创建器名称，不再在插件侧保存第二份元数据副本。
 #[macro_export]
 macro_rules! register_plugin {
     ($plugin_ty:ty, $meta:expr) => {
         inventory::submit! {
             $crate::meta::PluginDescriptor {
-                meta: $meta,
-                creator: &$crate::traits::AutoPluginCreator::<$plugin_ty>::new($meta.name)
+                creator: &$crate::traits::AutoPluginCreator::<$plugin_ty>::new(($meta).name)
                     as &'static dyn $crate::traits::PluginCreator,
             }
         }
-    };
-    ($plugin_ty:ty, $name:expr, $title:expr, $description:expr, $category:expr) => {
-        $crate::register_plugin!(
-            $plugin_ty,
-            $crate::meta::PluginMeta {
-                name: $name,
-                title: $title,
-                description: $description,
-                category: $category,
-            }
-        );
     };
 }
 
@@ -471,7 +538,7 @@ pub struct CompiledPluginPipeline {
     pub on_proxy_error_filters: Arc<[SlottedPlugin]>,
     /// `logging` 阶段切片（洋葱逆序）
     pub logging_filters: Arc<[SlottedPlugin]>,
-    /// 当前流水线是否包含依赖 `PluginCtx::original_path` 的插件（避免无谓字符串分配）
+    /// 当前流水线是否包含声明 [`GatewayPlugin::needs_original_path`] 的插件（避免无谓字符串分配）
     pub needs_original_path: bool,
 }
 
@@ -504,7 +571,7 @@ impl CompiledPluginPipeline {
                 .into()
         };
 
-        let needs_original_path = plugins.iter().any(|p| p.name() == "ApiSignature");
+        let needs_original_path = plugins.iter().any(|p| p.needs_original_path());
         let plugin_names_header: Arc<str> = plugins
             .iter()
             .map(|p| p.name())
@@ -549,36 +616,81 @@ mod tests {
         }
     }
 
+    struct OriginalPathTestPlugin;
+
+    impl GatewayPlugin for OriginalPathTestPlugin {
+        fn name(&self) -> &'static str {
+            "OriginalPath"
+        }
+
+        fn needs_original_path(&self) -> bool {
+            true
+        }
+    }
+
     #[test]
     fn test_plugin_error_policy_defaults_follow_phase_boundaries() {
         assert_eq!(
-            PluginPhase::Request.default_error_policy(),
+            PluginPhase::RequestFilter.default_error_policy(),
             PluginErrorPolicy::FailClosed
         );
         assert_eq!(
-            PluginPhase::RequestBody.default_error_policy(),
+            PluginPhase::RequestBodyFilter.default_error_policy(),
             PluginErrorPolicy::FailClosed
         );
         assert_eq!(
-            PluginPhase::UpstreamPeer.default_error_policy(),
+            PluginPhase::UpstreamPeerFilter.default_error_policy(),
             PluginErrorPolicy::FailClosed
         );
         assert_eq!(
-            PluginPhase::ResponseHeader.default_error_policy(),
+            PluginPhase::ResponseFilter.default_error_policy(),
             PluginErrorPolicy::FailClosed
         );
         assert_eq!(
-            PluginPhase::ResponseBody.default_error_policy(),
+            PluginPhase::ResponseBodyFilter.default_error_policy(),
             PluginErrorPolicy::FailOpen
         );
         assert_eq!(
-            PluginPhase::ProxyError.default_error_policy(),
+            PluginPhase::OnProxyError.default_error_policy(),
             PluginErrorPolicy::FailOpen
         );
         assert_eq!(
             PluginPhase::Logging.default_error_policy(),
             PluginErrorPolicy::FailOpen
         );
+    }
+
+    struct DeclaredButUnimplementedPlugin;
+
+    impl GatewayPlugin for DeclaredButUnimplementedPlugin {
+        fn name(&self) -> &'static str {
+            "DeclaredButUnimplemented"
+        }
+
+        fn phases(&self) -> PluginPhases {
+            PluginPhases::REQUEST_FILTER
+        }
+    }
+
+    #[test]
+    fn test_phase_bits_are_unique_and_cover_all_mask() {
+        let mut combined = PluginPhases::EMPTY;
+        for phase in PluginPhase::ALL {
+            let bit = phase.bit();
+            assert!(!combined.contains(bit), "阶段位必须互不重复: {phase:?}");
+            assert!(bit.contains_phase(phase));
+            combined = combined.union(bit);
+        }
+        assert_eq!(combined, PluginPhases::ALL, "阶段位并集必须覆盖 ALL");
+    }
+
+    #[test]
+    #[should_panic(expected = "未覆写对应钩子")]
+    fn test_default_hook_rejects_declared_but_unimplemented_phase() {
+        let plugin = DeclaredButUnimplementedPlugin;
+        let mut session = crate::impls::test_support::mock_empty_session();
+        let mut ctx = PluginCtx::with_active_slot(0);
+        let _ = plugin.request_filter(&mut session, &mut ctx);
     }
 
     #[test]
@@ -610,5 +722,22 @@ mod tests {
             .map(|e| (e.plugin.name(), e.slot))
             .collect();
         assert_eq!(log_names, vec![("p2", 2), ("p1", 1), ("p0", 0)]);
+        assert!(
+            !pipeline.needs_original_path,
+            "未声明原始路径能力的插件不得触发原始路径快照"
+        );
+    }
+
+    #[test]
+    fn test_compiled_pipeline_reads_original_path_capability() {
+        let plugins: Vec<Arc<dyn GatewayPlugin>> = vec![
+            Arc::new(OrderedTestPlugin("p0")),
+            Arc::new(OriginalPathTestPlugin),
+        ];
+        let pipeline = CompiledPluginPipeline::from_plugins(plugins);
+        assert!(
+            pipeline.needs_original_path,
+            "流水线应汇总插件声明的原始路径能力"
+        );
     }
 }

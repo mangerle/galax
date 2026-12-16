@@ -62,7 +62,7 @@ impl TimeBasedAccessPlugin {
 }
 impl GatewayPlugin for TimeBasedAccessPlugin {
     fn name(&self) -> &'static str {
-        "TimeBasedAccess"
+        META.name
     }
 
     fn phases(&self) -> PluginPhases {
@@ -120,13 +120,10 @@ impl GatewayPlugin for TimeBasedAccessPlugin {
 impl GatewayPluginWithConfig for TimeBasedAccessPlugin {
     type Config = TimeBasedAccessConfig;
 
-    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        galax_plugin_schema::time_based_access::validate_config_fields(&config)
-            .map_err(crate::PluginError::from)
-    }
-
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
-        Ok(Arc::new(Self::new(config)?))
+        Ok(Arc::new(Self::new(config).map_err(|error| {
+            crate::PluginError::construction(META.name, error)
+        })?))
     }
 }
 

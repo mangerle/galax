@@ -86,7 +86,7 @@ impl CircuitBreakerPlugin {
 }
 impl GatewayPlugin for CircuitBreakerPlugin {
     fn name(&self) -> &'static str {
-        "CircuitBreaker"
+        META.name
     }
 
     fn phases(&self) -> PluginPhases {
@@ -144,7 +144,7 @@ impl GatewayPlugin for CircuitBreakerPlugin {
 
     fn on_proxy_error(&self, ctx: &mut PluginCtx) -> crate::PluginResult<()> {
         let duration_ms = ctx
-            .upstream_start
+            .upstream_start()
             .map(|t| t.elapsed().as_millis() as u64)
             .unwrap_or(0);
         let probe_snapshot = ctx
@@ -165,7 +165,7 @@ impl GatewayPlugin for CircuitBreakerPlugin {
     ) -> crate::PluginResult<()> {
         let is_failure = upstream_response.status.is_server_error();
         let duration_ms = ctx
-            .upstream_start
+            .upstream_start()
             .map(|t| t.elapsed().as_millis() as u64)
             .unwrap_or(0);
         // 高并发免锁快路径：
@@ -200,7 +200,7 @@ impl GatewayPlugin for CircuitBreakerPlugin {
     }
 
     fn logging(&self, _session: &mut Session, ctx: &mut PluginCtx) {
-        if ctx.upstream_start.is_some() {
+        if ctx.upstream_start().is_some() {
             return;
         }
         if let Some(probe) = ctx.take_state::<BreakerProbeState>() {
@@ -220,12 +220,9 @@ pub(crate) struct BreakerProbeState {
 impl GatewayPluginWithConfig for CircuitBreakerPlugin {
     type Config = CircuitBreakerConfig;
 
-    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        validate_circuit_breaker_config(&config).map_err(crate::PluginError::from)
-    }
-
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
-        let params = parse_circuit_breaker_params(&config)?;
+        let params = parse_circuit_breaker_params(&config)
+            .map_err(|error| crate::PluginError::validation(META.name, error))?;
         Ok(Arc::new(CircuitBreakerPlugin::new(params)))
     }
 }

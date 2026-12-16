@@ -12,9 +12,9 @@ use pingora::proxy::Session;
 use sha2::Digest;
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
 
+use super::parse_header_name;
 pub use galax_plugin_schema::basic_auth::*;
 
 pub struct BasicAuthPlugin {
@@ -50,21 +50,16 @@ impl BasicAuthPlugin {
         let reject_body =
             PluginAction::reject_json_bytes("UNAUTHORIZED", "Basic Authentication Required");
 
-        let inject_user_header = if let Some(ref h_name) = config.inject_user_header {
-            let hn = HeaderName::from_str(h_name)
-                .map_err(|e| anyhow::anyhow!("无效的注入 Header 名称 [{}]: {}", h_name, e))?;
-            Some(hn)
-        } else {
-            None
-        };
-
-        let inject_client_header = if let Some(ref h_name) = config.inject_client_header {
-            let hn = HeaderName::from_str(h_name)
-                .map_err(|e| anyhow::anyhow!("无效的注入 Header 名称 [{}]: {}", h_name, e))?;
-            Some(hn)
-        } else {
-            None
-        };
+        let inject_user_header = config
+            .inject_user_header
+            .as_deref()
+            .map(|h_name| parse_header_name(h_name, "注入 Header 名称"))
+            .transpose()?;
+        let inject_client_header = config
+            .inject_client_header
+            .as_deref()
+            .map(|h_name| parse_header_name(h_name, "注入 Header 名称"))
+            .transpose()?;
 
         Ok(Self {
             user_map,
@@ -150,7 +145,7 @@ fn constant_time_eq_hash(expected_hash: &[u8; 32], candidate: &str) -> bool {
 }
 impl GatewayPlugin for BasicAuthPlugin {
     fn name(&self) -> &'static str {
-        "BasicAuth"
+        META.name
     }
 
     fn phases(&self) -> PluginPhases {
@@ -165,7 +160,7 @@ impl GatewayPlugin for BasicAuthPlugin {
         HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
             let (username, client_id) = match self.authenticate(session) {
                 Some(res) => {
-                    ctx.has_auth_credentials = true;
+                    ctx.set_has_auth_credentials(true);
                     res
                 }
                 None => {
@@ -200,13 +195,10 @@ impl GatewayPlugin for BasicAuthPlugin {
 impl GatewayPluginWithConfig for BasicAuthPlugin {
     type Config = BasicAuthConfig;
 
-    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        galax_plugin_schema::basic_auth::validate_config_fields(&config)
-            .map_err(crate::PluginError::from)
-    }
-
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
-        Ok(Arc::new(Self::new(config)?))
+        Ok(Arc::new(Self::new(config).map_err(|error| {
+            crate::PluginError::construction(META.name, error)
+        })?))
     }
 }
 

@@ -136,7 +136,7 @@ pub fn validate_waf_lite_config(config: &WafLiteConfig) -> anyhow::Result<()> {
 /// # Errors
 /// 配置反序列化失败或语义校验失败时返回中文错误。
 pub fn validate_config_args(args: Option<&serde_json::Value>) -> anyhow::Result<()> {
-    let config: WafLiteConfig = parse_plugin_config::<WafLiteConfig>(META.name, args)?;
+    let config: WafLiteConfig = parse_plugin_config::<WafLiteConfig>(args)?;
     validate_waf_lite_config(&config)
 }
 

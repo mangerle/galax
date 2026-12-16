@@ -147,7 +147,7 @@ impl ConcurrencyLimitPlugin {
 }
 impl GatewayPlugin for ConcurrencyLimitPlugin {
     fn name(&self) -> &'static str {
-        "ConcurrencyLimit"
+        META.name
     }
 
     fn phases(&self) -> PluginPhases {
@@ -159,11 +159,13 @@ impl GatewayPlugin for ConcurrencyLimitPlugin {
         args: Option<&serde_json::Value>,
     ) -> crate::PluginResult<Option<Arc<dyn GatewayPlugin>>> {
         let cfg: ConcurrencyLimitConfig = crate::parse_plugin_config("ConcurrencyLimit", args)?;
-        validate_config_fields(&cfg)?;
+        validate_config_fields(&cfg)
+            .map_err(|error| crate::PluginError::validation(META.name, error))?;
         if cfg.key_type != self.key_type || cfg.trust_x_forwarded_for != self.trust_xff {
             return Ok(None);
         }
-        let mut plugin = Self::new(cfg)?;
+        let mut plugin =
+            Self::new(cfg).map_err(|error| crate::PluginError::construction(META.name, error))?;
         plugin.global_counter = self.global_counter.clone();
         plugin.ip_table = self.ip_table.clone();
         Ok(Some(Arc::new(plugin)))
@@ -258,12 +260,10 @@ impl GatewayPlugin for ConcurrencyLimitPlugin {
 impl GatewayPluginWithConfig for ConcurrencyLimitPlugin {
     type Config = ConcurrencyLimitConfig;
 
-    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        validate_config_fields(&config).map_err(crate::PluginError::from)
-    }
-
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
-        Ok(Arc::new(Self::new(config)?))
+        Ok(Arc::new(Self::new(config).map_err(|error| {
+            crate::PluginError::construction(META.name, error)
+        })?))
     }
 }
 

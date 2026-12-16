@@ -44,7 +44,7 @@ impl GrpcGovernancePlugin {
                 .get("grpc-message")
                 .and_then(|v| v.to_str().ok())
                 .map(galax_model::url_util::percent_decode);
-            ctx.grpc_status = Some(GrpcStatusState {
+            ctx.set_grpc_status(GrpcStatusState {
                 status: code,
                 message,
             });
@@ -56,7 +56,7 @@ impl GrpcGovernancePlugin {
 
 impl GatewayPlugin for GrpcGovernancePlugin {
     fn name(&self) -> &'static str {
-        "GrpcGovernance"
+        META.name
     }
 
     fn phases(&self) -> PluginPhases {
@@ -80,7 +80,7 @@ impl GatewayPlugin for GrpcGovernancePlugin {
             && let Some(duration) = parse_grpc_timeout(timeout_str)
             && !duration.is_zero()
         {
-            ctx.upstream_read_timeout = Some(duration);
+            ctx.set_upstream_read_timeout(duration);
             if self.log_details {
                 log::debug!("GrpcGovernance: 应用 gRPC 上游超时上限: {:?}", duration);
             }
@@ -99,14 +99,19 @@ impl GatewayPlugin for GrpcGovernancePlugin {
             if self.status_mapping && grpc_status != GrpcStatusCode::Ok {
                 let http_code = grpc_status.to_http_status();
                 if let Ok(status) = http::StatusCode::from_u16(http_code) {
-                    upstream_response.set_status(status)?;
+                    upstream_response.set_status(status).map_err(|error| {
+                        crate::PluginError::execution(
+                            self.name(),
+                            "response_filter",
+                            format!("设置 gRPC 映射状态码失败: {error:?}"),
+                        )
+                    })?;
                 }
             }
             if self.log_details && grpc_status != GrpcStatusCode::Ok {
                 let msg = ctx
-                    .grpc_status
-                    .as_ref()
-                    .and_then(|s| s.message.as_deref())
+                    .grpc_status()
+                    .and_then(|s| s.message())
                     .unwrap_or_else(|| grpc_status.description_zh());
                 log::warn!(
                     "GrpcGovernance: 上游 gRPC 响应业务错误 [{} ({}): {}]",
@@ -122,12 +127,11 @@ impl GatewayPlugin for GrpcGovernancePlugin {
 
     fn logging(&self, _session: &mut Session, ctx: &mut PluginCtx) {
         if self.log_details
-            && let Some(grpc) = ctx.grpc_status.as_ref()
+            && let Some(grpc) = ctx.grpc_status()
         {
-            let grpc_status = GrpcStatusCode::from_u32(grpc.status);
+            let grpc_status = GrpcStatusCode::from_u32(grpc.status());
             let msg = grpc
-                .message
-                .as_deref()
+                .message()
                 .unwrap_or_else(|| grpc_status.description_zh());
             log::debug!(
                 "GrpcGovernance: 请求 [{}] gRPC 状态: {} ({} - \"{}\")",
@@ -143,12 +147,10 @@ impl GatewayPlugin for GrpcGovernancePlugin {
 impl GatewayPluginWithConfig for GrpcGovernancePlugin {
     type Config = GrpcGovernanceConfig;
 
-    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        galax_plugin_schema::grpc::validate_config(&config).map_err(crate::PluginError::from)
-    }
-
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
-        Ok(Arc::new(GrpcGovernancePlugin::new(config)?))
+        Ok(Arc::new(GrpcGovernancePlugin::new(config).map_err(
+            |error| crate::PluginError::construction(META.name, error),
+        )?))
     }
 }
 

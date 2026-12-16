@@ -115,7 +115,7 @@ impl CompressionPlugin {
 }
 impl GatewayPlugin for CompressionPlugin {
     fn name(&self) -> &'static str {
-        "Compression"
+        META.name
     }
 
     fn phases(&self) -> PluginPhases {
@@ -235,12 +235,10 @@ impl CompressionPlugin {
 impl GatewayPluginWithConfig for CompressionPlugin {
     type Config = CompressionConfig;
 
-    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        validate_compression_config(&config).map_err(crate::PluginError::from)
-    }
-
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
-        Ok(Arc::new(Self::new(config)?))
+        Ok(Arc::new(Self::new(config).map_err(|error| {
+            crate::PluginError::construction(META.name, error)
+        })?))
     }
 }
 

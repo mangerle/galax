@@ -1,6 +1,8 @@
 # Galax 插件使用文档
 
-本文档面向网关配置者,逐一说明 Galax 内置插件的作用、执行阶段、配置参数与使用示例。关于插件的架构原理(特征接口、注册工厂、合并排序逻辑),请参阅 [插件设计文档](./plugin_design.md)。
+本文档面向网关配置者,逐一说明 Galax 当前内置插件的作用、执行阶段、配置参数与使用示例。关于插件的架构原理(内部特征接口、元数据与校验单一事实源、注册与流水线编译),请参阅 [插件设计文档](./plugin_design.md)。
+
+> 定位说明:当前插件均为编译期链接的内置插件,`GatewayPlugin` 属于内部契约,不是第三方动态扩展 SPI。配置字段语义以 `galax-plugin-schema` 中的配置结构体与纯校验实现为准。
 
 ---
 
@@ -37,130 +39,81 @@
 | :--- | :--- | :--- |
 | `Header` | request_filter / response_filter | 统一请求头与响应头增删改(整合原 Add/Set/Remove 头操作) |
 | `RateLimit` | request_filter | 单机限流(令牌桶 / 滑动窗口) |
-| `ConcurrencyLimit` | request_filter / logging | 并发连接数限制(单机 / IP 维度) |
-| `AdaptiveConcurrency` | request_filter / logging | 自适应并发限流(基于梯度/最小 RTT 动态调窗) |
-| `CircuitBreaker` | request_filter / response_filter | 熔断降级(失败率 / 慢调用率) |
-| `TrafficRouting` | request_filter / upstream_peer_filter | 全链路流量路由与泳道染色(整合原灰度发布、染色与泳道隔离) |
-| `CanarySplit` | upstream_peer_filter | 金丝雀分流(按权重/标签分流至灰度服务) |
-| `TrafficMirror` | request_filter / request_body_filter | 流量镜像(异步影子流量复制至指定上游) |
+| `ConcurrencyLimit` | request_filter / logging | 并发限制(全局 / 客户端 IP 维度) |
+| `AdaptiveConcurrency` | request_filter / logging | 自适应并发限流(基于 CPU 水位与延迟梯度动态调窗) |
+| `CircuitBreaker` | request_filter / response_filter / on_proxy_error / logging | 熔断降级(失败率 / 慢调用率) |
+| `TrafficRouting` | request_filter / upstream_peer_filter | 全链路流量路由与泳道染色 |
+| `CanarySplit` | upstream_peer_filter | 金丝雀按比例切流(按实例 metadata 标签与权重) |
+| `TrafficMirror` | request_filter / request_body_filter | 流量镜像(异步影子流量复制至指定目标) |
 | `GrpcGovernance` | request_filter / response_filter / logging | gRPC 超时收敛、状态码提取与错误映射 |
 | `Redirect` | request_filter | 静态重定向(3xx) |
-| `IPRestriction` | request_filter | IP 黑白名单(支持 CIDR) |
-| `TimeBasedAccess` | request_filter | 时段访问控制(日期范围/每周/特定日期) |
-| `WafLite` | request_filter / request_body_filter | 轻量 Web 应用防火墙(SQLi/XSS/路径穿越拦截) |
+| `IPRestriction` | request_filter | IP 黑白名单(支持 IPv4/IPv6 与 CIDR) |
+| `TimeBasedAccess` | request_filter | 时段访问控制(时间点/时间段/每周/特定日期) |
+| `WafLite` | request_filter / request_body_filter | 轻量 Web 应用防火墙(SQLi/XSS/路径穿越等) |
 | `Cors` | request_filter / response_filter | 跨域资源共享(CORS) |
 | `BodySizeLimit` | request_filter / request_body_filter / response_body_filter | 请求体与响应体大小限制(支持 chunked 流式累计) |
 | `ResponseCache` | request_filter / response_filter / response_body_filter | HTTP 响应缓存(RFC 7234 兼容，降低后端压力) |
-| `Compression` | response_filter / response_body_filter | 响应体流式压缩(Gzip / Brotli / Zstd / Deflate) |
-| `RequestDecompression` | request_filter / request_body_filter | 请求体流式解压缩(自动还原 Gzip/Zstd 报文) |
-| `ApiSignature` | request_filter | API 签名验签(HMAC-SHA256) |
+| `Compression` | response_filter | 响应体压缩(Gzip / Brotli / Zstd 协商) |
+| `RequestDecompression` | request_filter / request_body_filter | 请求体有界解压(支持 Gzip / Brotli / Zstd 防御 Zip Bomb) |
+| `ApiSignature` | request_filter / request_body_filter | API 签名验签(HMAC-SHA256 与可选请求体摘要) |
 | `Jwt` | request_filter | JWT 鉴权(签名/声明校验 + claims 注入) |
 | `ApiKey` | request_filter | API Key 鉴权(支持多 Header/Query 提取与 Client ID 注入) |
 | `BasicAuth` | request_filter | Basic Auth 账密鉴权(支持 WWW-Authenticate 401 提示与用户名注入) |
-| `RequestValidator` | request_filter / request_body_filter | 请求参数与请求体 JSON Schema 规范校验 |
-| `RequestTransform` | request_filter / request_body_filter | 请求体/URI 结构化转换(JSON 增删改字段) |
-| `ResponseTransform` | response_filter / response_body_filter | 响应体结构化转换(JSON 增删改字段) |
+| `RequestValidator` | request_filter / request_body_filter | 请求体 JSON Schema 规范校验 |
+| `RequestTransform` | request_filter / request_body_filter | 请求体 JSON 结构化转换(增删改字段) |
+| `ResponseTransform` | response_filter / response_body_filter | 响应体 JSON 结构化转换(增删改字段) |
 | `Mock` | request_filter | 模拟挡板响应(按预设状态码、响应头与数据短路返回) |
 | `FaultInjection` | request_filter | 故障注入演练(按概率或条件注入固定/随机延迟与 HTTP 错误码) |
-| `RequestId` | request_filter | 请求 ID 生成与透传 |
-| `ClientIp` | request_filter | 真实客户端 IP 提取与重写 |
+| `RequestId` | request_filter / response_filter | 请求 ID 生成与透传 |
 | `DebugHeaders` | request_filter / response_filter | 诊断响应头注入(网关耗时、路由 ID、上游地址) |
 
-> 四个执行阶段的含义见 [附录 A](#附录-a执行阶段说明)。
+> 七个执行阶段的含义见 [附录 A](#附录-a执行阶段说明)。
 
----
+## 3. Header 插件(请求头与响应头统一修饰)
 
-## 3. 请求头处理插件
+`Header` 在 `request_filter` 与 `response_filter` 阶段按规则增删改头。规则通过 `target` 字段区分请求或响应,插件在构建期按目标阶段分桶,运行期只执行对应规则,不拦截请求。
 
-`AddRequestHeader` / `SetRequestHeader` / `RemoveRequestHeader` 三个插件结构一致,均在 `request_filter` 阶段操作请求头,均不拦截请求。
+**执行阶段**: request_filter / response_filter(由规则中的 target 动态声明)
 
-| 插件名称 | 作用 | 参数字段 |
-| :--- | :--- | :--- |
-| `AddRequestHeader` | 追加请求头,若同名头已存在则**追加并存**(`append`) | `headers`: 键值对 Map |
-| `SetRequestHeader` | 设置请求头,若同名头已存在则**覆盖**(`insert`) | `headers`: 键值对 Map |
-| `RemoveRequestHeader` | 删除指定请求头 | `keys`: 头名称字符串数组 |
-
-### 配置参数
-
-**AddRequestHeader / SetRequestHeader**
+**配置参数**
 
 | 参数 | 类型 | 是否必填 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `headers` | Map<String, String> | 是 | 要添加/设置的请求头键值对。键须为合法 Header 名,值须为合法 Header 值。 |
+| `rules` | Array<Object> | 是 | 头修饰规则列表。 |
 
-**RemoveRequestHeader**
+单条规则字段:
 
-| 参数 | 类型 | 是否必填 | 说明 |
+| 字段 | 类型 | 是否必填 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `keys` | Vec<String> | 是 | 要删除的请求头名称列表。 |
+| `action` | String | 是 | `add`(追加)、`set`(覆盖)或 `remove`(删除)。 |
+| `target` | String | 是 | `request`(请求)或 `response`(响应)。 |
+| `name` | String | 是 | 合法 HTTP Header 名称。 |
+| `value` | String | 条件必填 | `add` / `set` 必填且须为合法 Header 值;`remove` 可省略。 |
 
-### 配置示例
+**配置示例**
 
 ```yaml
-# 追加请求头(透传网关内部追踪信息,不覆盖已有值)
-- name: "AddRequestHeader"
+- name: "Header"
   args:
-    headers:
-      X-Gateway-Name: "Galax"
-
-# 覆盖设置请求头
-- name: "SetRequestHeader"
-  args:
-    headers:
-      X-Forwarded-By: "Galax-Gateway"
-
-# 删除请求头(剥离客户端敏感信息)
-- name: "RemoveRequestHeader"
-  args:
-    keys:
-      - "X-Internal-Token"
-      - "Cookie"
+    rules:
+      - action: "set"
+        target: "request"
+        name: "X-Forwarded-By"
+        value: "Galax-Gateway"
+      - action: "remove"
+        target: "request"
+        name: "X-Internal-Token"
+      - action: "add"
+        target: "response"
+        name: "X-Gateway"
+        value: "Galax"
 ```
 
 ---
 
-## 4. 响应头处理插件
+## 4. 旧头插件名称迁移说明
 
-`AddResponseHeader` / `SetResponseHeader` / `RemoveResponseHeader` 与请求头三件套结构对称,在 `response_filter` 阶段操作**上游返回的响应头**。
-
-| 插件名称 | 作用 | 参数字段 |
-| :--- | :--- | :--- |
-| `AddResponseHeader` | 追加响应头(同名并存) | `headers`: 键值对 Map |
-| `SetResponseHeader` | 设置响应头(同名覆盖) | `headers`: 键值对 Map |
-| `RemoveResponseHeader` | 删除响应头 | `keys`: 头名称字符串数组 |
-
-### 配置参数
-
-**AddResponseHeader / SetResponseHeader**
-
-| 参数 | 类型 | 是否必填 | 说明 |
-| :--- | :--- | :--- | :--- |
-| `headers` | Map<String, String> | 是 | 要添加/设置的响应头键值对。 |
-
-**RemoveResponseHeader**
-
-| 参数 | 类型 | 是否必填 | 说明 |
-| :--- | :--- | :--- | :--- |
-| `keys` | Vec<String> | 是 | 要删除的响应头名称列表。 |
-
-### 配置示例
-
-```yaml
-# 全局为所有响应打上网关标记
-- name: "AddResponseHeader"
-  args:
-    headers:
-      X-Gateway: "Galax"
-      X-Processed-By: "Galax-Gateway"
-  order: -100
-
-# 删除上游泄露的响应头
-- name: "RemoveResponseHeader"
-  args:
-    keys:
-      - "Server"
-      - "X-Powered-By"
-```
+早期的 `AddRequestHeader` / `SetRequestHeader` / `RemoveRequestHeader` 与 `AddResponseHeader` / `SetResponseHeader` / `RemoveResponseHeader` 已合并为统一的 `Header` 插件,配置中不应再使用旧插件名,否则会被识别为未知插件。
 
 ---
 
@@ -192,7 +145,7 @@
 
 | type | 参数 | 说明 |
 | :--- | :--- | :--- |
-| `Ip` | 无 | 按客户端 IP 分别计数。提取顺序:`X-Forwarded-For` 首个 IP → `X-Real-IP` → TCP 直连 IP。 |
+| `Ip` | `trust_x_forwarded_for`: bool(默认 false) | 按客户端 IP 分别计数。默认仅取 TCP 直连地址;显式开启信任后按 `X-Forwarded-For` 从右向左首个合法 IP -> `X-Real-IP` -> TCP 直连地址回落。 |
 | `Header` | `name`: String(必填) | 按指定请求头的值分别计数,如 `X-User-Id`。 |
 
 > **两个正交维度**:
@@ -244,9 +197,9 @@
 
 **作用**:在滑动窗口内统计上游的失败率(5xx)与慢调用率,超阈值时熔断并短路返回降级响应;冷却期过后进入半开探测,探测成功则恢复。
 
-**执行阶段**:request_filter(熔断开启时短路拦截) / response_filter(读取 `ctx.request_start` 计算耗时,统计失败与慢调用,驱动状态机)
+**执行阶段**:request_filter(熔断开启时短路拦截) / response_filter(统计响应结果与耗时,驱动状态机) / on_proxy_error(连接层失败统计) / logging(探测请求异常收尾)
 
-**状态机**:Closed(正常)→ Open(熔断)→ HalfOpen(半开探测)→ Closed。
+**状态机**:Closed(正常)-> Open(熔断)-> HalfOpen(半开探测)-> Closed。
 
 **配置参数**
 
@@ -254,22 +207,24 @@
 | :--- | :--- | :--- | :--- | :--- |
 | `failure_rate_threshold` | f64 | 否 | `0.5` | 失败率阈值(0~1),达到即触发熔断。 |
 | `slow_call_rate_threshold` | f64 | 否 | `0.5` | 慢调用率阈值(0~1),达到即触发熔断。 |
-| `slow_call_duration_ms` | u64 | 否 | `1000` | 慢调用判定阈值(毫秒),耗时 ≥ 该值视为慢调用。 |
+| `slow_call_duration_ms` | u64 | 否 | `1000` | 慢调用判定阈值(毫秒),耗时 >= 该值视为慢调用。 |
 | `sliding_window_size` | usize | 否 | `20` | 滑动窗口大小(最近 N 次调用记录)。 |
 | `minimum_number_of_calls` | usize | 否 | `10` | 窗口内至少累计 N 次调用才开始计算阈值,避免冷启动误判。 |
-| `wait_duration_in_open_state` | u64 | 否 | `15` | 熔断开启后的冷却时长(**秒**),过后进入 HalfOpen。 |
-| `fallback_status` | u16 | 否 | `503` | 熔断时短路返回的状态码。 |
+| `wait_duration_in_open_state` | u64 | 否 | `15` | 熔断开启后的冷却时长(秒),过后进入 HalfOpen。 |
+| `probe_timeout_ms` | u64 | 否 | `5000` | HalfOpen 探测请求的超时时间(毫秒)。 |
+| `half_open_success_threshold` | usize | 否 | `3` | HalfOpen 连续探测成功恢复 Closed 所需的次数。 |
+| `fallback_status` | u16 | 否 | `503` | 熔断时短路返回的状态码(必须落在 300..=599)。 |
 | `fallback_body` | String | 否 | 内置 JSON | 熔断时短路返回的响应体。 |
 
-> **判定规则**:仅当窗口内累计调用数 ≥ `minimum_number_of_calls` 时,若 `失败率 ≥ failure_rate_threshold` **或** `慢调用率 ≥ slow_call_rate_threshold`,则状态切为 Open。HalfOpen 状态下需连续 **3 次**探测成功才恢复 Closed(任一次失败/慢调用则重回 Open)。
+> **判定规则**:仅当窗口内累计调用数 >= `minimum_number_of_calls` 时,若 `失败率 >= failure_rate_threshold` **或** `慢调用率 >= slow_call_rate_threshold`,则状态切为 Open。HalfOpen 状态下需连续 `half_open_success_threshold` 次探测成功才恢复 Closed(任一次失败/慢调用则重回 Open)。
 
 **配置示例**
 
 ```yaml
 - name: "CircuitBreaker"
   args:
-    failure_rate_threshold: 0.5        # 失败率 ≥ 50% 触发熔断
-    slow_call_rate_threshold: 0.6      # 慢调用率 ≥ 60% 触发熔断
+    failure_rate_threshold: 0.5        # 失败率 >= 50% 触发熔断
+    slow_call_rate_threshold: 0.6      # 慢调用率 >= 60% 触发熔断
     slow_call_duration_ms: 800         # 超过 800ms 视为慢调用
     sliding_window_size: 20            # 统计最近 20 次调用
     minimum_number_of_calls: 10        # 至少 10 次调用才开始判定
@@ -279,38 +234,52 @@
 ```
 
 **注意事项**
-- 慢调用耗时直接读取 `GatewayCtx.request_start`(由网关在 `early_request_filter` 阶段埋点),在 `response_filter` 计算 `elapsed` 得出,无需请求头带外传递。
+- 慢调用耗时读取 `PluginCtx::upstream_start`(请求体发送完成、即将发往上游时由网关埋点),在响应阶段计算耗时,不依赖请求头带外传递。
 - 熔断为单机状态,每个网关实例独立维护状态机。
 
 ---
 
-### 5.3 GrayRelease(灰度发布)
+### 5.3 TrafficRouting(全链路流量路由与染色)
 
-**作用**:在 `upstream_peer_filter` 阶段,根据请求头中的灰度标签值,从可用实例列表中只保留 `tags` 包含该值的实例,实现灰度路由。
+**作用**:统一灰度发布、全链路流量染色与泳道隔离。请求阶段根据规则匹配并确定流量标签,向下游透传承载标签的请求头与 W3C Baggage;选点阶段按上游实例 metadata 标签筛选候选节点,并支持级联回退与全量兜底。
 
-**执行阶段**:upstream_peer_filter
+**执行阶段**:request_filter / upstream_peer_filter
 
 **配置参数**
 
-| 参数 | 类型 | 是否必填 | 说明 |
-| :--- | :--- | :--- | :--- |
-| `header_name` | String | 是 | 用于识别灰度标签的请求头名称,如 `X-Beta`。 |
-
-**工作机制**
-- 若请求**携带** `header_name` 指定的头,则取出其值作为灰度标签,**仅保留** `tags` 列表中包含该标签的实例。
-- 若请求**未携带**该头,则**不做过滤**,所有实例均可用(即走正常流量)。
+| 参数 | 类型 | 是否必填 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| `meta_key` | String | 否 | `"lane"` | 上游物理实例 metadata 中对应的流量标签 Key。 |
+| `rules` | Array<Object> | 否 | `[]` | 路由与染色规则,按 `order` 升序匹配;包含 `name`、`target_tag`、`order`、`headers`/`query`/`cookies` 匹配条件与可选 `percentage`。 |
+| `default_tag` | String | 否 | 无 | 未匹配任何规则时的默认流量标签。 |
+| `fallback_chains` | Map<String, Array<String>> | 否 | `{}` | 针对特定标签的级联回退顺序映射。 |
+| `default_fallback_chain` | Array<String> | 否 | `[]` | 未单独配置时的全局默认级联回退链。 |
+| `inject_headers` | bool | 否 | `true` | 是否自动注入透传染色头与 W3C Baggage。 |
+| `routing_headers` | Array<String> | 否 | `["x-traffic-lane", "x-traffic-color", "x-gray-version", "baggage"]` | 提取与透传使用的请求头列表(别名 `lane_headers`)。 |
+| `auto_fallback` | bool | 否 | `true` | 级联回退链均无可用节点时是否自动回落全量健康实例;设为 `false` 时返回 503。 |
 
 **配置示例**
 
 ```yaml
-- name: "GrayRelease"
+- name: "TrafficRouting"
   args:
-    header_name: "X-Beta"
+    meta_key: "lane"
+    rules:
+      - name: "灰度泳道"
+        target_tag: "gray"
+        order: 1
+        headers:
+          X-Traffic-Lane:
+            exact: "gray"
+    default_tag: "baseline"
+    fallback_chains:
+      gray: ["staging", "baseline"]
+    auto_fallback: true
 ```
 
 **注意事项**
-- 实例的 `tags` 来源于服务注册中心(`ServiceInstance.tags`)。
-- 若灰度标签匹配后实例列表为空,负载均衡阶段将无可用节点,需配合注册中心保证灰度实例存在。
+- `meta_key` 不能为空,`routing_headers` 不能包含空名称或非法 HTTP 头名。
+- 实例的标签来自服务实例 metadata;若目标标签无可用节点且 `auto_fallback=false`,选点阶段将返回 503。
 
 ---
 
@@ -345,36 +314,39 @@
 
 ### 6.1 IPRestriction(IP 黑白名单)
 
-**作用**:在 `request_filter` 阶段基于客户端 IP 进行访问控制,支持精确 IP 与 IPv4 CIDR 网段匹配,不满足则短路返回 `403`。
+**作用**:在 `request_filter` 阶段基于客户端 IP 进行访问控制,支持 IPv4/IPv6 单 IP 与 CIDR 网段匹配,不满足则短路返回 `403`。
 
 **执行阶段**:request_filter
 
 **配置参数**
 
-| 参数 | 类型 | 是否必填 | 说明 |
-| :--- | :--- | :--- | :--- |
-| `allow_list` | Vec<String> | 否 | 白名单列表。配置后,仅命中白名单的 IP 可通过。 |
-| `deny_list` | Vec<String> | 否 | 黑名单列表。命中黑名单的 IP 直接拒绝。 |
+| 参数 | 类型 | 是否必填 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| `allow_list` | Array<String> | 否 | 无 | 白名单列表。配置后,仅命中白名单的 IP 可通过;不能配置为空列表。 |
+| `deny_list` | Array<String> | 否 | 无 | 黑名单列表。命中黑名单的 IP 直接拒绝。 |
+| `trust_x_forwarded_for` | bool | 否 | `false` | 是否信任 `X-Forwarded-For` / `X-Real-IP` 代理头。仅当网关明确部署在可信反向代理之后才应开启。 |
 
-> 两者均可省略;列表元素支持精确 IP(如 `192.168.1.1`)或 IPv4 CIDR(如 `192.168.1.0/24`)。
+> 列表元素支持 IPv4/IPv6 单 IP(如 `192.168.1.1`、`2001:db8::1`)或对应地址族 CIDR 网段(IPv4 掩码上限 /32,IPv6 掩码上限 /128)。
 
-**判定顺序**:先查黑名单(命中即 403)→ 再查白名单(若配置了白名单,未命中则 403)。即**黑名单优先级高于白名单**。
+**判定顺序**:先查黑名单(命中即 403)-> 再查白名单(若配置了白名单,未命中则 403)。即**黑名单优先级高于白名单**。
 
 **配置示例**
 
 ```yaml
 - name: "IPRestriction"
   args:
+    trust_x_forwarded_for: false
     deny_list:
       - "10.0.0.1"
       - "172.16.0.0/12"     # 禁止整个 172.16.0.0/12 网段
     allow_list:
       - "192.168.0.0/16"    # 仅允许 192.168.0.0/16 网段
+      - "2001:db8::/32"     # 支持 IPv6 CIDR
 ```
 
 **注意事项**
-- 客户端 IP 取自 **TCP 直连地址**(`session.client_addr()`),**不读取** `X-Forwarded-For`。若网关位于反向代理之后,此处拿到的是代理地址,需在代理层透传或在网关侧另行处理。
-- CIDR 仅支持 IPv4,不支持 IPv6 网段。
+- 客户端 IP 由共享的 `client_ip` 解析实现处理:默认使用 TCP 直连地址(不可伪造);仅当 `trust_x_forwarded_for: true` 时按 `X-Forwarded-For` 从右向左首个合法 IP -> `X-Real-IP` -> 直连地址的顺序回落。
+- 若网关位于反向代理之后且未开启 `trust_x_forwarded_for`,看到的是代理地址;在反代后可开启该开关,但必须确保网关不被公网直接访问。
 
 ---
 
@@ -399,7 +371,7 @@
 - 预检请求的 `Origin` 在允许列表中 → 短路返回 204 + CORS 头;不在允许列表中 → 短路返回 400。
 - 非预检请求正常转发,在 `response_filter` 中按 `Origin` 动态注入 CORS 头(覆盖上游可能残留的同名头)。网关是 CORS 响应头的唯一权威:无论 Origin 是否命中,都会先剥离上游自带的全部 CORS 头再写入本插件的配置,避免上游返回的 `Access-Control-Allow-Credentials: true` 等未配置头透传。
 - **规范合规**:当 `allow_credentials: true` 时,`Access-Control-Allow-Origin` 不会返回通配符 `*`,而是返回具体的请求 Origin。
-- ⚠️ **构建期校验**:`allow_origins` 含通配符 `*` 时不允许同时开启 `allow_credentials`。该组合等于任何站点都能带凭据读取网关响应(cookie/JWT 类跨域 API 直接暴露),请显式枚举来源域名。
+- 注意: **构建期校验**:`allow_origins` 含通配符 `*` 时不允许同时开启 `allow_credentials`。该组合等于任何站点都能带凭据读取网关响应(cookie/JWT 类跨域 API 直接暴露),请显式枚举来源域名。
 
 **配置示例**
 
@@ -459,9 +431,9 @@
 
 ### 6.4 ApiSignature(API 签名验签)
 
-**作用**:在 `request_filter` 阶段对请求进行 HMAC-SHA256 签名校验,防重放与防篡改,校验失败短路返回 401/400。
+**作用**:在 `request_filter` 阶段对请求进行 HMAC-SHA256 签名校验,防重放与防篡改;声明 `X-Body-Sha256` 时在 `request_body_filter` 阶段校验实际请求体摘要,校验失败短路返回 401/400。
 
-**执行阶段**:request_filter
+**执行阶段**:request_filter / request_body_filter
 
 **客户端需携带的请求头**
 
@@ -487,7 +459,7 @@ AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n" + Path + "\n" + Q
 - 若携带 `X-Body-Sha256`,在 QueryString 后追加 `"\n" + <X-Body-Sha256 值>`。
 - 签名比较时大小写不敏感。
 
-> ⚠️ 协议 v2 破坏性变更:签名材料从 `AppKey + Timestamp + Path + QueryString`
+> 注意: 协议 v2 破坏性变更:签名材料从 `AppKey + Timestamp + Path + QueryString`
 > 扩展为含 Method/Host(及可选 Body 摘要),旧客户端需同步升级,否则签名校验将 401。
 
 **配置参数**
@@ -497,7 +469,7 @@ AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n" + Path + "\n" + Q
 | `app_secrets` | Map<String, String> | 是 | — | AppKey → AppSecret 映射表。 |
 | `clock_skew_seconds` | u64 | 否 | `300` | 允许的时间偏差窗口(秒),超出视为重放攻击。 |
 | `require_body_sha256` | bool | 否 | `false` | 开启后,POST/PUT/PATCH/DELETE 请求必须携带 `X-Body-Sha256`,否则 401 拒绝。 |
-| `max_body_buffer_bytes` | u64 | 否 | `67108864`(64MiB) | 声明 `X-Body-Sha256` 时请求体的缓冲上限。摘要校验通过前请求体整体驻留内存,按部署内存预算调小可收紧占用面。 |
+| `max_body_buffer_bytes` | u64 | 否 | `10485760`(10MiB) | 声明 `X-Body-Sha256` 时请求体的缓冲上限(必须大于 0)。摘要校验通过前请求体整体驻留内存,按部署内存预算调小可收紧占用面。 |
 
 **配置示例**
 
@@ -513,8 +485,9 @@ AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n" + Path + "\n" + Q
 ```
 
 **注意事项**
+- 配置预检要求 `app_secrets` 非空且每个 AppKey/AppSecret 非空白,`clock_skew_seconds` 与 `max_body_buffer_bytes` 时必须大于 0。
 - 缺少任一必填头返回 401;`X-Timestamp` 格式无效返回 400;时间戳超窗返回 401;AppKey 未识别返回 401;签名不匹配返回 401。
-- ⚠️ 默认情况下 `X-Body-Sha256` 为**可选**签名材料:客户端不声明时,请求体不在签名覆盖范围内,可被篡改后重放且签名仍通过。**对写接口务必开启 `require_body_sha256`**,使请求体纳入完整性保护。
+- 注意: 默认情况下 `X-Body-Sha256` 为**可选**签名材料:客户端不声明时,请求体不在签名覆盖范围内,可被篡改后重放且签名仍通过。**对写接口务必开启 `require_body_sha256`**,使请求体纳入完整性保护。
 - 防重放:同一 `(AppKey, Timestamp, X-Signature)` 在时钟偏差窗口内只放行一次,窗口内重放返回 401。客户端重试须重新生成时间戳与签名。
 
 ---
@@ -552,6 +525,7 @@ AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n" + Path + "\n" + Q
 | `issuer` | String | 否 | - | 校验签发者(iss),配置则校验。 |
 | `audience` | String | 否 | - | 校验受众(aud),配置则校验。 |
 | `leeway_seconds` | u64 | 否 | `60` | exp/nbf 校验的时钟偏差容忍秒数。 |
+| `require_exp` | Boolean | 否 | `true` | 是否强制 token 携带 `exp` 声明;设为 `false` 时允许无过期时间 token(不建议用于对外暴露接口)。 |
 | `inject_claims` | Map<String, String> | 否 | - | claim 到下游请求头的映射,如 `{ "sub": "X-Consumer" }`。注入前会清除客户端伪造的同名头。 |
 | `hide_credentials` | Boolean | 否 | `true` | 验证通过后是否从请求中剥离凭证(Header 移除凭证头,Query 剔除 token 参数),防止凭证转发进上游访问日志或被上游误用。与 ApiKey/BasicAuth 同口径。 |
 
@@ -583,7 +557,7 @@ AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n" + Path + "\n" + Q
 ```
 
 **注意事项**
-- HMAC 算法用 `secret`,RSA/ECDSA/EdDSA 算法用 `public_key`(PEM),二者据算法族二选一。
+- HMAC 算法用 `secret`(长度至少 16 字节),RSA/ECDSA/EdDSA 算法用 `public_key`(PEM),二者据算法族二选一。
 - `exp`/`nbf` 强制校验(若 token 携带);`iss`/`aud` 仅在配置时校验。
 - `inject_claims` 注入前会先清除请求中客户端可能伪造的同名头,防下游被欺骗;claim 为数组时(如 `groups`)取字符串元素逗号拼接。
 - 缺少 token 返回 401;签名无效/过期/iss/aud 不匹配均返回 401,响应体为中文错误提示。
@@ -604,7 +578,7 @@ AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n" + Path + "\n" + Q
 | `header_names` | Array<String> | 否 | `["X-API-Key", "api-key"]` | 从请求头提取 API Key 的 Header 键列表。 |
 | `query_names` | Array<String> | 否 | `["api_key", "apikey"]` | 从 URL Query 提取 API Key 的参数名列表（支持 Percent-Decoding URL 解码）。 |
 | `inject_client_header` | String | 否 | - | 验证通过后向下游注入 Client ID 的 Header 键名（如 `"X-Consumer-Id"`）。注入前清除同名伪造头。 |
-| `hide_credentials` | Boolean | 否 | `true` | 转发给上游前是否剥离 Header 中的 API Key 凭证（防止凭证泄露给后端）。 |
+| `hide_credentials` | Boolean | 否 | `true` | 转发给上游前是否从 Header 与 Query 中剥离 API Key 凭证（防止凭证泄露给后端）。 |
 
 **配置示例**
 
@@ -689,16 +663,9 @@ AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n" + Path + "\n" + Q
 **注意事项**
 - 建议将此插件配置为**全局插件**(`order: -100`),使所有路由的请求都带上 ID,便于全链路日志关联。
 
-### 7.2 ClientIp(真实客户端 IP 提取与注入)
+### 7.2 真实客户端 IP 能力说明
 
-**作用**: 在 `request_filter` 阶段从指定请求头或底层 TCP 连接中提取真实客户端 IP，并将其注入为标准 Header（如 `X-Real-IP`）。
-
-**配置参数**:
-| 参数 | 类型 | 是否必填 | 默认值 | 说明 |
-| :--- | :--- | :--- | :--- | :--- |
-| `header_name` | String | 否 | `"X-Real-IP"` | 注入真实客户端 IP 的目标 Header 名 |
-| `from_header` | String | 否 | `"X-Forwarded-For"` | 从上游代理的哪个请求头中解析客户端 IP |
-| `overwrite` | Boolean | 否 | `true` | 是否覆盖客户端伪造的原有 Header |
+当前没有独立的 `ClientIp` 注册插件。真实客户端 IP 解析由 `galax-plugin` 内部的共享辅助实现 `client_ip` 提供,供 `IPRestriction`、`RateLimit`(IP 维度)等插件按各自配置的 `trust_x_forwarded_for` 语义调用:默认取 TCP 直连地址,显式信任代理头时按 `X-Forwarded-For` 从右向左首个合法 IP、`X-Real-IP`、直连地址的顺序回落。
 
 ---
 
@@ -708,62 +675,100 @@ AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n" + Path + "\n" + Q
 
 **作用**: 深度扫描 URI、Query、Header 及请求体，拦截 SQL 注入、XSS 跨站脚本、路径穿越、命令注入与畸形协议违规。支持多轮 URL 递归解码以防御多重嵌套编码绕过。
 
+**执行阶段**: request_filter / request_body_filter(仅在 `inspect_body: true` 时参与请求体阶段)
+
 **配置参数**:
+
 | 参数 | 类型 | 是否必填 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| `rules` | Array<String> | 否 | 全部规则 | 启用的规则集：`sqli`, `xss`, `path_traversal`, `command_injection`, `protocol_violation` |
-| `mode` | String | 否 | `"Block"` | 检测模式：`"Block"`（拦截）或 `"Detect"`（仅告警放行） |
-| `reject_status` | u16 | 否 | `403` | 拦截时的 HTTP 响应状态码 |
-| `inspect_body` | Boolean | 否 | `false` | 是否开启请求体扫描（需缓冲 Body） |
-| `body_limit` | usize | 否 | `65536` | 请求体扫描上限（字节），超出部分不缓冲 |
+| `rules` | Array<String> | 否 | 全部规则 | 启用的规则集,取值为 `SqlInjection`、`Xss`、`PathTraversal`、`CommandInjection`、`ProtocolViolation`(大小写敏感)。 |
+| `mode` | String | 否 | `Block` | 检测模式:`Block`(拦截)或 `Detect`(仅告警放行)。 |
+| `reject_status` | u16 | 否 | `403` | 拦截时的 HTTP 响应状态码(200..=599)。 |
+| `inspect_body` | Boolean | 否 | `false` | 是否开启请求体扫描(需缓冲 Body)。 |
+| `body_limit` | usize | 否 | `65536` | 请求体扫描上限(字节,必须大于 0),超出部分不缓冲。 |
 
 **配置示例**:
+
 ```yaml
 - name: "WafLite"
   args:
-    rules: ["sqli", "xss", "path_traversal", "command_injection"]
+    rules: ["SqlInjection", "Xss", "PathTraversal", "CommandInjection"]
     mode: "Block"
     reject_status: 403
     inspect_body: true
     body_limit: 131072
 ```
 
+**注意事项**
+- 请求体扫描依赖共享的请求体缓冲与全局 `BodyMemoryBudget`;超大请求应按 `body_limit` 与路由级 `BodySizeLimit` 协同限制。
+- 日志中的敏感请求头会脱敏,载荷片段按 UTF-8 边界截断,避免日志注入与日志膨胀。
+
+---
+
 ### 8.2 TimeBasedAccess(时段访问控制)
 
-**作用**: 按业务需求基于预设时间窗口限制路由访问，支持活动起止时间、周期性星期排班、特定维护日期等。
+**作用**: 按业务需求基于预设时间窗口限制路由访问，支持时间点之后/之前、时间段、周期性星期排班与特定日期维护窗口。
+
+**执行阶段**: request_filter
 
 **配置参数**:
+
 | 参数 | 类型 | 是否必填 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| `policy` | String | 否 | `"allow"` | 控制策略：`"allow"`（白名单开放）或 `"deny"`（维护期封禁） |
-| `rules` | Array<Object> | 是 | - | 时间规则列表（支持 `after`, `before`, `date_range`, `weekly`, `specific_date`） |
-| `timezone` | String | 否 | `"Asia/Shanghai"` | 评估时区 |
-| `reject_status` | u16 | 否 | `403` | 拒绝时的 HTTP 状态码 |
-| `reject_message` | String | 否 | `"Access denied"` | 拒绝时的 JSON 提示文案 |
+| `policy` | String | 否 | `"allow"` | 控制策略:`allow`(白名单开放,命中规则放行)或 `deny`(黑名单/维护期,命中规则拒绝)。 |
+| `rules` | Array<Object> | 否 | `[]` | 时间规则列表(多条规则为 OR 关系)。`allow` 策略下规则为空会在配置预检阶段拒绝(Fail-Closed)。 |
+| `timezone` | String | 否 | `"Asia/Shanghai"` | 评估时区(如 `UTC`、`America/New_York`)。 |
+| `reject_status` | u16 | 否 | `403` | 拒绝时的 HTTP 状态码(400..=599)。 |
+| `reject_message` | String | 否 | 内置提示 | 拒绝时的响应消息。 |
+
+单条规则通过 `type` 字段区分类型: `after` / `before`(使用 `time`)、`date_range` / `weekly` / `specific_date`(使用 `start_time`、`end_time`,其中 `weekly` 可配 `days_of_week`,1 为周一、7 为周日;`specific_date` 配 `date`)。时间格式支持 `HH:MM`、`HH:MM:SS`,日期时间支持 `YYYY-MM-DD HH:MM:SS` 或 `YYYY-MM-DD`。
 
 **配置示例**:
+
 ```yaml
 - name: "TimeBasedAccess"
   args:
     policy: "allow"
     timezone: "Asia/Shanghai"
     rules:
-      - rule_type: "weekly"
+      - type: "weekly"
         days_of_week: [1, 2, 3, 4, 5]
         start_time: "09:00:00"
         end_time: "18:00:00"
 ```
 
+---
+
 ### 8.3 ConcurrencyLimit(并发连接数限制)
 
-**作用**: 控制同一时刻处理中的并发连接数，超出阈值立即返回 `503` 或 `429`，支持全局并发与单 IP 并发控制。
+**作用**: 控制同一时刻处理中的并发连接数，超出阈值立即拒绝，支持全局并发与按客户端 IP 并发控制。
+
+**执行阶段**: request_filter / logging(请求结束时释放计数)
 
 **配置参数**:
+
 | 参数 | 类型 | 是否必填 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| `max_concurrency` | u32 | 是 | - | 允许的最大并发进行中请求数 |
-| `key` | Object | 否 | - | 并发桶维度：`{ "type": "Ip" }`（按客户端 IP 单独限并发）或留空（整路由并发） |
-| `rejected_status` | u16 | 否 | `503` | 超出并发时的响应状态码 |
+| `max_concurrency` | usize | 是 | - | 允许的最大并发进行中请求数(必须大于 0)。 |
+| `key_type` | String | 否 | `global` | 并发限制维度:`global`(全局)或 `ip`(按客户端 IP)。 |
+| `trust_x_forwarded_for` | bool | 否 | `false` | `key_type: ip` 时是否信任 `X-Forwarded-For` / `X-Real-IP` 代理头。 |
+| `reject_status` | u16 | 否 | `503` | 超出并发限制时的响应状态码(400..=599)。 |
+| `reject_message` | String | 否 | 内置英文提示 | 超出并发限制时的响应消息。 |
+
+**配置示例**:
+
+```yaml
+- name: "ConcurrencyLimit"
+  args:
+    max_concurrency: 100
+    key_type: "ip"
+    trust_x_forwarded_for: false
+    reject_status: 503
+```
+
+**注意事项**
+- IP 维度的计数表有容量上限与空闲淘汰保护;IP 表满且处于拒绝冷却期时按保护策略拒绝新 IP 请求。
+- 热更新时共享计数表状态由插件的 `fork_with_config` 保留,避免在途请求释放计数时丢失。
 
 ---
 
@@ -798,20 +803,67 @@ plugins:
         - "Accept-Language"
 ```
 
-### 9.2 Compression(响应体流式压缩)
+### 9.2 Compression(响应体压缩)
 
-**作用**: 根据客户端 `Accept-Encoding` 协商，对可压缩 Content-Type 的上游响应进行动态流式压缩（Gzip / Brotli / Zstd / Deflate）。
+**作用**: 根据客户端 `Accept-Encoding` 协商压缩算法与质量权重,在 `response_filter` 阶段配置 Pingora 原生响应压缩模块,由 Pingora 对响应体进行压缩;支持 Gzip / Brotli / Zstd,不支持 Deflate。
+
+**执行阶段**: response_filter
 
 **配置参数**:
+
 | 参数 | 类型 | 是否必填 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| `algorithms` | Array<String> | 否 | `["gzip", "br", "zstd", "deflate"]` | 启用的压缩算法偏好列表 |
-| `min_length` | usize | 否 | `1024` | 触发压缩的最小响应体字节数（小于此值不压缩） |
-| `compressible_types`| Array<String> | 否 | 文本/JSON/XML | 允许压缩的 MIME 类型列表 |
+| `algorithms` | Array<String> | 否 | `["Brotli", "Zstd", "Gzip"]` | 启用的压缩算法及优先级(高到低),取值须为 `Gzip`、`Brotli`、`Zstd`(大小写敏感),列表不能为空。 |
+| `min_length` | usize | 否 | `1024` | 触发压缩的最小响应体字节数(小于此值不压缩)。 |
+| `content_types` | Array<String> | 否 | 文本/JSON/XML/JS/WASM/SVG 前缀列表 | 允许压缩的 Content-Type 前缀列表。 |
+| `level` | u32 | 否 | `4` | 压缩级别(具体范围取决于算法)。 |
 
-### 9.3 RequestDecompression(请求体解压缩)
+**配置示例**:
 
-**作用**: 当客户端发送 `Content-Encoding: gzip/deflate/zstd` 的请求体时，在网关层透明解压后再转交上游。
+```yaml
+- name: "Compression"
+  args:
+    algorithms: ["Brotli", "Zstd", "Gzip"]
+    min_length: 1024
+    level: 4
+    content_types:
+      - "text/"
+      - "application/json"
+```
+
+**注意事项**
+- 插件只声明 `response_filter` 阶段;不处理 HEAD、204/304 或已带 `Content-Encoding` 的响应。
+- 上游响应头在压缩协商后由 Pingora 压缩模块改写相关编码头,插件不额外暴露 `response_body_filter` 阶段。
+
+---
+
+### 9.3 RequestDecompression(请求体解压)
+
+**作用**: 当客户端发送 `Content-Encoding: gzip` / `br` / `zstd` 的请求体时，在网关层有界解压后转交上游,并防 Zip Bomb 与解压膨胀攻击;不支持 Deflate。
+
+**执行阶段**: request_filter / request_body_filter
+
+**配置参数**:
+
+| 参数 | 类型 | 是否必填 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| `algorithms` | Array<String> | 否 | `["Gzip", "Brotli", "Zstd"]` | 允许解压的算法列表(取值大小写敏感),不能为空。 |
+| `max_decompressed_size` | usize | 否 | `10485760`(10MiB) | 解压后最大请求体字节数(必须大于 0)。 |
+| `max_decompression_ratio` | usize | 否 | `100` | 最大解压膨胀倍数(解压后/压缩前,必须大于 0)。 |
+
+**配置示例**:
+
+```yaml
+- name: "RequestDecompression"
+  args:
+    algorithms: ["Gzip", "Brotli", "Zstd"]
+    max_decompressed_size: 10485760
+    max_decompression_ratio: 100
+```
+
+**注意事项**
+- 声明了不在允许列表或不受支持的 `Content-Encoding` 时按 415 拒绝;解压结果会纳入全局请求体内存预算。
+- 解压后的请求体会延迟移除发往上游的 `Content-Encoding` 与 `Content-Length` 头,避免破坏下游 Pingora 流控契约。
 
 ---
 
@@ -819,29 +871,72 @@ plugins:
 
 ### 10.1 CanarySplit(金丝雀分流)
 
-**作用**: 基于权重比例或指定请求特征（Header/Cookie/Query），将流量按比例分流至金丝雀灰度上游服务。
+**作用**: 在 `upstream_peer_filter` 阶段按配置百分比将流量切分到具备指定 metadata 标签的金丝雀物理节点;目标节点全部不可用时可按配置自动回落老节点。
+
+**执行阶段**: upstream_peer_filter
 
 **配置参数**:
+
 | 参数 | 类型 | 是否必填 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| `target_upstream` | String | 是 | - | 灰度目标上游服务名称（如 `"svc-canary"`） |
-| `weight` | u32 | 否 | `0` | 灰度分流权重（0-100） |
-| `rules` | Array<Object> | 否 | `[]` | 条件分流规则（匹配特定 Header / Cookie 时 100% 走灰度） |
+| `meta_key` | String | 否 | `"version"` | 上游物理节点 metadata 中的匹配 Key。 |
+| `meta_value` | String | 是 | - | 金丝雀目标节点的 metadata 属性值(如 `"2.0.0"` 或 `"canary"`)。 |
+| `weight` | f64 | 是 | - | 切入目标节点的概率百分比(0.0 ~ 100.0)。 |
+| `auto_fallback` | bool | 否 | `true` | 目标节点全灭时是否自动回退到其他可用节点。 |
+
+**配置示例**:
+
+```yaml
+- name: "CanarySplit"
+  args:
+    meta_key: "version"
+    meta_value: "2.0.0"
+    weight: 10
+    auto_fallback: true
+```
+
+---
 
 ### 10.2 TrafficMirror(流量镜像)
 
-**作用**: 异步将生产流量无损复制一份并发送给镜像目标后端（影子流量），完全不影响主链路响应。
+**作用**: 异步将生产流量复制一份发送给镜像目标后端(影子流量),不阻塞主链路响应;支持采样率、请求体镜像、敏感头剥离与在途并发上限保护。
+
+**执行阶段**: request_filter / request_body_filter(仅 `mirror_body: true` 时参与请求体阶段)
 
 **配置参数**:
+
 | 参数 | 类型 | 是否必填 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| `target_uri` | String | 是 | - | 镜像上游地址（如 `"http://shadow-svc:8080"`） |
-| `sample_rate` | f64 | 否 | `1.0` | 镜像采样率（`0.0` 到 `1.0`） |
-| `strip_headers` | Array<String> | 否 | `[]` | 镜像时需剥离的敏感头列表 |
+| `target` | String | 是 | - | 镜像目标地址,支持 `http://` / `https://` 静态地址以及 `lb://` / `lbs://` 服务发现服务名。 |
+| `sample_rate` | f64 | 否 | `1.0` | 镜像采样率(0.0 ~ 1.0)。 |
+| `mirror_body` | Boolean | 否 | `false` | 是否镜像请求体。 |
+| `body_limit` | usize | 否 | `1048576`(1MiB) | 镜像请求体最大缓冲大小(必须大于 0)。 |
+| `timeout_secs` | u64 | 否 | `5` | 影子请求超时时间(秒)。 |
+| `max_concurrent_mirrors` | usize | 否 | `1024` | 最大在途并发镜像任务数,超过时丢弃新镜像防止 OOM。 |
+| `strip_headers` | Array<String> | 否 | `[]` | 用户额外指定镜像时剥离的请求头列表;认证/凭据敏感头另有内置保护。 |
 
-### 10.3 TrafficColoration(流量染色)
+**配置示例**:
 
-**作用**: 依据客户端请求特征为全链路注入染色标签（如 `X-Traffic-Color: gray-env`），驱动全链路灰度环境隔离。
+```yaml
+- name: "TrafficMirror"
+  args:
+    target: "http://shadow-backend:8080"
+    sample_rate: 0.1
+    mirror_body: true
+    body_limit: 1048576
+    timeout_secs: 5
+    strip_headers: ["X-Internal-Token"]
+```
+
+**注意事项**
+- 插件在请求阶段与请求体阶段默认采用 Fail-Open 错误策略;镜像失败只记录日志与指标,不阻断主链路。
+- 请求体镜像复用共享 Body 缓冲预算,超限按插件错误策略处理并停止镜像。
+
+---
+
+### 10.3 流量染色合并说明
+
+原 `TrafficColoration` 独立插件已整合进 `TrafficRouting`,不再单独注册。全链路流量染色、透传与泳道筛选请统一使用 5.3 节的 `TrafficRouting` 配置。
 
 ---
 
@@ -875,17 +970,21 @@ plugins:
 
 ## 附录 A:执行阶段说明
 
-Galax 插件链与 Pingora 的执行阶段对齐,共 4 个切面:
+Galax 插件链与 Pingora 执行生命周期对齐,共 7 个阶段:
 
-| 阶段 | 对应方法 | 时机 | 典型用途 |
+| 阶段 | 对应方法 | 同步/异步 | 时机与典型用途 |
 | :--- | :--- | :--- | :--- |
-| request_filter | `request_filter` | 请求转发至上游**之前** | 认证、改写请求头、限流、熔断拦截、重定向 |
-| upstream_peer_filter | `upstream_peer_filter` | 负载均衡选节点时 | 灰度过滤、实例二次筛选/重排 |
-| response_filter | `response_filter` | 上游响应返回后、写回客户端**之前** | 改写响应头、CORS 头注入、熔断统计 |
-| logging | `logging` | 请求彻底结束后 | 访问日志、监控打点 |
+| 请求过滤 | `request_filter` | 同步优先(`HookOutput`) | 请求转发至上游之前:认证、改写请求头、限流、熔断拦截、重定向 |
+| 上游选点过滤 | `upstream_peer_filter` | 同步 | 负载均衡选点前:灰度筛选、实例二次筛选/重排 |
+| 请求体过滤 | `request_body_filter` | 同步优先(`HookOutput`) | 流式读取请求体分块时:JSON 校验/转换、WAF 扫描、请求体解压 |
+| 响应头过滤 | `response_filter` | 同步 | 上游响应头返回后、写回客户端之前:改写响应头、CORS 注入、缓存判定、压缩协商 |
+| 响应体过滤 | `response_body_filter` | 同步 | 流式读取响应体分块时:JSON 转换、响应体大小限制/截断 |
+| 代理异常通知 | `on_proxy_error` | 同步 | 上游建连或响应失败且错误归属上游时:熔断统计等 |
+| 日志回调 | `logging` | 同步 | 请求/连接生命周期结束:访问日志、指标打点与状态收尾 |
 
-- `request_filter` 返回 `ShortCircuit` 会**立即**向客户端写回响应并终止后续流程。
-- `response_filter` 与 `logging` 仅在请求未被短路时才会到达上游响应阶段后执行。
+- 请求类阶段按插件 `order` 升序执行;响应、错误与日志阶段按 `order` 降序执行(洋葱模型退栈)。
+- `request_filter` 返回 `ShortCircuit` 会立即向客户端写回响应并终止后续流程;`request_body_filter` 短路或执行失败同样终止请求转发。
+- `on_proxy_error` 仅在上游侧代理失败时回调;`logging` 在请求生命周期结束时执行。
 
 ---
 
@@ -897,6 +996,6 @@ Galax 插件链与 Pingora 的执行阶段对齐,共 4 个切面:
 | 安全网关 | 全局 `IPRestriction` → `BodySizeLimit` → `ApiSignature` → 路由业务插件 |
 | 对外 API | 全局 `Cors` → `RequestId` → 路由 `RateLimit` → 路由 `ApiSignature` |
 | 高可用下游 | 路由 `CircuitBreaker` → 路由 `RateLimit` |
-| 灰度发布 | 路由 `GrayRelease`(依赖实例 tags 配置) |
+| 灰度发布 | 路由 `TrafficRouting` 或 `CanarySplit`(依赖实例 metadata 标签配置) |
 
 > 组合时注意 `order` 排序:鉴权类应先于限流类(避免无效请求消耗限流配额),`RequestId` 应最早执行以保证后续日志可关联。

@@ -1,7 +1,7 @@
 use super::validator_selective::SelectiveSchemaPlan;
 use crate::context::PluginCtx;
 use crate::impls::body_pipeline::{
-    JsonBodyChunkOutcome, JsonBodyPreflightOptions, drive_shared_json_body_chunk,
+    JsonBodyPreflightOptions, SharedBodyChunkOutcome, drive_shared_body_chunk,
     prepare_json_body_pipeline,
 };
 use crate::runtime::{BodyBudgetCell, PluginBuildContext};
@@ -140,7 +140,7 @@ impl RequestValidatorPlugin {
 }
 impl GatewayPlugin for RequestValidatorPlugin {
     fn name(&self) -> &'static str {
-        "RequestValidator"
+        META.name
     }
 
     fn attach_build_context(&self, context: &PluginBuildContext) {
@@ -161,7 +161,6 @@ impl GatewayPlugin for RequestValidatorPlugin {
                 session,
                 ctx,
                 JsonBodyPreflightOptions {
-                    plugin_name: "RequestValidator",
                     max_body_size: self.max_body_size,
                     skip_non_identity_encoding: false,
                     strip_content_length: false,
@@ -187,7 +186,7 @@ impl GatewayPlugin for RequestValidatorPlugin {
         if !ctx.has_state::<ValidatorState>() {
             return HookOutput::Ready(Ok(PluginAction::Continue));
         }
-        let full_bytes = match drive_shared_json_body_chunk(
+        let full_bytes = match drive_shared_body_chunk(
             "RequestValidator",
             self.max_body_size,
             &self.body_budget,
@@ -195,13 +194,13 @@ impl GatewayPlugin for RequestValidatorPlugin {
             body,
             end_of_stream,
         ) {
-            JsonBodyChunkOutcome::Buffering | JsonBodyChunkOutcome::Empty => {
+            SharedBodyChunkOutcome::Buffering | SharedBodyChunkOutcome::Empty => {
                 return HookOutput::Ready(Ok(PluginAction::Continue));
             }
-            JsonBodyChunkOutcome::ShortCircuit(action) => {
+            SharedBodyChunkOutcome::ShortCircuit(action) => {
                 return HookOutput::Ready(Ok(action));
             }
-            JsonBodyChunkOutcome::Ready(bytes) => bytes,
+            SharedBodyChunkOutcome::Ready(bytes) => bytes,
         };
 
         let offload = full_bytes.len() > VALIDATE_OFFLOAD_THRESHOLD;
@@ -241,13 +240,10 @@ impl GatewayPlugin for RequestValidatorPlugin {
 impl GatewayPluginWithConfig for RequestValidatorPlugin {
     type Config = RequestValidatorConfig;
 
-    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        galax_plugin_schema::request_validator::validate_config_fields(&config)
-            .map_err(crate::PluginError::from)
-    }
-
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
-        Ok(Arc::new(Self::new(config)?))
+        Ok(Arc::new(Self::new(config).map_err(|error| {
+            crate::PluginError::construction(META.name, error)
+        })?))
     }
 }
 
@@ -338,7 +334,7 @@ mod tests {
         let plugin = RequestValidatorPlugin::new(config).unwrap();
 
         let mut session = crate::impls::test_support::mock_empty_session();
-        let mut ctx = PluginCtx::default();
+        let mut ctx = PluginCtx::with_active_slot(0);
         ctx.set_state(ValidatorState);
 
         // 块 1 (中间块): 必须被扣留，*body 置为空 Bytes 占位以维持 Pingora 流未结束语义
@@ -430,7 +426,7 @@ mod tests {
         });
         let config: RequestValidatorConfig = serde_json::from_value(json).unwrap();
         assert!(
-            RequestValidatorPlugin::validate_config(config.clone()).is_err(),
+            galax_plugin_schema::request_validator::validate_config_fields(&config).is_err(),
             "配置校验应拒绝恒假 Schema"
         );
         assert!(

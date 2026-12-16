@@ -7,7 +7,7 @@ use pingora::proxy::Session;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use super::{query_values, strip_query_credentials};
+use super::{parse_header_name, query_values, strip_query_credentials};
 
 pub use galax_plugin_schema::api_key::*;
 
@@ -104,9 +104,8 @@ impl ApiKeyPlugin {
         // 2. 其次从 Query 参数检索匹配（包含 Percent-Decoding 还原）
         if let Some(query) = session.req_header().uri.query() {
             for q_name in &self.query_names {
-                // 扫描该参数名的**全部**取值:旧实现只取第一个匹配值,重复参数
-                // (?api_key=stale&api_key=valid)时首个失效即误判 401,合法客户端
-                // 或复写 query 参数的代理被拒绝(DoS,非绕过)。
+                // 扫描该参数名的全部取值：仅取首个匹配值会在重复参数
+                // (?api_key=stale&api_key=valid)时对合法客户端误判 401。
                 for val in query_values(query, q_name, true) {
                     if let Some(client_id) = self.key_map.get(val.as_ref()) {
                         return AuthResult::Success {
@@ -127,21 +126,6 @@ impl ApiKeyPlugin {
     }
 }
 
-/// 解析 URL Query 参数并执行 Percent-Decoding (URL 解码)。
-/// 返回 trim 后的值:旧实现返回未 trim 的原始值,`api_key= key ` 永远
-/// 无法匹配配置中的 `key`(合法客户端带空白被误判 401)。
-///
-/// 认证在热路径上,按值形态避免不必要的分配:
-/// - 未编码值(form_urlencoded 产出 `Cow::Borrowed`)零分配借用;
-/// - 已解码值(`Cow::Owned`)在无需 trim 时原样返回,需要 trim 时才重建。
-///
-/// 认证侧已改用 [`query_values`] 扫描全部同名取值;本函数仅保留供单测验证
-/// 取值口径。
-#[cfg(test)]
-fn parse_query_value<'a>(query: &'a str, name: &'a str) -> Option<std::borrow::Cow<'a, str>> {
-    query_values(query, name, true).next()
-}
-
 /// 从 query 串中剔除指定参数(凭证剥离用),返回剔除后的 query 串;
 /// 无匹配参数时返回 None(调用方保持原 URI 零改动)。
 ///
@@ -155,7 +139,7 @@ fn parse_query_value<'a>(query: &'a str, name: &'a str) -> Option<std::borrow::C
 /// 不命中,凭证原样转发上游(安全边界分裂)。
 impl GatewayPlugin for ApiKeyPlugin {
     fn name(&self) -> &'static str {
-        "ApiKey"
+        META.name
     }
 
     fn phases(&self) -> PluginPhases {
@@ -170,7 +154,7 @@ impl GatewayPlugin for ApiKeyPlugin {
         HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
             let (client_id, source) = match self.authenticate(session) {
                 AuthResult::Success { client_id, source } => {
-                    ctx.has_auth_credentials = true;
+                    ctx.set_has_auth_credentials(true);
                     (client_id, source)
                 }
                 AuthResult::InvalidKey => {
@@ -211,12 +195,10 @@ impl GatewayPlugin for ApiKeyPlugin {
 impl GatewayPluginWithConfig for ApiKeyPlugin {
     type Config = ApiKeyConfig;
 
-    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        galax_plugin_schema::api_key::validate_config(&config).map_err(crate::PluginError::from)
-    }
-
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
-        Ok(Arc::new(Self::new(config)?))
+        Ok(Arc::new(Self::new(config).map_err(|error| {
+            crate::PluginError::construction(META.name, error)
+        })?))
     }
 }
 
@@ -245,18 +227,17 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_query_value_percent_decoding() {
+    fn test_query_value_percent_decoding() {
         let query = "api_key=hello%20world&foo=bar";
-        let val = parse_query_value(query, "api_key").unwrap();
+        let val = query_values(query, "api_key", true).next().unwrap();
         assert_eq!(val.as_ref(), "hello world");
     }
 
-    /// 回归:query 值带空白时返回 trim 后的值(旧实现返回未 trim 原始值,
-    /// `api_key= key ` 永远无法匹配配置中的 `key`)。
+    /// query 取值必须 trim 空白，确保 `api_key= key ` 能与配置 key 精确匹配。
     #[test]
-    fn test_parse_query_value_trims_whitespace() {
+    fn test_query_value_trims_whitespace() {
         let query = "api_key=%20key%20&foo=bar";
-        let val = parse_query_value(query, "api_key").unwrap();
+        let val = query_values(query, "api_key", true).next().unwrap();
         assert_eq!(val.as_ref(), "key");
     }
 

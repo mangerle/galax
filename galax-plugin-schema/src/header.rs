@@ -1,11 +1,9 @@
 //! Header 插件配置类型、展示元数据与纯配置校验。
 
-use std::str::FromStr;
-
 use http::header::{HeaderName, HeaderValue};
 use serde::Deserialize;
 
-use crate::{PluginMeta, parse_plugin_config};
+use crate::{PluginMeta, parse_header_name, parse_plugin_config};
 
 /// Header 修饰操作类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -47,11 +45,6 @@ pub const META: PluginMeta = PluginMeta {
     category: "traffic",
 };
 
-/// 校验并解析 HTTP 请求/响应头名（统一配置期解析与中文错误信息）。
-fn parse_header_name(raw: &str, label: &str) -> anyhow::Result<HeaderName> {
-    HeaderName::from_str(raw).map_err(|error| anyhow::anyhow!("无效的{label} [{}]: {}", raw, error))
-}
-
 /// 校验单条 Header 规则并解析其头名与头值。
 ///
 /// # Errors
@@ -88,7 +81,7 @@ pub fn validate_header_config(config: &HeaderConfig) -> anyhow::Result<()> {
 /// # Errors
 /// 配置反序列化失败或规则校验失败时返回中文错误。
 pub fn validate_config_args(args: Option<&serde_json::Value>) -> anyhow::Result<()> {
-    let config: HeaderConfig = parse_plugin_config::<HeaderConfig>(META.name, args)?;
+    let config: HeaderConfig = parse_plugin_config::<HeaderConfig>(args)?;
     validate_header_config(&config)
 }
 

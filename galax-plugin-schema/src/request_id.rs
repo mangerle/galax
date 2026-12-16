@@ -1,10 +1,9 @@
 //! 链路唯一标识插件配置类型、展示元数据与纯配置校验。
 
-use std::str::FromStr;
-
-use http::header::HeaderName;
 use serde::Deserialize;
 use serde_json::Value;
+
+use crate::parse_header_name;
 
 /// 支持的请求 ID 生成算法
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
@@ -40,7 +39,7 @@ pub const META: crate::PluginMeta = crate::PluginMeta {
 /// Header 名称非法时返回对应解析错误。
 pub fn validate_config(config: &RequestIdConfig) -> anyhow::Result<()> {
     let header_name = config.header_name.as_deref().unwrap_or("X-Request-ID");
-    let _ = HeaderName::from_str(header_name)?;
+    let _ = parse_header_name(header_name, "RequestId header_name")?;
     Ok(())
 }
 
@@ -49,7 +48,7 @@ pub fn validate_config(config: &RequestIdConfig) -> anyhow::Result<()> {
 /// # Errors
 /// JSON 结构不合法或 Header 名称非法时返回中文错误。
 pub fn validate_config_args(args: Option<&Value>) -> anyhow::Result<()> {
-    let config = crate::parse_plugin_config::<RequestIdConfig>(META.name, args)?;
+    let config = crate::parse_plugin_config::<RequestIdConfig>(args)?;
     validate_config(&config)
 }
 

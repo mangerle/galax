@@ -1,11 +1,9 @@
 //! RateLimit 插件配置类型、展示元数据与纯配置校验模块。
 
-use std::str::FromStr;
-
 use http::header::HeaderName;
 use serde::Deserialize;
 
-use crate::{PluginMeta, parse_plugin_config};
+use crate::{PluginMeta, parse_header_name, parse_plugin_config};
 
 /// RateLimit 插件展示元数据。
 pub const META: PluginMeta = PluginMeta {
@@ -118,13 +116,7 @@ impl KeySpec {
                 trust_x_forwarded_for: *trust_x_forwarded_for,
             }),
             KeySpec::Header { name } => {
-                let header_name = HeaderName::from_str(name).map_err(|e| {
-                    anyhow::anyhow!(
-                        "限流 key.header.name [{}] 不是合法的 HTTP 头名: {}",
-                        name,
-                        e
-                    )
-                })?;
+                let header_name = parse_header_name(name, "限流 key.header.name")?;
                 Ok(CompiledKeySpec::Header { name: header_name })
             }
         }
@@ -141,22 +133,12 @@ impl CompiledKeySpec {
     }
 }
 
-/// 校验限流插件配置语义合法性。
+/// 校验限流算法参数语义合法性（供配置预检与运行期模板构建共用）。
 ///
 /// # Errors
-/// 状态码越界、限流 key 头名非法或算法参数为 0 时返回中文错误。
-pub fn validate_rate_limit_config(config: &RateLimitConfig) -> anyhow::Result<()> {
-    if !(300..600).contains(&config.rejected_status) {
-        anyhow::bail!(
-            "限流插件配置无效: rejected_status({}) 必须在 300..=599 范围内,\
-             2xx 会被客户端当作成功、1xx 无响应体语义",
-            config.rejected_status
-        );
-    }
-    if let Some(key) = &config.key {
-        let _ = key.compile()?;
-    }
-    match &config.algorithm {
+/// 算法参数为 0 时返回中文错误。
+pub fn validate_algorithm_spec(spec: &AlgorithmSpec) -> anyhow::Result<()> {
+    match spec {
         AlgorithmSpec::TokenBucket {
             capacity,
             refill_rate,
@@ -183,12 +165,30 @@ pub fn validate_rate_limit_config(config: &RateLimitConfig) -> anyhow::Result<()
     Ok(())
 }
 
+/// 校验限流插件配置语义合法性。
+///
+/// # Errors
+/// 状态码越界、限流 key 头名非法或算法参数为 0 时返回中文错误。
+pub fn validate_rate_limit_config(config: &RateLimitConfig) -> anyhow::Result<()> {
+    if !(300..600).contains(&config.rejected_status) {
+        anyhow::bail!(
+            "限流插件配置无效: rejected_status({}) 必须在 300..=599 范围内,\
+             2xx 会被客户端当作成功、1xx 无响应体语义",
+            config.rejected_status
+        );
+    }
+    if let Some(key) = &config.key {
+        let _ = key.compile()?;
+    }
+    validate_algorithm_spec(&config.algorithm)
+}
+
 /// 从 JSON 参数解析并校验 RateLimit 插件配置。
 ///
 /// # Errors
 /// JSON 结构不符合配置 Schema 或语义校验失败时返回中文错误。
 pub fn validate_config_args(args: Option<&serde_json::Value>) -> anyhow::Result<()> {
-    let config: RateLimitConfig = parse_plugin_config(META.name, args)?;
+    let config: RateLimitConfig = parse_plugin_config(args)?;
     validate_rate_limit_config(&config)
 }
 

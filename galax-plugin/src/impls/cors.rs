@@ -38,7 +38,7 @@ fn strip_cors_headers(headers: &mut ResponseHeader) {
 
 pub struct CorsPlugin {
     /// 配置的允许来源列表,构建期预处理为 HashSet 以支持 O(1) 查找。
-    /// 旧实现用 Vec + 线性扫描,配 N 个 origin 时每请求 O(N) 字符串比较。
+    /// 预构建为集合，避免每请求对 N 个 origin 做线性字符串比较。
     allow_origins_set: HashSet<String>,
     is_wildcard: bool,
     precompiled_allow_methods: Option<http::HeaderValue>,
@@ -132,7 +132,7 @@ impl CorsPlugin {
 }
 impl GatewayPlugin for CorsPlugin {
     fn name(&self) -> &'static str {
-        "Cors"
+        META.name
     }
 
     fn phases(&self) -> PluginPhases {
@@ -230,20 +230,36 @@ impl GatewayPlugin for CorsPlugin {
             // 使用 insert_header 写入响应头，避免绕过 CaseMap 导致 panic
             upstream_response
                 .insert_header(http::header::ACCESS_CONTROL_ALLOW_ORIGIN, origin_val)
-                .map_err(|e| anyhow::anyhow!("插入 Access-Control-Allow-Origin 失败: {:?}", e))?;
+                .map_err(|e| {
+                    crate::PluginError::execution(
+                        self.name(),
+                        "response_filter",
+                        format!("插入 Access-Control-Allow-Origin 失败: {e:?}"),
+                    )
+                })?;
 
             // Vary: Origin 防止代理/浏览器把 origin A 的响应缓存复用给 origin B。
             // 用 append 而非 insert:上游可能已有 Vary(如 Accept-Encoding),
             // insert 会整体覆盖丢失,append 多行 Vary 按 RFC 7231 等价于逗号合并
             upstream_response
                 .append_header(http::header::VARY, http::HeaderValue::from_static("Origin"))
-                .map_err(|e| anyhow::anyhow!("追加 Vary: Origin 失败: {:?}", e))?;
+                .map_err(|e| {
+                    crate::PluginError::execution(
+                        self.name(),
+                        "response_filter",
+                        format!("追加 Vary: Origin 失败: {e:?}"),
+                    )
+                })?;
 
             if let Some(ref methods) = self.precompiled_allow_methods {
                 upstream_response
                     .insert_header(http::header::ACCESS_CONTROL_ALLOW_METHODS, methods.clone())
                     .map_err(|e| {
-                        anyhow::anyhow!("插入 Access-Control-Allow-Methods 失败: {:?}", e)
+                        crate::PluginError::execution(
+                            self.name(),
+                            "response_filter",
+                            format!("插入 Access-Control-Allow-Methods 失败: {e:?}"),
+                        )
                     })?;
             }
 
@@ -251,7 +267,11 @@ impl GatewayPlugin for CorsPlugin {
                 upstream_response
                     .insert_header(http::header::ACCESS_CONTROL_ALLOW_HEADERS, headers.clone())
                     .map_err(|e| {
-                        anyhow::anyhow!("插入 Access-Control-Allow-Headers 失败: {:?}", e)
+                        crate::PluginError::execution(
+                            self.name(),
+                            "response_filter",
+                            format!("插入 Access-Control-Allow-Headers 失败: {e:?}"),
+                        )
                     })?;
             }
 
@@ -262,14 +282,24 @@ impl GatewayPlugin for CorsPlugin {
                         creds.clone(),
                     )
                     .map_err(|e| {
-                        anyhow::anyhow!("插入 Access-Control-Allow-Credentials 失败: {:?}", e)
+                        crate::PluginError::execution(
+                            self.name(),
+                            "response_filter",
+                            format!("插入 Access-Control-Allow-Credentials 失败: {e:?}"),
+                        )
                     })?;
             }
 
             if let Some(ref max_age) = self.precompiled_max_age {
                 upstream_response
                     .insert_header(http::header::ACCESS_CONTROL_MAX_AGE, max_age.clone())
-                    .map_err(|e| anyhow::anyhow!("插入 Access-Control-Max-Age 失败: {:?}", e))?;
+                    .map_err(|e| {
+                        crate::PluginError::execution(
+                            self.name(),
+                            "response_filter",
+                            format!("插入 Access-Control-Max-Age 失败: {e:?}"),
+                        )
+                    })?;
             }
         }
 
@@ -280,12 +310,9 @@ impl GatewayPlugin for CorsPlugin {
 impl GatewayPluginWithConfig for CorsPlugin {
     type Config = CorsConfig;
 
-    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        galax_plugin_schema::cors::validate_cors_config(&config).map_err(crate::PluginError::from)
-    }
-
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
-        validate_cors_config(&config)?;
+        validate_cors_config(&config)
+            .map_err(|error| crate::PluginError::validation(META.name, error))?;
         Ok(Arc::new(CorsPlugin::new(
             config.allow_origins,
             config.allow_methods,

@@ -201,7 +201,7 @@ pub(crate) fn build_plugin_view_list(
     let mut response_plugins = Vec::with_capacity(capacity);
     let mut covered: Vec<&str> = Vec::with_capacity(existing_plugins.len());
 
-    for p_meta in &metas {
+    for p_meta in metas {
         let configured = existing_plugins.iter().find(|p| p.name == p_meta.name);
         let enabled = configured.is_some();
         if enabled_only && !enabled {

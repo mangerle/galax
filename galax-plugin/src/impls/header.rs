@@ -54,7 +54,7 @@ impl HeaderPlugin {
 }
 impl GatewayPlugin for HeaderPlugin {
     fn name(&self) -> &'static str {
-        "Header"
+        META.name
     }
 
     fn phases(&self) -> PluginPhases {
@@ -83,14 +83,26 @@ impl GatewayPlugin for HeaderPlugin {
                             req_header
                                 .append_header(rule.name.clone(), val.clone())
                                 .map_err(|e| {
-                                    anyhow::anyhow!("追加请求头 [{}] 失败: {:?}", rule.name, e)
+                                    crate::PluginError::execution(
+                                        self.name(),
+                                        "request_filter",
+                                        format!("追加请求头 [{}] 失败: {e:?}", rule.name),
+                                    )
                                 })?;
                         }
                     }
                     HeaderAction::Set => {
                         if let Some(ref val) = rule.value {
                             // insert_header 逻辑内部会自动覆盖同名 Header 键
-                            req_header.insert_header(rule.name.clone(), val.clone())?;
+                            req_header
+                                .insert_header(rule.name.clone(), val.clone())
+                                .map_err(|e| {
+                                    crate::PluginError::execution(
+                                        self.name(),
+                                        "request_filter",
+                                        format!("设置请求头 [{}] 失败: {e:?}", rule.name),
+                                    )
+                                })?;
                         }
                     }
                     HeaderAction::Remove => {
@@ -116,13 +128,25 @@ impl GatewayPlugin for HeaderPlugin {
                         upstream_response
                             .append_header(rule.name.clone(), val.clone())
                             .map_err(|e| {
-                                anyhow::anyhow!("追加响应头 [{}] 失败: {:?}", rule.name, e)
+                                crate::PluginError::execution(
+                                    self.name(),
+                                    "response_filter",
+                                    format!("追加响应头 [{}] 失败: {e:?}", rule.name),
+                                )
                             })?;
                     }
                 }
                 HeaderAction::Set => {
                     if let Some(ref val) = rule.value {
-                        upstream_response.insert_header(rule.name.clone(), val.clone())?;
+                        upstream_response
+                            .insert_header(rule.name.clone(), val.clone())
+                            .map_err(|e| {
+                                crate::PluginError::execution(
+                                    self.name(),
+                                    "response_filter",
+                                    format!("设置响应头 [{}] 失败: {e:?}", rule.name),
+                                )
+                            })?;
                     }
                 }
                 HeaderAction::Remove => {
@@ -137,15 +161,11 @@ impl GatewayPlugin for HeaderPlugin {
 impl GatewayPluginWithConfig for HeaderPlugin {
     type Config = HeaderConfig;
 
-    fn validate_config(config: Self::Config) -> crate::PluginResult<()> {
-        galax_plugin_schema::header::validate_header_config(&config)
-            .map_err(crate::PluginError::from)
-    }
-
     fn create_with_config(
         config: Self::Config,
     ) -> crate::PluginResult<std::sync::Arc<dyn GatewayPlugin>> {
-        let plugin = HeaderPlugin::new(config.rules)?;
+        let plugin = HeaderPlugin::new(config.rules)
+            .map_err(|error| crate::PluginError::construction(META.name, error))?;
         Ok(std::sync::Arc::new(plugin))
     }
 }

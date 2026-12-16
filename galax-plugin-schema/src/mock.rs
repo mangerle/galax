@@ -2,7 +2,10 @@
 
 use std::collections::HashMap;
 
+use http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use serde::Deserialize;
+
+use crate::parse_header_name;
 
 /// 通用延迟规格（`Mock` 与 `FaultInjection` 共享）。
 #[derive(Debug, Clone, Deserialize)]
@@ -67,7 +70,36 @@ pub const META: crate::PluginMeta = crate::PluginMeta {
     category: "traffic",
 };
 
-/// 校验 Mock 配置状态码与延迟区间合法性（无响应体拷贝副作用）。
+/// 编译 Mock 响应头列表：`content_type` 作为 `Content-Type` 默认值，`headers` 中同名头优先。
+///
+/// 配置预检与插件实例化共用该实现，确保非法头名/头值在两端采用同一判据与中文错误文案。
+///
+/// # Errors
+/// 响应头名称、响应头值或 `content_type` 不是合法 HTTP 头/值时返回中文错误。
+pub fn compile_response_headers(
+    config: &MockConfig,
+) -> anyhow::Result<Vec<(HeaderName, HeaderValue)>> {
+    let content_type = config.content_type.as_deref().unwrap_or("application/json");
+    let raw_headers = config.headers.as_ref();
+    let mut headers = Vec::with_capacity(raw_headers.map_or(1, |items| items.len() + 1));
+    if let Some(raw_headers) = raw_headers {
+        for (k, v) in raw_headers {
+            let name = parse_header_name(k, "Mock 响应头名称")?;
+            let value = HeaderValue::from_str(v)
+                .map_err(|error| anyhow::anyhow!("Mock 响应头 [{}] 的值非法: {}", k, error))?;
+            headers.push((name, value));
+        }
+    }
+    if !headers.iter().any(|(name, _)| *name == CONTENT_TYPE) {
+        let value = HeaderValue::from_str(content_type).map_err(|error| {
+            anyhow::anyhow!("Mock content_type [{}] 非法: {}", content_type, error)
+        })?;
+        headers.push((CONTENT_TYPE, value));
+    }
+    Ok(headers)
+}
+
+/// 校验 Mock 配置状态码、延迟区间与响应头合法性（无响应体拷贝副作用）。
 pub fn validate_config_fields(config: &MockConfig) -> anyhow::Result<()> {
     let status = config.status.unwrap_or(200);
     // 1xx 是信息性响应,无 body 语义,不能作为最终响应下发(客户端会解析错乱)
@@ -81,12 +113,13 @@ pub fn validate_config_fields(config: &MockConfig) -> anyhow::Result<()> {
     if let Some(delay) = &config.delay {
         delay.validate(MAX_DELAY_MS, "Mock")?;
     }
+    let _ = compile_response_headers(config)?;
     Ok(())
 }
 
 /// 从 JSON 参数反序列化配置并执行纯配置校验。
 pub fn validate_config_args(args: Option<&serde_json::Value>) -> anyhow::Result<()> {
-    let config = crate::parse_plugin_config::<MockConfig>(META.name, args)?;
+    let config = crate::parse_plugin_config::<MockConfig>(args)?;
     validate_config_fields(&config)
 }
 
