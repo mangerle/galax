@@ -1,0 +1,205 @@
+//! 协议执行器分发层：将编译期固化的 [`RouteExecutor`] 静态分派到 HTTP 或 MCP 协议实现。
+//!
+//! # 设计原理（Why）
+//! 路由匹配阶段已一次性确定协议执行器，请求生命周期仅执行静态枚举分派即可避免虚表
+//! 与装箱开销。将协议分发集中在本模块后，[`super::handler::HttpExecutor`] 回归纯 HTTP
+//! 代理职责，MCP 会话逻辑收敛在 `mcp` 模块，避免单一处理器文件随协议能力增长而混杂膨胀。
+
+use std::time::Duration;
+
+use galax_plugin::UpstreamInfo;
+use http::header::{CONTENT_ENCODING, CONTENT_LENGTH, HOST};
+use pingora::http::{RequestHeader, ResponseHeader};
+use pingora::proxy::Session;
+use pingora::upstreams::peer::HttpPeer;
+
+use super::handler::HttpExecutor;
+use super::proxy_err;
+use crate::ProxyCtx;
+use crate::engine::{ProxyEngine, RouteExecutor};
+use crate::error::{GatewayErrorResponse, respond_short_circuit};
+use crate::mcp::McpSessionHandler;
+
+/// 上游代理失败时的错误信息载体（收敛多参列表）。
+pub(crate) struct ProxyErrorInfo<'a> {
+    pub(crate) status_code: u16,
+    pub(crate) err_code: &'a str,
+    pub(crate) err_msg: &'a str,
+    pub(crate) responded: bool,
+}
+
+/// 注入 DNS 发现源的真实域名 Host 头。
+fn apply_dns_host_header(upstream_request: &mut RequestHeader, ctx: &ProxyCtx) {
+    if let Some(inst) = ctx.plugin.target_instance()
+        && let Some(domain) = inst.sni_host.as_deref()
+    {
+        let _ = upstream_request.insert_header(HOST, domain);
+    }
+}
+
+/// 写入统一的网关 JSON 错误响应。
+async fn respond_gateway_error(
+    session: &mut Session,
+    status_code: u16,
+    err_code: &str,
+    err_msg: &str,
+) -> pingora::Result<()> {
+    let err_body = GatewayErrorResponse::new_json(Some(err_code), "Gateway Error", err_msg);
+    respond_short_circuit(session, status_code, err_body, None).await
+}
+
+impl RouteExecutor {
+    /// 挑选并构建上游节点 [`HttpPeer`]。
+    pub(crate) async fn upstream_peer(
+        self,
+        engine: &ProxyEngine,
+        session: &mut Session,
+        ctx: &mut ProxyCtx,
+    ) -> pingora::Result<Box<HttpPeer>> {
+        match self {
+            Self::Http => HttpExecutor::upstream_peer(engine, session, ctx).await,
+            Self::Mcp => McpSessionHandler::on_upstream_peer(engine, session, ctx)
+                .await
+                .unwrap_or_else(|| Err(pingora::Error::new_str(proxy_err::MCP_UPSTREAM_MISSING))),
+        }
+    }
+
+    /// 路由命中且前置插件放行后的协议收尾动作（如 MCP 控制面分流）；返回 `true` 表示已短路。
+    pub(crate) async fn post_request_filter(
+        self,
+        engine: &ProxyEngine,
+        session: &mut Session,
+        ctx: &mut ProxyCtx,
+    ) -> pingora::Result<bool> {
+        match self {
+            Self::Http => Ok(false),
+            Self::Mcp => McpSessionHandler::handle_control_request(engine, session, ctx).await,
+        }
+    }
+
+    /// 短路响应头装饰（例如 MCP 路由自动附加 CORS 头）。
+    #[inline]
+    pub(crate) fn decorate_short_circuit_headers(
+        self,
+        headers: Option<galax_plugin::ShortCircuitHeaders>,
+    ) -> Option<galax_plugin::ShortCircuitHeaders> {
+        match self {
+            Self::Http => headers,
+            Self::Mcp => Some(crate::mcp::control::mcp_cors_headers(headers.as_deref())),
+        }
+    }
+
+    /// 下游请求体流式过滤阶段。
+    pub(crate) async fn request_body_filter(
+        self,
+        session: &mut Session,
+        body: &mut Option<bytes::Bytes>,
+        end_of_stream: bool,
+        ctx: &mut ProxyCtx,
+    ) -> pingora::Result<()> {
+        match self {
+            Self::Http => {
+                HttpExecutor::request_body_filter(session, body, end_of_stream, ctx).await
+            }
+            Self::Mcp => {
+                McpSessionHandler::on_request_body_filter(ctx, body);
+                Ok(())
+            }
+        }
+    }
+
+    /// 发往上游前的请求头改写阶段（纯同步执行，避免冗余异步状态机）。
+    pub(crate) fn upstream_request_filter(
+        self,
+        _session: &mut Session,
+        upstream_request: &mut RequestHeader,
+        ctx: &mut ProxyCtx,
+    ) -> pingora::Result<()> {
+        apply_dns_host_header(upstream_request, ctx);
+        if ctx.plugin.strip_upstream_content_length() {
+            let _ = upstream_request.remove_header(&CONTENT_LENGTH);
+        }
+        if ctx.plugin.strip_upstream_content_encoding() {
+            let _ = upstream_request.remove_header(&CONTENT_ENCODING);
+        }
+        if matches!(self, Self::Mcp) {
+            McpSessionHandler::on_upstream_request_filter(ctx, upstream_request);
+        }
+        Ok(())
+    }
+
+    /// 收到上游响应头后的过滤阶段（纯同步执行，避免冗余异步状态机）。
+    pub(crate) fn response_filter(
+        self,
+        session: &mut Session,
+        upstream_response: &mut ResponseHeader,
+        ctx: &mut ProxyCtx,
+    ) -> pingora::Result<()> {
+        match self {
+            Self::Http => HttpExecutor::on_response_header(ctx),
+            Self::Mcp => McpSessionHandler::on_response_filter(ctx, upstream_response),
+        }
+        if let Some(ref matched) = ctx.matched_entry {
+            super::plugin_runner::run_response_filters(
+                session,
+                upstream_response,
+                &matched.payload.plugins,
+                &mut ctx.plugin,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// 上游响应体流式过滤阶段。
+    pub(crate) fn response_body_filter(
+        self,
+        engine: &ProxyEngine,
+        session: &mut Session,
+        body: &mut Option<bytes::Bytes>,
+        end_of_stream: bool,
+        ctx: &mut ProxyCtx,
+    ) -> pingora::Result<Option<Duration>> {
+        match self {
+            Self::Http => HttpExecutor::response_body_filter(session, body, end_of_stream, ctx),
+            Self::Mcp => {
+                McpSessionHandler::on_response_body_filter(engine, body, end_of_stream, ctx);
+                Ok(None)
+            }
+        }
+    }
+
+    /// 上游代理失败时的错误响应写回。
+    pub(crate) async fn respond_proxy_error(
+        self,
+        engine: &ProxyEngine,
+        session: &mut Session,
+        ctx: &mut ProxyCtx,
+        info: ProxyErrorInfo<'_>,
+    ) -> pingora::Result<()> {
+        match self {
+            Self::Http => {
+                if !info.responded {
+                    respond_gateway_error(session, info.status_code, info.err_code, info.err_msg)
+                        .await?;
+                }
+                Ok(())
+            }
+            Self::Mcp => {
+                if !McpSessionHandler::on_proxy_error(
+                    engine,
+                    session,
+                    ctx,
+                    info.err_msg,
+                    info.responded,
+                )
+                .await?
+                    && !info.responded
+                {
+                    respond_gateway_error(session, info.status_code, info.err_code, info.err_msg)
+                        .await?;
+                }
+                Ok(())
+            }
+        }
+    }
+}

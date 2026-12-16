@@ -5,7 +5,7 @@ use crate::ProxyCtx;
 use galax_model::UpstreamTarget;
 
 use super::access_log::access_log_uri;
-use super::handler;
+use super::executor::ProxyErrorInfo;
 use crate::engine::ProxyEngine;
 
 impl ProxyEngine {
@@ -446,7 +446,7 @@ impl ProxyEngine {
                 self,
                 session,
                 ctx,
-                handler::ProxyErrorInfo {
+                ProxyErrorInfo {
                     status_code,
                     err_code,
                     err_msg,

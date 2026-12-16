@@ -7,16 +7,12 @@ use pingora::proxy::Session;
 use pingora::upstreams::peer::HttpPeer;
 
 use galax_lb::{CompiledBackendSet, LbNode, LbPolicy, ServiceLoadBalancer};
-use galax_model::{TimeoutConfig, UpstreamProtocol, UpstreamTarget};
+use galax_model::{UpstreamProtocol, UpstreamTarget};
 use galax_plugin::{PeerCandidateSelection, PeerCandidates, PluginPhase};
 
 use super::ProxyCtx;
 
 use super::proxy_err;
-use super::timeout::{
-    resolve_connect_timeout, resolve_idle_timeout, resolve_read_timeout, resolve_tcp_keepalive,
-    resolve_write_timeout,
-};
 use crate::engine::{GatewayGeneration, ProxyEngine};
 
 /// 零原子写快路径选点结果。
@@ -386,73 +382,5 @@ impl ProxyEngine {
             }
         }
         Ok(candidates)
-    }
-
-    /// MCP upstream 路径的 peer 配置。
-    ///
-    /// 与正常路径的差异(MCP 无 matched_route 所致):
-    /// - 走「服务级 > 全局 > 默认」三级优先级解析(无路由级,MCP 无 matched_route);
-    /// - `is_ws` 固定 `false`:MCP `tools/call` 转发的是 OpenAPI 定义的 REST HTTP 请求,
-    ///   不会是 WebSocket,套用 HTTP 默认超时语义;
-    /// - H2 ALPN 仍按协议设置(与正常路径一致)。
-    pub(crate) fn apply_mcp_peer_options(
-        &self,
-        ctx: &ProxyCtx,
-        peer: &mut HttpPeer,
-        protocol: UpstreamProtocol,
-        service_timeout: Option<&TimeoutConfig>,
-    ) {
-        self.apply_peer_timeouts(ctx, peer, protocol, None, service_timeout, false);
-    }
-
-    /// 统一的上游 peer 超时/ALPN 配置核心:按「路由级 > 服务级 > 全局 > 内置默认」
-    /// 四级优先级解析全部超时项并写入 peer。
-    fn apply_peer_timeouts(
-        &self,
-        ctx: &ProxyCtx,
-        peer: &mut HttpPeer,
-        protocol: UpstreamProtocol,
-        route_timeout: Option<&TimeoutConfig>,
-        service_timeout: Option<&TimeoutConfig>,
-        is_ws: bool,
-    ) {
-        if protocol == UpstreamProtocol::Http2 {
-            peer.options.alpn = pingora::protocols::tls::ALPN::H2;
-        }
-
-        let fallback_guard;
-        let global_timeouts = match ctx.generation() {
-            Some(snapshot) => snapshot.global_timeouts(),
-            None => {
-                fallback_guard = self.state.load();
-                fallback_guard.global_timeouts()
-            }
-        };
-        peer.options.connection_timeout = Some(resolve_connect_timeout(
-            route_timeout,
-            service_timeout,
-            global_timeouts.connect,
-        ));
-        peer.options.read_timeout = Some(resolve_read_timeout(
-            route_timeout,
-            service_timeout,
-            global_timeouts.read,
-            is_ws,
-        ));
-        peer.options.write_timeout = Some(resolve_write_timeout(
-            route_timeout,
-            service_timeout,
-            global_timeouts.write,
-            is_ws,
-        ));
-        peer.options.idle_timeout =
-            resolve_idle_timeout(route_timeout, service_timeout, global_timeouts.idle, is_ws);
-        peer.options.tcp_keepalive = resolve_tcp_keepalive(
-            route_timeout,
-            service_timeout,
-            global_timeouts.tcp_keepalive_idle,
-            global_timeouts.tcp_keepalive_interval,
-            global_timeouts.tcp_keepalive_count,
-        );
     }
 }

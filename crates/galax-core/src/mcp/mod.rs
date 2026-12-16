@@ -2,16 +2,22 @@
 //!
 //! 包含控制面短路处理、数据面 tools/call 双向转换与 SSE 长连接会话管理。
 
+use std::sync::Arc;
+
 use galax_plugin::{RequestInfo, UpstreamInfo};
+use galax_router::RouteEntry;
 pub mod control;
 pub mod data;
 pub mod session;
 
 use crate::ProxyCtx;
+use crate::engine::{CompiledRoute, GatewayGeneration, MCP_ROUTE_ID};
 use crate::error::respond_short_circuit;
 use crate::proxy::proxy_err;
+use crate::proxy::timeout::PrecomputedPeerPolicy;
 use bytes::Bytes;
 pub use galax_mcp::{McpCtx, McpUpstreamTarget, TransportMode, parse_mcp_upstream};
+use galax_model::UpstreamProtocol;
 use pingora::Result;
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::proxy::Session;
@@ -69,6 +75,47 @@ fn record_mcp_tool_metrics(
             .with_label_values(&[svc, tool])
             .observe(start.elapsed().as_secs_f64());
     }
+}
+
+/// 解析 MCP 上游服务在当前代际预计算的三协议 Peer 策略。
+///
+/// # 设计原理（Why）
+/// MCP `tools/call` 复用服务级超时语义（无路由级覆盖、非 WebSocket），直接读取同代际
+/// `PolicySnapshot` 中按服务预编译的 [`PrecomputedPeerPolicy`]，与普通 HTTP 代理共享
+/// 同一套四级超时优先级实现，避免在请求热路径重算超时或维护两套易漂移的解析逻辑。
+pub(crate) fn resolve_mcp_peer_policy<'a>(
+    generation: &'a GatewayGeneration,
+    service_name: &str,
+    protocol: UpstreamProtocol,
+) -> &'a PrecomputedPeerPolicy {
+    generation
+        .service_policy_by_name(service_name)
+        .map(|policy| policy.peer_policy_for(protocol, false))
+        .unwrap_or_else(|| {
+            generation
+                .default_peer_policies()
+                .for_protocol(protocol, false)
+        })
+}
+
+/// 当常规路由未命中且存在 MCP 端点匹配时，回退至内置 MCP 聚合路由并附带预匹配端点结果。
+pub(crate) fn match_fallback_route(
+    state: &GatewayGeneration,
+    req_path: &str,
+) -> Option<(Arc<RouteEntry<CompiledRoute>>, galax_mcp::EndpointMatch)> {
+    if state.mcp().registry().is_empty() {
+        return None;
+    }
+    let endpoint = state.mcp().match_endpoint(req_path);
+    if matches!(endpoint, galax_mcp::EndpointMatch::NoMatch) {
+        return None;
+    }
+    let entry = state
+        .route_registry()
+        .entries()
+        .get(MCP_ROUTE_ID)
+        .cloned()?;
+    Some((entry, endpoint))
 }
 
 /// MCP 统一会话处理器：集中封装 MCP 路由在代理各生命周期阶段的控制面、数据面与错误面职责。
@@ -135,7 +182,15 @@ impl McpSessionHandler {
             Err(e) => return Some(Err(e)),
         };
         let mut peer = HttpPeer::new(socket_addr, is_tls, sni_domain);
-        gateway.apply_mcp_peer_options(ctx, &mut peer, protocol, upstream_config.timeout.as_ref());
+        let fallback_guard;
+        let generation: &GatewayGeneration = match ctx.generation() {
+            Some(snapshot) => snapshot,
+            None => {
+                fallback_guard = gateway.state.load();
+                &fallback_guard
+            }
+        };
+        resolve_mcp_peer_policy(generation, &service_name, protocol).apply_to(&mut peer);
         Some(Ok(Box::new(peer)))
     }
 

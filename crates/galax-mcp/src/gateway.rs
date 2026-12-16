@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use galax_model::{
     McpGlobalConfig, McpServiceConfig, McpUpstreamTarget, ServiceConfig, SseEndpointMode,
-    TimeoutConfig, UpstreamProtocol, parse_mcp_upstream,
+    UpstreamProtocol, parse_mcp_upstream,
 };
 
 use crate::openapi::{ParsedToolPair, PrefetchedOpenapi, build_registry};
@@ -29,15 +29,14 @@ pub struct McpGatewaySnapshot {
 /// MCP 上游传输配置快照。
 ///
 /// 在配置提交阶段从服务级配置中预取，避免 `tools/call` 请求热路径再次读取完整
-/// `RuntimeConfig.services`。超时对象仅在快照重建时克隆一次。
+/// `RuntimeConfig.services`。服务级超时策略统一由网关代际 `PolicySnapshot` 的
+/// [`ServiceRuntimePolicy`](galax_model) 预计算并复用，不在本快照重复保存第二份。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct McpUpstreamConfig {
     /// 是否启用上游 TLS。
     pub tls: bool,
     /// 上游协议类型。
     pub protocol: UpstreamProtocol,
-    /// 服务级超时覆盖。
-    pub timeout: Option<TimeoutConfig>,
 }
 
 impl Default for McpGatewaySnapshot {
@@ -140,7 +139,6 @@ fn build_upstream_configs(
             McpUpstreamConfig {
                 tls: config.tls,
                 protocol: config.protocol,
-                timeout: config.timeout.clone(),
             },
         );
     }
@@ -205,10 +203,6 @@ mod tests {
             ServiceConfig {
                 tls: true,
                 protocol: UpstreamProtocol::Http2,
-                timeout: Some(TimeoutConfig {
-                    connect: Some(3),
-                    ..Default::default()
-                }),
                 ..Default::default()
             },
         );
@@ -239,10 +233,6 @@ mod tests {
             .expect("应预取 MCP 上游传输配置");
         assert!(upstream.tls);
         assert_eq!(upstream.protocol, UpstreamProtocol::Http2);
-        assert_eq!(
-            upstream.timeout.and_then(|timeout| timeout.connect),
-            Some(3)
-        );
     }
 
     #[test]

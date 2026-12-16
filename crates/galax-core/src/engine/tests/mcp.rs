@@ -139,3 +139,30 @@ fn test_mcp_remote_openapi_refresh_interval_zero_disabled() {
         panic!("应该解构为 Remote");
     }
 }
+
+#[test]
+fn test_mcp_peer_policy_reuses_precomputed_service_timeout() {
+    let mut config = RuntimeConfig::default();
+    config.services.insert(
+        "petstore-service".to_string(),
+        ServiceConfig {
+            timeout: Some(TimeoutConfig {
+                connect: Some(2),
+                read: Some(7),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+    );
+    let gateway = Gateway::new(config, TimeoutConfig::default(), None).expect("构造网关");
+    let state = gateway.engine.state.load_full();
+
+    let policy =
+        crate::mcp::resolve_mcp_peer_policy(&state, "petstore-service", UpstreamProtocol::Http);
+    assert_eq!(policy.connection_timeout, std::time::Duration::from_secs(2));
+    assert_eq!(policy.read_timeout, std::time::Duration::from_secs(7));
+
+    let fallback =
+        crate::mcp::resolve_mcp_peer_policy(&state, "missing-service", UpstreamProtocol::Http);
+    assert_eq!(fallback.read_timeout, std::time::Duration::from_secs(30));
+}

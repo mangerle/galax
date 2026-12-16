@@ -15,7 +15,6 @@ use galax_model::url_util::{contains_encoded_path_traversal, is_clean_path, norm
 use galax_plugin::headers::{X_FORWARDED_FOR, X_REQUEST_ID, X_TRACE_ID};
 use galax_router::{Route, RouteEntry};
 
-use super::handler;
 use super::path::{rebuild_uri_with_path, rewrite_path};
 use super::plugin_runner::{RequestPluginOutcome, run_request_filters};
 use crate::ProxyCtx;
@@ -234,7 +233,7 @@ impl ProxyEngine {
         {
             (dyn_entry.clone(), None)
         } else {
-            let (entry, endpoint) = handler::match_mcp_fallback_route(&state, path)?;
+            let (entry, endpoint) = crate::mcp::match_fallback_route(&state, path)?;
             (entry, Some((state.mcp().clone(), endpoint)))
         };
 
