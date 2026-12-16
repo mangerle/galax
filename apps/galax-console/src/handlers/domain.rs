@@ -6,7 +6,7 @@ use axum::{
 use galax_model::DomainConfig;
 use std::sync::Arc;
 
-use crate::service::AppState;
+use crate::server::AppState;
 
 /// 获取域名与 HTTPS 模式配置（直接复用 `galax_model::DomainConfig`）。
 pub async fn get_domains(State(state): State<Arc<AppState>>) -> ApiResult<Vec<DomainConfig>> {

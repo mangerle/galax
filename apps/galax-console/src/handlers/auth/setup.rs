@@ -9,7 +9,7 @@ use super::{
     IssueLoginParams, issue_login_response, record_auth_audit, resolve_gateway_listen_info,
 };
 use crate::models::{INITIAL_TOKEN_VERSION, LoginResponse, SetupRequest, UserRole};
-use crate::service::AppState;
+use crate::server::AppState;
 
 /// 查询控制台初始化状态。前端据此判断显示引导页或登录页。
 pub async fn setup_status_handler(

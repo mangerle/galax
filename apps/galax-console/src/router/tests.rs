@@ -11,7 +11,7 @@ use tempfile::{TempDir, tempdir};
 use super::*;
 use crate::admin::{AdminStore, NodeRegistration, NodeRegistryStore, memory::MemoryAdminStore};
 use crate::runtime::NodeRuntimeClient;
-use crate::service::{AppStateInit, ConsoleMetrics};
+use crate::server::{AppStateInit, ConsoleMetrics};
 
 async fn spawn_test_console() -> (TempDir, SocketAddr, tokio::task::JoinHandle<()>) {
     let dir = tempdir().expect("临时目录应创建成功");

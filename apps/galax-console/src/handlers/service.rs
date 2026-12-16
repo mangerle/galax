@@ -5,7 +5,7 @@ use axum::{
 };
 use std::sync::Arc;
 
-use crate::service::AppState;
+use crate::server::AppState;
 use galax_common::{NodeSelector, ServiceNameItem, ServiceSummary};
 use galax_model::ServiceConfig;
 

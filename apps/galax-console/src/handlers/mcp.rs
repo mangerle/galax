@@ -5,7 +5,7 @@ use axum::{
 };
 use std::sync::Arc;
 
-use crate::service::AppState;
+use crate::server::AppState;
 use galax_common::McpServiceSummary;
 
 /// Local OpenAPI 源等价于服务器任意文件读取，仅允许管理员配置。

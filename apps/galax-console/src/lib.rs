@@ -4,14 +4,14 @@ mod handlers;
 mod models;
 mod router;
 pub mod runtime;
-mod service;
+mod server;
 mod static_files;
 
 pub use galax_common::{
     McpRuntimeStatus, McpServiceSummary, NodeHeartbeat, NodeSelector, PortInfo,
     ServiceInstanceSummary, ServiceNameItem, ServiceSummary, SystemInfo, SystemMetrics, paths,
 };
-pub use service::{ConsoleMetrics, StandaloneConsoleConfig, run_standalone_console};
+pub use server::{ConsoleMetrics, StandaloneConsoleConfig, run_standalone_console};
 
 #[cfg(test)]
 mod test_support {

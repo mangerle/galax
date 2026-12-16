@@ -6,7 +6,7 @@ use axum::{
 use galax_model::PluginDefinition;
 use std::sync::Arc;
 
-use crate::service::AppState;
+use crate::server::AppState;
 
 pub async fn get_global_plugins(
     State(state): State<Arc<AppState>>,

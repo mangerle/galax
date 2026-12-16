@@ -12,7 +12,7 @@ use axum::{
 
 use super::common::*;
 use crate::models::{ChangeOwnPasswordRequest, CreateUserRequest, UpdateUserRequest, UserView};
-use crate::service::AppState;
+use crate::server::AppState;
 
 /// 列出全部用户，不返回 password_hash。
 pub async fn list_users(State(state): State<Arc<AppState>>) -> ApiResult<Vec<UserView>> {

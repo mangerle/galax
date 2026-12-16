@@ -6,7 +6,7 @@ use axum::{
 use galax_model::{PluginDefinition, RouteDefinition};
 use std::sync::Arc;
 
-use crate::service::AppState;
+use crate::server::AppState;
 
 /// 获取路由列表（直接复用 `galax_model::RouteDefinition` 契约）。
 pub async fn get_routes(State(state): State<Arc<AppState>>) -> ApiResult<Vec<RouteDefinition>> {

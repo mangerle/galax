@@ -6,7 +6,7 @@ use axum::{
 use std::sync::Arc;
 
 use crate::application::CertificateSummary;
-use crate::service::AppState;
+use crate::server::AppState;
 use galax_model::CertificateConfig;
 
 /// 获取轻量 TLS 证书 ID 列表（不含 PEM 与私钥，所有已认证用户可读，供域名绑定下拉使用）。

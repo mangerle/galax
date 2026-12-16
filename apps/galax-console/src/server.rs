@@ -11,11 +11,11 @@ use galax_config::{ConfigRuntime, ConfigView};
 use jsonwebtoken::{DecodingKey, EncodingKey, Validation};
 use tokio::sync::Semaphore;
 
+mod bootstrap;
 mod metrics;
-mod server;
 
+pub use bootstrap::{StandaloneConsoleConfig, run_standalone_console};
 pub use metrics::ConsoleMetrics;
-pub use server::{StandaloneConsoleConfig, run_standalone_console};
 
 /// 控制台全局状态
 pub struct AppState {

@@ -9,7 +9,7 @@ use super::common::*;
 use galax_common::{NodeHeartbeat, paths::NODE_TOKEN_HEADER};
 
 use crate::admin::{NodeRecord, NodeRegistration};
-use crate::service::AppState;
+use crate::server::AppState;
 
 /// 基于 SHA-256 定长摘要的恒定时间令牌比较，避免共享节点令牌存在长度与时序侧信道。
 fn constant_time_token_eq(provided: &str, expected: &str) -> bool {

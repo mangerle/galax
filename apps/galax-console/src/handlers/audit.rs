@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use super::common::*;
 use crate::admin::AuditLogEntry;
-use crate::service::AppState;
+use crate::server::AppState;
 
 #[derive(Debug, Default, Deserialize)]
 pub struct AuditLogQuery {

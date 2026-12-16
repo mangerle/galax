@@ -2,7 +2,7 @@ use axum::extract::{Query, State};
 use std::sync::Arc;
 
 use super::common::*;
-use crate::service::AppState;
+use crate::server::AppState;
 use galax_common::SystemMetrics;
 
 /// 运行监控指标接口（节点运行态通过 HTTP 客户端查询并做短时缓存）。

@@ -13,7 +13,7 @@ use super::{
 };
 use crate::application::security::{dummy_argon2_verify, now_secs, verify_password};
 use crate::models::{LoginRequest, LoginResponse, UserInfo};
-use crate::service::AppState;
+use crate::server::AppState;
 use galax_common::SystemInfo;
 
 /// 登录:校验账号密码(argon2id 验签),无状态签发 JWT token。

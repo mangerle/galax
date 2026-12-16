@@ -6,7 +6,7 @@ use axum::{
 use std::sync::Arc;
 
 use crate::application::DiscoverySourceSummary;
-use crate::service::AppState;
+use crate::server::AppState;
 use galax_model::DiscoveryConfig;
 
 /// 获取服务发现源列表,附带运行期是否已在 Composite 生效的状态。

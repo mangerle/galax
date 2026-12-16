@@ -16,7 +16,7 @@ use super::Claims;
 use crate::admin::NewAuditLog;
 use crate::application::security::now_secs;
 use crate::models::{UserDefinition, UserRole};
-use crate::service::AppState;
+use crate::server::AppState;
 
 /// 认证中间件:无状态验签 JWT (Authorization: Bearer <token>),通过后注入 [`CurrentUser`]。
 pub async fn auth_middleware(

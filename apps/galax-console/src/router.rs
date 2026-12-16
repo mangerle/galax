@@ -9,7 +9,7 @@ use axum::{
 };
 
 use crate::handlers::*;
-use crate::service::{ApiResponse, AppState};
+use crate::server::{ApiResponse, AppState};
 use crate::static_files::setup_frontend_routing;
 
 /// /api 前缀下未匹配任何路由的 fallback:返回 404 JSON。

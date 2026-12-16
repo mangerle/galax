@@ -1,6 +1,6 @@
 //! 控制台 API handler 集合,按资源拆分为子模块,统一经此 re-export。
 //!
-//! `service.rs` 通过 `use crate::handlers::*;` 引用各 handler,故本模块对子模块
+//! `server` 通过 `use crate::handlers::*;` 引用各 handler,故本模块对子模块
 //! 公共 handler 做 glob re-export。共享项(错误响应、内置插件元数据等)在 [`common`]。
 
 mod audit;
