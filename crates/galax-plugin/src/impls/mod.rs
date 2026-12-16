@@ -67,24 +67,56 @@ pub(super) fn strip_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&
     }
 }
 
+/// 非 Form 模式下的原始 query 键值对迭代器（逐对 percent-decode）。
+struct RawQueryPairs<'a> {
+    inner: std::str::Split<'a, char>,
+}
+
+impl<'a> Iterator for RawQueryPairs<'a> {
+    type Item = (std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let pair = self.inner.by_ref().next()?;
+            if let Some((k, v)) = pair.split_once('=') {
+                return Some((
+                    std::borrow::Cow::Owned(galax_model::url_util::percent_decode(k)),
+                    std::borrow::Cow::Owned(galax_model::url_util::percent_decode(v)),
+                ));
+            }
+        }
+    }
+}
+
+/// 静态分派的 query 键值对来源，避免每请求 `Box<dyn Iterator>` 堆分配。
+enum QueryPairSource<'a> {
+    Form(url::form_urlencoded::Parse<'a>),
+    Raw(RawQueryPairs<'a>),
+}
+
+impl<'a> Iterator for QueryPairSource<'a> {
+    type Item = (std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Form(iter) => iter.next(),
+            Self::Raw(iter) => iter.next(),
+        }
+    }
+}
+
 /// 返回 query 串中指定参数名的全部非空取值（先解码再 trim，按模式决定是否将 `+` 视为 Form 空格）。
 pub(super) fn query_values<'a>(
     query: &'a str,
     name: &'a str,
     decode_form_plus: bool,
 ) -> impl Iterator<Item = std::borrow::Cow<'a, str>> + 'a {
-    let raw_pairs: Box<
-        dyn Iterator<Item = (std::borrow::Cow<'a, str>, std::borrow::Cow<'a, str>)> + 'a,
-    > = if decode_form_plus {
-        Box::new(url::form_urlencoded::parse(query.as_bytes()))
+    let raw_pairs = if decode_form_plus {
+        QueryPairSource::Form(url::form_urlencoded::parse(query.as_bytes()))
     } else {
-        Box::new(query.split('&').filter_map(|pair| {
-            let (k, v) = pair.split_once('=')?;
-            Some((
-                std::borrow::Cow::Owned(galax_model::url_util::percent_decode(k)),
-                std::borrow::Cow::Owned(galax_model::url_util::percent_decode(v)),
-            ))
-        }))
+        QueryPairSource::Raw(RawQueryPairs {
+            inner: query.split('&'),
+        })
     };
     raw_pairs
         .filter(move |(k, _)| k == name)
