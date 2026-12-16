@@ -1,15 +1,23 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
+use dashmap::DashMap;
 use parking_lot::Mutex;
 
 use crate::node::LbNode;
 
 pub(super) const PASSIVE_FAILURE_THRESHOLD: u32 = 5;
 const PASSIVE_EJECT_DURATION: Duration = Duration::from_secs(15);
+const PASSIVE_EJECT_MS: u64 = 15_000;
+/// 位打包布局：高 44 位为摘除到期相对毫秒（0 表示无摘除），低 20 位为连续失败计数。
+const FAILURE_COUNT_BITS: u32 = 20;
+const FAILURE_COUNT_MASK: u64 = (1 << FAILURE_COUNT_BITS) - 1;
+const EXPIRY_SHIFT: u32 = FAILURE_COUNT_BITS;
+const EXPIRY_MASK: u64 = (1u64 << (64 - EXPIRY_SHIFT)) - 1;
 
 /// 返回进程单调基准时间点（毫秒级原子门控用，避免每请求持锁比较 `Instant`）。
 fn monotonic_epoch() -> Instant {
@@ -30,21 +38,130 @@ fn monotonic_now_ms() -> u64 {
     instant_to_epoch_ms(Instant::now())
 }
 
+#[inline]
+fn encode_expiry(expiry_ms: u64) -> u64 {
+    if expiry_ms == 0 {
+        0
+    } else {
+        expiry_ms.max(1) & EXPIRY_MASK
+    }
+}
+
+#[inline]
+fn pack_state(expiry_ms: u64, failures: u64) -> u64 {
+    (encode_expiry(expiry_ms) << EXPIRY_SHIFT) | failures.min(FAILURE_COUNT_MASK)
+}
+
+#[inline]
+fn decode_state(raw: u64) -> (u64, u64) {
+    (raw >> EXPIRY_SHIFT, raw & FAILURE_COUNT_MASK)
+}
+
+/// 单实例被动健康状态的位打包原子槽位。
+///
+/// # 设计原理（Why）
+/// 失败风暴期间每个失败请求都会上报结果；若每次都获取全表互斥锁并重建门控快照，
+/// 锁竞争与堆分配会叠加放大故障期的尾延迟。将“连续失败计数 + 摘除到期时刻”打包进
+/// 单个 `AtomicU64` 后，热路径只需对分片表做无锁读与 CAS，锁与门控重建仅发生在
+/// 首次跟踪、触发摘除、恢复与过期清理等低频结构变化点。
 #[derive(Default)]
-struct PassiveOutlierState {
-    consecutive_failures: u32,
-    ejected_until: Option<Instant>,
+struct PassiveOutlierSlot {
+    state: AtomicU64,
+}
+
+struct FailureOutcome {
+    /// 实例从空闲进入被跟踪状态，或到期状态被清除，需要重建快照门控。
+    gate_changed: bool,
+    /// 本次失败触发临时摘除，需要重编健康后端快照。
+    ejected: bool,
+}
+
+struct SuccessOutcome {
+    /// 槽位状态从非零被清零，需要重建快照门控。
+    changed: bool,
+    /// 此前处于摘除状态，恢复后需要重编健康后端快照。
+    was_ejected: bool,
+}
+
+impl PassiveOutlierSlot {
+    fn record_failure(&self, now_ms: u64) -> FailureOutcome {
+        let mut raw = self.state.load(Ordering::Relaxed);
+        loop {
+            let (expiry_ms, failures) = decode_state(raw);
+            let active_ejection = expiry_ms > 0 && expiry_ms > now_ms;
+            let newly_tracked = expiry_ms == 0 && failures == 0;
+            let expiry_cleared = expiry_ms > 0 && !active_ejection;
+            let (next_expiry, next_failures, ejected) = if active_ejection {
+                (expiry_ms, failures.saturating_add(1), false)
+            } else {
+                let incremented = failures.saturating_add(1);
+                if incremented >= u64::from(PASSIVE_FAILURE_THRESHOLD) {
+                    (
+                        encode_expiry(now_ms.saturating_add(PASSIVE_EJECT_MS)),
+                        0,
+                        true,
+                    )
+                } else {
+                    (0, incremented, false)
+                }
+            };
+            let next_raw = pack_state(next_expiry, next_failures);
+            match self.state.compare_exchange_weak(
+                raw,
+                next_raw,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return FailureOutcome {
+                        gate_changed: newly_tracked || ejected || expiry_cleared,
+                        ejected,
+                    };
+                }
+                Err(actual) => raw = actual,
+            }
+        }
+    }
+
+    fn record_success(&self) -> SuccessOutcome {
+        let mut raw = self.state.load(Ordering::Relaxed);
+        loop {
+            let (expiry_ms, failures) = decode_state(raw);
+            if expiry_ms == 0 && failures == 0 {
+                return SuccessOutcome {
+                    changed: false,
+                    was_ejected: false,
+                };
+            }
+            match self
+                .state
+                .compare_exchange_weak(raw, 0, Ordering::AcqRel, Ordering::Relaxed)
+            {
+                Ok(_) => {
+                    return SuccessOutcome {
+                        changed: true,
+                        was_ejected: expiry_ms != 0,
+                    };
+                }
+                Err(actual) => raw = actual,
+            }
+        }
+    }
 }
 
 /// 被动异常节点摘除（Outlier Detection）状态机。
 ///
 /// # 设计原理（Why）
 /// 1. 无异常时热路径成功请求仅需 1 次 `Relaxed` 原子读，零锁零时钟查询；
-/// 2. 个别节点处于连续失败或 15s 摘除期时，其余健康节点的成功请求仅比对 `next_expiry_ms`
-///    与极短 `tracked_ids` 快照即直接返回，消除单节点偶发故障引发全服务 200k QPS 撞锁雪崩；
+/// 2. 失败/成功仅更新 `DashMap` 分片中的单实例原子槽位，不再持有全表互斥锁或逐请求
+///    分配构造 `tracked_ids` 快照；门控快照只在首次跟踪、摘除、恢复、过期等低频状态
+///    转移时串行重建；
 /// 3. 过滤节点集合时内置 Fail-Open 兜底，防止全部活跃实例被被动摘除后引发雪崩。
 pub(super) struct PassiveOutlierTracker {
-    states: Mutex<HashMap<String, PassiveOutlierState>>,
+    /// 实例 ID -> 位打包原子状态槽位（分片锁仅保护表结构，槽位访问无锁）。
+    states: DashMap<String, PassiveOutlierSlot>,
+    /// 仅在门控快照重建时串行化，避免低频结构变化并发写入重复分配。
+    gate_lock: Mutex<()>,
     has_outliers: AtomicBool,
     tracked_ids: ArcSwap<Box<[Box<str>]>>,
     next_expiry_ms: AtomicU64,
@@ -53,31 +170,70 @@ pub(super) struct PassiveOutlierTracker {
 impl PassiveOutlierTracker {
     pub(super) fn new() -> Self {
         Self {
-            states: Mutex::new(HashMap::new()),
+            states: DashMap::new(),
+            gate_lock: Mutex::new(()),
             has_outliers: AtomicBool::new(false),
             tracked_ids: ArcSwap::new(Arc::new(Box::new([]))),
             next_expiry_ms: AtomicU64::new(0),
         }
     }
 
-    /// 在持有 `states` 锁的前提下同步更新无锁快路径门控。
-    fn sync_fast_gate(&self, states: &HashMap<String, PassiveOutlierState>) {
-        if states.is_empty() {
+    /// 基于当前分片表重建无锁快路径门控（仅低频结构变化触发）。
+    fn refresh_gate(&self) {
+        let _guard = self.gate_lock.lock();
+        let mut ids: Vec<Box<str>> = Vec::new();
+        let mut next_expiry = 0u64;
+        for entry in self.states.iter() {
+            let (expiry_ms, failures) = decode_state(entry.value().state.load(Ordering::Relaxed));
+            if expiry_ms > 0 || failures > 0 {
+                ids.push(entry.key().as_str().into());
+                if expiry_ms > 0 && (next_expiry == 0 || expiry_ms < next_expiry) {
+                    next_expiry = expiry_ms;
+                }
+            }
+        }
+        if ids.is_empty() {
             self.tracked_ids.store(Arc::new(Box::new([])));
             self.next_expiry_ms.store(0, Ordering::Release);
             self.has_outliers.store(false, Ordering::Release);
-            return;
+        } else {
+            self.tracked_ids.store(Arc::new(ids.into()));
+            self.next_expiry_ms.store(next_expiry, Ordering::Release);
+            self.has_outliers.store(true, Ordering::Release);
         }
-        let ids: Box<[Box<str>]> = states.keys().map(|id| id.as_str().into()).collect();
-        let next_expiry = states
-            .values()
-            .filter_map(|st| st.ejected_until)
-            .min()
-            .map(instant_to_epoch_ms)
-            .unwrap_or(0);
-        self.tracked_ids.store(Arc::new(ids));
-        self.next_expiry_ms.store(next_expiry, Ordering::Release);
-        self.has_outliers.store(true, Ordering::Release);
+    }
+
+    /// 清理所有已到期摘除状态，返回是否发生过状态恢复。
+    fn expire_due(&self, now_ms: u64) -> bool {
+        let mut cleared = false;
+        let mut remove_keys: Vec<String> = Vec::new();
+        for entry in self.states.iter() {
+            let raw = entry.value().state.load(Ordering::Relaxed);
+            let (expiry_ms, failures) = decode_state(raw);
+            if expiry_ms == 0 || expiry_ms > now_ms {
+                continue;
+            }
+            let next_raw = pack_state(0, failures);
+            if entry
+                .value()
+                .state
+                .compare_exchange(raw, next_raw, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                cleared = true;
+                if failures == 0 {
+                    remove_keys.push(entry.key().clone());
+                }
+            }
+        }
+        // 迭代结束后再移除零状态条目，避免遍历同一 DashMap 时重入写锁。
+        for key in remove_keys {
+            self.states.remove(&key);
+        }
+        if cleared {
+            self.refresh_gate();
+        }
+        cleared
     }
 
     /// 实例快照更新后清理已不在当前节点集合中的被动摘除状态。
@@ -92,12 +248,19 @@ impl PassiveOutlierTracker {
             .iter()
             .map(|node| node.instance.instance_id.as_str())
             .collect();
-        let mut states = self.states.lock();
-        if states.is_empty() {
+        let stale_keys: Vec<String> = self
+            .states
+            .iter()
+            .filter(|entry| !active_ids.contains(entry.key().as_str()))
+            .map(|entry| entry.key().clone())
+            .collect();
+        if stale_keys.is_empty() {
             return;
         }
-        states.retain(|id, _| active_ids.contains(id.as_str()));
-        self.sync_fast_gate(&states);
+        for key in stale_keys {
+            self.states.remove(&key);
+        }
+        self.refresh_gate();
     }
 
     /// 清理指定实例 ID 的被动摘除状态（实例端点变更后旧故障历史不再代表新端点）。
@@ -105,14 +268,14 @@ impl PassiveOutlierTracker {
         if instance_ids.is_empty() {
             return;
         }
-        let mut states = self.states.lock();
-        if states.is_empty() {
-            return;
+        let mut removed = false;
+        for id in instance_ids {
+            if self.states.remove(id).is_some() {
+                removed = true;
+            }
         }
-        let before = states.len();
-        states.retain(|id, _| !instance_ids.contains(id));
-        if states.len() != before {
-            self.sync_fast_gate(&states);
+        if removed {
+            self.refresh_gate();
         }
     }
 
@@ -123,67 +286,74 @@ impl PassiveOutlierTracker {
         instance_id: &str,
         success: bool,
     ) -> bool {
+        let now_ms = monotonic_now_ms();
         if success {
             if !self.has_outliers.load(Ordering::Acquire) {
                 return false;
             }
             let next_expiry = self.next_expiry_ms.load(Ordering::Acquire);
-            let expiry_due = next_expiry != 0 && monotonic_now_ms() >= next_expiry;
+            let expiry_due = next_expiry != 0 && now_ms >= next_expiry;
             if !expiry_due {
                 let tracked = self.tracked_ids.load();
                 if !tracked.iter().any(|id| id.as_ref() == instance_id) {
                     return false;
                 }
             }
+            let mut need_rebuild = false;
+            if expiry_due {
+                need_rebuild |= self.expire_due(now_ms);
+            }
+            let Some(slot) = self.states.get(instance_id) else {
+                return need_rebuild;
+            };
+            let outcome = slot.record_success();
+            drop(slot);
+            if outcome.changed {
+                self.refresh_gate();
+                // 仅在槽位仍为零状态时移除键，避免与并发失败写入竞态丢失计数。
+                self.states.remove_if(instance_id, |_, slot| {
+                    slot.state.load(Ordering::Acquire) == 0
+                });
+                if outcome.was_ejected {
+                    need_rebuild = true;
+                }
+            }
+            return need_rebuild;
         }
 
-        let now = Instant::now();
-        let mut need_rebuild = false;
-        let mut states = self.states.lock();
-        if success {
-            if let Some(st) = states.get_mut(instance_id) {
-                let was_ejected = st.ejected_until.is_some();
-                st.consecutive_failures = 0;
-                st.ejected_until = None;
-                if was_ejected {
-                    need_rebuild = true;
-                }
-            }
-            states.retain(|_, st| {
-                if st.ejected_until.is_some_and(|t| now >= t) {
-                    st.ejected_until = None;
-                    need_rebuild = true;
-                }
-                st.consecutive_failures > 0 || st.ejected_until.is_some()
-            });
+        let next_expiry = self.next_expiry_ms.load(Ordering::Acquire);
+        let expiry_due = next_expiry != 0 && now_ms >= next_expiry;
+        let mut need_rebuild = if expiry_due {
+            self.expire_due(now_ms)
         } else {
-            {
-                let entry = states.entry(instance_id.to_string()).or_default();
-                entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
-                if entry.consecutive_failures >= PASSIVE_FAILURE_THRESHOLD
-                    && entry.ejected_until.is_none_or(|t| now >= t)
-                {
-                    entry.ejected_until = Some(now + PASSIVE_EJECT_DURATION);
-                    entry.consecutive_failures = 0;
-                    need_rebuild = true;
-                    log::warn!(
-                        "被动健康检查: 服务 [{}] 实例 [{}] 连续失败 {} 次，临时摘除 {}s",
-                        service_name,
-                        instance_id,
-                        PASSIVE_FAILURE_THRESHOLD,
-                        PASSIVE_EJECT_DURATION.as_secs()
-                    );
-                }
+            false
+        };
+        let outcome = match self.states.get(instance_id) {
+            Some(slot) => {
+                let outcome = slot.record_failure(now_ms);
+                drop(slot);
+                outcome
             }
-            states.retain(|id, st| {
-                if id != instance_id && st.ejected_until.is_some_and(|t| now >= t) {
-                    st.ejected_until = None;
-                    need_rebuild = true;
-                }
-                id == instance_id || st.consecutive_failures > 0 || st.ejected_until.is_some()
-            });
+            None => {
+                let slot = self.states.entry(instance_id.to_string()).or_default();
+                let outcome = slot.record_failure(now_ms);
+                drop(slot);
+                outcome
+            }
+        };
+        if outcome.gate_changed {
+            self.refresh_gate();
         }
-        self.sync_fast_gate(&states);
+        if outcome.ejected {
+            need_rebuild = true;
+            log::warn!(
+                "被动健康检查: 服务 [{}] 实例 [{}] 连续失败 {} 次，临时摘除 {}s",
+                service_name,
+                instance_id,
+                PASSIVE_FAILURE_THRESHOLD,
+                PASSIVE_EJECT_DURATION.as_secs()
+            );
+        }
         need_rebuild
     }
 
@@ -196,22 +366,22 @@ impl PassiveOutlierTracker {
         if active_healthy.is_empty() || !self.has_outliers.load(Ordering::Acquire) {
             return active_healthy;
         }
-        let now = Instant::now();
-        let ejected: HashSet<String> = {
-            let mut states = self.states.lock();
-            states.retain(|_, st| {
-                st.consecutive_failures > 0 || st.ejected_until.is_some_and(|t| t > now)
-            });
-            self.sync_fast_gate(&states);
-            if states.is_empty() {
+        let now_ms = monotonic_now_ms();
+        let next_expiry = self.next_expiry_ms.load(Ordering::Acquire);
+        if next_expiry != 0 && now_ms >= next_expiry {
+            self.expire_due(now_ms);
+            if !self.has_outliers.load(Ordering::Acquire) {
                 return active_healthy;
             }
-            states
-                .iter()
-                .filter(|(_, st)| st.ejected_until.is_some_and(|until| now < until))
-                .map(|(id, _)| id.clone())
-                .collect()
-        };
+        }
+        let ejected: HashSet<String> = self
+            .states
+            .iter()
+            .filter_map(|entry| {
+                let (expiry_ms, _) = decode_state(entry.value().state.load(Ordering::Relaxed));
+                (expiry_ms > now_ms).then(|| entry.key().clone())
+            })
+            .collect();
 
         if ejected.is_empty() {
             return active_healthy;
@@ -236,16 +406,24 @@ impl PassiveOutlierTracker {
 
     #[cfg(test)]
     pub(super) fn expire_ejection_for_test(&self, instance_id: &str) {
-        let mut states = self.states.lock();
-        if let Some(st) = states.get_mut(instance_id) {
-            st.ejected_until = Some(Instant::now() - Duration::from_secs(1));
+        let now_ms = monotonic_now_ms();
+        let expired_ms = now_ms.saturating_sub(1).max(1);
+        if let Some(slot) = self.states.get(instance_id) {
+            let raw = slot.state.load(Ordering::Relaxed);
+            let (_, failures) = decode_state(raw);
+            let next = pack_state(expired_ms, failures);
+            let _ = slot
+                .state
+                .compare_exchange(raw, next, Ordering::AcqRel, Ordering::Relaxed);
         }
-        self.sync_fast_gate(&states);
+        self.refresh_gate();
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
     use galax_model::ServiceInstance;
 
@@ -269,11 +447,14 @@ mod tests {
         assert!(tracker.has_outliers.load(Ordering::Acquire));
 
         tracker.retain_nodes(&[test_node("stay")]);
-        {
-            let states = tracker.states.lock();
-            assert!(!states.contains_key("gone"), "已移除实例状态应被清理");
-            assert!(states.contains_key("stay"), "仍存在的实例状态应保留");
-        }
+        assert!(
+            !tracker.states.contains_key("gone"),
+            "已移除实例状态应被清理"
+        );
+        assert!(
+            tracker.states.contains_key("stay"),
+            "仍存在的实例状态应保留"
+        );
         let tracked = tracker.tracked_ids.load();
         assert_eq!(tracked.len(), 1);
         assert_eq!(tracked[0].as_ref(), "stay");
@@ -292,6 +473,6 @@ mod tests {
         assert!(!tracker.has_outliers.load(Ordering::Acquire));
         assert_eq!(tracker.next_expiry_ms.load(Ordering::Acquire), 0);
         assert!(tracker.tracked_ids.load().is_empty());
-        assert!(tracker.states.lock().is_empty());
+        assert!(tracker.states.is_empty());
     }
 }

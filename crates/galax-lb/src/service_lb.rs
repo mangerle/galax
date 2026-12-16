@@ -290,13 +290,47 @@ impl ServiceLoadBalancer {
     }
 
     /// 记录一次上游请求的被动健康检查结果（Outlier Detection）。
+    ///
+    /// 热路径仅更新分片原子状态并在触发摘除/恢复时置位脏标记，不在此处同步重编
+    /// 健康后端快照；重编由控制面健康循环经 [`Self::flush_passive_refresh_off_thread`]
+    /// 卸载到阻塞线程池执行，避免阻塞 Pingora 工作线程。
     pub fn record_passive_outcome(&self, instance_id: &str, success: bool) {
         if self
             .passive_outlier
             .record_outcome(&self.service_name, instance_id, success)
         {
             self.passive_refresh_dirty.store(true, Ordering::Release);
-            self.try_flush_passive_refresh();
+        }
+    }
+
+    /// 在阻塞线程池消费被动健康脏快照（由控制面健康检查循环周期调用）。
+    ///
+    /// # 设计原理（Why）
+    /// 摘除/恢复触发的 `CompiledBackendSet::compile` 在大集群与一致性哈希策略下开销可观，
+    /// 放到独立阻塞任务可避免占用 Pingora 请求工作线程；脏标记合并保证同一窗口内多次
+    /// 状态变化只执行一次快照重编。
+    pub(crate) async fn flush_passive_refresh_off_thread(self: &Arc<Self>) {
+        if !self.passive_refresh_dirty.load(Ordering::Acquire) {
+            return;
+        }
+        let lb = Arc::clone(self);
+        let service_name = self.service_name.clone();
+        match tokio::task::spawn_blocking(move || lb.try_flush_passive_refresh()).await {
+            Ok(()) => {}
+            Err(error) if error.is_panic() => {
+                log::error!(
+                    "被动健康快照后台重编任务 panic [service={}]: {:?}",
+                    service_name,
+                    error
+                );
+            }
+            Err(error) => {
+                log::warn!(
+                    "被动健康快照后台重编任务异常退出 [service={}]: {:?}",
+                    service_name,
+                    error
+                );
+            }
         }
     }
 
@@ -462,6 +496,7 @@ mod tests {
         for _ in 0..PASSIVE_FAILURE_THRESHOLD {
             lb.record_passive_outcome("a", false);
         }
+        lb.try_flush_passive_refresh();
         let healthy = lb.healthy_instances();
         assert_eq!(healthy.len(), 1);
         assert_eq!(healthy[0].instance_id, "b");
@@ -470,10 +505,12 @@ mod tests {
         for _ in 0..PASSIVE_FAILURE_THRESHOLD {
             lb.record_passive_outcome("b", false);
         }
+        lb.try_flush_passive_refresh();
         assert_eq!(lb.healthy_instances().len(), 2);
 
         // b 恢复健康后仅剩 a 处于被动摘除期
         lb.record_passive_outcome("b", true);
+        lb.try_flush_passive_refresh();
         let healthy = lb.healthy_instances();
         assert_eq!(healthy.len(), 1);
         assert_eq!(healthy[0].instance_id, "b");
@@ -481,6 +518,7 @@ mod tests {
         // 模拟 a 的摘除冷却期已满，由正在承载流量的 b 的请求触发过期清理与重编译恢复
         lb.passive_outlier.expire_ejection_for_test("a");
         lb.record_passive_outcome("b", true);
+        lb.try_flush_passive_refresh();
         let recovered = lb.healthy_instances();
         assert_eq!(
             recovered.len(),
@@ -628,6 +666,7 @@ mod tests {
         for _ in 0..PASSIVE_FAILURE_THRESHOLD {
             lb.record_passive_outcome("a", false);
         }
+        lb.try_flush_passive_refresh();
         assert_eq!(lb.healthy_instances().len(), 1, "实例 a 应被临时摘除");
 
         let mut changed_a = mk_inst("a", 8081);
@@ -696,6 +735,29 @@ mod tests {
         drop(guard);
 
         // 释放锁后由接力刷新一次性合并生效
+        lb.try_flush_passive_refresh();
+        let healthy = lb.healthy_instances();
+        assert_eq!(healthy.len(), 1);
+        assert_eq!(healthy[0].instance_id, "b");
+    }
+
+    #[test]
+    fn test_record_passive_outcome_only_marks_dirty_until_background_flush() {
+        let lb = ServiceLoadBalancer::new(
+            "svc".to_string(),
+            vec![mk_inst("a", 8081), mk_inst("b", 8082)],
+            LbPolicy::RoundRobin,
+            None,
+        );
+        for _ in 0..PASSIVE_FAILURE_THRESHOLD {
+            lb.record_passive_outcome("a", false);
+        }
+        assert_eq!(
+            lb.healthy_instances().len(),
+            2,
+            "请求热路径记录失败只置脏标记，不同步阻塞等待快照重编"
+        );
+        assert!(lb.passive_refresh_dirty.load(Ordering::Acquire));
         lb.try_flush_passive_refresh();
         let healthy = lb.healthy_instances();
         assert_eq!(healthy.len(), 1);

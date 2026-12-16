@@ -71,6 +71,8 @@ impl LoadBalancerRegistry {
 
         futures::stream::iter(lbs)
             .map(|lb| async move {
+                // 先消费请求热路径置位的被动健康脏快照，再执行本轮到期的主动探测。
+                lb.flush_passive_refresh_off_thread().await;
                 let Some(_slot) = lb.try_acquire_health_check_slot(Instant::now()) else {
                     return;
                 };
