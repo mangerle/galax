@@ -278,7 +278,7 @@ async fn test_apply_policies_changed_strategy_updates_in_place() {
 
     let mut new_p = StdHashMap::new();
     new_p.insert("X".to_string(), LbPolicy::Random);
-    reg.apply_policies(new_p).await;
+    reg.apply_policies(new_p);
 
     let lb2 = reg
         .get_or_create_load_balancer("X")
@@ -304,7 +304,7 @@ async fn test_apply_policies_unchanged_strategy_keeps_instance() {
 
     let mut same = StdHashMap::new();
     same.insert("Y".to_string(), LbPolicy::RoundRobin);
-    reg.apply_policies(same).await;
+    reg.apply_policies(same);
 
     let lb2 = reg
         .get_or_create_load_balancer("Y")
@@ -326,7 +326,7 @@ async fn test_apply_policies_removed_service_falls_back_to_default_in_place() {
         .expect("create ok");
     assert_eq!(lb1.policy(), LbPolicy::Random);
 
-    reg.apply_policies(StdHashMap::new()).await;
+    reg.apply_policies(StdHashMap::new());
 
     let lb2 = reg
         .get_or_create_load_balancer("X")
@@ -352,7 +352,7 @@ async fn test_apply_policies_new_service_updates_previous_default_in_place() {
 
     let mut new_p = StdHashMap::new();
     new_p.insert("X".to_string(), LbPolicy::Random);
-    reg.apply_policies(new_p).await;
+    reg.apply_policies(new_p);
 
     let lb2 = reg
         .get_or_create_load_balancer("X")

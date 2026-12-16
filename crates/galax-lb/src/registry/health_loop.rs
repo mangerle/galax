@@ -14,10 +14,7 @@ impl LoadBalancerRegistry {
     /// 已存在的 LB 实例通过 [`ServiceLoadBalancer::reconfigure_health_check`] 原位热更新，
     /// 不驱逐 LB、不丢失轮询位置与连接计数等内部状态。
     /// 尚未懒加载的服务仅更新配置快照，新 LB 构造时自动读取。
-    pub async fn apply_health_check_configs(
-        &self,
-        configs: HashMap<String, Option<HealthCheckConfig>>,
-    ) {
+    pub fn apply_health_check_configs(&self, configs: HashMap<String, Option<HealthCheckConfig>>) {
         let old = self.health_check_configs.load_full();
 
         // 先 store 新配置，保证后续懒加载读取最新值

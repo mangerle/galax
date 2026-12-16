@@ -383,8 +383,8 @@ impl Gateway {
         let merged_count = new_state.route_registry.route_count() + new_state.dynamic_routes.len();
         if let Some((policies, health_checks)) = lb_configs {
             let lb_registry = new_state.runtime.lb_registry.clone();
-            lb_registry.apply_policies(policies).await;
-            lb_registry.apply_health_check_configs(health_checks).await;
+            lb_registry.apply_policies(policies);
+            lb_registry.apply_health_check_configs(health_checks);
         }
         new_state.applied_local_revision = applied_revision;
         let new_state = Arc::new(new_state);
