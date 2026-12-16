@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use chrono::{DateTime, SecondsFormat, Utc};
+use jiff::Timestamp;
 use mini_moka::sync::Cache;
 use openssl::asn1::{Asn1Time, Asn1TimeRef};
 use openssl::pkey::PKey;
@@ -76,8 +76,8 @@ fn format_asn1_iso8601(time: &Asn1TimeRef) -> String {
         let total_secs = i64::from(diff.days)
             .saturating_mul(86_400)
             .saturating_add(i64::from(diff.secs));
-        if let Some(dt) = DateTime::<Utc>::from_timestamp(total_secs, 0) {
-            return dt.to_rfc3339_opts(SecondsFormat::Secs, true);
+        if let Ok(ts) = Timestamp::from_second(total_secs) {
+            return ts.to_string();
         }
     }
     time.to_string()

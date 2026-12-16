@@ -1,10 +1,10 @@
 //! 时段访问控制插件配置类型、展示元数据与纯配置校验模块。
 
 use crate::{PluginMeta, PluginSchema, parse_plugin_config};
-use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike};
-use chrono_tz::Tz;
+use jiff::civil::{Date, DateTime, Time};
+use jiff::tz::TimeZone;
+use jiff::{Timestamp, ZonedDateTime};
 use serde::Deserialize;
-use std::str::FromStr;
 
 fn default_timezone() -> String {
     "Asia/Shanghai".to_string()
@@ -100,39 +100,39 @@ pub struct TimeBasedAccessConfig {
 /// 预解析的时间规则评估单元
 #[derive(Debug, Clone)]
 pub enum ParsedRule {
-    After(DateTime<Tz>),
-    Before(DateTime<Tz>),
+    After(ZonedDateTime),
+    Before(ZonedDateTime),
     DateRange {
-        start: DateTime<Tz>,
-        end: DateTime<Tz>,
+        start: ZonedDateTime,
+        end: ZonedDateTime,
     },
     Weekly {
         days_of_week: Vec<u8>,
-        start: NaiveTime,
-        end: NaiveTime,
+        start: Time,
+        end: Time,
     },
     SpecificDate {
-        date: NaiveDate,
-        start: NaiveTime,
-        end: NaiveTime,
+        date: Date,
+        start: Time,
+        end: Time,
     },
 }
 
 impl ParsedRule {
     /// 判断给定时刻是否命中当前规则。
-    pub fn matches(&self, now: DateTime<Tz>) -> bool {
+    pub fn matches(&self, now: &ZonedDateTime) -> bool {
         match self {
-            ParsedRule::After(t) => now >= *t,
-            ParsedRule::Before(t) => now <= *t,
-            ParsedRule::DateRange { start, end } => now >= *start && now <= *end,
+            ParsedRule::After(t) => now >= t,
+            ParsedRule::Before(t) => now <= t,
+            ParsedRule::DateRange { start, end } => now >= start && now <= end,
             ParsedRule::Weekly {
                 days_of_week,
                 start,
                 end,
             } => {
-                let cur_time = NaiveTime::from_hms_opt(now.hour(), now.minute(), now.second())
-                    .unwrap_or(NaiveTime::MIN);
-                let day = now.weekday().number_from_monday() as u8;
+                let cur_time =
+                    Time::new(now.hour(), now.minute(), now.second(), 0).unwrap_or(Time::MIN);
+                let day = now.weekday().to_monday_one_offset() as u8;
 
                 if start <= end {
                     // 同一天内时间段
@@ -155,13 +155,13 @@ impl ParsedRule {
                 }
             }
             ParsedRule::SpecificDate { date, start, end } => {
-                let cur_date = now.date_naive();
+                let cur_date = now.date();
                 let cur_time = now.time();
                 if start <= end {
                     cur_date == *date && cur_time >= *start && cur_time <= *end
                 } else {
                     // 跨午夜特定日期：当天夜间段 (cur_time >= start) 或次日凌晨段 (cur_time <= end) (问题 8)
-                    let next_date = date.succ_opt().unwrap_or(*date);
+                    let next_date = date.tomorrow().unwrap_or(*date);
                     (cur_date == *date && cur_time >= *start)
                         || (cur_date == next_date && cur_time <= *end)
                 }
@@ -174,12 +174,12 @@ impl ParsedRule {
 ///
 /// # Errors
 /// 格式不合法时返回中文错误。
-pub fn parse_time(s: &str) -> anyhow::Result<NaiveTime> {
+pub fn parse_time(s: &str) -> anyhow::Result<Time> {
     let s = s.trim();
-    if let Ok(t) = NaiveTime::parse_from_str(s, "%H:%M:%S") {
+    if let Ok(t) = Time::strptime("%H:%M:%S", s) {
         return Ok(t);
     }
-    if let Ok(t) = NaiveTime::parse_from_str(s, "%H:%M") {
+    if let Ok(t) = Time::strptime("%H:%M", s) {
         return Ok(t);
     }
     anyhow::bail!("无法解析时刻字符串: '{}', 期望格式为 HH:MM 或 HH:MM:SS", s)
@@ -192,34 +192,38 @@ pub fn parse_time(s: &str) -> anyhow::Result<NaiveTime> {
 ///
 /// # Errors
 /// 格式无法识别，或本地时间在目标时区存在歧义（夏令时切换）时返回中文错误。
-pub fn parse_datetime_in_tz(s: &str, tz: Tz, is_end_of_day: bool) -> anyhow::Result<DateTime<Tz>> {
+pub fn parse_datetime_in_tz(
+    s: &str,
+    tz: &TimeZone,
+    is_end_of_day: bool,
+) -> anyhow::Result<ZonedDateTime> {
     let s = s.trim();
-    if let Ok(dt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
+    if let Ok(dt) = DateTime::strptime("%Y-%m-%d %H:%M:%S", s) {
         return tz
-            .from_local_datetime(&dt)
-            .single()
-            .ok_or_else(|| anyhow::anyhow!("本地时间 '{}' 在时区 '{:?}' 中存在歧义", s, tz));
+            .to_ambiguous_zoned_datetime(dt)
+            .unambiguous()
+            .map_err(|_| anyhow::anyhow!("本地时间 '{}' 在时区 '{:?}' 中存在歧义", s, tz));
     }
-    if let Ok(dt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M") {
+    if let Ok(dt) = DateTime::strptime("%Y-%m-%d %H:%M", s) {
         return tz
-            .from_local_datetime(&dt)
-            .single()
-            .ok_or_else(|| anyhow::anyhow!("本地时间 '{}' 在时区 '{:?}' 中存在歧义", s, tz));
+            .to_ambiguous_zoned_datetime(dt)
+            .unambiguous()
+            .map_err(|_| anyhow::anyhow!("本地时间 '{}' 在时区 '{:?}' 中存在歧义", s, tz));
     }
-    if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+    if let Ok(d) = Date::strptime("%Y-%m-%d", s) {
         let t = if is_end_of_day {
-            NaiveTime::from_hms_opt(23, 59, 59).expect("23:59:59 恒为合法时间")
+            Time::new(23, 59, 59, 0).expect("23:59:59 恒为合法时间")
         } else {
-            NaiveTime::MIN
+            Time::MIN
         };
-        let dt = d.and_time(t);
+        let dt = d.to_datetime(t);
         return tz
-            .from_local_datetime(&dt)
-            .single()
-            .ok_or_else(|| anyhow::anyhow!("本地日期 '{}' 在时区 '{:?}' 中存在歧义", s, tz));
+            .to_ambiguous_zoned_datetime(dt)
+            .unambiguous()
+            .map_err(|_| anyhow::anyhow!("本地日期 '{}' 在时区 '{:?}' 中存在歧义", s, tz));
     }
-    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
-        return Ok(dt.with_timezone(&tz));
+    if let Ok(ts) = s.parse::<Timestamp>() {
+        return Ok(ts.to_zoned_datetime(tz.clone()));
     }
     anyhow::bail!(
         "无法解析日期时间字符串: '{}', 期望格式为 YYYY-MM-DD HH:MM:SS 或 YYYY-MM-DD",
@@ -231,8 +235,10 @@ pub fn parse_datetime_in_tz(s: &str, tz: Tz, is_end_of_day: bool) -> anyhow::Res
 ///
 /// # Errors
 /// 时区无效、状态码越界、白名单策略规则为空，或任一时间规则字段缺失/格式非法时返回中文错误。
-pub fn validate_and_parse(config: &TimeBasedAccessConfig) -> anyhow::Result<(Tz, Vec<ParsedRule>)> {
-    let tz = Tz::from_str(&config.timezone)
+pub fn validate_and_parse(
+    config: &TimeBasedAccessConfig,
+) -> anyhow::Result<(TimeZone, Vec<ParsedRule>)> {
+    let tz = TimeZone::get(&config.timezone)
         .map_err(|_| anyhow::anyhow!("无效的时区名称: '{}'", config.timezone))?;
 
     if !(400..=599).contains(&config.reject_status) {
@@ -255,7 +261,7 @@ pub fn validate_and_parse(config: &TimeBasedAccessConfig) -> anyhow::Result<(Tz,
                     .as_deref()
                     .or(r.start_time.as_deref())
                     .ok_or_else(|| anyhow::anyhow!("after 规则必须指定 time 或 start_time"))?;
-                let dt = parse_datetime_in_tz(time_str, tz, false)?;
+                let dt = parse_datetime_in_tz(time_str, &tz, false)?;
                 parsed_rules.push(ParsedRule::After(dt));
             }
             TimeRuleType::Before => {
@@ -264,7 +270,7 @@ pub fn validate_and_parse(config: &TimeBasedAccessConfig) -> anyhow::Result<(Tz,
                     .as_deref()
                     .or(r.end_time.as_deref())
                     .ok_or_else(|| anyhow::anyhow!("before 规则必须指定 time 或 end_time"))?;
-                let dt = parse_datetime_in_tz(time_str, tz, true)?;
+                let dt = parse_datetime_in_tz(time_str, &tz, true)?;
                 parsed_rules.push(ParsedRule::Before(dt));
             }
             TimeRuleType::DateRange => {
@@ -276,8 +282,8 @@ pub fn validate_and_parse(config: &TimeBasedAccessConfig) -> anyhow::Result<(Tz,
                     .end_time
                     .as_deref()
                     .ok_or_else(|| anyhow::anyhow!("date_range 规则必须指定 end_time"))?;
-                let start = parse_datetime_in_tz(start_str, tz, false)?;
-                let end = parse_datetime_in_tz(end_str, tz, true)?;
+                let start = parse_datetime_in_tz(start_str, &tz, false)?;
+                let end = parse_datetime_in_tz(end_str, &tz, true)?;
                 if start > end {
                     anyhow::bail!("date_range 规则的 start_time 不能晚于 end_time");
                 }
@@ -316,7 +322,7 @@ pub fn validate_and_parse(config: &TimeBasedAccessConfig) -> anyhow::Result<(Tz,
                     .date
                     .as_deref()
                     .ok_or_else(|| anyhow::anyhow!("specific_date 规则必须指定 date"))?;
-                let date = NaiveDate::parse_from_str(date_str, "%Y-%m-%d")
+                let date = Date::strptime("%Y-%m-%d", date_str)
                     .map_err(|e| anyhow::anyhow!("无效的日期格式 [{}]: {}", date_str, e))?;
                 let start_str = r
                     .start_time

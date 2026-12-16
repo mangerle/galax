@@ -204,14 +204,22 @@ fn test_conditional_request_matchers() {
     ));
     assert!(!matches_if_none_match("\"foo\", \"bar\"", "\"xyzzy\""));
 
-    // If-Modified-Since 测试
+    // If-Modified-Since 测试（覆盖 IMF-fixdate / RFC 850 / asctime 三种 HTTP-Date 格式）
     let date_past = "Sun, 06 Nov 1994 08:49:37 GMT";
     let date_future = "Sun, 06 Nov 1994 09:49:37 GMT";
+    let date_rfc850_past = "Sunday, 06-Nov-94 08:49:37 GMT";
+    let date_asctime_past = "Sun Nov  6 08:49:37 1994";
     // 缓存修改时间早于或等于 IMS -> 未修改 (返回 304)
     assert!(is_not_modified_since(date_future, date_past));
     assert!(is_not_modified_since(date_past, date_past));
+    assert!(is_not_modified_since(date_future, date_rfc850_past));
+    assert!(is_not_modified_since(date_past, date_rfc850_past));
+    assert!(is_not_modified_since(date_future, date_asctime_past));
+    assert!(is_not_modified_since(date_past, date_asctime_past));
     // 缓存修改时间晚于 IMS -> 已修改
     assert!(!is_not_modified_since(date_past, date_future));
+    assert!(!is_not_modified_since(date_rfc850_past, date_future));
+    assert!(!is_not_modified_since(date_asctime_past, date_future));
 }
 
 #[test]

@@ -210,6 +210,7 @@ mod tests {
 
     use crate::test_support::cached_file_store;
     use galax_model::{DomainConfig, HttpsMode};
+    use jiff::Timestamp;
     use openssl::asn1::Asn1Time;
     use openssl::hash::MessageDigest;
     use openssl::pkey::PKey;
@@ -293,12 +294,12 @@ mod tests {
         let summaries = app.list().await.expect("读取证书列表应成功");
         assert_eq!(summaries.len(), 1);
         assert!(
-            chrono::DateTime::parse_from_rfc3339(&summaries[0].validity_start).is_ok(),
+            summaries[0].validity_start.parse::<Timestamp>().is_ok(),
             "起始有效期应为标准 ISO-8601 UTC 格式，实际: {}",
             summaries[0].validity_start
         );
         assert!(
-            chrono::DateTime::parse_from_rfc3339(&summaries[0].validity_end).is_ok(),
+            summaries[0].validity_end.parse::<Timestamp>().is_ok(),
             "截止有效期应为标准 ISO-8601 UTC 格式，实际: {}",
             summaries[0].validity_end
         );

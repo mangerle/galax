@@ -2,8 +2,8 @@ use crate::context::PluginCtx;
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
-use chrono::{DateTime, Utc};
-use chrono_tz::Tz;
+use jiff::tz::TimeZone;
+use jiff::{Timestamp, ZonedDateTime};
 use pingora::proxy::Session;
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -15,11 +15,11 @@ pub use galax_plugin_schema::time_based_access::*;
 pub struct TimeBasedAccessPlugin {
     policy: AccessPolicy,
     rules: Vec<ParsedRule>,
-    tz: Tz,
+    tz: TimeZone,
     reject_status: u16,
     reject_body: bytes::Bytes,
     /// 秒级决策原子缓存：编码为 `(unix_secs << 1) | (allowed as u64)`，0 表示未初始化。
-    /// 所有时间规则精度均为秒级，200k QPS 下将 `chrono_tz` 时区查表与规则遍历降频为 1 次/秒。
+    /// 所有时间规则精度均为秒级，200k QPS 下将 `jiff` 时区查表与规则遍历降频为 1 次/秒。
     cached_decision: AtomicU64,
 }
 
@@ -41,12 +41,12 @@ impl TimeBasedAccessPlugin {
     }
 
     /// 判定当前时间是否命中任一配置的时间规则
-    pub fn matches_any_rule(&self, now: DateTime<Tz>) -> bool {
+    pub fn matches_any_rule(&self, now: &ZonedDateTime) -> bool {
         self.rules.iter().any(|r| r.matches(now))
     }
 
     /// 结合策略模式评估是否允许放行（Fail-Closed 原则）
-    pub fn is_allowed(&self, now: DateTime<Tz>) -> bool {
+    pub fn is_allowed(&self, now: &ZonedDateTime) -> bool {
         if self.rules.is_empty() {
             return match self.policy {
                 AccessPolicy::Allow => false, // 白名单为空时拒绝所有（Fail-Closed）
@@ -75,36 +75,40 @@ impl GatewayPlugin for TimeBasedAccessPlugin {
         _ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
         HookOutput::Ready({
-            let now_utc = Utc::now();
-            let unix_secs = now_utc.timestamp();
+            let now_ts = Timestamp::now();
+            let unix_secs = now_ts.as_second();
             let allowed = if unix_secs > 0 {
                 let sec_u64 = unix_secs as u64;
                 let cached = self.cached_decision.load(Ordering::Relaxed);
                 if cached != 0 && (cached >> 1) == sec_u64 {
                     (cached & 1) == 1
                 } else {
-                    let allowed = self.is_allowed(now_utc.with_timezone(&self.tz));
+                    let now_in_tz = now_ts.to_zoned_datetime(self.tz.clone());
+                    let allowed = self.is_allowed(&now_in_tz);
                     self.cached_decision
                         .store((sec_u64 << 1) | u64::from(allowed), Ordering::Relaxed);
                     allowed
                 }
             } else {
-                self.is_allowed(now_utc.with_timezone(&self.tz))
+                let now_in_tz = now_ts.to_zoned_datetime(self.tz.clone());
+                self.is_allowed(&now_in_tz)
             };
 
             if allowed {
                 Ok(PluginAction::Continue)
             } else {
-                let now_in_tz = now_utc.with_timezone(&self.tz);
+                let now_in_tz = now_ts.to_zoned_datetime(self.tz.clone());
+                let now_rfc3339 = now_in_tz
+                    .timestamp()
+                    .display_with_offset(now_in_tz.offset());
                 log::debug!(
                     "TimeBasedAccess: 当前时间 [{}] 不满足访问策略 ({:?})，拦截请求",
-                    now_in_tz.to_rfc3339(),
+                    now_rfc3339,
                     self.policy
                 );
                 let reason = format!(
                     "当前时间 [{}] 不满足时间访问控制策略 ({:?})",
-                    now_in_tz.to_rfc3339(),
-                    self.policy
+                    now_rfc3339, self.policy
                 );
                 Ok(PluginAction::ShortCircuit {
                     status: self.reject_status,

@@ -15,8 +15,7 @@ anyhow = { workspace = true }
 thiserror = { workspace = true }
 regex = { workspace = true }
 url = { workspace = true }
-chrono = { workspace = true }
-chrono-tz = { workspace = true }
+jiff = { workspace = true }
 jsonschema = { workspace = true }
 jsonwebtoken = { workspace = true }
 http = { workspace = true }

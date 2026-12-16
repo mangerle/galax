@@ -80,8 +80,8 @@ sysinfo = "0.40"
 url = "2.5"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
 jsonschema = { version = "0.66", default-features = false, features = ["idna"] }
-chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
-chrono-tz = "0.10"
+# 时间与时区处理：统一采用 jiff 1.0；开启 tzdb-bundle-always 确保无系统 tzdata 的精简容器仍可解析 IANA 时区。
+jiff = { version = "1", features = ["tzdb-bundle-always"] }
 flate2 = "1.1"
 brotli = "9.1"
 zstd = "0.14"

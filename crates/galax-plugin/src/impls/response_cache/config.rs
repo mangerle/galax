@@ -1,6 +1,9 @@
 use crate::body_collector::BodyBufferCollector;
 use crate::impls::strip_prefix_ignore_case;
 use bytes::Bytes;
+use jiff::Timestamp;
+use jiff::fmt::{rfc2822, strtime};
+use jiff::tz::Offset;
 use mini_moka::sync::Cache;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -125,16 +128,24 @@ pub(super) fn matches_if_none_match(inm_header: &str, entity_etag: &str) -> bool
     false
 }
 
-/// 解析 HTTP-Date (RFC 7231 §7.1.1.1)
-fn parse_http_date(s: &str) -> Option<chrono::DateTime<chrono::FixedOffset>> {
-    chrono::DateTime::parse_from_rfc2822(s.trim())
+/// 解析 HTTP-Date (RFC 7231 §7.1.1.1 / RFC 9110 §5.6.7)
+fn parse_http_date(s: &str) -> Option<Timestamp> {
+    static RFC2822_PARSER: rfc2822::DateTimeParser = rfc2822::DateTimeParser::new();
+
+    let s = s.trim();
+    if let Ok(ts) = RFC2822_PARSER.parse_timestamp(s) {
+        return Some(ts);
+    }
+    if let Ok(tm) = strtime::parse("%A, %d-%b-%y %H:%M:%S GMT", s)
+        && let Ok(dt) = tm.to_datetime()
+        && let Ok(ts) = Offset::UTC.to_timestamp(dt)
+    {
+        return Some(ts);
+    }
+    strtime::parse("%a %b %e %H:%M:%S %Y", s)
         .ok()
-        .or_else(|| chrono::DateTime::parse_from_str(s.trim(), "%A, %d-%b-%y %H:%M:%S %Z").ok())
-        .or_else(|| {
-            chrono::NaiveDateTime::parse_from_str(s.trim(), "%a %b %e %H:%M:%S %Y")
-                .ok()
-                .map(|ndt| ndt.and_utc().fixed_offset())
-        })
+        .and_then(|tm| tm.to_datetime().ok())
+        .and_then(|dt| Offset::UTC.to_timestamp(dt).ok())
 }
 
 /// 判定 If-Modified-Since 是否未修改 (RFC 7232 §3.3: last_modified <= ims)

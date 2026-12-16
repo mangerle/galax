@@ -37,8 +37,7 @@ mini-moka = { workspace = true }
 flate2 = { workspace = true }
 brotli = { workspace = true }
 zstd = { workspace = true }
-chrono = { workspace = true }
-chrono-tz = { workspace = true }
+jiff = { workspace = true }
 sysinfo = { workspace = true }
 thiserror = { workspace = true }
 
