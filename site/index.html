@@ -8,7 +8,7 @@
 <meta name="theme-color" content="#060B18">
 <meta name="robots" content="index,follow">
 <link rel="canonical" href="https://mangerle.github.io/galax/">
-<link rel="icon" href="galax.svg" type="image/svg+xml">
+<link rel="icon" href="logo/galax-logo.svg" type="image/svg+xml">
 <meta property="og:type" content="website">
 <meta property="og:locale" content="zh_CN">
 <meta property="og:title" content="Galax - 高性能 Rust / Pingora 微服务与 MCP 网关">
@@ -227,7 +227,7 @@ body.menu-open .mobile-menu{opacity:1;visibility:visible}
     <div class="container">
       <nav class="nav-bar" aria-label="主导航">
         <a class="brand" href="#hero" data-slide-target="0">
-          <img src="galax.svg" alt="Galax Logo">
+          <img src="logo/galax-logo.svg" alt="Galax Logo">
           <span>Galax</span>
         </a>
         <div class="nav-links">
@@ -453,7 +453,7 @@ body.menu-open .mobile-menu{opacity:1;visibility:visible}
         <div class="section-top">
           <span class="kicker">ARCHITECTURE</span>
           <h2>数据面极致无锁，控制面强一致演进</h2>
-          <p>10 个职责清晰的 Rust Workspace Crate 协同工作，全部状态变更经编译校验后通过 ArcSwap 原子切换。</p>
+          <p>12 个职责清晰的 Rust Workspace Crate 协同工作，全部状态变更经编译校验后通过 ArcSwap 原子切换。</p>
         </div>
 
         <div class="arch-split">
@@ -480,17 +480,19 @@ body.menu-open .mobile-menu{opacity:1;visibility:visible}
           </div>
 
           <div class="arch-card">
-            <h3>Workspace 模块矩阵（10 Crates）</h3>
+            <h3>Workspace 模块矩阵（12 Crates）</h3>
             <div class="crate-grid">
               <div class="crate"><code>galax</code><span>启动引导、日志与可观测端口</span></div>
               <div class="crate"><code>galax-core</code><span>代理引擎、快照编译与控制面</span></div>
               <div class="crate"><code>galax-router</code><span>基数树索引与多维断言匹配</span></div>
               <div class="crate"><code>galax-lb</code><span>7 种均衡器与原子健康检查</span></div>
               <div class="crate"><code>galax-discovery</code><span>Static / Nacos / Eureka / DNS</span></div>
+              <div class="crate"><code>galax-plugin-schema</code><span>插件配置结构与纯校验契约</span></div>
               <div class="crate"><code>galax-plugin</code><span>插件 SPI 与 29 个内置过滤器</span></div>
               <div class="crate"><code>galax-mcp</code><span>OpenAPI 解析与 MCP 会话</span></div>
               <div class="crate"><code>galax-config</code><span>File / MySQL / Nacos 权威缓存</span></div>
               <div class="crate"><code>galax-model</code><span>共享领域模型与配置校验</span></div>
+              <div class="crate"><code>galax-common</code><span>共享日志、系统信息与运行态协议</span></div>
               <div class="crate"><code>galax-console</code><span>Axum 管理 API 与独立管理端二进制</span></div>
             </div>
           </div>
@@ -527,12 +529,12 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 tar -xzf "galax-${TAG}-linux-amd64.tar.gz"
 cd "galax-${TAG}-linux-amd64"
 
-./galax -c ./gateway.yaml</pre>
+./galax -c ./configs/gateway.yaml</pre>
           </div>
 
           <div class="code-box">
             <div class="code-head">
-              <span>最小启动配置 gateway.yaml</span>
+              <span>最小启动配置 configs/gateway.yaml</span>
               <button class="copy-btn" type="button" data-copy="cfg-cmd">复制配置</button>
             </div>
             <pre id="cfg-cmd">http:
@@ -550,7 +552,7 @@ console:
 
 dynamic_config:
   type: "File"
-  path: "./gateway-dynamic.yaml"</pre>
+  path: "./configs/gateway-dynamic.yaml"</pre>
           </div>
         </div>
       </div>
@@ -567,7 +569,7 @@ dynamic_config:
 
         <div class="docs-grid">
           <a class="doc-item" href="https://github.com/mangerle/galax/blob/main/docs/architecture_design.md" target="_blank" rel="noopener">
-            <strong>整体架构设计</strong><span>10 Crate 职责、代际快照与请求生命周期</span>
+            <strong>整体架构设计</strong><span>12 Crate 职责、代际快照与请求生命周期</span>
           </a>
           <a class="doc-item" href="https://github.com/mangerle/galax/blob/main/docs/router_design.md" target="_blank" rel="noopener">
             <strong>路由与断言引擎</strong><span>Radix Tree、候选链、多值 Header 与规范化</span>
@@ -752,15 +754,15 @@ dynamic_config:
   var dlPresets = {
     amd64: {
       title: 'Linux x86_64 (amd64) 预编译发布包',
-      cmd: 'TAG=v1.0.0\ncurl -fSLO "https://github.com/mangerle/galax/releases/download/${TAG}/galax-${TAG}-linux-amd64.tar.gz"\ncurl -fSLO "https://github.com/mangerle/galax/releases/download/${TAG}/SHA256SUMS.txt"\n\nsha256sum -c --ignore-missing SHA256SUMS.txt\ntar -xzf "galax-${TAG}-linux-amd64.tar.gz"\ncd "galax-${TAG}-linux-amd64"\n\n./galax -c ./gateway.yaml'
+      cmd: 'TAG=v1.0.0\ncurl -fSLO "https://github.com/mangerle/galax/releases/download/${TAG}/galax-${TAG}-linux-amd64.tar.gz"\ncurl -fSLO "https://github.com/mangerle/galax/releases/download/${TAG}/SHA256SUMS.txt"\n\nsha256sum -c --ignore-missing SHA256SUMS.txt\ntar -xzf "galax-${TAG}-linux-amd64.tar.gz"\ncd "galax-${TAG}-linux-amd64"\n\n./galax -c ./configs/gateway.yaml'
     },
     arm64: {
       title: 'Linux aarch64 (arm64) 预编译发布包',
-      cmd: 'TAG=v1.0.0\ncurl -fSLO "https://github.com/mangerle/galax/releases/download/${TAG}/galax-${TAG}-linux-arm64.tar.gz"\ncurl -fSLO "https://github.com/mangerle/galax/releases/download/${TAG}/SHA256SUMS.txt"\n\nsha256sum -c --ignore-missing SHA256SUMS.txt\ntar -xzf "galax-${TAG}-linux-arm64.tar.gz"\ncd "galax-${TAG}-linux-arm64"\n\n./galax -c ./gateway.yaml'
+      cmd: 'TAG=v1.0.0\ncurl -fSLO "https://github.com/mangerle/galax/releases/download/${TAG}/galax-${TAG}-linux-arm64.tar.gz"\ncurl -fSLO "https://github.com/mangerle/galax/releases/download/${TAG}/SHA256SUMS.txt"\n\nsha256sum -c --ignore-missing SHA256SUMS.txt\ntar -xzf "galax-${TAG}-linux-arm64.tar.gz"\ncd "galax-${TAG}-linux-arm64"\n\n./galax -c ./configs/gateway.yaml'
     },
     source: {
       title: '从源码编译（Rust 2024 + Node.js 22+）',
-      cmd: 'git clone https://github.com/mangerle/galax.git\ncd galax\n\n# 1. 构建并测试控制台前端\n(cd galax-console/frontend && npm ci && npm test && npm run build)\n\n# 2. 编译并启动网关（默认嵌入前端）\ncargo run --release --package galax -- -c ./gateway.yaml'
+      cmd: 'git clone https://github.com/mangerle/galax.git\ncd galax\n\n# 1. 构建并测试控制台前端\n(cd apps/galax-console/frontend && npm ci && npm test && npm run build)\n\n# 2. 编译并启动网关（默认嵌入前端）\ncargo run --release --package galax -- -c ./configs/gateway.yaml'
     }
   };
   var dlTabs = Array.prototype.slice.call(document.querySelectorAll('.dl-tab'));

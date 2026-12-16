@@ -1,7 +1,7 @@
 <div align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="./logo/galax-lockup-dark.svg" />
-    <img src="./logo/galax-lockup.svg" alt="Galax API Gateway" width="380" />
+    <source media="(prefers-color-scheme: dark)" srcset="./site/logo/galax-lockup-dark.svg" />
+    <img src="./site/logo/galax-lockup.svg" alt="Galax API Gateway" width="380" />
   </picture>
   <p><strong>基于 Rust 与 Cloudflare Pingora 构建的高性能、异步微服务 API 网关与原生 MCP 网关</strong></p>
 
@@ -68,7 +68,7 @@
 
 ### 方式一：下载双架构预编译包（推荐）
 
-每次发布均提供原生编译的 **Linux `amd64`** 与 **Linux `arm64`** 产物，归档内包含数据面网关 `galax` 与独立管理端 `galax-console`（管理端已嵌入前端静态资源）以及 `SHA256SUMS.txt` 校验清单：
+每次发布均提供原生编译的 **Linux `amd64`** 与 **Linux `arm64`** 产物，归档内包含数据面网关 `galax` 与独立管理端 `galax-console`（管理端已嵌入前端静态资源）以及 `SHA256SUMS.txt` 校验清单（不含配置文件，请参考仓库 `configs/` 目录准备）：
 
 ```bash
 # 按目标架构选择 amd64 或 arm64
@@ -82,8 +82,8 @@ sha256sum -c --ignore-missing SHA256SUMS.txt
 tar -xzf "galax-${TAG}-linux-${ARCH}.tar.gz"
 cd "galax-${TAG}-linux-${ARCH}"
 
-./galax -c ./gateway.yaml
-./galax-console -c ./console.yaml
+./galax -c ./configs/gateway.yaml
+./galax-console -c ./configs/console.yaml
 ```
 
 ### 方式二：从源码编译运行
@@ -91,28 +91,33 @@ cd "galax-${TAG}-linux-${ARCH}"
 环境要求：Rust 稳定版（2024 Edition）、Node.js 22+（如需重新构建控制台前端）、Linux 系统依赖 `pkg-config` / `libssl-dev` / `cmake` / `perl`。
 
 ```bash
-# 1. 构建并测试控制台前端（产物输出至 galax-console/frontend/dist）
-cd galax-console/frontend
+# 1. 构建并测试控制台前端（产物输出至 apps/galax-console/frontend/dist）
+cd apps/galax-console/frontend
 npm ci
 npm test
 npm run build
-cd ../..
+cd ../../..
 
-# 2. 编译并启动数据面网关
-cargo run --package galax -- -c ./gateway.yaml
+# 2. 编译并启动数据面网关（未传 -c 时默认读取 configs/gateway.yaml）
+cargo run --package galax -- -c ./configs/gateway.yaml
 
-# 3. 编译并启动独立管理端二进制（不依赖 Pingora 数据面）
-cargo run --package galax-console -- -c ./console.yaml
+# 3. 编译并启动独立管理端二进制（不依赖 Pingora 数据面；未传 -c 时默认读取 configs/console.yaml）
+cargo run --package galax-console -- -c ./configs/console.yaml
 ```
+
+> **配置路径策略**：`galax` 与 `galax-console` 未传 `-c` / `--conf` 时，默认分别读取当前工作目录下的
+> `configs/gateway.yaml` 与 `configs/console.yaml`；配置文件内部的相对路径（如 `configs/certs/`、
+> `dynamic_config.path`）同样以进程当前工作目录为基准解析。仓库开发时请在根目录启动并使用
+> `./configs/...` 路径；生产部署建议显式传入 `-c` 绝对路径。
 
 启动后默认监听端口：
 - **数据面 HTTP / HTTPS**：`8000` / `8443`
-- **管理控制台（Web UI + REST API）**：`http://127.0.0.1:9001`（首次访问引导初始化管理员账号；首次启用前先执行 `docs/sql/console.sql` 初始化独立管理端数据库）
+- **管理控制台（Web UI + REST API）**：`http://127.0.0.1:9001`（首次访问引导初始化管理员账号；首次启用前先执行 `sql/console.sql` 初始化独立管理端数据库）
 - **运维可观测端口**：`http://127.0.0.1:9000`（`/live`、`/ready`、`/health`、`/metrics`）
 
 ## 配置示例
 
-### 静态启动配置 `gateway.yaml`
+### 静态启动配置 `configs/gateway.yaml`
 
 ```yaml
 http:
@@ -133,7 +138,7 @@ observability:
   enabled: true
   port: 9000
 
-# 节点向独立管理端注册心跳（可选；管理端配置见 console.yaml）
+# 节点向独立管理端注册心跳（可选；管理端配置见 configs/console.yaml）
 console: {}
 # console:
 #   url: "http://127.0.0.1:9001"
@@ -142,7 +147,7 @@ console: {}
 # 动态配置源：支持 File / Mysql / Nacos / Etcd
 dynamic_config:
   type: "File"
-  path: "./gateway-dynamic.yaml"
+  path: "./configs/gateway-dynamic.yaml"
 ```
 
 > **File 配置源部署契约**：File 后端写入时使用同目录唯一临时文件 + `fsync` + 原子替换，并通过
@@ -154,12 +159,12 @@ dynamic_config:
 > 启动失败（运行期删除保留旧快照）；Nacos 的 `data_id` 必须预先在 Nacos 中发布，缺失时返回
 > `NotFound`，写入始终基于读取到的 MD5 执行 CAS 发布，冲突需刷新后重试。
 
-### 独立管理端配置 `console.yaml`
+### 独立管理端配置 `configs/console.yaml`
 
 ```yaml
 dynamic_config:
   type: "File"
-  path: "./gateway-dynamic.yaml"
+  path: "./configs/gateway-dynamic.yaml"
 
 log:
   level: "info"
@@ -180,7 +185,7 @@ console:
   token: "<SHARED_NODE_TOKEN>"
 ```
 
-### 动态业务配置 `gateway-dynamic.yaml`
+### 动态业务配置 `configs/gateway-dynamic.yaml`
 
 ```yaml
 routes:
@@ -235,7 +240,7 @@ mcp_services:
 
 | 文档 | 核心内容 |
 | :--- | :--- |
-| [整体架构设计](docs/architecture_design.md) | 10 个 Workspace Crate 职责边界、运行快照与请求生命周期 |
+| [整体架构设计](docs/architecture_design.md) | 12 个 Workspace Crate 职责边界、运行快照与请求生命周期 |
 | [路由与断言设计](docs/router_design.md) | 基数树前缀索引、候选链评估、多值 Header 断言与路径规范化 |
 | [负载均衡设计](docs/lb_design.md) | `CompiledBackendSet`、`AtomicU64` 主动健康检查与 7 种均衡算法 |
 | [服务发现设计](docs/discovery_design.md) | `Static` / `Nacos` / `Eureka` / `Dns` 与 `watch` 快照流机制 |
@@ -253,23 +258,32 @@ mcp_services:
 
 ```text
 galax/
-├── galax/                     # 主程序入口、日志初始化、可观测性端口与 Pingora 组装
-├── galax-core/                # 数据面代理引擎、代际快照编译与控制面后台任务
-├── galax-router/              # 基数树路由引擎、多维断言与路径改写
-├── galax-discovery/           # 多源服务发现抽象与 Static / Nacos / Eureka / DNS 实现
-├── galax-lb/                  # 7 种负载均衡选择器、主动健康检查与无锁实例视图
-├── galax-plugin-schema/       # 插件配置结构、元数据与纯校验契约层（不依赖 Pingora）
-├── galax-plugin/              # 内置插件内部契约、编译期注册表与 29 个内置插件运行时
-├── galax-mcp/                 # OpenAPI 解析器、MCP 协议分发与会话调度
-├── galax-config/              # 启动配置校验、File / MySQL / Nacos / etcd 存储与权威缓存
-├── galax-model/               # 共享领域模型、序列化契约与实体校验器
-├── galax-common/              # 无 Pingora 共享基础层：日志、系统信息、节点与运行态协议 DTO
-├── galax-console/             # 可视化管理控制台
-│   ├── frontend/              # Vue 3 + TypeScript + Ant Design Vue 前端源码与单测
-│   └── galax-console/         # 独立管理端二进制与管理核心库（不依赖 Pingora）
-├── site/                      # GitHub Pages 项目静态主页
-├── docs/                      # 13 份中文架构与专题设计文档及 SQL 脚本
-├── bench/                     # 转发与 MCP 压测脚本及性能报告
+├── apps/                      # 可部署应用（独立二进制 crate）
+│   ├── galax/                 # 主程序入口、日志初始化、可观测性端口与 Pingora 组装
+│   └── galax-console/         # 可视化管理控制台（独立管理端二进制与管理核心库，不依赖 Pingora）
+│       └── frontend/          # Vue 3 + TypeScript + Ant Design Vue 前端源码与单测
+├── crates/                    # 可复用库 crate
+│   ├── galax-core/            # 数据面代理引擎、代际快照编译与控制面后台任务
+│   ├── galax-router/          # 基数树路由引擎、多维断言与路径改写
+│   ├── galax-discovery/       # 多源服务发现抽象与 Static / Nacos / Eureka / DNS 实现
+│   ├── galax-lb/              # 7 种负载均衡选择器、主动健康检查与无锁实例视图
+│   ├── galax-plugin-schema/   # 插件配置结构、元数据与纯校验契约层（不依赖 Pingora）
+│   ├── galax-plugin/          # 内置插件内部契约、编译期注册表与 29 个内置插件运行时
+│   ├── galax-mcp/             # OpenAPI 解析器、MCP 协议分发与会话调度
+│   ├── galax-config/          # 启动配置校验、File / MySQL / Nacos / etcd 存储与权威缓存
+│   ├── galax-model/           # 共享领域模型、序列化契约与实体校验器
+│   └── galax-common/          # 无 Pingora 共享基础层：日志、系统信息、节点与运行态协议 DTO
+├── configs/                   # 开发示例配置与本地开发证书
+│   ├── gateway.yaml
+│   ├── gateway-dynamic.yaml
+│   ├── console.yaml
+│   └── certs/                 # 本地开发自签名 TLS 证书（仅测试用）
+├── sql/                       # 数据库初始化与迁移脚本
+├── site/                      # GitHub Pages 项目静态主页（含 logo/ 品牌资源）
+├── docs/                      # 13 份中文架构与专题设计文档
+├── tools/                     # 测试与压测工具
+│   ├── bench/                 # 转发与 MCP 压测脚本及性能报告
+│   └── e2e/                   # 端到端测试工具与辅助脚本
 ├── cliff.toml                 # git-cliff 变更日志自动生成配置
 └── .github/workflows/         # CI 质量门禁、amd64/arm64 双架构发布与 Pages 部署
 ```
@@ -283,7 +297,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test --workspace
 
 # 控制台前端核心单测与生产构建
-cd galax-console/frontend && npm test && npm run build
+cd apps/galax-console/frontend && npm test && npm run build
 ```
 
 ## 开源协议

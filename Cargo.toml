@@ -1,18 +1,18 @@
 [workspace]
 resolver = "2"
 members = [
-    "galax",
-    "galax-core",
-    "galax-router",
-    "galax-discovery",
-    "galax-plugin",
-    "galax-config",
-    "galax-model",
-    "galax-lb",
-    "galax-mcp",
-    "galax-common",
-    "galax-plugin-schema",
-    "galax-console/galax-console"
+    "apps/galax",
+    "apps/galax-console",
+    "crates/galax-core",
+    "crates/galax-router",
+    "crates/galax-discovery",
+    "crates/galax-plugin",
+    "crates/galax-config",
+    "crates/galax-model",
+    "crates/galax-lb",
+    "crates/galax-mcp",
+    "crates/galax-common",
+    "crates/galax-plugin-schema"
 ]
 
 [workspace.package]

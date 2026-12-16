@@ -38,7 +38,7 @@ pingora = { version = "0.9", features = ["proxy", "openssl"] }
 
 ### 3.1 配置形态
 
-对应静态启动配置 `gateway.yaml` 的 `http` 段与 `tls` 段,二者相互独立:
+对应静态启动配置 `configs/gateway.yaml` 的 `http` 段与 `tls` 段,二者相互独立:
 
 ```yaml
 # 明文 HTTP 监听配置。
@@ -50,8 +50,8 @@ http:
 tls:
   enabled: true          # 默认 false;启用后在网关侧终结 TLS
   port: 8443             # 必须与 http.port 和 observability.port 不同
-  cert: "./certs/server.crt"   # PEM 格式证书路径
-  key:  "./certs/server.key"   # PEM 格式私钥路径
+  cert: "./configs/certs/server.crt"   # PEM 格式证书路径
+  key:  "./configs/certs/server.key"   # PEM 格式私钥路径
 ```
 
 ### 3.2 三种监听模式
@@ -69,7 +69,7 @@ tls:
 TLS listener 与明文 HTTP listener 挂载到**同一个 `HttpProxyService`** 上,共享路由树与插件链——这是 Pingora `Listeners` 原生支持的多端点能力,无需额外接线:
 
 ```rust
-// galax/src/lib.rs
+// apps/galax/src/lib.rs
 let mut gateway_service = http_proxy_service(&server.configuration, gateway.as_ref().clone());
 if config.http.enabled {
     let http_addr = format!("0.0.0.0:{}", config.http.port);
@@ -91,7 +91,7 @@ if config.tls.enabled {
 
 动态配置中的证书与域名会随配置快照原子替换，TLS 握手回调在每次 SNI 解析时读取最新的 `TlsCertificateManager`，因此证书轮换无需重启网关：
 
-- `gateway.yaml` 的默认监听证书仍作为启动期兜底，修改后需要重启；
+- `configs/gateway.yaml` 的默认监听证书仍作为启动期兜底，修改后需要重启；
 - 动态配置中的证书、私钥和域名绑定支持热更新；
 - 未匹配到动态证书时继续使用默认证书或回退上下文。
 
@@ -119,15 +119,15 @@ add_tls(cert_path, key_path)
 cat leaf.crt intermediate.crt > server.crt
 ```
 
-> 注:自签名证书(如本仓库 `certs/server.crt`)自身即根,无中间证书,单文件即可。
+> 注:自签名证书(如本仓库 `configs/certs/server.crt`)自身即根,无中间证书,单文件即可。
 
 ### 3.6 开发用证书
 
-仓库 `certs/` 目录提供一份自签名的 localhost 开发证书(`server.crt` / `server.key`),便于开箱即用验证 HTTPS 路径,无需自行生成。证书信息与重新生成方式见 `certs/README.md`。
+仓库 `configs/certs/` 目录提供一份自签名的 localhost 开发证书(`server.crt` / `server.key`),便于开箱即用验证 HTTPS 路径,无需自行生成。证书信息与重新生成方式见 `configs/certs/README.md`。
 
 - **仅限本地开发与测试,严禁用于生产**。
 - 自签名,客户端需 `curl -k` 跳过校验或导入本地信任库。
-- `.gitignore` 已配置:仅保留 `certs/server.crt`、`certs/server.key`、`certs/README.md`,其余证书文件一律忽略,防止误提交生产真实证书。
+- `.gitignore` 已配置:仅保留 `configs/certs/server.crt`、`configs/certs/server.key`、`configs/certs/README.md`,其余证书文件一律忽略,防止误提交生产真实证书。
 
 ### 3.7 管理端口为何不上 TLS
 
@@ -158,7 +158,7 @@ cat leaf.crt intermediate.crt > server.crt
 
 | 路由来源 | 上游协议决定方式 |
 | :--- | :--- |
-| **显式路由**(`gateway-dynamic.yaml` 的 `routes`) | 路由 `uri` 的 scheme(`lb://` vs `lbs://`)直接决定 |
+| **显式路由**(`configs/gateway-dynamic.yaml` 的 `routes`) | 路由 `uri` 的 scheme(`lb://` vs `lbs://`)直接决定 |
 | **动态兜底路由**(服务发现衍生,`merge_routes` 生成) | 服务级配置 `services.<name>` 的 `protocol` + `tls` 字段决定,默认 `http` |
 
 ### 4.2 动态兜底路由的 TLS 字段
@@ -166,7 +166,7 @@ cat leaf.crt intermediate.crt > server.crt
 动态兜底路由由 `merge_routes` 自动生成,此前硬编码 `lb://`(HTTP),使自动发现的服务无法走 HTTPS 上游。现在由 `ServiceConfig` 的 `protocol` + `tls` 两个字段决定:
 
 ```yaml
-# gateway-dynamic.yaml 的 services 段
+# configs/gateway-dynamic.yaml 的 services 段
 services:
   user-service:
     lb_policy: "round_robin"
@@ -181,7 +181,7 @@ services:
 `merge_routes` 生成兜底路由时,按服务名查 `base.services` 取 `protocol`/`tls`:
 
 ```rust
-// galax-core/src/engine/builder/mod.rs (merge_routes)
+// crates/galax-core/src/engine/builder/mod.rs (merge_routes)
 let service_cfg = base.services.get(svc);
 let (protocol, tls) = service_cfg.map(|s| (s.protocol, s.tls)).unwrap_or_default();
 let target = UpstreamTarget::LoadBalance { service_name: svc, is_tls: tls, protocol };
@@ -189,7 +189,7 @@ let target = UpstreamTarget::LoadBalance { service_name: svc, is_tls: tls, proto
 
 **作用范围**:`protocol`/`tls` **仅作用于动态兜底路由**。显式路由的协议始终由其 `uri` scheme 决定,不受此字段影响——避免一份配置两个入口互相覆盖。
 
-**热更新**:随 `services` 段热重载,与 `lb_policy` 同路径:修改 `gateway-dynamic.yaml` 保存后,300ms 内 控制面配置监听循环推送新配置,`apply_dynamic` 重建路由树并原子替换,`lbs://` 兜底路由即时生效。
+**热更新**:随 `services` 段热重载,与 `lb_policy` 同路径:修改 `configs/gateway-dynamic.yaml` 保存后,300ms 内 控制面配置监听循环推送新配置,`apply_dynamic` 重建路由树并原子替换,`lbs://` 兜底路由即时生效。
 
 **抑制规则不变**:若显式路由已存在同 URI 的 `lbs://svc`,则 discovered 中 `svc` 的兜底路由被抑制(避免重复),与服务级 `protocol`/`tls` 取值无关。
 
@@ -210,7 +210,7 @@ tls:
 ```
 
 ```yaml
-# gateway-dynamic.yaml:某个后端服务需走 HTTPS 上游
+# configs/gateway-dynamic.yaml:某个后端服务需走 HTTPS 上游
 services:
   payment-service:
     lb_policy: "p2c"
@@ -227,8 +227,8 @@ http:
 tls:
   enabled: true
   port: 8443
-  cert: "./certs/server.crt"
-  key:  "./certs/server.key"
+  cert: "./configs/certs/server.crt"
+  key:  "./configs/certs/server.key"
 ```
 
 > 双栈模式下两个端口共享路由树与插件链。如需 HTTP→HTTPS 重定向,当前版本不内置,建议在前端 ingress 或负载均衡器做;后续可扩展为 redirect 插件。

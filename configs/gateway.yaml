@@ -1,0 +1,140 @@
+# Galax 网关的「静态启动」配置文件。
+#
+# 该文件只包含启动必需的、变更频率极低的字段;
+# 与业务规则相关的路由、全局插件、服务级策略等已迁移至
+# configs/gateway-dynamic.yaml(参见 dynamic_config.path),
+# 支持运行期热更新,无需重启网关。
+#
+# 配置内相对路径均相对于进程启动时的工作目录解析；仓库根目录启动时资源路径按仓库根目录书写。
+# 详细设计见 docs/architecture_design.md。
+
+# 明文 HTTP 监听配置。
+# 与下方 tls 段相互独立:可单独启用、同时启用(双栈)或仅启用其一;
+# 至少需要启用一个,否则启动校验失败。
+# 静态配置,不支持热更新,修改后需重启生效。
+http:
+  enabled: true
+  port: 8000
+
+# 下游 TLS 终止(HTTPS 监听)配置。
+# 未配置此段或 enabled: false 时,不监听 HTTPS(向后兼容)。
+# 启用后,TLS listener 与明文 HTTP 共享同一个代理服务(路由树、插件链)。
+# 默认证书/私钥在启动期加载;dynamic 配置中的域名证书随快照热更新并按 SNI 生效。
+# TLS 版本锁定 Mozilla Intermediate(1.2+1.3)。
+# 详细设计见 docs/tls_design.md。
+#
+# cert 字段指向「完整证书链」PEM 文件:叶子证书在前 + 中间 CA 证书在后(根 CA 省略)。
+# 底层用 OpenSSL SSL_CTX_use_certificate_chain_file 一次性加载整条链;
+# 仅放叶子证书会导致客户端无法验证链、握手失败。
+# 本仓库 configs/certs/server.crt 是自签名开发证书(仅本地测试,见 configs/certs/README.md),生产请替换。
+tls:
+  enabled: true
+  port: 8443                  # TLS 监听端口,启用时必须与 http.port 和管理端口不同
+  cert: "./configs/certs/server.crt"  # 完整证书链 PEM 路径(叶子 + 中间证书)
+  key:  "./configs/certs/server.key"  # PEM 格式私钥路径
+
+# 是否开启「服务发现衍生的兜底路由」自动同步。
+# 该开关与 dynamic_config 相互独立:打开后,服务发现新增的服务会自动获得
+# 一条 /<service>/** 的兜底路由,避免每接入一个新服务都要手动写路由 YAML。
+dynamic_route: true
+
+# 控制面(后台)服务线程数:配置监听/动态路由同步/健康检查/MCP 刷新/控制台/可观测性
+# 等非数据面服务共用的 tokio worker 数。这些服务都是单循环或低并发负载,默认 1 即可;
+# 调大仅在你观察到某个控制面服务成为瓶颈时才有意义。
+# 数据面代理的线程数由下方 pingora.threads 单独控制。
+background_threads: 1
+
+# Pingora 自身的运行底层配置(透传)
+pingora:
+  threads: 4
+  daemon: false
+  error_log: "error.log"
+  # 优雅停机宽限期(秒):pingora 默认 300s,远超 k8s 默认 terminationGracePeriodSeconds=30
+  # 或 systemd TimeoutStopSec=90,进程会被编排器 SIGKILL 截断排空、在途连接被强断。
+  # 与部署编排的终止宽限期对齐,缺省即用此值。
+  grace_period_seconds: 30
+
+# 连接超时基线配置(支持 gateway.yaml watcher 热更新,原子重建路由 Peer 策略)。
+# 作用于所有未配路由级 timeout 的路由;路由级 timeout 可覆盖此值。
+# 省略 idle 或整个 timeout 段时,回落到内置默认(HTTP 路由 30s,WebSocket 路由 300s)。
+# 详细说明见 docs/timeout_design.md。
+timeout:
+  idle: 60  # 全局空闲超时(秒),修改后无需重启网关
+
+# 日志子系统配置(启动期一次性读取,不支持热更新,修改后需重启)。
+# 所有字段均可省略,省略时回落到默认:stdout + full 格式 + info 级别。
+log:
+  # 级别过滤器,语法同 RUST_LOG,支持 per-module。
+  # 优先级:此项 > RUST_LOG 环境变量 > 内置默认 "info"。
+  # 省略时回落到 RUST_LOG,再回落到 "info"。
+  level: "info,nacos_sdk=error,tracing=warn"
+  # 输出格式:full(默认) | compact | pretty | json
+  format: full
+  # 文件输出(默认启用)
+  file:
+    enabled: true             # 默认 true,写日志文件
+    path: "logs/galax.log"
+    rotation: daily           # never | hourly | daily(默认)
+    max_files: 10             # 最多保留最新的 10 个轮转日志文件(默认 10, 0 表示不限制)
+  # 终端输出(默认关闭;开启则与文件双写)
+  console:
+    enabled: true            # 默认 false
+    target: stdout            # stdout | stderr,默认 stdout
+  # 时间戳:是否输出(默认 true)
+  timestamp:
+    enabled: true
+  # 是否显示 module path(默认 true)
+  show_target: true
+  # 是否显示线程名/id(默认 false)
+  show_thread: false
+  # ANSI 颜色:auto(默认,终端才着色) | always | never
+  ansi: auto
+  # 业务访问日志（Access Log）独立配置：轮转策略与保留天数自动继承上方 log.file 的设置
+  access_log:
+    enabled: true             # 是否启用访问日志（默认 true）
+    format: text              # 格式: text (单行易读文本) | json (结构化 JSON)
+    path: "logs/access.log"   # 访问日志独立存储路径（默认 logs/access.log）
+    console: true            # 是否同时输出到控制台终端（默认 false）
+    query: redacted          # Query 记录策略: full(完整) | redacted(敏感键脱敏,默认) | none(仅路径)
+
+# 可观测性配置(管理端口:健康检查 + Prometheus 指标暴露)。
+# 独立于业务端口,实现管理面与数据面隔离;静态配置,不支持热更新,修改后需重启。
+# 未配置此段或 enabled: false 时,不启动管理端口(向后兼容)。
+# 详细说明见 docs/observability_design.md。
+observability:
+  enabled: true              # 是否启用管理端口
+  port: 9000                 # 管理端口,必须与业务 port 不同(监听地址固定 0.0.0.0)
+
+# 节点向独立管理端注册心跳（可选；管理端服务由 `galax-console` 独立二进制与 configs/console.yaml 提供）。
+# 数据面网关仅使用 console.url / console.token；管理端数据库与 JWT 配置请放在 configs/console.yaml。
+console: {}
+# console:
+#   url: "http://127.0.0.1:9001"
+#   token: "change_me_shared_node_token"
+# 动态配置源规格:支持本地文件(File)、MySQL 数据库(Mysql)、Nacos 配置中心(Nacos)与 etcd v3(Etcd)。
+dynamic_config:
+  # MySQL 数据库配置源:表结构需先执行 sql/mysql.sql 初始化。
+  type: "Mysql"
+  url: "mysql://root:123456@127.0.0.1:3306/galax"
+  # 可选的配置版本轮询调度（仅 Mysql 等轮询型配置源使用；省略时使用默认值）
+  # poll:
+  #   interval_ms: 1000   # 轮询间隔，默认 1000ms，范围 100..=3600000
+  #   jitter_ms: 200      # 随机抖动上限，默认 200ms，必须 <= interval_ms
+  # 本地文件配置源(切换回时替换上方 Mysql 配置即可):
+  # 写入经同目录排他锁串行化并原子落盘；人工编辑不得与在线写入并发，多副本管理端建议使用配置中心
+  # type: "File"
+  # path: "./configs/gateway-dynamic.yaml"
+  # Nacos 配置中心示例:
+  # type: "Nacos"
+  # server_addr: "127.0.0.1:8848"
+  # namespace: "public"
+  # group: "DEFAULT_GROUP"
+  # data_id: "gateway-dynamic.yaml"
+  # username: "nacos"
+  # password: "nacos"
+  # etcd v3 配置中心示例(HTTPS 端点按系统根证书校验):
+  # type: "Etcd"
+  # endpoints: ["http://127.0.0.1:2379"]
+  # key: "/galax/dynamic-config"
+  # username: "root"        # 可选,与 password 必须成对配置
+  # password: "password"

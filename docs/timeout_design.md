@@ -8,8 +8,8 @@
 
 - **结构化配置模型 (`TimeoutConfig`)**:统一使用对象结构表达 `connect`、`read`、`write`、`idle` 以及 `tcp_keepalive { idle, interval, count }`,所有字段均为可选(单位:秒),按需覆写、未配字段逐级回退。
 - **协议感知**:网关内部按 HTTP / WebSocket 自动将 `TimeoutConfig` 映射到正确的 Pingora `PeerOptions` 字段,避免 WS 连接因 `idle_timeout` 不生效而永不超时、或因 `read_timeout` 过短被误断。
-- **四级覆盖**:路由级 `routes[].timeout` → 服务级 `services.<name>.timeout` → 全局 `gateway.yaml` `timeout` → 内置默认,满足「全局统一 + 服务基线 + 个别路由特殊调优」的运维诉求。
-- **基线可热更新**:全局 `timeout` 作为 `gateway.yaml` 中的启动基线，由启动配置 watcher 触发热更新并原子重建路由 Peer 策略；服务级与路由级超时随动态配置独立热更新。
+- **四级覆盖**:路由级 `routes[].timeout` → 服务级 `services.<name>.timeout` → 全局 `configs/gateway.yaml` `timeout` → 内置默认,满足「全局统一 + 服务基线 + 个别路由特殊调优」的运维诉求。
+- **基线可热更新**:全局 `timeout` 作为 `configs/gateway.yaml` 中的启动基线，由启动配置 watcher 触发热更新并原子重建路由 Peer 策略；服务级与路由级超时随动态配置独立热更新。
 
 ---
 
@@ -31,7 +31,7 @@ graph TD
     R -->|字段已配置| UseRoute[使用路由级字段]
     R -->|字段未配置| S{服务级 services.&lt;name&gt;.timeout<br/>TimeoutConfig}
     S -->|字段已配置| UseService[使用服务级字段]
-    S -->|字段未配置| G{全局 gateway.yaml timeout<br/>TimeoutConfig}
+    S -->|字段未配置| G{全局 configs/gateway.yaml timeout<br/>TimeoutConfig}
     G -->|字段已配置| UseGlobal[使用全局字段]
     G -->|字段未配置| D{路由协议类型<br/>route.target.is_ws}
     D -->|WebSocket| WSDefault[内置默认 300s]
@@ -45,9 +45,9 @@ graph TD
 
 | 优先级 | 配置位置 | 字段 | 生效范围 | 是否支持热更新 |
 | :--- | :--- | :--- | :--- | :--- |
-| 1(最高) | 动态配置 `gateway-dynamic.yaml` | `routes[].timeout` | 仅该路由 | 是 |
-| 2 | 动态配置 `gateway-dynamic.yaml` | `services.<name>.timeout` | 指向该服务的路由 | 是 |
-| 3 | 启动基线 `gateway.yaml` | `timeout` | 所有未覆写对应字段的路由 | 是（通过启动配置 watcher） |
+| 1(最高) | 动态配置 `configs/gateway-dynamic.yaml` | `routes[].timeout` | 仅该路由 | 是 |
+| 2 | 动态配置 `configs/gateway-dynamic.yaml` | `services.<name>.timeout` | 指向该服务的路由 | 是 |
+| 3 | 启动基线 `configs/gateway.yaml` | `timeout` | 所有未覆写对应字段的路由 | 是（通过启动配置 watcher） |
 | 4(兜底) | 代码内置常量 | — | HTTP 路由 30s,WS 路由 300s | — |
 
 > **配置格式**:各级 `timeout` 均为 **`TimeoutConfig` 对象**（不再支持旧版单整数写法 `timeout: 120`），各字段单位为**秒**，网关内部统一转换为 `std::time::Duration`。
@@ -94,10 +94,10 @@ WebSocket 握手成功(上游返回 `101 Switching Protocols`)后,该 TCP 连接
 
 ## 4. 配置方式
 
-### 4.1 全局基线配置(`gateway.yaml`，支持热更新)
+### 4.1 全局基线配置(`configs/gateway.yaml`，支持热更新)
 
 ```yaml
-# 连接超时基线配置(由 gateway.yaml watcher 热更新)。
+# 连接超时基线配置(由 configs/gateway.yaml watcher 热更新)。
 # 省略整个 timeout 段或单个字段时,回落到内置默认(HTTP 30s,WS 300s)。
 timeout:
   connect: 5
@@ -110,7 +110,7 @@ timeout:
     count: 3
 ```
 
-### 4.2 服务级与路由级配置(动态,`gateway-dynamic.yaml`)
+### 4.2 服务级与路由级配置(动态,`configs/gateway-dynamic.yaml`)
 
 ```yaml
 services:
@@ -179,7 +179,7 @@ routes:
 
 ### Q2:路由级、服务级与全局 `timeout` 同时配置,以哪个为准?
 
-按**四级优先级逐字段合并**:**路由级 `routes[].timeout` > 服务级 `services.<name>.timeout` > 全局 `gateway.yaml` `timeout` > 内置默认**。未在更高层级声明的字段会自动向下一级回退。
+按**四级优先级逐字段合并**:**路由级 `routes[].timeout` > 服务级 `services.<name>.timeout` > 全局 `configs/gateway.yaml` `timeout` > 内置默认**。未在更高层级声明的字段会自动向下一级回退。
 
 ### Q3:为什么 HTTP 路由同时设了 `idle_timeout` 和 `read_timeout`?
 
@@ -209,4 +209,4 @@ routes:
 
 ### Q5:修改全局 `timeout.idle` 后如何生效?
 
-全局超时由 `gateway.yaml` watcher 监听，修改保存后会重建路由 Peer 策略并原子替换运行时快照，无需重启网关进程。若还需要针对单条路由覆盖，请使用动态配置中的路由级 `timeout`。
+全局超时由 `configs/gateway.yaml` watcher 监听，修改保存后会重建路由 Peer 策略并原子替换运行时快照，无需重启网关进程。若还需要针对单条路由覆盖，请使用动态配置中的路由级 `timeout`。

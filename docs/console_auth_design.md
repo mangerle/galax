@@ -4,9 +4,9 @@
 > **关联**:解决架构评审报告 S1(硬编码 JWT 默认密钥)、S5(控制台密码全程明文)两项高危问题
 
 > **当前实现说明（以现行代码为准）**：
-> - 用户账号、审计日志、共享登录限流与节点注册已迁移至独立的管理端 MySQL 数据库（配置项 `console.database`，建表脚本 `docs/sql/console.sql`），不再存放在动态配置快照 `DynamicConfig` 中；配置中心只承载网关运行时配置。
+> - 用户账号、审计日志、共享登录限流与节点注册已迁移至独立的管理端 MySQL 数据库（配置项 `console.database`，建表脚本 `sql/console.sql`），不再存放在动态配置快照 `DynamicConfig` 中；配置中心只承载网关运行时配置。
 > - 登录限流改为管理端数据库共享存储，支持多控制台副本一致生效。
-> - 管理端以独立二进制 `galax-console -c console.yaml` 运行（不再支持嵌入式控制台，配置模型已与网关 `gateway.yaml` 分离，参见 `ConsoleServerConfig` / `NodeRegistrationConfig`）；数据面节点通过 `console.url` 与 `console.token` 注册心跳，节点心跳必须上报本机 IP 与端口，管理端据此生成节点标识与运行态查询地址，并通过受令牌保护的节点内部只读接口查询指标、服务、MCP 与系统信息；连续 5 分钟无心跳的过期节点记录由后台清理任务自动删除。
+> - 管理端以独立二进制 `galax-console -c configs/console.yaml` 运行（不再支持嵌入式控制台，配置模型已与网关 `configs/gateway.yaml` 分离，参见 `ConsoleServerConfig` / `NodeRegistrationConfig`）；数据面节点通过 `console.url` 与 `console.token` 注册心跳，节点心跳必须上报本机 IP 与端口，管理端据此生成节点标识与运行态查询地址，并通过受令牌保护的节点内部只读接口查询指标、服务、MCP 与系统信息；连续 5 分钟无心跳的过期节点记录由后台清理任务自动删除。
 > - 审计日志默认保留 90 天，由控制台后台任务每小时按创建时间清理超期记录；查询接口 `GET /api/audit-logs` 支持 `limit`、`username` 与 `before_id` 游标分页（返回 `id` 倒序数组，以末条记录的 `id` 作为下一页游标）。
 > - 管理端 JWT 鉴权每次请求回查管理端数据库，确保用户删除、改密与角色变更即时撤销（故障时 fail-closed）；当前管理请求量下保持直接查库，后续如需进一步降低库压力可引入带用户版本号的短时缓存。
 > - 下文关于 `DynamicConfig.users`、ConfigStore 热更新同步用户及内存限流的描述属于历史设计背景。
@@ -17,7 +17,7 @@
 
 ### 1.1 现状问题
 
-当前 `AdminConsoleConfig`(`galax-config/src/startup.rs:292-342`)存在三项安全隐患:
+当前 `AdminConsoleConfig`(`crates/galax-config/src/startup.rs:292-342`)存在三项安全隐患:
 
 1. **硬编码 JWT 默认密钥**:`DEFAULT_JWT_SECRET` 为公开常量,`jwt_secret` 未配置时回落该常量。任何读过源码的人可伪造管理员 JWT,直接绕过认证。
 2. **明文密码**:`ConsoleAccount.password` 明文存储于静态 yaml;登录用 `a.password == payload.password` 明文比对。
@@ -103,7 +103,7 @@
 
 ## 3. 数据模型
 
-### 3.1 静态配置变更(`galax-config/src/startup.rs`)
+### 3.1 静态配置变更(`crates/galax-config/src/startup.rs`)
 
 ```rust
 /// 控制台管理服务配置。
@@ -141,7 +141,7 @@ pub struct AdminConsoleConfig {
 
 > 动态配置已启用 `deny_unknown_fields`。旧配置中的 `accounts` 字段会在加载时显式报未知字段错误，用户升级时需先删除旧 `accounts` 配置并走首次初始化。
 
-### 3.2 动态配置新增 users 实体(`galax-model/src/config.rs`)
+### 3.2 动态配置新增 users 实体(`crates/galax-model/src/config.rs`)
 
 ```rust
 pub struct DynamicConfig {
@@ -182,7 +182,7 @@ pub struct UserDefinition {
 
 > `UserDefinition` 的 `Debug` 实现:`password_hash` 字段输出 `******`,避免日志泄露哈希值(虽哈希泄露危害有限,但遵循最小披露原则)。
 
-### 3.3 校验(`galax-model/src/config.rs`)
+### 3.3 校验(`crates/galax-model/src/config.rs`)
 
 新增 `validate_users(users: &[UserDefinition]) -> Result<()>`:
 - username 格式 `^[a-zA-Z0-9_-]{3,32}$`
@@ -192,7 +192,7 @@ pub struct UserDefinition {
 
 该校验在 `DynamicConfig::validate()` 中调用,与其他实体的 `validate_route_entity` 等同级。
 
-### 3.4 ConfigStore 扩展(`galax-config/src/store/contracts`)
+### 3.4 ConfigStore 扩展(`crates/galax-config/src/store/contracts`)
 
 `ConfigEvent` 新增变体:
 
@@ -252,12 +252,12 @@ for old in &prev.users {
 }
 ```
 
-### 3.5 MySQL 后端(`galax-config/src/store/mysql/`)
+### 3.5 MySQL 后端(`crates/galax-config/src/store/mysql/`)
 
-新增 users 表(`docs/sql/mysql.sql`):
+新增 users 表(`sql/mysql.sql`):
 
 ```sql
--- 与 docs/sql/mysql.sql 保持一致:username 为主键,utf8mb4_bin 精确匹配;
+-- 与 sql/mysql.sql 保持一致:username 为主键,utf8mb4_bin 精确匹配;
 -- 大小写不敏感的重名拒绝在应用层(create_user)完成,避免账号语义歧义。
 CREATE TABLE IF NOT EXISTS users (
     username      VARCHAR(32)  NOT NULL PRIMARY KEY COLLATE utf8mb4_bin,
@@ -443,24 +443,24 @@ pub struct UserView {
 
 | 文件 | 改动 |
 |---|---|
-| `galax-config/src/startup.rs` | `AdminConsoleConfig`:删 `accounts`/`ConsoleAccount`/`DEFAULT_JWT_SECRET`/`effective_jwt_secret`;`jwt_secret` 改 `String` 必填;加 validate 校验(非空+base64+≥32字节) |
-| `galax-model/src/config.rs` | 新增 `UserRole`/`UserDefinition`/`DynamicConfig.users`/`validate_users`;`UserDefinition` 手写 Debug |
-| `galax-config/src/store/contracts` | `ConfigEvent` 加 `UserUpserted`/`UserDeleted`;`ConfigStore` 加 `upsert_user`/`delete_user` 默认实现;`diff_configs` 加 users 段 |
-| `galax-model/src/lib.rs` | re-export `UserRole`/`UserDefinition` |
-| `galax-config/src/store/mysql/operations.rs` | users 表 SELECT/INSERT/DELETE/UPSERT |
-| `galax-config/src/store/mysql/rows.rs` | UserRow 映射 |
-| `docs/sql/mysql.sql` | 新增 users 建表语句 |
-| `galax-config/src/store/mysql/tests.rs` | ⚠️ 新增 users CRUD 集成测试(标 `#[ignore]`,需真实 MySQL 手动验证) |
-| `galax-config/src/store/file.rs` | 无需改(users 走 DynamicConfig 通用序列化) |
-| `galax-console/.../service.rs` | `AppState`:删 `accounts`,加 `config_store` 读 users;jwt_secret 从配置取 |
-| `galax-console/.../handlers/auth.rs` | 登录改 argon2 verify;新增 `setup_status`/`setup_init` handler;Claims 加 role;`require_admin` 中间件 |
-| `galax-console/.../handlers/users.rs` | 新增:用户 CRUD handler(列表/创建/改密/删除) |
-| `galax-console/.../handlers/mod.rs` | 注册 users handler 模块 |
-| `galax-console/.../router.rs` | 路由表加 setup + users 端点;users 路由组挂 `require_admin` |
-| `galax-console/.../models.rs` | 新增 `UserView`/`CreateUserRequest`/`UpdateUserRequest`/`SetupRequest` DTO |
-| `galax/src/main.rs` | `setup_console` 改传 `jwt_secret`(替代旧 `accounts` + `effective_jwt_secret`) |
+| `crates/galax-config/src/startup.rs` | `AdminConsoleConfig`:删 `accounts`/`ConsoleAccount`/`DEFAULT_JWT_SECRET`/`effective_jwt_secret`;`jwt_secret` 改 `String` 必填;加 validate 校验(非空+base64+≥32字节) |
+| `crates/galax-model/src/config.rs` | 新增 `UserRole`/`UserDefinition`/`DynamicConfig.users`/`validate_users`;`UserDefinition` 手写 Debug |
+| `crates/galax-config/src/store/contracts` | `ConfigEvent` 加 `UserUpserted`/`UserDeleted`;`ConfigStore` 加 `upsert_user`/`delete_user` 默认实现;`diff_configs` 加 users 段 |
+| `crates/galax-model/src/lib.rs` | re-export `UserRole`/`UserDefinition` |
+| `crates/galax-config/src/store/mysql/operations.rs` | users 表 SELECT/INSERT/DELETE/UPSERT |
+| `crates/galax-config/src/store/mysql/rows.rs` | UserRow 映射 |
+| `sql/mysql.sql` | 新增 users 建表语句 |
+| `crates/galax-config/src/store/mysql/tests.rs` | ⚠️ 新增 users CRUD 集成测试(标 `#[ignore]`,需真实 MySQL 手动验证) |
+| `crates/galax-config/src/store/file.rs` | 无需改(users 走 DynamicConfig 通用序列化) |
+| `apps/galax-console/.../service.rs` | `AppState`:删 `accounts`,加 `config_store` 读 users;jwt_secret 从配置取 |
+| `apps/galax-console/.../handlers/auth.rs` | 登录改 argon2 verify;新增 `setup_status`/`setup_init` handler;Claims 加 role;`require_admin` 中间件 |
+| `apps/galax-console/.../handlers/users.rs` | 新增:用户 CRUD handler(列表/创建/改密/删除) |
+| `apps/galax-console/.../handlers/mod.rs` | 注册 users handler 模块 |
+| `apps/galax-console/.../router.rs` | 路由表加 setup + users 端点;users 路由组挂 `require_admin` |
+| `apps/galax-console/.../models.rs` | 新增 `UserView`/`CreateUserRequest`/`UpdateUserRequest`/`SetupRequest` DTO |
+| `apps/galax/src/main.rs` | `setup_console` 改传 `jwt_secret`(替代旧 `accounts` + `effective_jwt_secret`) |
 | `Cargo.toml` | `galax-console` 加 `argon2` 依赖 |
-| `galax-console/frontend` | 新增首次引导页 + 用户管理页;登录页据 setup/status 切换 |
+| `apps/galax-console/frontend` | 新增首次引导页 + 用户管理页;登录页据 setup/status 切换 |
 
 ---
 
@@ -468,8 +468,8 @@ pub struct UserView {
 
 本版本为 **breaking change**:
 
-1. **生成 jwt_secret**:自行生成一个随机密钥(如 `openssl rand -base64 32`,解码后 32 字节),填入 `gateway.yaml` 的 `console.jwt_secret`
-2. **删除旧 accounts**:从 `gateway.yaml` 的 `console.accounts` 移除(配置将被忽略,但建议清理)
+1. **生成 jwt_secret**:自行生成一个随机密钥(如 `openssl rand -base64 32`,解码后 32 字节),填入 `configs/gateway.yaml` 的 `console.jwt_secret`
+2. **删除旧 accounts**:从 `configs/gateway.yaml` 的 `console.accounts` 移除(配置将被忽略,但建议清理)
 3. **重启网关**:启动后控制台进入 `Uninitialized` 状态
 4. **首次初始化**:浏览器访问控制台 -> 设置管理员用户名+密码 -> 进入控制台
 5. **多节点**:只需在一个节点完成初始化,其他节点自动同步

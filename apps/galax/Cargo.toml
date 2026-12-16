@@ -1,0 +1,36 @@
+[package]
+name = "galax"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+galax-model = { path = "../../crates/galax-model" }
+pingora = { workspace = true }
+tokio = { workspace = true }
+tokio-util = { workspace = true }
+anyhow = { workspace = true }
+yaml_serde = { workspace = true }
+log = { workspace = true }
+galax-core = { path = "../../crates/galax-core" }
+galax-config = { path = "../../crates/galax-config" }
+galax-lb = { path = "../../crates/galax-lb" }
+galax-discovery = { path = "../../crates/galax-discovery" }
+parking_lot = { workspace = true }
+sysinfo = { workspace = true }
+galax-common = { path = "../../crates/galax-common" }
+reqwest = { workspace = true }
+url = { workspace = true }
+prometheus = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+async-trait = { workspace = true }
+http = { workspace = true }
+
+# 在非 MSVC 平台引入 mimalloc 作为全局分配器(见 main.rs 的 #[global_allocator] 声明)。
+# MSVC 工具链下 mimalloc 与 Windows CRT 交互存在已知注意点,回退到系统默认分配器。
+[target.'cfg(not(target_env = "msvc"))'.dependencies]
+mimalloc = { workspace = true }

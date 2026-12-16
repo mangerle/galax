@@ -43,7 +43,7 @@ graph TD
 
 ## 2. 项目模块职责
 
-项目采用 Cargo Workspace 进行多 Cargo 包协作开发，确保了高内聚与低耦合：
+项目采用 Cargo Workspace 进行多 Cargo 包协作开发：可部署应用位于 `apps/`，可复用库位于 `crates/`，确保了高内聚与低耦合：
 
 | 模块名称 | 职责定位 | 核心技术 / 依赖 |
 | :--- | :--- | :--- |
@@ -55,10 +55,10 @@ graph TD
 | **`galax-plugin`** | 插件体系与内置插件运行时实现，包含插件 trait、上下文、安全、流量治理、转换、缓存、压缩、镜像等插件；配置类型与纯校验来自 `galax-plugin-schema`。 | `inventory`, `reqwest`, `jsonwebtoken`, `pingora` |
 | **`galax-config`** | 配置语义层与配置仓库实现，统一文件、MySQL、Nacos、etcd 的读写、编解码校验、超时退避辅助与原始变更事件契约；`CachedConfigStore` 实现权威快照、本地修订号、指标与细粒度通知视图。 | `serde`, `sqlx`, `nacos-sdk`, `etcd-client` |
 | **`galax-model`** | 领域模型与配置契约。集中定义路由、服务、插件定义、服务发现、MCP、超时和校验规则，不依赖运行时与网络实现。 | `serde`, `regex`, `thiserror` |
-| **`galax-common`** | 无 Pingora 共享基础层：日志初始化、访问日志脱敏策略、`SystemInfo` 构造、节点心跳与内部运行态协议 DTO、通用网络辅助。 | `tracing`, `serde`, `galax-config`, `galax-model` |
+| **`galax-common`** | 无 Pingora 共享基础层：日志初始化、访问日志脱敏策略、`SystemInfo` 构造、节点心跳与内部运行态协议 DTO、通用网络辅助。 | `tracing`, `serde`, `galax-model` |
 | **`galax-lb`** | 服务级后端快照、选点与主被动健康状态，提供轮询、随机、加权、最少连接、P2C、一致性哈希等策略。 | `ArcSwap`, `pingora-load-balancing` |
 | **`galax-mcp`** | MCP 协议层，包含 JSON-RPC、OpenAPI 工具生成、请求/响应转换、会话与传输模型。 | `rmcp`, `serde_json` |
-| **`galax-console/galax-console`** | 独立管理端二进制与管理核心库：Axum 管理 API、认证与审计、配置 CRUD、管理端独立 MySQL、节点注册、节点运行态 HTTP 聚合与前端静态资源托管；不依赖 `galax`、`galax-core`、`galax-lb`、`galax-discovery`、`galax-plugin` 或 Pingora。 | `axum`, `jsonwebtoken`, `sqlx`, `reqwest`, `galax-plugin-schema` |
+| **`galax-console`**（`apps/galax-console`） | 独立管理端二进制与管理核心库：Axum 管理 API、认证与审计、配置 CRUD、管理端独立 MySQL、节点注册、节点运行态 HTTP 聚合与前端静态资源托管；不依赖 `galax`、`galax-core`、`galax-lb`、`galax-discovery`、`galax-plugin` 或 Pingora。 | `axum`, `jsonwebtoken`, `sqlx`, `reqwest`, `galax-plugin-schema` |
 
 
 ---

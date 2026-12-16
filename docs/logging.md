@@ -1,6 +1,6 @@
 # Galax 日志子系统说明与配置文档
 
-本文档说明 Galax 网关日志子系统的架构、配置项含义与使用方式。配置对应 `gateway.yaml` 的 `log` 段,类型定义见 `galax-config::startup::LogConfig`。
+本文档说明 Galax 网关日志子系统的架构、配置项含义与使用方式。配置对应 `configs/gateway.yaml` 的 `log` 段,类型定义见 `galax-config::startup::LogConfig`。
 
 ---
 
@@ -216,7 +216,7 @@ log:
 
 ### 7.2 两阶段初始化
 
-全局 subscriber 只能 `set_global_default` 一次,而日志配置在 `gateway.yaml` 中、需先读配置才能初始化日志。解决方式:
+全局 subscriber 只能 `set_global_default` 一次,而日志配置在 `configs/gateway.yaml` 中、需先读配置才能初始化日志。解决方式:
 
 1. **配置加载阶段**:`GatewayConfig::load_from_path` 期间日志系统尚未初始化,不发日志。
 2. **日志初始化**:配置加载完成后,`main` 调用 `logging::init_logger(&config.log)` 一次性构建并安装 subscriber(含 `LogTracer` 桥接)。
@@ -228,6 +228,6 @@ log:
 
 | 位置 | 职责 |
 | :--- | :--- |
-| `galax-config/src/startup/models.rs` | `LogConfig` 及子类型定义(配置语义层) |
-| `galax/src/logging.rs` | `init_logger`:subscriber 构建、LogTracer 桥接、`set_global_default` |
-| `galax/src/lib.rs` | 调用 `init_logger`,补报启动日志 |
+| `crates/galax-config/src/startup/models.rs` | `LogConfig` 及子类型定义(配置语义层) |
+| `apps/galax/src/logging.rs` | `init_logger`:subscriber 构建、LogTracer 桥接、`set_global_default` |
+| `apps/galax/src/lib.rs` | 调用 `init_logger`,补报启动日志 |

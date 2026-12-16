@@ -1,6 +1,6 @@
 # Galax 可观测性设计文档
 
-本文档说明 Galax 网关的运维可观测性体系:健康检查端点、Prometheus 指标暴露,以及核心引擎的埋点采集机制。配置对应 `gateway.yaml` 的 `observability` 段,类型定义见 `galax-config::startup::ObservabilityConfig`。
+本文档说明 Galax 网关的运维可观测性体系:健康检查端点、Prometheus 指标暴露,以及核心引擎的埋点采集机制。配置对应 `configs/gateway.yaml` 的 `observability` 段,类型定义见 `galax-config::startup::ObservabilityConfig`。
 
 ---
 
@@ -263,10 +263,10 @@ WebSocket 在 `logging` 阶段的 `elapsed` 是**连接时长**(可能数分钟�
 
 | 位置 | 职责 |
 | :--- | :--- |
-| `galax-core/src/metrics.rs` | 实例级 `GatewayMetrics`（独立 `Registry`）与 `RouteMetricCache` 预绑定槽位定义 |
-| `galax-core/src/proxy/context.rs` / `galax-plugin/src/context.rs` | `ProxyCtx`（热路径埋点状态）与 `PluginCtx`（插件回调上下文） |
-| `galax-core/src/proxy/` | `ProxyHttp` 切面埋点实现 |
-| `galax-core/src/engine/mod.rs` | `Gateway` 生命周期、`is_ready` / `route_count` / `applied_local_revision` 与 `metric_families()` |
-| `galax-config/src/startup.rs` | `ObservabilityConfig` 配置定义与端口冲突校验 |
-| `galax/src/observability.rs` | `ObservabilityApp: ServeHttp`,端点分发与 `spawn_blocking` 聚合 `/metrics` |
-| `galax/src/lib.rs` | 管理端口 Service 装配 |
+| `crates/galax-core/src/metrics.rs` | 实例级 `GatewayMetrics`（独立 `Registry`）与 `RouteMetricCache` 预绑定槽位定义 |
+| `crates/galax-core/src/proxy/context.rs` / `crates/galax-plugin/src/context.rs` | `ProxyCtx`（热路径埋点状态）与 `PluginCtx`（插件回调上下文） |
+| `crates/galax-core/src/proxy/` | `ProxyHttp` 切面埋点实现 |
+| `crates/galax-core/src/engine/mod.rs` | `Gateway` 生命周期、`is_ready` / `route_count` / `applied_local_revision` 与 `metric_families()` |
+| `crates/galax-config/src/startup.rs` | `ObservabilityConfig` 配置定义与端口冲突校验 |
+| `apps/galax/src/observability.rs` | `ObservabilityApp: ServeHttp`,端点分发与 `spawn_blocking` 聚合 `/metrics` |
+| `apps/galax/src/lib.rs` | 管理端口 Service 装配 |

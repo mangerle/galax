@@ -1595,7 +1595,6 @@ dependencies = [
  "galax-discovery",
  "galax-lb",
  "galax-model",
- "galax-plugin",
  "http",
  "log",
  "mimalloc",

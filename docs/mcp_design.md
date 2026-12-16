@@ -4,8 +4,8 @@
 
 当前 `galax` 的 MCP 实现虽然已具备 Streamable HTTP 与 SSE 传输功能，但在代码架构与模块设计层面存在以下明显痛点：
 
-1. **核心代理钩子强耦合**：`galax-core/src/lib.rs` 中的 Pingora `ProxyHttp` 钩子（`request_filter` / `upstream_peer` / `upstream_request_filter` / `request_body_filter` / `response_filter` / `response_body_filter` / `fail_to_proxy`）充斥着大量 `if let Some(mcp)` 条件分支（代码量达 650+ 行，涉及 10 处 `ctx.mcp` 条件分支、3 处 `UpstreamTarget::Mcp` 匹配及 7 个专属处理函数），严重违背了单一职责原则 (SRP) 和开闭原则 (OCP)。
-2. **上下文强耦合与跨 Crate 侵入**：`GatewayCtx`（定义于 `galax-plugin/src/context.rs`）直接挂载了包含 12+ 字段的 `pub mcp: Option<McpCtx>`，破坏了插件层的独立性，且导致所有普通 HTTP 请求均需传送该结构体。
+1. **核心代理钩子强耦合**：`crates/galax-core/src/lib.rs` 中的 Pingora `ProxyHttp` 钩子（`request_filter` / `upstream_peer` / `upstream_request_filter` / `request_body_filter` / `response_filter` / `response_body_filter` / `fail_to_proxy`）充斥着大量 `if let Some(mcp)` 条件分支（代码量达 650+ 行，涉及 10 处 `ctx.mcp` 条件分支、3 处 `UpstreamTarget::Mcp` 匹配及 7 个专属处理函数），严重违背了单一职责原则 (SRP) 和开闭原则 (OCP)。
+2. **上下文强耦合与跨 Crate 侵入**：`GatewayCtx`（定义于 `crates/galax-plugin/src/context.rs`）直接挂载了包含 12+ 字段的 `pub mcp: Option<McpCtx>`，破坏了插件层的独立性，且导致所有普通 HTTP 请求均需传送该结构体。
 3. **路由分发逻辑撕裂**：`__mcp_servers__` 路由在 matchit 树中通过 `{*path}` 通配符挂载，但由于 matchit 通配符无法匹配 `/mcp-servers` 与 `/mcp-servers/` 根端点，导致在 `request_filter` 中必须书写二次补漏逻辑；同时 `handle_mcp_request` 内部又进行了二次手工分发。
 4. **重复造协议轮子**：`galax-mcp` 中手写维护了 `jsonrpc.rs`、`protocol.rs`、`tools.rs` 等格式定义，未接入 Rust 官方 SDK `rmcp`（`modelcontextprotocol/rust-sdk`）。
 5. **架构约束澄清（全量缓冲与协议局限）**：JSON-RPC-over-HTTP 转换要求在网关侧解析完整 JSON-RPC 信封并封装 `CallToolResult`。现状下请求侧全量读取缺乏上限守卫，响应侧缓冲超过 16MB 截断。本次重构定位为**架构解耦与协议标准化**，保留必要的全量缓冲（并增加请求/响应双侧安全上限），分块流式传输列为 Future Work。
@@ -82,7 +82,7 @@
         Inline { content: String }, // 内联模式
     }
     ```
-*   **存储与校验**：MySQL 后端采用单表版本化 JSON 快照 `config_snapshots`（`galax-config/src/store/mysql/mod.rs`）统一持久化动态配置（含 `OpenapiLocation::Inline`）。配置校验函数 `validate_mcp_entity` 显式校验 `Inline` 内容不得超过 **8MB**。
+*   **存储与校验**：MySQL 后端采用单表版本化 JSON 快照 `config_snapshots`（`crates/galax-config/src/store/mysql/mod.rs`）统一持久化动态配置（含 `OpenapiLocation::Inline`）。配置校验函数 `validate_mcp_entity` 显式校验 `Inline` 内容不得超过 **8MB**。
 *   **Web 控制台前端 (`McpFormDrawer.vue`)**：单选框增加 `"inline"` (内联文本) 选项，并提供支持 JSON/YAML 格式的文本编辑框。
 
 ### 3.4 官方 `rmcp` 协议版本协商与 Notification 规范合规
@@ -111,7 +111,7 @@
 *   **下游响应**：响应转换为 JSON-RPC 后，**强制移除上游原始 `Content-Length`**，设置为 `Transfer-Encoding: chunked`（Streamable 模式）或正确回填 202/200 报头（SSE 模式）。
 
 ### 3.9 Upstream 裸服务名剥离与 LB 匹配
-*   `strip_upstream_prefix`（`galax-model/src/mcp.rs`）依次剥离 `lb://` -> `lbs://` -> 裸名三种形态，确保 LB 负载均衡器能够精准寻址后端服务节点。
+*   `strip_upstream_prefix`（`crates/galax-model/src/mcp.rs`）依次剥离 `lb://` -> `lbs://` -> 裸名三种形态，确保 LB 负载均衡器能够精准寻址后端服务节点。
 
 ### 3.10 Prometheus 可观测性指标与打点补全
 *   继承现存全套指标，并补齐打点盲区：
@@ -165,7 +165,7 @@
         // ... 其余冷路径字段
     }
     ```
-*   `McpCtx` 与 `McpDispatch` 承载单次请求的 `service_name`、`session_id`、`request_id`、`invoked_tool`、`upstream_service`、重写后的请求/响应缓冲与传输模式等状态，由 `galax-core/src/mcp/` 统一读写。
+*   `McpCtx` 与 `McpDispatch` 承载单次请求的 `service_name`、`session_id`、`request_id`、`invoked_tool`、`upstream_service`、重写后的请求/响应缓冲与传输模式等状态，由 `crates/galax-core/src/mcp/` 统一读写。
 
 ### 3.22 `McpServiceRuntime` 高性能检索重构与控制台兼容
 *   重构 `McpServiceRuntime` 结构体，优化工具查找复杂度从 $O(N)$ 到 $O(1)$：
@@ -223,48 +223,50 @@ galax/
 ├── docs/                          # 项目架构与设计文档目录
 │   └── mcp_design.md              # 【新增】MCP 模块设计与重构文档
 │
-├── galax-model/                  # 领域模型与配置契约
-│   └── src/
-│       ├── config.rs              # 扩充 OpenapiLocation::Inline { content: String }
-│       └── mcp.rs                 # 纯常量、SseEndpointMode、strip_upstream_prefix
+├── apps/
+│   └── galax-console/             # 控制台模块
+│       └── frontend/src/views/mcp/
+│           └── components/McpFormDrawer.vue # 适配 Inline 模式 (增加文本编辑框)
 │
-├── galax-config/                  # 配置与 MySQL 持久化层
-│   └── src/store/mysql/mod.rs     # 单表 config_snapshots JSON 快照持久化
-│
-├── galax-plugin/                  # 插件接口层
-│   └── src/context.rs             # PluginCtx（纯插件上下文，无 MCP 字段与 protocol_state）
-│
-├── galax-mcp/                     # 纯协议与元数据层 (依赖 rmcp)
-│   ├── Cargo.toml                 # 引入 rmcp::model
-│   ├── src/
-│   │   ├── lib.rs                 # re-export rmcp::model 与内部 API
-│   │   ├── dispatcher.rs          # JSON-RPC 方法分发 (MethodDispatcher, DispatchOutcome)
-│   │   ├── openapi/               # 异步 reqwest 拉取与 OpenAPI -> rmcp::model::Tool 映射/净化
-│   │   ├── protocol.rs            # 端点路径匹配 (match_endpoint, match_endpoint_custom)
-│   │   ├── request_builder.rs     # tools/call -> HTTP Request 转换
-│   │   ├── response_builder.rs    # HTTP Response -> rmcp::model::CallToolResult 转换
-│   │   ├── service.rs             # McpRegistry (基于 rmcp::model::Tool，支持聚合反查)
-│   │   ├── session.rs             # SessionRegistry (SseEvent, per-session forwarder)
-│   │   ├── tools.rs               # McpRouteMetaInfo, ParamLocation, ParamMapping
-│   │   └── transport/
-│   │       ├── mod.rs
-│   │       └── sse.rs             # build_message_endpoint (Merged/Separated 模式)
-│   └── tests/                     # 单元与集成测试集
-│
-├── galax-console/                 # 控制台模块
-│   └── frontend/src/views/mcp/
-│       └── components/McpFormDrawer.vue # 适配 Inline 模式 (增加文本编辑框)
-│
-└── galax-core/                    # 网关运行时层
-    ├── src/
-    │   ├── mcp/                   # 【MCP 适配层】
-    │   │   ├── mod.rs             # McpProtocolAdapter 统一入口
-    │   │   ├── control/           # McpControlPlane (控制面短路与 SSE GET 握手)
-    │   │   ├── data.rs            # McpDataPlane (tools/call 转换与 Request ID 追踪)
-    │   │   └── session.rs         # McpSessionHandler / SseSessionGuard (会话处理与 RAII 清理)
-    │   ├── engine/                # 网关状态构建与 MCP 路由注册、异步拉取 + spawn_blocking 解析
-    │   ├── metrics.rs             # 实例级 GatewayMetrics 注册全套 MCP Prometheus 指标
-    │   └── lib.rs                 # ProxyHttp 代理驱动与 ProxyCtx / ColdCtx 分层上下文
+└── crates/
+    ├── galax-model/               # 领域模型与配置契约
+    │   └── src/
+    │       ├── config.rs          # 扩充 OpenapiLocation::Inline { content: String }
+    │       └── mcp.rs             # 纯常量、SseEndpointMode、strip_upstream_prefix
+    │
+    ├── galax-config/              # 配置与 MySQL 持久化层
+    │   └── src/store/mysql/mod.rs # 单表 config_snapshots JSON 快照持久化
+    │
+    ├── galax-plugin/              # 插件接口层
+    │   └── src/context.rs         # PluginCtx（纯插件上下文，无 MCP 字段与 protocol_state）
+    │
+    ├── galax-mcp/                 # 纯协议与元数据层 (依赖 rmcp)
+    │   ├── Cargo.toml             # 引入 rmcp::model
+    │   ├── src/
+    │   │   ├── lib.rs             # re-export rmcp::model 与内部 API
+    │   │   ├── dispatcher.rs      # JSON-RPC 方法分发 (MethodDispatcher, DispatchOutcome)
+    │   │   ├── openapi/           # 异步 reqwest 拉取与 OpenAPI -> rmcp::model::Tool 映射/净化
+    │   │   ├── protocol.rs        # 端点路径匹配 (match_endpoint, match_endpoint_custom)
+    │   │   ├── request_builder.rs # tools/call -> HTTP Request 转换
+    │   │   ├── response_builder.rs # HTTP Response -> rmcp::model::CallToolResult 转换
+    │   │   ├── service.rs         # McpRegistry (基于 rmcp::model::Tool，支持聚合反查)
+    │   │   ├── session.rs         # SessionRegistry (SseEvent, per-session forwarder)
+    │   │   ├── tools.rs           # McpRouteMetaInfo, ParamLocation, ParamMapping
+    │   │   └── transport/
+    │   │       ├── mod.rs
+    │   │       └── sse.rs         # build_message_endpoint (Merged/Separated 模式)
+    │   └── tests/                 # 单元与集成测试集
+    │
+    └── galax-core/                # 网关运行时层
+        ├── src/
+        │   ├── mcp/               # 【MCP 适配层】
+        │   │   ├── mod.rs         # McpProtocolAdapter 统一入口
+        │   │   ├── control/       # McpControlPlane (控制面短路与 SSE GET 握手)
+        │   │   ├── data.rs        # McpDataPlane (tools/call 转换与 Request ID 追踪)
+        │   │   └── session.rs     # McpSessionHandler / SseSessionGuard (会话处理与 RAII 清理)
+        │   ├── engine/            # 网关状态构建与 MCP 路由注册、异步拉取 + spawn_blocking 解析
+        │   ├── metrics.rs         # 实例级 GatewayMetrics 注册全套 MCP Prometheus 指标
+        │   └── lib.rs             # ProxyHttp 代理驱动与 ProxyCtx / ColdCtx 分层上下文
 ```
 
 ---
@@ -279,7 +281,7 @@ galax/
 - 迁移现存 43 个内联单测至 `galax-mcp` 模块。
 
 ### Phase 2: 控制面与传输层抽离
-- 新建 `galax-core/src/mcp/` 适配层目录。
+- 新建 `crates/galax-core/src/mcp/` 适配层目录。
 - 实现 `McpControlPlane` 与 `SseSessionGuard`，对齐 SSE 运行时所有不变量。
 - 规范前置插件链（`request_filter` 阶段）拦截与跨域 `Cors` 响应。
 
@@ -289,7 +291,7 @@ galax/
 - 在 `engine.rs` 中完整注册 MCP 端点，并将所有的远程 OpenAPI 拉取统一包裹在 `spawn_blocking` 中。
 
 ### Phase 4: `GatewayCtx` 解耦与 `lib.rs` 瘦身
-- 修改 `galax-plugin/src/context.rs`，移除 `mcp` 字段，引入不透明指针 `protocol_state`。
+- 修改 `crates/galax-plugin/src/context.rs`，移除 `mcp` 字段，引入不透明指针 `protocol_state`。
 - 清理 `lib.rs` 中 650+ 行 MCP 专属分支代码与 7 个辅助函数，实现干净代理主干。
 
 ---

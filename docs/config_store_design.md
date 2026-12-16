@@ -9,12 +9,12 @@
 > - `ConfigView` 提供 `snapshot` / `current_local_revision` / `metric_families`；`ConfigRuntime` 继承 `ConfigView` 并提供 `modify_all` / `subscribe` / 同步 `shutdown` 与异步 `shutdown_gracefully`。运行期不再提供整份深拷贝 `load_config`。
 > - 公共变更层 `store/change/` 统一提供 `ChangeEmitter`（有界广播通道 + 原始内容指纹去重）、`ChangeSubscription`（带任务名的优雅停机与 Drop 兜底）与 `PollingSource`/`RevisionedBackend` 通用轮询驱动；推送型后端（File/Nacos/etcd）只负责传输监听，轮询型后端（MySQL）只实现版本探测 `poll_revision()`。
 > - 后端原始变更事件统一为 `ConfigChange::Snapshot { config, revision }` / `ConfigChange::Invalidated`；`CachedConfigStore` 以短临界区提交锁比较修订号并拒绝重复或晚到的旧快照，后端网络/数据库 I/O 均在提交锁外执行。
-> - 公共 YAML/JSON 解析、校验、序列化、统一超时、指数退避与抖动收敛到 `galax-config/src/store/contracts/{codec,helpers,backoff}.rs`，各后端不再重复实现；同步解析入口统一为 `parse_dynamic_config`。
+> - 公共 YAML/JSON 解析、校验、序列化、统一超时、指数退避与抖动收敛到 `crates/galax-config/src/store/contracts/{codec,helpers,backoff}.rs`，各后端不再重复实现；同步解析入口统一为 `parse_dynamic_config`。
 > - MySQL 后端采用单表版本化 JSON 快照 `config_snapshots`（见 §7 说明），以 `version` 列作为后端修订号，由通用 `PollingSource` 按可选配置 `dynamic_config.poll.interval_ms`（默认 1000ms，范围 100..=3600000）与 `poll.jitter_ms`（默认 200ms，不大于 interval）轮询版本变化；该模式适合中小规模集群，大规模集群或强实时同步场景建议选用 Nacos / etcd 的推送与 Watch 订阅机制。
-> - etcd v3 后端（`galax-config/src/store/etcd/`）：单键存完整 YAML 快照，写路径以 `mod_revision`/`create_revision` 事务 CAS 串行化，订阅走 Watch + 断线重连全量对账，事件修订号来自 `mod_revision`。
+> - etcd v3 后端（`crates/galax-config/src/store/etcd/`）：单键存完整 YAML 快照，写路径以 `mod_revision`/`create_revision` 事务 CAS 串行化，订阅走 Watch + 断线重连全量对账，事件修订号来自 `mod_revision`。
 > - File 后端写入采用同目录唯一临时文件 + `sync_all` + 原子替换，并以 `.{filename}.lock` 排他文件锁串行化多进程写入；锁为 advisory lock，部署契约与限制见 README。
 > - 缺失配置契约：MySQL 无快照行、etcd 无 key 按空配置启动；File 配置文件不存在启动失败（运行期删除保留旧快照）；Nacos `data_id` 必须预发布，缺失返回 `NotFound`，写入强制使用 MD5 CAS 发布，冲突返回 `Conflict`。
-> - 启动配置拆分为网关 `GatewayConfig` 与独立管理端 `ConsoleServerConfig`，各自按配置域组织模型与校验；`DynamicConfig` 只承载网关运行时配置，控制台用户、审计日志、共享登录限流与节点注册由独立管理端数据库（`docs/sql/console.sql`）持久化。
+> - 启动配置拆分为网关 `GatewayConfig` 与独立管理端 `ConsoleServerConfig`，各自按配置域组织模型与校验；`DynamicConfig` 只承载网关运行时配置，控制台用户、审计日志、共享登录限流与节点注册由独立管理端数据库（`sql/console.sql`）持久化。
 > - 下文 §1–§3.3 及 §7.1–§7.3 保留 v9 演进背景与设计推导作为历史参考。
 
 ### v9 修订摘要（相对 v8）
@@ -36,7 +36,7 @@
 
 ### 1.1 当前架构
 
-ConfigSource trait (galax-model/src/source.rs)：
+ConfigSource trait (crates/galax-model/src/source.rs)：
 - load_config()  -> 全量拉取 DynamicConfig
 - watch()        -> 全量推送 watch::Receiver<DynamicConfig>
 - save_config()  -> 全量覆盖写回
@@ -93,7 +93,7 @@ ConfigSource trait (galax-model/src/source.rs)：
 
 ### 3.2 ConfigEvent（细粒度变更事件）
 
-位置：galax-config/src/store/contracts（替代原 source.rs）
+位置：crates/galax-config/src/store/contracts（替代原 source.rs）
 
 ```rust
 #[derive(Debug, Clone)]
@@ -139,7 +139,7 @@ pub enum ConfigEvent {
 
 ### 3.3 ConfigStore trait（唯一 trait，唯一通知通道，唯一写入口）
 
-位置：galax-config/src/store/contracts
+位置：crates/galax-config/src/store/contracts
 
 ```rust
 use tokio::sync::broadcast;
@@ -387,7 +387,7 @@ pub trait ConfigStore: Send + Sync {
 
 ### 3.3.1 CachedConfigStore 权威快照
 
-位置：`galax-config/src/store/cached.rs`。
+位置：`crates/galax-config/src/store/cached.rs`。
 
 - 构造顺序固定为「订阅后端 → 加载初始快照 → 启动监听」，消除启动窗口漏事件。
 - `modify_all` 在后端写成功后持提交锁安装新快照，并立即广播与上一权威快照的真实差异；控制台与数据面共享同一 Arc 快照。
@@ -787,7 +787,7 @@ pub async fn update_route_plugin(State(state): State<Arc<AppState>>, Json(payloa
 
 ## 7. 数据库后端实现（MySQL 5.7 兼容）
 
-> **当前实现演进说明**：现行代码（`galax-config/src/store/mysql/mod.rs`）已将 MySQL 后端重构为**单表版本化 JSON 快照**方案（表名 `config_snapshots`）：
+> **当前实现演进说明**：现行代码（`crates/galax-config/src/store/mysql/mod.rs`）已将 MySQL 后端重构为**单表版本化 JSON 快照**方案（表名 `config_snapshots`）：
 > - 写路径在事务内通过 `SELECT ... FOR UPDATE` 锁定最新快照行，执行 `modify_all` 闭包与全量校验后递增 `version` 写回 JSON 快照；
 > - 变更感知由后台轮询 `version` 驱动，与 `CachedConfigStore` 配合生成 `ConfigNotification`；
 > - 下文 §7.1–§7.3 描述的多表拆分与行级 CRUD 方案仅保留作历史演进参考。
@@ -1096,23 +1096,23 @@ impl ConfigStore for MysqlConfigStore {
 
 | 旧名称 | 新名称 | 位置 |
 |--------|--------|------|
-| ConfigSource (trait) | ConfigStore | galax-config/src/store/contracts |
-| FileConfigSource | FileConfigStore | galax-config/src/source/file.rs -> store/file.rs |
-| NacosConfigSource | NacosConfigStore | galax-config/src/source/nacos.rs -> store/nacos.rs |
+| ConfigSource (trait) | ConfigStore | crates/galax-config/src/store/contracts |
+| FileConfigSource | FileConfigStore | crates/galax-config/src/source/file.rs -> store/file.rs |
+| NacosConfigSource | NacosConfigStore | crates/galax-config/src/source/nacos.rs -> store/nacos.rs |
 | config_source (字段) | config_store | AppState、Gateway、ConfigSourceService 等 |
-| ConfigSourceService | ConfigStoreService | galax-core/src/control/config_store.rs |
-| source.rs (模块文件) | store.rs | galax-config/src/store/contracts |
-| source/ (模块目录) | store/ | galax-config/src/ |
+| ConfigSourceService | ConfigStoreService | crates/galax-core/src/control/config_store.rs |
+| source.rs (模块文件) | store.rs | crates/galax-config/src/store/contracts |
+| source/ (模块目录) | store/ | crates/galax-config/src/ |
 | watch() 方法 | 删除（由 subscribe() 替代） | trait 定义及所有调用处 |
 | save_config() 方法 | 删除（写操作统一走 modify_all + CRUD，见 §3.1） | trait 定义及所有调用处 |
-| （新增）modify_all() / update_route_with() | 原子写入口 / 单路由原位修改 | galax-config/src/store/contracts |
-| DynamicConfigExt::validate() | DynamicConfig::validate()（inherent method），并拆出 validate_route_entity / validate_mcp_entity 等实体级校验子集函数供行级 CRUD 复用 | galax-config/src/dynamic.rs -> galax-model/src/config.rs |
+| （新增）modify_all() / update_route_with() | 原子写入口 / 单路由原位修改 | crates/galax-config/src/store/contracts |
+| DynamicConfigExt::validate() | DynamicConfig::validate()（inherent method），并拆出 validate_route_entity / validate_mcp_entity 等实体级校验子集函数供行级 CRUD 复用 | crates/galax-config/src/dynamic.rs -> crates/galax-model/src/config.rs |
 
 ### 8.2 迁移步骤
 
 1. 将 DynamicConfigExt::validate() 下沉为 galax-model 中 DynamicConfig 的 inherent method，并拆出实体级校验子集函数；galax-config 保留 trait 委托与 re-export
-2. 新建 galax-config/src/store/contracts，定义 ConfigEvent + ConfigModify/RouteModify 类型别名 + ConfigStore trait（load_config / modify_all / subscribe + CRUD 默认实现 + update_route_with，无 watch、无 save_config）
-3. 删除 galax-model/src/source.rs，更新 lib.rs 导出
+2. 新建 crates/galax-config/src/store/contracts，定义 ConfigEvent + ConfigModify/RouteModify 类型别名 + ConfigStore trait（load_config / modify_all / subscribe + CRUD 默认实现 + update_route_with，无 watch、无 save_config）
+3. 删除 crates/galax-model/src/source.rs，更新 lib.rs 导出
 4. FileConfigSource -> FileConfigStore，实现 ConfigStore：load_config + modify_all（Mutex 全程持锁 + write_atomic 原子落盘）+ subscribe + 构造时启动 watcher；CRUD 直接用 trait 默认实现
 5. NacosConfigSource -> NacosConfigStore，实现 ConfigStore：modify_all（本地写锁横跨 get→publish，Nacos 操作加 5s timeout）+ subscribe（收到推送后 diff 产事件）；CRUD 用默认实现
 6. 全局替换引用：ConfigSource -> ConfigStore，config_source -> config_store；删除所有 watch() / save_config() 调用
@@ -1126,15 +1126,15 @@ impl ConfigStore for MysqlConfigStore {
 
 | 阶段 | 内容 | 改动范围 |
 |------|------|----------|
-| P0 | validate() 下沉（含实体级校验子集拆分）+ 定义 ConfigEvent + ConfigStore trait（单 trait、单通知通道、modify_all 原子写入口） | galax-model/src/config.rs + galax-config/src/store/contracts（新增，替代 source.rs） |
-| P1 | File 后端实现（Mutex + modify_all + 临时文件原子写 + watcher diff + subscribe） | galax-config/src/store/file.rs |
-| P2 | Nacos 后端重命名 + 适配（modify_all 全程持锁 + 5s timeout + subscribe） | galax-config/src/store/nacos.rs |
+| P0 | validate() 下沉（含实体级校验子集拆分）+ 定义 ConfigEvent + ConfigStore trait（单 trait、单通知通道、modify_all 原子写入口） | crates/galax-model/src/config.rs + crates/galax-config/src/store/contracts（新增，替代 source.rs） |
+| P1 | File 后端实现（Mutex + modify_all + 临时文件原子写 + watcher diff + subscribe） | crates/galax-config/src/store/file.rs |
+| P2 | Nacos 后端重命名 + 适配（modify_all 全程持锁 + 5s timeout + subscribe） | crates/galax-config/src/store/nacos.rs |
 | P3 | 全局重命名 ConfigSource -> ConfigStore，删除 watch() 与 save_config() | 所有引用处 |
-| P4 | 数据面改为消费 subscribe()（增量重建，启动失败受控降级为 503，CachedConfigStore 内部先 subscribe 后 load） | galax-core/src/control/config_store.rs |
-| P5 | Console 迁移到应用服务层 + modify_all | galax-console/galax-console/src/handlers/*.rs、galax-console/galax-console/src/application/*.rs |
-| P6 | 数据面增量重建（按 ChangeMask 选择性重建） | galax-core/src/engine/mod.rs |
-| P7（已重构为单表快照） | MySQL 后端（单表 `config_snapshots` 版本化 JSON 快照 + `FOR UPDATE` 事务 `modify_all` + `version` 轮询） | galax-config/src/store/mysql/mod.rs |
-| P8（可选） | 基于 version 的多实例乐观锁、其他后端（PostgreSQL/etcd）、MCP 全局配置 CRUD | galax-model/src/config.rs、galax-config |
+| P4 | 数据面改为消费 subscribe()（增量重建，启动失败受控降级为 503，CachedConfigStore 内部先 subscribe 后 load） | crates/galax-core/src/control/config_store.rs |
+| P5 | Console 迁移到应用服务层 + modify_all | apps/galax-console/src/handlers/*.rs、apps/galax-console/src/application/*.rs |
+| P6 | 数据面增量重建（按 ChangeMask 选择性重建） | crates/galax-core/src/engine/mod.rs |
+| P7（已重构为单表快照） | MySQL 后端（单表 `config_snapshots` 版本化 JSON 快照 + `FOR UPDATE` 事务 `modify_all` + `version` 轮询） | crates/galax-config/src/store/mysql/mod.rs |
+| P8（可选） | 基于 version 的多实例乐观锁、其他后端（PostgreSQL/etcd）、MCP 全局配置 CRUD | crates/galax-model/src/config.rs、galax-config |
 
 ---
 

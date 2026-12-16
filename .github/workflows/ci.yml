@@ -31,10 +31,10 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: galax-console/frontend/package-lock.json
+          cache-dependency-path: apps/galax-console/frontend/package-lock.json
 
       - name: 测试并构建控制台前端
-        working-directory: galax-console/frontend
+        working-directory: apps/galax-console/frontend
         run: |
           npm ci
           npm test

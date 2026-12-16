@@ -83,10 +83,10 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: galax-console/frontend/package-lock.json
+          cache-dependency-path: apps/galax-console/frontend/package-lock.json
 
       - name: 运行前端单测并构建控制台静态产物
-        working-directory: galax-console/frontend
+        working-directory: apps/galax-console/frontend
         run: |
           npm ci
           npm test
@@ -96,7 +96,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: console-frontend-dist
-          path: galax-console/frontend/dist
+          path: apps/galax-console/frontend/dist
           retention-days: 1
 
       - name: 安装 Rust 工具链
@@ -171,7 +171,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: console-frontend-dist
-          path: galax-console/frontend/dist
+          path: apps/galax-console/frontend/dist
 
       - name: 安装系统编译依赖
         run: |
@@ -206,9 +206,9 @@ jobs:
           mkdir -p "$STAGE"
           cp "target/${TARGET}/release/galax" "$STAGE/"
           cp "target/${TARGET}/release/galax-console" "$STAGE/"
-          # 不打包 gateway.yaml / gateway-dynamic.yaml：配置文件含 JWT 密钥、数据库口令等私密信息
+          # 不打包 configs/ 目录（含示例配置与开发证书）：配置文件含 JWT 密钥、数据库口令等私密信息
           cp README.md LICENSE "$STAGE/"
-          cp -r docs/sql "$STAGE/sql" 2>/dev/null || true
+          cp -r sql "$STAGE/sql" 2>/dev/null || true
 
           ARCHIVE="galax-${TAG}-linux-${ARCH}.tar.gz"
           tar -C dist -czf "$ARCHIVE" "galax-${TAG}-linux-${ARCH}"
