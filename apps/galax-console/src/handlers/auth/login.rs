@@ -11,7 +11,7 @@ use super::super::common::*;
 use super::{
     IssueLoginParams, issue_login_response, record_auth_audit, resolve_gateway_listen_info,
 };
-use crate::application::security::{dummy_argon2_verify, now_secs, verify_password};
+use crate::application::security::{dummy_argon2_verify, now_secs_i64, verify_password};
 use crate::models::{LoginRequest, LoginResponse, UserInfo};
 use crate::server::AppState;
 use galax_common::SystemInfo;
@@ -31,9 +31,9 @@ pub async fn login_handler(
         return Err(ApiError::bad_request("用户名格式非法"));
     }
     let client_ip = Some(addr.ip().to_string());
-    let now = now_secs() as i64;
-    let limited = state
-        .login_limit_store
+    let now = now_secs_i64();
+    let auth_app = state.auth_app();
+    let limited = auth_app
         .is_login_limited(&payload.username, client_ip.as_deref(), now)
         .await
         .map_err(|error| ApiError::internal("登录限流存储不可用", error))?;
@@ -46,8 +46,7 @@ pub async fn login_handler(
         .try_acquire()
         .map_err(|_| ApiError::too_many_requests("登录校验并发繁忙,请稍后再试"))?;
 
-    let user = state
-        .user_store
+    let user = auth_app
         .find_user(&payload.username)
         .await
         .map_err(|error| ApiError::internal("读取用户存储失败", error))?;
@@ -56,13 +55,9 @@ pub async fn login_handler(
             if verify_password(payload.password.clone(), user.password_hash.clone()).await =>
         {
             drop(_argon2_permit);
-            if let Err(error) = state
-                .login_limit_store
-                .clear_login_limits(&user.username, client_ip.as_deref())
-                .await
-            {
-                log::warn!("清理登录失败记录失败(username={}): {error}", user.username);
-            }
+            auth_app
+                .clear_login_limits_best_effort(&user.username, client_ip.as_deref())
+                .await;
             record_auth_audit(
                 &state,
                 &user.username,
@@ -86,7 +81,9 @@ pub async fn login_handler(
         // 用户不存在与密码错误返回相同消息，防止用户名枚举；两条失败路径都恰好执行一次
         // argon2 验证（用户不存在时使用固定盐 dummy 验证），避免时延区分用户是否存在。
         Some(_) => {
-            record_login_failure(&state, &payload.username, client_ip.as_deref(), now).await;
+            auth_app
+                .record_login_failure_best_effort(&payload.username, client_ip.as_deref(), now)
+                .await;
             record_auth_audit(
                 &state,
                 &payload.username,
@@ -100,7 +97,9 @@ pub async fn login_handler(
         }
         None => {
             let _ = dummy_argon2_verify(payload.password.clone()).await;
-            record_login_failure(&state, &payload.username, client_ip.as_deref(), now).await;
+            auth_app
+                .record_login_failure_best_effort(&payload.username, client_ip.as_deref(), now)
+                .await;
             record_auth_audit(
                 &state,
                 &payload.username,
@@ -115,24 +114,14 @@ pub async fn login_handler(
     }
 }
 
-async fn record_login_failure(state: &Arc<AppState>, username: &str, ip: Option<&str>, now: i64) {
-    if let Err(error) = state
-        .login_limit_store
-        .record_login_failure(username, ip, now)
-        .await
-    {
-        log::warn!("记录登录失败限流数据失败(username={username}): {error}");
-    }
-}
-
 /// 登出:递增用户令牌版本号，立即撤销服务端该用户全部既有 JWT 会话。
 pub async fn logout_handler(
     State(state): State<Arc<AppState>>,
     Extension(current): Extension<CurrentUser>,
 ) -> ApiResult<()> {
     state
-        .user_store
-        .revoke_tokens(&current.username, now_secs() as i64)
+        .auth_app()
+        .revoke_tokens(&current.username)
         .await
         .map_err(|error| ApiError::internal("撤销用户会话令牌失败", error))?;
     ok_json(())

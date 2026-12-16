@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use galax_common::NodeSelector;
 
-pub(crate) use audit::{audit_action_for_mutation, record_audit_best_effort};
+pub(crate) use audit::audit_action_for_mutation;
 pub(crate) use error::{
     ApiCreated, ApiError, ApiResult, created_json, error_response, ok_json, unauthorized,
 };

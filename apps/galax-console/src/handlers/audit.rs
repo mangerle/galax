@@ -3,7 +3,7 @@ use serde::Deserialize;
 use std::sync::Arc;
 
 use super::common::*;
-use crate::admin::AuditLogEntry;
+use crate::application::AuditLogEntry;
 use crate::server::AppState;
 
 #[derive(Debug, Default, Deserialize)]
@@ -19,17 +19,13 @@ pub async fn list_audit_logs_handler(
     State(state): State<Arc<AppState>>,
     Query(query): Query<AuditLogQuery>,
 ) -> ApiResult<Vec<AuditLogEntry>> {
-    if query.before_id.is_some_and(|before_id| before_id <= 0) {
-        return Err(ApiError::bad_request("before_id 必须为正整数"));
-    }
     let logs = state
-        .audit_store
-        .list_audit_logs(
+        .audit_app()
+        .list(
             query.limit.unwrap_or(100),
             query.username.as_deref(),
             query.before_id,
         )
-        .await
-        .map_err(|error| ApiError::internal("读取审计日志失败", error))?;
+        .await?;
     ok_json(logs)
 }

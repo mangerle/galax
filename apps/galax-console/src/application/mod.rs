@@ -8,9 +8,12 @@ use std::sync::Arc;
 use galax_config::{ConfigRuntime, ConfigStoreResult, ConfigView, StoreError};
 use galax_model::DynamicConfig;
 
+mod audit;
+mod auth;
 mod discovery;
 mod domain;
 mod mcp;
+mod node;
 mod plugin;
 mod route;
 pub(crate) mod security;
@@ -18,9 +21,12 @@ mod service;
 mod tls;
 mod user;
 
+pub(crate) use audit::{AuditApplication, AuditLogEntry, NewAuditLog};
+pub(crate) use auth::AuthApplication;
 pub(crate) use discovery::{DiscoveryApplication, DiscoverySourceSummary};
 pub(crate) use domain::DomainApplication;
 pub(crate) use mcp::McpApplication;
+pub(crate) use node::{NodeApplication, NodeRecord};
 pub(crate) use plugin::PluginApplication;
 pub(crate) use route::RouteApplication;
 pub(crate) use service::ServiceApplication;

@@ -11,12 +11,17 @@ use argon2::{
     password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash},
 };
 
-/// 当前 Unix 秒时间戳。
+/// 当前 Unix 秒时间戳（无符号秒，供 JWT exp/iat 使用）。
 pub(crate) fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+/// 当前 Unix 秒时间戳（有符号秒，供存储与数据库时间窗使用）。
+pub(crate) fn now_secs_i64() -> i64 {
+    now_secs() as i64
 }
 
 /// 用 argon2id 哈希密码,返回 PHC 编码字符串(含 per-user salt)。

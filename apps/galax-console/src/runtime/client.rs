@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
@@ -11,6 +11,7 @@ use super::aggregate::{
     aggregate_metrics, merge_mcp_statuses, merge_mcp_tools, merge_service_names, merge_services,
 };
 use crate::admin::{NodeRecord, NodeRegistryStore};
+use crate::application::security::now_secs_i64;
 use galax_common::{
     McpRuntimeStatus, NodeSelector, ServiceNameItem, ServiceSummary, SystemInfo, SystemMetrics,
     paths,
@@ -86,7 +87,7 @@ impl NodeRuntimeClient {
         }
         let nodes = Arc::new(
             self.admin_store
-                .list_nodes(now_secs())
+                .list_nodes(now_secs_i64())
                 .await
                 .map_err(|error| anyhow::anyhow!("查询节点注册表失败: {error}"))?,
         );
@@ -457,13 +458,6 @@ async fn read_bounded_response_bytes(
     Ok(buf)
 }
 
-fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -519,7 +513,7 @@ mod tests {
         });
 
         let admin_store = Arc::new(MemoryAdminStore::new());
-        let now = now_secs();
+        let now = now_secs_i64();
         admin_store
             .upsert_node_heartbeat(
                 NodeRegistration {
@@ -600,7 +594,7 @@ mod tests {
                     started_at: 1,
                     metadata: String::new(),
                 },
-                now_secs(),
+                now_secs_i64(),
             )
             .await
             .expect("写入节点心跳应成功");
@@ -668,7 +662,7 @@ mod tests {
                     started_at: 1,
                     metadata: String::new(),
                 },
-                now_secs(),
+                now_secs_i64(),
             )
             .await
             .expect("写入节点心跳应成功");

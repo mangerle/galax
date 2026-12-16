@@ -16,7 +16,7 @@ pub async fn setup_status_handler(
     State(state): State<Arc<AppState>>,
 ) -> ApiResult<serde_json::Value> {
     let initialized = state
-        .user_store
+        .auth_app()
         .setup_initialized()
         .await
         .map_err(|error| ApiError::internal("读取控制台初始化状态失败", error))?;
@@ -30,7 +30,7 @@ pub async fn setup_init_handler(
 ) -> ApiResult<LoginResponse> {
     let app = state.user_app();
     let initialized = state
-        .user_store
+        .auth_app()
         .setup_initialized()
         .await
         .map_err(|error| ApiError::internal("读取控制台初始化状态失败", error))?;

@@ -7,6 +7,7 @@ use crate::admin::{
     AUDIT_PRUNE_INTERVAL_SECS, AUDIT_RETENTION_SECS, AdminStore, AuditLogStore, MysqlAdminStore,
     NODE_EXPIRE_AFTER_SECS, NODE_PRUNE_INTERVAL_SECS, NodeRegistryStore,
 };
+use crate::application::security::now_secs_i64;
 use crate::router::build_app_router;
 use crate::runtime::NodeRuntimeClient;
 use galax_common::SystemInfo;
@@ -129,13 +130,6 @@ async fn start_console_server(
     serve_result
 }
 
-fn now_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or_default()
-}
-
 fn spawn_node_prune_task(
     admin_store: Arc<dyn NodeRegistryStore>,
     token: CancellationToken,
@@ -151,7 +145,7 @@ fn spawn_node_prune_task(
                     break;
                 }
                 _ = interval.tick() => {
-                    let cutoff = now_secs().saturating_sub(NODE_EXPIRE_AFTER_SECS);
+                    let cutoff = now_secs_i64().saturating_sub(NODE_EXPIRE_AFTER_SECS);
                     match admin_store.prune_expired_nodes(cutoff).await {
                         Ok(0) => {}
                         Ok(count) => log::info!(
@@ -185,7 +179,7 @@ fn spawn_audit_prune_task(
                     break;
                 }
                 _ = interval.tick() => {
-                    let cutoff = now_secs().saturating_sub(AUDIT_RETENTION_SECS);
+                    let cutoff = now_secs_i64().saturating_sub(AUDIT_RETENTION_SECS);
                     match audit_store.prune_audit_logs(cutoff).await {
                         Ok(0) => {}
                         Ok(count) => log::info!(

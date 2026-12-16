@@ -1,7 +1,6 @@
 use std::fs;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use galax_common::{PortInfo, SystemInfo, SystemMetrics, paths};
 use galax_config::{CachedConfigStore, ConfigRuntime, FileConfigStore};
@@ -10,6 +9,7 @@ use tempfile::{TempDir, tempdir};
 
 use super::*;
 use crate::admin::{AdminStore, NodeRegistration, NodeRegistryStore, memory::MemoryAdminStore};
+use crate::application::security::now_secs_i64;
 use crate::runtime::NodeRuntimeClient;
 use crate::server::{AppStateInit, ConsoleMetrics};
 
@@ -94,10 +94,7 @@ async fn spawn_test_console() -> (TempDir, SocketAddr, tokio::task::JoinHandle<(
     let _node_server = tokio::spawn(async move {
         let _ = axum::serve(node_listener, node_app).await;
     });
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs() as i64)
-        .unwrap_or_default();
+    let now = now_secs_i64();
     memory_admin_store
         .upsert_node_heartbeat(
             NodeRegistration {

@@ -13,8 +13,8 @@ use jsonwebtoken::decode;
 
 use super::super::common::*;
 use super::Claims;
-use crate::admin::NewAuditLog;
-use crate::application::security::now_secs;
+use crate::application::NewAuditLog;
+use crate::application::security::now_secs_i64;
 use crate::models::{UserDefinition, UserRole};
 use crate::server::AppState;
 
@@ -65,19 +65,18 @@ pub async fn auth_middleware(
                 Method::POST | Method::PUT | Method::DELETE | Method::PATCH
             ) {
                 let action = audit_action_for_mutation(method.as_str(), &nested_path);
-                record_audit_best_effort(
-                    &state.audit_store,
-                    NewAuditLog {
+                state
+                    .audit_app()
+                    .record_best_effort(NewAuditLog {
                         username,
                         action,
                         method: method.to_string(),
                         path,
                         status_code: i32::from(response.status().as_u16()),
                         detail: String::new(),
-                        created_at: now_secs() as i64,
-                    },
-                )
-                .await;
+                        created_at: now_secs_i64(),
+                    })
+                    .await;
             }
             response
         }
@@ -101,7 +100,7 @@ async fn check_user_valid(
     role: UserRole,
     token_version: i64,
 ) -> bool {
-    match state.user_store.find_user(username).await {
+    match state.auth_app().find_user(username).await {
         Ok(user) => is_user_record_valid(user.as_ref(), role, token_version),
         Err(error) => {
             log::error!("鉴权回查管理端数据库失败，按 fail-closed 策略拒绝放行: {error}");

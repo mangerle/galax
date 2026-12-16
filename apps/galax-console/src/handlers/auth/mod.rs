@@ -9,8 +9,8 @@ use jsonwebtoken::{EncodingKey, Header, encode};
 use serde::{Deserialize, Serialize};
 
 use super::common::*;
-use crate::admin::NewAuditLog;
-use crate::application::security::now_secs;
+use crate::application::NewAuditLog;
+use crate::application::security::{now_secs, now_secs_i64};
 use crate::models::{LoginResponse, UserInfo, UserRole};
 use crate::server::AppState;
 use galax_common::NodeSelector;
@@ -101,17 +101,16 @@ async fn record_auth_audit(
     status_code: i32,
     detail: &str,
 ) {
-    record_audit_best_effort(
-        &state.audit_store,
-        NewAuditLog {
+    state
+        .audit_app()
+        .record_best_effort(NewAuditLog {
             username: username.to_string(),
             action: action.to_string(),
             method: "POST".to_string(),
             path: path.to_string(),
             status_code,
             detail: detail.to_string(),
-            created_at: now_secs() as i64,
-        },
-    )
-    .await;
+            created_at: now_secs_i64(),
+        })
+        .await;
 }

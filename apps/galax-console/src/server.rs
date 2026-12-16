@@ -1,9 +1,10 @@
 use std::sync::Arc;
 
-use crate::admin::{AdminStore, AuditLogStore, LoginLimitStore, NodeRegistryStore, UserStore};
+use crate::admin::AdminStore;
 use crate::application::{
-    CertificateApplication, DiscoveryApplication, DomainApplication, McpApplication,
-    PluginApplication, RouteApplication, ServiceApplication, UserApplication,
+    AuditApplication, AuthApplication, CertificateApplication, DiscoveryApplication,
+    DomainApplication, McpApplication, NodeApplication, PluginApplication, RouteApplication,
+    ServiceApplication, UserApplication,
 };
 use crate::runtime::NodeRuntimeClient;
 use galax_common::SystemInfo;
@@ -21,10 +22,6 @@ pub use metrics::ConsoleMetrics;
 pub struct AppState {
     /// 只读配置视图，供处理器与列表查询消费共享快照
     pub config_view: Arc<dyn ConfigView>,
-    pub(crate) user_store: Arc<dyn UserStore>,
-    pub(crate) login_limit_store: Arc<dyn LoginLimitStore>,
-    pub(crate) audit_store: Arc<dyn AuditLogStore>,
-    pub(crate) node_store: Arc<dyn NodeRegistryStore>,
     pub(crate) runtime_client: Arc<NodeRuntimeClient>,
     /// 控制台本地静态配置快照（用于节点系统信息不可用时的兜底展示）
     pub system_info: Arc<SystemInfo>,
@@ -50,6 +47,9 @@ pub struct AppState {
     domain_app: DomainApplication,
     plugin_app: PluginApplication,
     user_app: UserApplication,
+    auth_app: AuthApplication,
+    audit_app: AuditApplication,
+    node_app: NodeApplication,
 }
 
 /// 构造 [`AppState`] 所需参数集合。
@@ -78,17 +78,12 @@ impl AppState {
         let route_app = RouteApplication::new(init.config_store.clone());
         let domain_app = DomainApplication::new(init.config_store.clone());
         let plugin_app = PluginApplication::new(init.config_store.clone());
-        let user_store: Arc<dyn UserStore> = init.admin_store.clone();
-        let login_limit_store: Arc<dyn LoginLimitStore> = init.admin_store.clone();
-        let audit_store: Arc<dyn AuditLogStore> = init.admin_store.clone();
-        let node_store: Arc<dyn NodeRegistryStore> = init.admin_store.clone();
-        let user_app = UserApplication::new(user_store.clone());
+        let user_app = UserApplication::new(init.admin_store.clone());
+        let auth_app = AuthApplication::new(init.admin_store.clone(), init.admin_store.clone());
+        let audit_app = AuditApplication::new(init.admin_store.clone());
+        let node_app = NodeApplication::new(init.admin_store);
         Self {
             config_view,
-            user_store,
-            login_limit_store,
-            audit_store,
-            node_store,
             runtime_client: init.runtime_client,
             system_info: init.system_info,
             metrics: init.metrics,
@@ -106,6 +101,9 @@ impl AppState {
             domain_app,
             plugin_app,
             user_app,
+            auth_app,
+            audit_app,
+            node_app,
         }
     }
 
@@ -156,6 +154,21 @@ impl AppState {
     /// 借用用户管理应用层实例。
     pub(crate) fn user_app(&self) -> &UserApplication {
         &self.user_app
+    }
+
+    /// 借用认证与登录限流应用层实例。
+    pub(crate) fn auth_app(&self) -> &AuthApplication {
+        &self.auth_app
+    }
+
+    /// 借用审计日志应用层实例。
+    pub(crate) fn audit_app(&self) -> &AuditApplication {
+        &self.audit_app
+    }
+
+    /// 借用节点注册与心跳应用层实例。
+    pub(crate) fn node_app(&self) -> &NodeApplication {
+        &self.node_app
     }
 }
 
