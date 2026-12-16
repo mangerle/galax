@@ -5,11 +5,14 @@
 //! 存储与变更源仅依赖最小领域端口，使配置缺失、CAS 冲突、监听注册失败/超时等
 //! 错误分支可以通过模拟客户端在无网络环境中确定性验证，而不把 SDK 类型泄漏到核心逻辑。
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use nacos_sdk::api::config::{ConfigChangeListener, ConfigResponse, ConfigService};
 use nacos_sdk::api::error::Error as NacosError;
+use parking_lot::Mutex;
 
 /// Nacos 配置读取结果（已从 SDK 响应类型解耦）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -43,23 +46,37 @@ pub(super) trait NacosConfigClient: Send + Sync {
         cas_md5: String,
     ) -> std::result::Result<bool, String>;
 
-    /// 注册配置变更推送监听器。
+    /// 注册配置变更推送监听器，返回唯一监听句柄 ID 供停机时精确退订。
     async fn add_listener(
         &self,
         data_id: &str,
         group: &str,
         listener: Arc<dyn NacosConfigPushListener>,
+    ) -> std::result::Result<u64, String>;
+
+    /// 注销已注册的配置变更推送监听器，防止停机或重建时 SDK 监听器泄漏。
+    async fn remove_listener(
+        &self,
+        data_id: &str,
+        group: &str,
+        listener_id: u64,
     ) -> std::result::Result<(), String>;
 }
 
 /// 生产 Nacos SDK 客户端适配器。
 pub(super) struct NacosSdkClient {
     config_service: ConfigService,
+    next_listener_id: AtomicU64,
+    listeners: Mutex<HashMap<u64, Arc<dyn ConfigChangeListener>>>,
 }
 
 impl NacosSdkClient {
     pub(super) fn new(config_service: ConfigService) -> Self {
-        Self { config_service }
+        Self {
+            config_service,
+            next_listener_id: AtomicU64::new(1),
+            listeners: Mutex::new(HashMap::new()),
+        }
     }
 }
 
@@ -130,14 +147,32 @@ impl NacosConfigClient for NacosSdkClient {
         data_id: &str,
         group: &str,
         listener: Arc<dyn NacosConfigPushListener>,
-    ) -> std::result::Result<(), String> {
-        let adapter = Arc::new(NacosPushListenerAdapter {
+    ) -> std::result::Result<u64, String> {
+        let adapter: Arc<dyn ConfigChangeListener> = Arc::new(NacosPushListenerAdapter {
             data_id: data_id.to_string(),
             group: group.to_string(),
             inner: listener,
         });
         self.config_service
-            .add_listener(data_id.to_string(), group.to_string(), adapter)
+            .add_listener(data_id.to_string(), group.to_string(), adapter.clone())
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        let listener_id = self.next_listener_id.fetch_add(1, Ordering::Relaxed);
+        self.listeners.lock().insert(listener_id, adapter);
+        Ok(listener_id)
+    }
+
+    async fn remove_listener(
+        &self,
+        data_id: &str,
+        group: &str,
+        listener_id: u64,
+    ) -> std::result::Result<(), String> {
+        let Some(adapter) = self.listeners.lock().remove(&listener_id) else {
+            return Ok(());
+        };
+        self.config_service
+            .remove_listener(data_id.to_string(), group.to_string(), adapter)
             .await
             .map_err(|error| format!("{error:?}"))
     }

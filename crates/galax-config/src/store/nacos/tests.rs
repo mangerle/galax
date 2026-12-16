@@ -22,6 +22,7 @@ async fn consumer_deduplicates_updates_and_stops_gracefully() {
         wake.clone(),
         emitter.clone(),
         shutdown.clone(),
+        None,
     );
 
     *pending.lock() = Some(PendingConfigPush {
@@ -114,6 +115,7 @@ struct FakeNacosClient {
     hang_listener: bool,
     publish_calls: parking_lot::Mutex<Vec<PublishCall>>,
     listener_calls: parking_lot::Mutex<usize>,
+    removed_listeners: parking_lot::Mutex<Vec<u64>>,
 }
 
 impl FakeNacosClient {
@@ -129,6 +131,7 @@ impl FakeNacosClient {
             hang_listener: false,
             publish_calls: parking_lot::Mutex::new(Vec::new()),
             listener_calls: parking_lot::Mutex::new(0),
+            removed_listeners: parking_lot::Mutex::new(Vec::new()),
         }
     }
 
@@ -169,12 +172,26 @@ impl NacosConfigClient for FakeNacosClient {
         _data_id: &str,
         _group: &str,
         _listener: Arc<dyn NacosConfigPushListener>,
-    ) -> std::result::Result<(), String> {
-        *self.listener_calls.lock() += 1;
+    ) -> std::result::Result<u64, String> {
+        let id = {
+            let mut calls = self.listener_calls.lock();
+            *calls += 1;
+            *calls as u64
+        };
         if self.hang_listener {
             std::future::pending::<()>().await;
         }
-        self.listener_result.lock().clone()
+        self.listener_result.lock().clone().map(|()| id)
+    }
+
+    async fn remove_listener(
+        &self,
+        _data_id: &str,
+        _group: &str,
+        listener_id: u64,
+    ) -> std::result::Result<(), String> {
+        self.removed_listeners.lock().push(listener_id);
+        Ok(())
     }
 }
 
@@ -312,6 +329,11 @@ async fn source_start_failure_and_success_paths() {
     tokio::time::timeout(Duration::from_secs(1), subscription.shutdown())
         .await
         .expect("消费任务应优雅退出");
+    assert_eq!(
+        *client.removed_listeners.lock(),
+        vec![1],
+        "停机退出前必须注销已注册的 Nacos 监听器"
+    );
 }
 
 #[tokio::test(start_paused = true)]

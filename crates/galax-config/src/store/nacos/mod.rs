@@ -291,7 +291,7 @@ impl ConfigChangeSource for NacosChangeSource {
         let pending = listener.pending.clone();
         let wake = listener.wake.clone();
         let push_listener: Arc<dyn NacosConfigPushListener> = listener;
-        tokio::time::timeout(
+        let listener_id = tokio::time::timeout(
             NACOS_OP_TIMEOUT,
             self.client
                 .add_listener(&self.data_id, &self.group, push_listener),
@@ -311,7 +311,13 @@ impl ConfigChangeSource for NacosChangeSource {
         })?;
 
         let shutdown = CancellationToken::new();
-        let task = spawn_nacos_consumer(pending, wake, emitter, shutdown.clone());
+        let cleanup = Some(NacosListenerCleanup {
+            client: self.client.clone(),
+            data_id: self.data_id.clone(),
+            group: self.group.clone(),
+            listener_id,
+        });
+        let task = spawn_nacos_consumer(pending, wake, emitter, shutdown.clone(), cleanup);
         log::info!(
             "Nacos 动态配置监听已启动 [data_id={}, group={}]",
             self.data_id,
@@ -321,12 +327,22 @@ impl ConfigChangeSource for NacosChangeSource {
     }
 }
 
-/// 启动 Nacos 推送消费任务：串行消费合并邮箱，去重、解析并广播带修订号快照。
+/// Nacos 监听器停机退订上下文。
+struct NacosListenerCleanup {
+    client: Arc<dyn NacosConfigClient>,
+    data_id: String,
+    group: String,
+    listener_id: u64,
+}
+
+/// 启动 Nacos 推送消费任务：串行消费合并邮箱，去重、解析并广播带修订号快照；
+/// 收到停机信号退出前主动注销 SDK 监听器，避免长期运行或重建导致监听器泄漏。
 fn spawn_nacos_consumer(
     pending: Arc<parking_lot::Mutex<Option<PendingConfigPush>>>,
     wake: Arc<tokio::sync::Notify>,
     emitter: ChangeEmitter,
     shutdown: CancellationToken,
+    cleanup: Option<NacosListenerCleanup>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -365,6 +381,35 @@ fn spawn_nacos_consumer(
             .await
             {
                 log::error!("Nacos 配置解析任务执行失败: {error}");
+            }
+        }
+        if let Some(cleanup) = cleanup {
+            match tokio::time::timeout(
+                NACOS_OP_TIMEOUT,
+                cleanup.client.remove_listener(
+                    &cleanup.data_id,
+                    &cleanup.group,
+                    cleanup.listener_id,
+                ),
+            )
+            .await
+            {
+                Ok(Ok(())) => log::debug!(
+                    "已注销 Nacos 配置监听器 [data_id={}, group={}, listener_id={}]",
+                    cleanup.data_id,
+                    cleanup.group,
+                    cleanup.listener_id
+                ),
+                Ok(Err(error)) => log::warn!(
+                    "注销 Nacos 配置监听器失败 [data_id={}, group={}]: {error}",
+                    cleanup.data_id,
+                    cleanup.group
+                ),
+                Err(_) => log::warn!(
+                    "注销 Nacos 配置监听器超时(5s) [data_id={}, group={}]",
+                    cleanup.data_id,
+                    cleanup.group
+                ),
             }
         }
     })
