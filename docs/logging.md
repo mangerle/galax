@@ -62,7 +62,7 @@ Galax 日志基于 **tracing 生态** 实现,并通过兼容层让现有代码�
 | :--- | :--- | :--- | :--- |
 | `enabled` | bool | `true` | 是否输出时间戳。关闭后日志不含时间。 |
 
-> 当前时间戳固定为 tracing-subscriber 默认的 RFC3339 UTC(纳秒精度)。精度与本地时区配置暂未开放,后续按需引入 `chrono`。
+> 当前时间戳固定为 tracing-subscriber 默认的 RFC3339 UTC(纳秒精度)。精度与本地时区配置暂未开放,后续如需本地时区展示将统一复用 `jiff`。
 
 ### 2.4 `access_log`:访问日志
 

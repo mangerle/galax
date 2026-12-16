@@ -51,7 +51,7 @@ graph TD
 | **`galax-core`** | 数据面运行时实现、快照状态机与控制面运行时（`src/control/`）。实现 Pingora `ProxyHttp`，编译并发布路由、插件、负载均衡、TLS 与 MCP 运行快照，同时承载配置仓库事件、服务发现同步、健康检查与动态路由刷新循环。 | `pingora::proxy`, `ArcSwap`, `JoinSet`, `CancellationToken` |
 | **`galax-router`** | 路由匹配引擎。提供 Host 分桶、Radix Tree、谓词匹配、路径改写与增量重建。 | `matchit`, `regex` |
 | **`galax-discovery`** | 服务发现抽象与多源实现，通过 `watch` 通道聚合 Static、DNS、Nacos、Eureka 实例快照。 | `watch`, `reqwest`, `nacos-sdk` |
-| **`galax-plugin-schema`** | 无 Pingora 的插件契约层：内置插件配置结构体、展示元数据与纯配置校验，通过 `inventory` 自注册，供插件运行时与管理端共享。 | `serde`, `jsonschema`, `chrono-tz`, `inventory` |
+| **`galax-plugin-schema`** | 无 Pingora 的插件契约层：内置插件配置结构体、展示元数据与纯配置校验，通过 `inventory` 自注册，供插件运行时与管理端共享。 | `serde`, `jsonschema`, `jiff`, `inventory` |
 | **`galax-plugin`** | 插件体系与内置插件运行时实现，包含插件 trait、上下文、安全、流量治理、转换、缓存、压缩、镜像等插件；配置类型与纯校验来自 `galax-plugin-schema`。 | `inventory`, `reqwest`, `jsonwebtoken`, `pingora` |
 | **`galax-config`** | 配置语义层与配置仓库实现，统一文件、MySQL、Nacos、etcd 的读写、编解码校验、超时退避辅助与原始变更事件契约；`CachedConfigStore` 实现权威快照、本地修订号、指标与细粒度通知视图。 | `serde`, `sqlx`, `nacos-sdk`, `etcd-client` |
 | **`galax-model`** | 领域模型与配置契约。集中定义路由、服务、插件定义、服务发现、MCP、超时和校验规则，不依赖运行时与网络实现。 | `serde`, `regex`, `thiserror` |
