@@ -97,8 +97,8 @@ impl ConfigStoreMetrics {
 
 /// 快照安装结果，用于区分真正提交、无内容变化与旧快照丢弃三种路径。
 enum SnapshotInstall {
-    /// 内容发生变化并成功提交，携带广播通知
-    Applied(ConfigNotification),
+    /// 内容发生变化并成功提交且已完成保序广播
+    Applied,
     /// 修订号更新但配置内容未变化
     Unchanged,
     /// 修订号不大于已应用快照，重复或晚到事件被丢弃
@@ -149,7 +149,7 @@ impl CachedConfigStore {
         source: Arc<dyn ConfigChangeSource>,
     ) -> ConfigStoreResult<Arc<Self>> {
         let emitter = ChangeEmitter::new();
-        let mut backend_rx = emitter.subscribe();
+        let backend_rx = emitter.subscribe();
         // 先启动变更源再加载初始配置：推送源事件进入已订阅通道，轮询源先建立版本基线。
         let change_subscription = source.start(emitter).await?;
         let initial = backend.load_config().await?;
@@ -168,7 +168,7 @@ impl CachedConfigStore {
             applied_revision: AtomicU64::new(initial.revision),
             metrics,
         });
-        store.start_listener(&mut backend_rx);
+        store.start_listener(backend_rx);
         Ok(store)
     }
 
@@ -177,13 +177,13 @@ impl CachedConfigStore {
         &self.backend
     }
 
-    fn start_listener(self: &Arc<Self>, backend_rx: &mut broadcast::Receiver<ConfigChange>) {
-        let mut rx = backend_rx.resubscribe();
+    fn start_listener(self: &Arc<Self>, mut rx: broadcast::Receiver<ConfigChange>) {
         let store = self.clone();
         let handle = tokio::spawn(async move {
             let mut pending_reload = false;
             let mut retry_delay = Duration::from_secs(1);
-            let mut backoff = RetryBackoff::new(Duration::from_secs(1), Duration::from_secs(30), 0);
+            let mut backoff =
+                RetryBackoff::new(Duration::from_secs(1), Duration::from_secs(30), 250);
 
             loop {
                 let received = tokio::select! {
@@ -261,14 +261,7 @@ impl CachedConfigStore {
     ///
     /// 仅执行纯内存安装与广播投递，不包含任何异步等待。
     fn commit_external_snapshot(&self, config: Arc<DynamicConfig>, revision: ConfigRevision) {
-        match self.install_snapshot(config, revision) {
-            SnapshotInstall::Applied(notif) => {
-                let _ = self.event_tx.send(notif);
-                self.metrics.record_success();
-            }
-            SnapshotInstall::Unchanged => self.metrics.record_success(),
-            SnapshotInstall::Stale => self.metrics.record_stale(),
-        }
+        self.commit_snapshot(config, revision);
     }
 
     /// 从后端重新加载最新快照并提交（用于 `Invalidated`、Lagged 恢复或失败重试）。
@@ -277,63 +270,56 @@ impl CachedConfigStore {
     /// 更新的本地写入或外部快照安装，本次较旧结果会被直接丢弃。
     async fn reload_pending(&self) -> ConfigStoreResult<()> {
         let loaded = self.backend.load_config().await?;
-        match self.install_snapshot(loaded.config, loaded.revision) {
-            SnapshotInstall::Applied(notif) => {
-                let _ = self.event_tx.send(notif);
-                self.metrics.record_success();
-            }
-            SnapshotInstall::Unchanged => self.metrics.record_success(),
-            SnapshotInstall::Stale => self.metrics.record_stale(),
-        }
+        self.commit_snapshot(loaded.config, loaded.revision);
         Ok(())
     }
 
-    /// 在短临界区内比较修订号、安装快照并构造广播通知（广播投递在锁外执行）。
+    /// 在短临界区内比较修订号、安装快照并保序发送广播通知，同时更新对应指标。
     ///
-    /// 修订号不高于当前已安装快照时视为重复或晚到旧快照直接丢弃，防止旧事件覆盖新状态。
-    fn install_snapshot(
-        &self,
-        config: Arc<DynamicConfig>,
-        revision: ConfigRevision,
-    ) -> SnapshotInstall {
-        let _install_guard = self.commit_lock.lock();
-        let applied_revision = self.applied_revision.load(Ordering::Acquire);
-        if revision <= applied_revision {
-            log::debug!(
-                "丢弃重复或晚到的旧配置快照 [snapshot_revision={}, applied_revision={}]",
-                revision,
-                applied_revision
-            );
-            return SnapshotInstall::Stale;
+    /// 将 `broadcast::Sender::send` 留在 `commit_lock` 内执行（纯内存微秒级操作），
+    /// 保证通知在广播通道中的顺序与 `local_revision` 严格一致；修订号不高于当前已安装
+    /// 快照时视为重复或晚到旧快照直接丢弃。
+    fn commit_snapshot(&self, config: Arc<DynamicConfig>, revision: ConfigRevision) {
+        let install = {
+            let _install_guard = self.commit_lock.lock();
+            let applied_revision = self.applied_revision.load(Ordering::Acquire);
+            if revision <= applied_revision {
+                log::debug!(
+                    "丢弃重复或晚到的旧配置快照 [snapshot_revision={}, applied_revision={}]",
+                    revision,
+                    applied_revision
+                );
+                SnapshotInstall::Stale
+            } else {
+                let previous = self.snapshot.load_full();
+                let (mask, discovery) = diff_configs(&previous, &config);
+                // 即使内容相同也要推进已应用修订号，后续更旧事件才能被准确识别。
+                self.applied_revision.store(revision, Ordering::Release);
+                if mask.is_empty() && discovery.is_empty() {
+                    SnapshotInstall::Unchanged
+                } else {
+                    self.snapshot.store(config.clone());
+                    let local_revision = self.local_revision.fetch_add(1, Ordering::AcqRel) + 1;
+                    let _ = self.event_tx.send(ConfigNotification {
+                        local_revision,
+                        config,
+                        mask,
+                        discovery,
+                    });
+                    SnapshotInstall::Applied
+                }
+            }
+        };
+        match install {
+            SnapshotInstall::Applied | SnapshotInstall::Unchanged => self.metrics.record_success(),
+            SnapshotInstall::Stale => self.metrics.record_stale(),
         }
-        let previous = self.snapshot.load_full();
-        let (mask, discovery) = diff_configs(&previous, &config);
-        // 即使内容相同也要推进已应用修订号，后续更旧事件才能被准确识别。
-        self.applied_revision.store(revision, Ordering::Release);
-        if mask.is_empty() && discovery.is_empty() {
-            return SnapshotInstall::Unchanged;
-        }
-        self.snapshot.store(config.clone());
-        let local_revision = self.local_revision.fetch_add(1, Ordering::AcqRel) + 1;
-        SnapshotInstall::Applied(ConfigNotification {
-            local_revision,
-            config,
-            mask,
-            discovery,
-        })
     }
 
     async fn commit_modify(&self, modify: ConfigModify) -> ConfigStoreResult<Arc<DynamicConfig>> {
         // 后端写入（可能包含网络/数据库 I/O）在提交锁外执行，完成后按返回修订号提交。
         let updated = self.backend.modify_all(modify).await?;
-        match self.install_snapshot(updated.config.clone(), updated.revision) {
-            SnapshotInstall::Applied(notif) => {
-                let _ = self.event_tx.send(notif);
-                self.metrics.record_success();
-            }
-            SnapshotInstall::Unchanged => self.metrics.record_success(),
-            SnapshotInstall::Stale => self.metrics.record_stale(),
-        }
+        self.commit_snapshot(updated.config.clone(), updated.revision);
         Ok(updated.config)
     }
 }
@@ -828,5 +814,59 @@ mod tests {
         let token = source.shutdown_token();
         store.shutdown();
         assert!(token.is_cancelled(), "快照仓库停机应级联取消变更源后台任务");
+    }
+
+    struct ImmediatePushSource {
+        config: DynamicConfig,
+        revision: ConfigRevision,
+    }
+
+    #[async_trait::async_trait]
+    impl ConfigChangeSource for ImmediatePushSource {
+        async fn start(&self, emitter: ChangeEmitter) -> ConfigStoreResult<ChangeSubscription> {
+            emitter.emit_versioned(VersionedConfig::new(self.config.clone(), self.revision));
+            let task = tokio::spawn(async {});
+            Ok(ChangeSubscription::new(
+                "启动窗口推送测试源",
+                CancellationToken::new(),
+                task,
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_window_push_event_is_not_dropped() {
+        let backend = Arc::new(MemoryStore::default());
+        backend.revision.store(1, Ordering::Release);
+        let mut pushed = DynamicConfig::default();
+        pushed.routes.push(RouteDefinition::new(
+            "from-startup-window",
+            "http://127.0.0.1:8080",
+        ));
+        let source = Arc::new(ImmediatePushSource {
+            config: pushed,
+            revision: 2,
+        });
+        let store = CachedConfigStore::new(backend, source)
+            .await
+            .expect("构造权威快照仓库应成功");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if store
+                    .snapshot()
+                    .routes
+                    .first()
+                    .map(|route| route.id.as_str())
+                    == Some("from-startup-window")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("启动窗口期内推送的配置变更事件不得被 resubscribe 丢弃");
+        assert_eq!(store.applied_revision.load(Ordering::Acquire), 2);
     }
 }
