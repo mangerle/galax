@@ -173,8 +173,8 @@ impl GatewayPlugin for ApiKeyPlugin {
             if self.hide_credentials {
                 match source {
                     ApiKeySource::Header(hn) => {
-                        // 走 pingora wrapper 同步 CaseMap,避免序列化断言 panic
-                        let _ = session.req_header_mut().remove_header(&hn);
+                        // 循环移除全部同名凭据头并同步 CaseMap，防止多值头残留泄漏给上游
+                        super::remove_all_req_headers(session.req_header_mut(), &hn);
                     }
                     ApiKeySource::Query => {
                         strip_query_credentials(session, ctx, &self.query_names);

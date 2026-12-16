@@ -92,8 +92,8 @@ impl JwtPlugin {
         }
         match source {
             TokenSource::Header => {
-                // 走 pingora wrapper 同步 CaseMap,避免序列化断言 panic
-                let _ = session.req_header_mut().remove_header(&self.header_name);
+                // 循环移除同名头并同步 CaseMap，防止多值凭据头残留透传上游
+                super::remove_all_req_headers(session.req_header_mut(), &self.header_name);
             }
             TokenSource::Query => {
                 if let Some(name) = &self.query_name {
@@ -126,7 +126,7 @@ impl GatewayPlugin for JwtPlugin {
                 &self.query_name,
             );
             if candidates.is_empty() {
-                log::warn!("Jwt 插件拦截: 未提供 JWT 凭证");
+                log::debug!("Jwt 插件拦截: 未提供 JWT 凭证");
                 return Ok(PluginAction::reject(401, "Unauthorized", "缺少 JWT 凭证"));
             }
             ctx.set_has_auth_credentials(true);
@@ -204,7 +204,7 @@ impl GatewayPlugin for JwtPlugin {
             }
 
             let msg = last_msg.unwrap_or_else(|| "JWT 验证失败".to_string());
-            log::warn!("Jwt 插件拦截: {}", msg);
+            log::debug!("Jwt 插件拦截: {}", msg);
             Ok(PluginAction::reject(401, "Unauthorized", &msg))
         })())
     }

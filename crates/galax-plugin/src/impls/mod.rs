@@ -172,6 +172,41 @@ pub use traffic_routing::TrafficRoutingPlugin;
 pub use transform_ops::TransformOp;
 pub use waf_lite::WafLitePlugin;
 
+/// 在栈上将正整数编码为 `HeaderValue`，避免 `Retry-After` / `Age` 等响应头编码的临时堆 `String` 分配。
+#[inline]
+pub(super) fn u64_header_value(mut n: u64) -> Option<http::HeaderValue> {
+    let mut buf = [0u8; 20];
+    let mut idx = buf.len();
+    loop {
+        idx -= 1;
+        buf[idx] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    http::HeaderValue::from_bytes(&buf[idx..]).ok()
+}
+
+/// 循环移除请求头中的全部同名多值条目（走 Pingora `remove_header` 保持 `CaseMap` 一致），
+/// 防止仅删首行导致后续同名伪造头或凭据头泄漏至上游。
+#[inline]
+pub(super) fn remove_all_req_headers(
+    req: &mut pingora::http::RequestHeader,
+    header_name: &http::header::HeaderName,
+) {
+    while req.remove_header(header_name).is_some() {}
+}
+
+/// 循环移除响应头中的全部同名多值条目，防止上游自带多行同头残留逃逸剥离策略。
+#[inline]
+pub(super) fn remove_all_resp_headers(
+    resp: &mut pingora::http::ResponseHeader,
+    header_name: &http::header::HeaderName,
+) {
+    while resp.remove_header(header_name).is_some() {}
+}
+
 /// 安全向下游请求注入身份/属性头：先循环移除客户端可能伪造的同名头，再校验并写入新值。
 ///
 /// 收敛 `ApiKey`、`BasicAuth`、`Jwt` 等认证插件重复的防伪造头注入逻辑。
@@ -182,7 +217,7 @@ pub(super) fn inject_header_safely(
     plugin_name: &str,
 ) {
     let req = session.req_header_mut();
-    while req.remove_header(header_name).is_some() {}
+    remove_all_req_headers(req, header_name);
     match http::HeaderValue::from_str(value) {
         Ok(hv) => {
             let _ = req.insert_header(header_name.clone(), hv);

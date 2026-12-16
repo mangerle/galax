@@ -175,8 +175,8 @@ impl GatewayPlugin for BasicAuthPlugin {
                 ctx.mark_custom_auth_credentials();
                 // 必须走 pingora 的 remove_header wrapper:直接操作底层 http::HeaderMap
                 // 会绕过 header_name_map(CaseMap)同步,序列化上游请求时触发
-                // "header iter mismatch" 断言 panic(详见 e2e 回归)。
-                let _ = session.req_header_mut().remove_header(&AUTHORIZATION);
+                // "header iter mismatch" 断言 panic(详见 e2e 回归)；循环清理防止多值头残留。
+                super::remove_all_req_headers(session.req_header_mut(), &AUTHORIZATION);
             }
 
             // 若配置了注入用户名 / Client ID Header，清除客户端可能伪造的同名头并安全注入

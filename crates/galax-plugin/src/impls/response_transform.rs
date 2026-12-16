@@ -182,88 +182,92 @@ impl GatewayPlugin for ResponseTransformPlugin {
                     )),
                 })
             }
-            BufferResult::Completed(full_bytes) => {
-                if full_bytes.is_empty() {
-                    return Ok(ResponseBodyAction::Continue);
-                }
-                let started = std::time::Instant::now();
-                let input_len = full_bytes.len();
-
-                let strict_validate = self.fail_strategy == FailStrategy::Block500;
-                let run_transform = || match apply_patch_or_dom(
-                    "ResponseTransform",
-                    self.patch_plan.as_ref(),
-                    None,
-                    &full_bytes,
-                    &self.operations,
-                    strict_validate,
-                ) {
-                    Ok(new_bytes) => {
-                        log::debug!(
-                            "ResponseTransform: 成功完成响应体转换, 原大小: {} 字节 -> 新大小: {} 字节",
-                            full_bytes.len(),
-                            new_bytes.len()
-                        );
-                        *body = Some(Bytes::from(new_bytes));
-                        Ok(())
-                    }
-                    Err(JsonTransformFailure::ParseFailed) => {
-                        if self.fail_strategy == FailStrategy::Block500 {
-                            log::error!(
-                                "ResponseTransform: 策略为 Block500, 拦截未脱敏响应体防止数据泄露 (BUG-5)"
-                            );
-                            *body = None;
-                            return Err(ResponseBodyAction::Truncate {
-                                reason: Cow::Borrowed(
-                                    "响应体 JSON 解析失败，策略 Block500 触发拦截",
-                                ),
-                            });
-                        }
-                        *body = Some(full_bytes);
-                        Ok(())
-                    }
-                    Err(JsonTransformFailure::SerializeFailed) => {
-                        if self.fail_strategy == FailStrategy::Block500 {
-                            log::error!("ResponseTransform: 策略为 Block500, 拦截损坏的响应体");
-                            *body = None;
-                            return Err(ResponseBodyAction::Truncate {
-                                reason: Cow::Borrowed(
-                                    "响应体转换重新序列化失败，策略 Block500 触发短路",
-                                ),
-                            });
-                        }
-                        *body = Some(full_bytes);
-                        Ok(())
-                    }
-                };
-
-                // Pingora 的 response_body_filter 契约本身为同步签名，无法返回 Future；
-                // 对较大 JSON 响应在多线程 Tokio 运行时中显式让出工作线程迁移其余并发任务。
-                let outcome = super::body_pipeline::run_sync_with_block_in_place(
-                    input_len,
-                    BLOCK_IN_PLACE_THRESHOLD,
-                    run_transform,
-                );
-                if let Err(truncate) = outcome {
-                    return Ok(truncate);
-                }
-                let elapsed = started.elapsed();
-                if elapsed.as_millis() as u64 >= SLOW_TRANSFORM_WARN_MS {
-                    log::warn!(
-                        "ResponseTransform: 同步响应转换耗时 {} ms，输入 {} 字节，已接近 Worker 阻塞风险阈值",
-                        elapsed.as_millis(),
-                        input_len
-                    );
-                } else {
-                    log::debug!(
-                        "ResponseTransform: 同步响应转换耗时 {} us，输入 {} 字节",
-                        elapsed.as_micros(),
-                        input_len
-                    );
-                }
-                Ok(ResponseBodyAction::Continue)
-            }
+            BufferResult::Completed(full_bytes) => self.transform_completed_body(body, full_bytes),
         }
+    }
+}
+
+impl ResponseTransformPlugin {
+    /// 对完整缓冲后的响应体执行同步 JSON 转换，并在耗时超阈值时发出告警。
+    fn transform_completed_body(
+        &self,
+        body: &mut Option<Bytes>,
+        full_bytes: Bytes,
+    ) -> crate::PluginResult<ResponseBodyAction> {
+        if full_bytes.is_empty() {
+            return Ok(ResponseBodyAction::Continue);
+        }
+        let started = std::time::Instant::now();
+        let input_len = full_bytes.len();
+        let strict_validate = self.fail_strategy == FailStrategy::Block500;
+
+        let run_transform = || match apply_patch_or_dom(
+            "ResponseTransform",
+            self.patch_plan.as_ref(),
+            None,
+            &full_bytes,
+            &self.operations,
+            strict_validate,
+        ) {
+            Ok(new_bytes) => {
+                log::debug!(
+                    "ResponseTransform: 成功完成响应体转换, 原大小: {} 字节 -> 新大小: {} 字节",
+                    full_bytes.len(),
+                    new_bytes.len()
+                );
+                *body = Some(Bytes::from(new_bytes));
+                Ok(())
+            }
+            Err(JsonTransformFailure::ParseFailed) => {
+                if self.fail_strategy == FailStrategy::Block500 {
+                    log::error!(
+                        "ResponseTransform: 策略为 Block500, 拦截未脱敏响应体防止数据泄露 (BUG-5)"
+                    );
+                    *body = None;
+                    return Err(ResponseBodyAction::Truncate {
+                        reason: Cow::Borrowed("响应体 JSON 解析失败，策略 Block500 触发拦截"),
+                    });
+                }
+                *body = Some(full_bytes);
+                Ok(())
+            }
+            Err(JsonTransformFailure::SerializeFailed) => {
+                if self.fail_strategy == FailStrategy::Block500 {
+                    log::error!("ResponseTransform: 策略为 Block500, 拦截损坏的响应体");
+                    *body = None;
+                    return Err(ResponseBodyAction::Truncate {
+                        reason: Cow::Borrowed("响应体转换重新序列化失败，策略 Block500 触发短路"),
+                    });
+                }
+                *body = Some(full_bytes);
+                Ok(())
+            }
+        };
+
+        // Pingora 的 response_body_filter 契约本身为同步签名，无法返回 Future；
+        // 对较大 JSON 响应在多线程 Tokio 运行时中显式让出工作线程迁移其余并发任务。
+        if let Err(truncate) = super::body_pipeline::run_sync_with_block_in_place(
+            input_len,
+            BLOCK_IN_PLACE_THRESHOLD,
+            run_transform,
+        ) {
+            return Ok(truncate);
+        }
+        let elapsed = started.elapsed();
+        if elapsed.as_millis() as u64 >= SLOW_TRANSFORM_WARN_MS {
+            log::warn!(
+                "ResponseTransform: 同步响应转换耗时 {} ms，输入 {} 字节，已接近 Worker 阻塞风险阈值",
+                elapsed.as_millis(),
+                input_len
+            );
+        } else {
+            log::debug!(
+                "ResponseTransform: 同步响应转换耗时 {} us，输入 {} 字节",
+                elapsed.as_micros(),
+                input_len
+            );
+        }
+        Ok(ResponseBodyAction::Continue)
     }
 }
 

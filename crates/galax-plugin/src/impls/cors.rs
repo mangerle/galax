@@ -33,11 +33,10 @@ static CORS_RESPONSE_HEADERS: [HeaderName; 7] = [
     ACCESS_CONTROL_ALLOW_PRIVATE_NETWORK,
 ];
 
-/// 剥离上游响应中的全部 CORS 头（Origin 不被允许时调用）。
-/// 独立成函数以便单测覆盖剥离面。
+/// 剥离上游响应中的全部 CORS 头（Origin 不被允许时调用），循环移除防止多行同名头残留。
 fn strip_cors_headers(headers: &mut ResponseHeader) {
     for name in &CORS_RESPONSE_HEADERS {
-        headers.remove_header(name);
+        super::remove_all_resp_headers(headers, name);
     }
 }
 
@@ -195,7 +194,7 @@ impl GatewayPlugin for CorsPlugin {
                         reason: Some(Cow::Borrowed("CORS 预检请求(OPTIONS)正常响应")),
                     })
                 } else {
-                    log::warn!("Cors 插件拦截 OPTIONS 预检请求: Origin 不在允许列表中");
+                    log::debug!("Cors 插件拦截 OPTIONS 预检请求: Origin 不在允许列表中");
                     Ok(PluginAction::reject(
                         400,
                         "Bad Request",
@@ -264,7 +263,7 @@ impl GatewayPlugin for CorsPlugin {
                     )
                 })?;
         } else {
-            upstream_response.remove_header(&ACCESS_CONTROL_ALLOW_METHODS);
+            super::remove_all_resp_headers(upstream_response, &ACCESS_CONTROL_ALLOW_METHODS);
         }
 
         if let Some(ref headers) = self.precompiled_allow_headers {
@@ -278,7 +277,7 @@ impl GatewayPlugin for CorsPlugin {
                     )
                 })?;
         } else {
-            upstream_response.remove_header(&ACCESS_CONTROL_ALLOW_HEADERS);
+            super::remove_all_resp_headers(upstream_response, &ACCESS_CONTROL_ALLOW_HEADERS);
         }
 
         if let Some(ref creds) = self.precompiled_allow_credentials {
@@ -292,7 +291,7 @@ impl GatewayPlugin for CorsPlugin {
                     )
                 })?;
         } else {
-            upstream_response.remove_header(&ACCESS_CONTROL_ALLOW_CREDENTIALS);
+            super::remove_all_resp_headers(upstream_response, &ACCESS_CONTROL_ALLOW_CREDENTIALS);
         }
 
         if let Some(ref max_age) = self.precompiled_max_age {
@@ -306,12 +305,12 @@ impl GatewayPlugin for CorsPlugin {
                     )
                 })?;
         } else {
-            upstream_response.remove_header(&ACCESS_CONTROL_MAX_AGE);
+            super::remove_all_resp_headers(upstream_response, &ACCESS_CONTROL_MAX_AGE);
         }
 
         // 本插件不接管的其余 CORS 响应头仍需剥离，避免上游凭据/暴露头冲突
-        upstream_response.remove_header(&ACCESS_CONTROL_EXPOSE_HEADERS);
-        upstream_response.remove_header(&ACCESS_CONTROL_ALLOW_PRIVATE_NETWORK);
+        super::remove_all_resp_headers(upstream_response, &ACCESS_CONTROL_EXPOSE_HEADERS);
+        super::remove_all_resp_headers(upstream_response, &ACCESS_CONTROL_ALLOW_PRIVATE_NETWORK);
 
         Ok(())
     }

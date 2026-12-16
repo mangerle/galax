@@ -4,7 +4,6 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use http::HeaderValue;
 use http::header::{HeaderName, RETRY_AFTER};
 use mini_moka::sync::Cache;
 use parking_lot::Mutex;
@@ -12,6 +11,7 @@ use pingora::proxy::Session;
 
 use crate::context::PluginCtx;
 use crate::impls::client_ip::resolve_client_ip;
+use crate::impls::u64_header_value;
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
     ShortCircuitHeader,
@@ -267,22 +267,6 @@ impl GatewayPluginWithConfig for RateLimitPlugin {
             },
         }))
     }
-}
-
-/// 在栈上将正整数编码为 `HeaderValue`，避免 `Retry-After` 拒绝路径的堆 `String` 分配。
-#[inline]
-fn u64_header_value(mut n: u64) -> Option<HeaderValue> {
-    let mut buf = [0u8; 20];
-    let mut idx = buf.len();
-    loop {
-        idx -= 1;
-        buf[idx] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    HeaderValue::from_bytes(&buf[idx..]).ok()
 }
 
 crate::register_plugin!(RateLimitPlugin, galax_plugin_schema::rate_limit::META);

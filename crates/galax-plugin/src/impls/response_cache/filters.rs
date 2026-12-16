@@ -2,6 +2,7 @@ use super::*;
 use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::PluginCtx;
 use crate::headers::X_CACHE;
+use crate::impls::u64_header_value;
 use crate::runtime::PluginBuildContext;
 use crate::traits::{
     GatewayPlugin, HookOutput, PluginAction, PluginErrorPolicy, PluginPhase, PluginPhases,
@@ -461,21 +462,6 @@ fn full_cache_hit_action(
             "命中响应缓存 (Key: {cache_key}, Age: {age_secs}s)"
         ))),
     }
-}
-
-/// 在栈上把无符号整数编码为 ASCII `HeaderValue`，避免 `u64::to_string` 的临时堆分配。
-fn u64_header_value(mut n: u64) -> Option<HeaderValue> {
-    let mut buf = [0u8; 20];
-    let mut idx = buf.len();
-    loop {
-        idx -= 1;
-        buf[idx] = b'0' + (n % 10) as u8;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    HeaderValue::from_bytes(&buf[idx..]).ok()
 }
 
 pub(super) fn disallowed_vary(

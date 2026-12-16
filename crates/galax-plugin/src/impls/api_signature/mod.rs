@@ -69,7 +69,7 @@ fn require_header<'a>(
         .get(name)
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| {
-            log::warn!("ApiSignature 插件拦截: 缺少 [{}] 请求头", name);
+            log::debug!("ApiSignature 插件拦截: 缺少 [{}] 请求头", name);
             PluginAction::reject(401, "Unauthorized", missing_msg)
         })
 }
@@ -92,7 +92,7 @@ fn extract_signature_headers(
 /// 新鲜度校验,不宣称防重放。非法或过期则返回拦截动作。
 fn validate_timestamp(timestamp_str: &str, clock_skew_seconds: u64) -> Result<(), PluginAction> {
     let req_timestamp = timestamp_str.parse::<u64>().map_err(|_| {
-        log::warn!(
+        log::debug!(
             "ApiSignature 插件拦截: X-Timestamp 格式无效 [{}]",
             timestamp_str
         );
@@ -104,7 +104,7 @@ fn validate_timestamp(timestamp_str: &str, clock_skew_seconds: u64) -> Result<()
         .unwrap_or(0);
     let diff = current_time.abs_diff(req_timestamp);
     if diff > clock_skew_seconds {
-        log::warn!(
+        log::debug!(
             "ApiSignature 插件拦截: 签名时间戳过期，当前时间：{}，请求时间：{}，相差：{}秒",
             current_time,
             req_timestamp,
@@ -124,7 +124,7 @@ fn validate_timestamp(timestamp_str: &str, clock_skew_seconds: u64) -> Result<()
 fn decode_signature(signature: &str, app_key: &str) -> Result<[u8; 32], PluginAction> {
     let sig_bytes = signature.as_bytes();
     if sig_bytes.len() != 64 {
-        log::warn!(
+        log::debug!(
             "ApiSignature 插件拦截: X-Signature 长度无效，AppKey=[{}]",
             app_key
         );
@@ -139,7 +139,7 @@ fn decode_signature(signature: &str, app_key: &str) -> Result<[u8; 32], PluginAc
         match (hex_val(sig_bytes[i * 2]), hex_val(sig_bytes[i * 2 + 1])) {
             (Some(hi), Some(lo)) => decoded_sig[i] = (hi << 4) | lo,
             _ => {
-                log::warn!(
+                log::debug!(
                     "ApiSignature 插件拦截: X-Signature 包含非法 hex 字符，AppKey=[{}]",
                     app_key
                 );
@@ -219,6 +219,129 @@ impl ApiSignaturePlugin {
         let key: [u8; 32] = hasher.finalize().into();
         self.replay_guard.check_and_record(key)
     }
+
+    /// 构造请求头签名的 HMAC-SHA256 计算器（覆盖原始路径、原始 Query 与可选请求体摘要）。
+    fn build_request_hmac(
+        &self,
+        session: &Session,
+        ctx: &PluginCtx,
+        app_key: &str,
+        timestamp_str: &str,
+        body_sha256: Option<&str>,
+    ) -> Result<HmacSha256, PluginAction> {
+        let secret = self.app_secrets.get(app_key).ok_or_else(|| {
+            log::debug!(
+                "ApiSignature 插件拦截: 未识别的 AppKey [app_key={}]",
+                app_key
+            );
+            PluginAction::reject(401, "Unauthorized", "未识别的 AppKey")
+        })?;
+        let mut mac = HmacSha256::new_from_slice(secret.as_bytes()).map_err(|e| {
+            log::error!("ApiSignature 插件内部错误: 构造 HMAC 失败: {:?}", e);
+            PluginAction::reject(500, "Internal Server Error", "网关签名校验初始化失败")
+        })?;
+        let req_header = session.req_header();
+        let req_uri = &req_header.uri;
+        let sign_path = ctx.original_path().unwrap_or(req_uri.path());
+        let sign_query = ctx
+            .original_query()
+            .unwrap_or(req_uri.query().unwrap_or(""));
+
+        mac.update(app_key.as_bytes());
+        mac.update(b"\n");
+        mac.update(timestamp_str.as_bytes());
+        mac.update(b"\n");
+        mac.update(req_header.method.as_str().as_bytes());
+        mac.update(b"\n");
+        mac.update(
+            req_header
+                .headers
+                .get(http::header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .as_bytes(),
+        );
+        mac.update(b"\n");
+        mac.update(sign_path.as_bytes());
+        mac.update(b"\n");
+        mac.update(sign_query.as_bytes());
+        if let Some(h) = body_sha256 {
+            mac.update(b"\n");
+            mac.update(h.as_bytes());
+        }
+        Ok(mac)
+    }
+
+    /// 完整执行请求阶段签名校验、防重放检查与可选请求体摘要初始化。
+    fn authenticate_request(&self, session: &Session, ctx: &mut PluginCtx) -> PluginAction {
+        let req_header = session.req_header();
+        let headers = &req_header.headers;
+
+        let (app_key, signature, timestamp_str) = match extract_signature_headers(headers) {
+            Ok(v) => v,
+            Err(action) => return action,
+        };
+        if let Err(action) = validate_timestamp(timestamp_str, self.clock_skew_seconds) {
+            return action;
+        }
+        let body_sha256 = headers
+            .get(&X_BODY_SHA256)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let mac = match self.build_request_hmac(session, ctx, app_key, timestamp_str, body_sha256) {
+            Ok(mac) => mac,
+            Err(action) => return action,
+        };
+        let decoded_sig = match decode_signature(signature, app_key) {
+            Ok(b) => b,
+            Err(action) => return action,
+        };
+        if mac.verify_slice(&decoded_sig).is_err() {
+            log::debug!("ApiSignature 插件拦截: 签名不匹配 [app_key={}]", app_key);
+            return PluginAction::reject(401, "Unauthorized", "API 签名验证不通过");
+        }
+        if self.check_and_record_replay(app_key, timestamp_str, signature) {
+            log::debug!(
+                "ApiSignature 插件拦截: 检测到窗口内重放请求 [app_key={}]",
+                app_key
+            );
+            return PluginAction::reject(
+                401,
+                "Unauthorized",
+                "检测到请求重放,请重新计算时间戳与签名后重试",
+            );
+        }
+
+        ctx.mark_custom_auth_credentials();
+
+        if self.require_body_sha256 && body_sha256.is_none() {
+            let method = req_header.method.as_str();
+            if matches!(method, "POST" | "PUT" | "PATCH" | "DELETE") {
+                log::debug!(
+                    "ApiSignature 插件拦截: require_body_sha256 开启但请求缺少 X-Body-Sha256 [app_key={}]",
+                    app_key
+                );
+                return PluginAction::reject(
+                    401,
+                    "Unauthorized",
+                    "require_body_sha256 开启时,带请求体的方法必须携带 X-Body-Sha256",
+                );
+            }
+        }
+
+        if body_sha256.is_some() {
+            if let Some(hint) = crate::parse_content_length(headers) {
+                ctx.hint_request_body_capacity(hint);
+            }
+            ctx.set_state(BodyDigestState {
+                hasher: Sha256::new(),
+            });
+        }
+
+        PluginAction::Continue
+    }
 }
 impl GatewayPlugin for ApiSignaturePlugin {
     fn name(&self) -> &'static str {
@@ -242,162 +365,7 @@ impl GatewayPlugin for ApiSignaturePlugin {
         session: &'a mut Session,
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
-            let headers = &session.req_header().headers;
-
-            // 1. 提取必填头:AppKey、签名、时间戳
-            let (app_key, signature, timestamp_str) = match extract_signature_headers(headers) {
-                Ok(v) => v,
-                Err(action) => return Ok(action),
-            };
-
-            // 2. 校验时间戳新鲜度(防窗口外重放;窗口内重放需 nonce,见
-            //    validate_timestamp 注释)
-            if let Err(action) = validate_timestamp(timestamp_str, self.clock_skew_seconds) {
-                return Ok(action);
-            }
-
-            // 3. 获取对应的 AppSecret
-            let secret = match self.app_secrets.get(app_key) {
-                Some(s) => s,
-                None => {
-                    log::warn!(
-                        "ApiSignature 插件拦截: 未识别的 AppKey [app_key={}]",
-                        app_key
-                    );
-                    return Ok(PluginAction::reject(401, "Unauthorized", "未识别的 AppKey"));
-                }
-            };
-
-            // 4. 零分配材料拼接：逐段 update 代替 format! 的临时堆分配
-            // 签名材料拼装规则(v2,见 docs/plugin_usage.md):
-            //   AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n"
-            //   + Path + "\n" + QueryString(若有) + [ "\n" + X-Body-Sha256(若有) ]
-            // 覆盖 HTTP 方法 / Host / 请求体摘要,防止换方法重放、跨域重放与篡改 body。
-            //
-            // 路径必须用客户端**实际发送**的原始路径:路由内置 strip_prefix/strip_index
-            // 改写发生在插件链之前,此时 session URI 已是改写后的路径,直接用它验签
-            // 会使 strip 路由上的所有签名请求 401。ctx.original_path 在改写前由
-            // 网关快照(见 PluginCtx::original_path),无改写时保持 None 回落当前路径。
-            let req_header = session.req_header();
-            let req_uri = &req_header.uri;
-            let sign_path = ctx.original_path().unwrap_or(req_uri.path());
-            let body_sha256 = req_header
-                .headers
-                .get(&X_BODY_SHA256)
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let mut mac = match HmacSha256::new_from_slice(secret.as_bytes()) {
-                Ok(m) => m,
-                Err(e) => {
-                    log::error!("ApiSignature 插件内部错误: 构造 HMAC 失败: {:?}", e);
-                    return Ok(PluginAction::reject(
-                        500,
-                        "Internal Server Error",
-                        "网关签名校验初始化失败",
-                    ));
-                }
-            };
-            mac.update(app_key.as_bytes());
-            mac.update(b"\n");
-            mac.update(timestamp_str.as_bytes());
-            mac.update(b"\n");
-            mac.update(req_header.method.as_str().as_bytes());
-            mac.update(b"\n");
-            mac.update(
-                req_header
-                    .headers
-                    .get(http::header::HOST)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .as_bytes(),
-            );
-            mac.update(b"\n");
-            mac.update(sign_path.as_bytes());
-            mac.update(b"\n");
-            // query 同样以客户端实际发送的原始值为准:ApiKey/Jwt 的凭证剥离
-            // (hide_credentials)会移除 query 中的凭证参数,若本插件排在其后,
-            // 当前 query 已与客户端签名时的材料不一致,必现 401。剥离插件在
-            // 动手前快照原始 query 到 ctx.original_query(见 PluginCtx)。
-            let sign_query = ctx
-                .original_query()
-                .unwrap_or(req_uri.query().unwrap_or(""));
-            mac.update(sign_query.as_bytes());
-            if let Some(h) = body_sha256 {
-                mac.update(b"\n");
-                mac.update(h.as_bytes());
-            }
-
-            // 5. hex 解码客户端签名到栈上 [u8; 32]
-            let decoded_sig = match decode_signature(signature, app_key) {
-                Ok(b) => b,
-                Err(action) => return Ok(action),
-            };
-
-            // 6. 恒定时间（constant-time）签名比对，防御时序攻击
-            // verify_slice 内部使用 subtle crate 的 ConstantTimeEq，无论字节差异在何处耗时均相同
-            if mac.verify_slice(&decoded_sig).is_err() {
-                // 日志不记录正确签名，防止签名信息泄露给有日志访问权限的人
-                log::warn!("ApiSignature 插件拦截: 签名不匹配 [app_key={}]", app_key);
-                return Ok(PluginAction::reject(
-                    401,
-                    "Unauthorized",
-                    "API 签名验证不通过",
-                ));
-            }
-
-            // 6.5 防重放:同一 (app_key, timestamp, signature) 在时钟偏差窗口内只放行
-            // 一次。若只做时间戳新鲜度校验,捕获一次有效签名请求即可在窗口内
-            // 任意重放(对写接口等于重复执行同一笔操作)。缓存键含完整签名——只有
-            // 验签通过的请求才入缓存,攻击者无法用伪造请求预填;客户端重试须换新
-            // 时间戳重新签名(与常见云厂商签名协议一致)。
-            if self.check_and_record_replay(app_key, timestamp_str, signature) {
-                log::warn!(
-                    "ApiSignature 插件拦截: 检测到窗口内重放请求 [app_key={}]",
-                    app_key
-                );
-                return Ok(PluginAction::reject(
-                    401,
-                    "Unauthorized",
-                    "检测到请求重放,请重新计算时间戳与签名后重试",
-                ));
-            }
-
-            ctx.mark_custom_auth_credentials();
-
-            // 7. require_body_sha256 开启时:带 body 的方法必须声明 X-Body-Sha256。
-            //    默认关闭(兼容既有客户端——body 摘要本就是可选的签名材料);开启后
-            //    POST/PUT/PATCH/DELETE 未声明摘要即拒绝,保证请求体落在签名覆盖内,
-            //    否则 body 可被篡改后重放而签名仍通过(校验在 8 步的 body 过滤器完成)。
-            if self.require_body_sha256 && body_sha256.is_none() {
-                let method = req_header.method.as_str();
-                if matches!(method, "POST" | "PUT" | "PATCH" | "DELETE") {
-                    log::warn!(
-                        "ApiSignature 插件拦截: require_body_sha256 开启但请求缺少 X-Body-Sha256 [app_key={}]",
-                        app_key
-                    );
-                    return Ok(PluginAction::reject(
-                        401,
-                        "Unauthorized",
-                        "require_body_sha256 开启时,带请求体的方法必须携带 X-Body-Sha256",
-                    ));
-                }
-            }
-
-            // 8. 客户端声明了 X-Body-Sha256:初始化流式哈希器,
-            //    在 request_body_filter 结束块时校验实际请求体摘要一致。
-            if body_sha256.is_some() {
-                if let Some(hint) = crate::parse_content_length(&req_header.headers) {
-                    ctx.hint_request_body_capacity(hint);
-                }
-                ctx.set_state(BodyDigestState {
-                    hasher: Sha256::new(),
-                });
-            }
-
-            Ok(PluginAction::Continue)
-        })())
+        HookOutput::Ready(Ok(self.authenticate_request(session, ctx)))
     }
 
     fn request_body_filter<'a>(

@@ -106,7 +106,7 @@ impl GatewayPlugin for HeaderPlugin {
                         }
                     }
                     HeaderAction::Remove => {
-                        req_header.remove_header(&rule.name);
+                        super::remove_all_req_headers(req_header, &rule.name);
                     }
                 }
             }
@@ -150,7 +150,7 @@ impl GatewayPlugin for HeaderPlugin {
                     }
                 }
                 HeaderAction::Remove => {
-                    upstream_response.remove_header(&rule.name);
+                    super::remove_all_resp_headers(upstream_response, &rule.name);
                 }
             }
         }
