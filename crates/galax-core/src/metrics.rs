@@ -282,27 +282,47 @@ fn short_circuit_slot(source: &str, status: u16) -> Option<(usize, &'static str,
     }
 }
 
-/// 单个 HTTP 方法下的预绑定指标槽位。
-#[derive(Default)]
+/// 单个 HTTP 方法下的预绑定指标槽位（仅方法实际命中时按需分配）。
 struct MethodMetricSlot {
     duration: OnceLock<Histogram>,
     statuses: [OnceLock<IntCounter>; COMMON_STATUS_COUNT],
 }
 
-/// 单条路由全方法惰性指标槽位表。
+impl Default for MethodMetricSlot {
+    fn default() -> Self {
+        Self {
+            duration: OnceLock::new(),
+            statuses: std::array::from_fn(|_| OnceLock::new()),
+        }
+    }
+}
+
+/// 单条路由惰性指标槽位表：方法与错误/短路表均按首次实际命中分层分配。
+///
+/// # 设计原理（Why）
+/// 原实现首次命中任意指标即分配包含全部 10 个方法 × 13 状态码及 27 个错误/短路槽位的
+/// 大结构（约 3 KiB/活跃路由），十万级活跃路由会带来数百 MB 常驻开销。改为分层
+/// `OnceLock<Box<_>>` 后，常见 GET 200 路由仅分配根槽位 + 单个方法槽位，错误与短路
+/// 槽位只在真实发生时才分配，热路径仍保持无锁原子读取。
 struct RouteMetricSlots {
-    methods: [MethodMetricSlot; METHOD_SLOT_COUNT],
-    upstream_errors: [OnceLock<IntCounter>; UPSTREAM_ERROR_SLOT_COUNT],
-    short_circuits: [OnceLock<IntCounter>; SHORT_CIRCUIT_SLOT_COUNT],
+    methods: [OnceLock<Box<MethodMetricSlot>>; METHOD_SLOT_COUNT],
+    upstream_errors: OnceLock<Box<[OnceLock<IntCounter>; UPSTREAM_ERROR_SLOT_COUNT]>>,
+    short_circuits: OnceLock<Box<[OnceLock<IntCounter>; SHORT_CIRCUIT_SLOT_COUNT]>>,
 }
 
 impl Default for RouteMetricSlots {
     fn default() -> Self {
         Self {
-            methods: std::array::from_fn(|_| MethodMetricSlot::default()),
-            upstream_errors: std::array::from_fn(|_| OnceLock::new()),
-            short_circuits: std::array::from_fn(|_| OnceLock::new()),
+            methods: std::array::from_fn(|_| OnceLock::new()),
+            upstream_errors: OnceLock::new(),
+            short_circuits: OnceLock::new(),
         }
+    }
+}
+
+impl RouteMetricSlots {
+    fn method_slot(&self, method_idx: usize) -> &MethodMetricSlot {
+        self.methods[method_idx].get_or_init(|| Box::new(MethodMetricSlot::default()))
     }
 }
 
@@ -312,7 +332,8 @@ impl Default for RouteMetricSlots {
 /// 1. 避免在编译期为 100 万条冷路由预注册 `路由 × 方法 × 状态码` 笛卡尔积指标，
 ///    冷路由未命中前仅占用一个 `Arc` 指针大小且零指标注册；
 /// 2. 热点路由在首次实际命中某个 `(method, status)` 时通过 `OnceLock` 绑定并缓存句柄，
-///    后续请求直接无锁原子计数，彻底消除热路径 `with_label_values` 的 `RwLock` 与哈希查找。
+///    后续请求直接无锁原子计数，彻底消除热路径 `with_label_values` 的 `RwLock` 与哈希查找；
+/// 3. 槽位按方法、上游错误、短路维度分层惰性分配，避免首次命中即分配全量槽位表。
 #[derive(Clone, Default)]
 pub struct RouteMetricCache {
     slots: Arc<OnceLock<Box<RouteMetricSlots>>>,
@@ -331,7 +352,7 @@ impl RouteMetricCache {
         let (method_idx, method_label) = method_slot_index(method);
         if let Some((status_idx, status_label)) = common_status_slot(status) {
             let slots = self.slots.get_or_init(Box::default);
-            let counter = slots.methods[method_idx].statuses[status_idx].get_or_init(|| {
+            let counter = slots.method_slot(method_idx).statuses[status_idx].get_or_init(|| {
                 metrics
                     .requests
                     .with_label_values(&[route, method_label, status_label])
@@ -357,7 +378,7 @@ impl RouteMetricCache {
     ) {
         let (method_idx, method_label) = method_slot_index(method);
         let slots = self.slots.get_or_init(Box::default);
-        let histogram = slots.methods[method_idx].duration.get_or_init(|| {
+        let histogram = slots.method_slot(method_idx).duration.get_or_init(|| {
             metrics
                 .request_duration
                 .with_label_values(&[route, method_label])
@@ -376,7 +397,10 @@ impl RouteMetricCache {
     ) {
         if let Some((slot_idx, source_label, status_label)) = short_circuit_slot(source, status) {
             let slots = self.slots.get_or_init(Box::default);
-            let counter = slots.short_circuits[slot_idx].get_or_init(|| {
+            let table = slots
+                .short_circuits
+                .get_or_init(|| Box::new(std::array::from_fn(|_| OnceLock::new())));
+            let counter = table[slot_idx].get_or_init(|| {
                 metrics.plugin_short_circuits.with_label_values(&[
                     route,
                     source_label,
@@ -403,7 +427,10 @@ impl RouteMetricCache {
     ) {
         if let Some((slot_idx, error_label)) = upstream_error_slot(error_type) {
             let slots = self.slots.get_or_init(Box::default);
-            let counter = slots.upstream_errors[slot_idx].get_or_init(|| {
+            let table = slots
+                .upstream_errors
+                .get_or_init(|| Box::new(std::array::from_fn(|_| OnceLock::new())));
+            let counter = table[slot_idx].get_or_init(|| {
                 metrics
                     .upstream_errors
                     .with_label_values(&[route, error_label])
@@ -511,5 +538,22 @@ mod tests {
                 .get(),
             1
         );
+    }
+
+    #[test]
+    fn route_metric_cache_allocates_slots_lazily_by_dimension() {
+        let metrics = GatewayMetrics::new().expect("指标应创建成功");
+        let cache = RouteMetricCache::default();
+        cache.record_request(&metrics, "route-a", "GET", 200);
+
+        let slots = cache.slots.get().expect("首次记录后应初始化根槽位");
+        assert!(slots.methods[0].get().is_some(), "GET 方法槽位应按需分配");
+        assert!(slots.methods[1].get().is_none(), "未命中的方法槽位不得分配");
+        assert!(slots.upstream_errors.get().is_none());
+        assert!(slots.short_circuits.get().is_none());
+
+        cache.record_short_circuit(&metrics, "route-a", "RateLimit", 429);
+        assert!(slots.short_circuits.get().is_some());
+        assert!(slots.upstream_errors.get().is_none());
     }
 }
