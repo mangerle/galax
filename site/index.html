@@ -521,7 +521,7 @@ body.menu-open .mobile-menu{opacity:1;visibility:visible}
               <span id="dl-title">Linux x86_64 (amd64) 预编译发布包</span>
               <button class="copy-btn" type="button" data-copy="dl-cmd">复制命令</button>
             </div>
-            <pre id="dl-cmd">TAG=v1.0.0
+            <pre id="dl-cmd">TAG=v1.1.0
 curl -fSLO "https://github.com/mangerle/galax/releases/download/${TAG}/galax-${TAG}-linux-amd64.tar.gz"
 curl -fSLO "https://github.com/mangerle/galax/releases/download/${TAG}/SHA256SUMS.txt"
 
@@ -754,11 +754,11 @@ dynamic_config:
   var dlPresets = {
     amd64: {
       title: 'Linux x86_64 (amd64) 预编译发布包',
-      cmd: 'TAG=v1.0.0\ncurl -fSLO "https://github.com/mangerle/galax/releases/download/${TAG}/galax-${TAG}-linux-amd64.tar.gz"\ncurl -fSLO "https://github.com/mangerle/galax/releases/download/${TAG}/SHA256SUMS.txt"\n\nsha256sum -c --ignore-missing SHA256SUMS.txt\ntar -xzf "galax-${TAG}-linux-amd64.tar.gz"\ncd "galax-${TAG}-linux-amd64"\n\n./galax -c ./configs/gateway.yaml'
+      cmd: 'TAG=v1.1.0\ncurl -fSLO "https://github.com/mangerle/galax/releases/download/${TAG}/galax-${TAG}-linux-amd64.tar.gz"\ncurl -fSLO "https://github.com/mangerle/galax/releases/download/${TAG}/SHA256SUMS.txt"\n\nsha256sum -c --ignore-missing SHA256SUMS.txt\ntar -xzf "galax-${TAG}-linux-amd64.tar.gz"\ncd "galax-${TAG}-linux-amd64"\n\n./galax -c ./configs/gateway.yaml'
     },
     arm64: {
       title: 'Linux aarch64 (arm64) 预编译发布包',
-      cmd: 'TAG=v1.0.0\ncurl -fSLO "https://github.com/mangerle/galax/releases/download/${TAG}/galax-${TAG}-linux-arm64.tar.gz"\ncurl -fSLO "https://github.com/mangerle/galax/releases/download/${TAG}/SHA256SUMS.txt"\n\nsha256sum -c --ignore-missing SHA256SUMS.txt\ntar -xzf "galax-${TAG}-linux-arm64.tar.gz"\ncd "galax-${TAG}-linux-arm64"\n\n./galax -c ./configs/gateway.yaml'
+      cmd: 'TAG=v1.1.0\ncurl -fSLO "https://github.com/mangerle/galax/releases/download/${TAG}/galax-${TAG}-linux-arm64.tar.gz"\ncurl -fSLO "https://github.com/mangerle/galax/releases/download/${TAG}/SHA256SUMS.txt"\n\nsha256sum -c --ignore-missing SHA256SUMS.txt\ntar -xzf "galax-${TAG}-linux-arm64.tar.gz"\ncd "galax-${TAG}-linux-arm64"\n\n./galax -c ./configs/gateway.yaml'
     },
     source: {
       title: '从源码编译（Rust 2024 + Node.js 22+）',
