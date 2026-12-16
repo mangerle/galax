@@ -8,7 +8,7 @@ use tokio::sync::watch;
 
 use crate::client::{DiscoveryClient, DiscoveryQuery, InstanceSnapshot};
 use crate::core::{
-    PullBackend, PullOutcome, ServiceNamePolicy, ServiceScope, SourceCore, SourceIngest, SourceSpec,
+    PullBackend, ServiceNamePolicy, ServiceScope, SourceCore, SourceIngest, SourceSpec,
 };
 use crate::{DiscoveryError, DiscoveryResult, ServiceInstance};
 
@@ -145,7 +145,7 @@ struct DnsPullBackend {
 
 #[async_trait]
 impl PullBackend for DnsPullBackend {
-    async fn pull(&self) -> DiscoveryResult<PullOutcome> {
+    async fn pull(&self) -> DiscoveryResult<HashMap<String, Vec<ServiceInstance>>> {
         let instances = DnsDiscoveryClient::resolve_domain(
             &self.domain,
             &self.service_name,
@@ -155,7 +155,7 @@ impl PullBackend for DnsPullBackend {
         .await?;
         let mut map = HashMap::with_capacity(1);
         map.insert(self.service_name.clone(), instances);
-        Ok(PullOutcome::Updated(map))
+        Ok(map)
     }
 }
 

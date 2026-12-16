@@ -8,30 +8,18 @@ use super::registry::WatchSender;
 use crate::client::InstanceSnapshot;
 use crate::{DiscoveryResult, ServiceInstance};
 
-/// 拉取型发现源单次拉取结果。
-///
-/// 保留 `Unchanged` 分支用于协议层可低成本判定无变更的场景（如 Eureka 的
-/// `apps_hashcode` 未变化），避免对全量实例表重复做快照重建与广播。
-#[derive(Debug)]
-pub(crate) enum PullOutcome {
-    /// 协议层判定远端内容未变化。
-    Unchanged,
-    /// 远端当前全量服务实例表。
-    Updated(HashMap<String, Vec<ServiceInstance>>),
-}
-
 /// 拉取型发现源后端契约。
 ///
-/// 只负责一次协议拉取与字段映射；调度周期、退避、快照提交与订阅广播由
+/// 只负责一次协议拉取与字段映射；调度周期、退避、全字段快照比对与订阅广播由
 /// [`SourceCore`](super::SourceCore) 统一承担。DNS、Eureka 等定时拉取型源
 /// 只需实现本契约。
 #[async_trait]
 pub(crate) trait PullBackend: Send + Sync {
-    /// 执行一次拉取。
+    /// 拉取远端全量服务实例表。
     ///
     /// # Errors
     /// 网络、超时、协议解析或字段映射失败时返回领域错误。
-    async fn pull(&self) -> DiscoveryResult<PullOutcome>;
+    async fn pull(&self) -> DiscoveryResult<HashMap<String, Vec<ServiceInstance>>>;
 }
 
 /// 订阅型后端返回的订阅条目，必须能提供快照发送端供注册表判断接收端数量。

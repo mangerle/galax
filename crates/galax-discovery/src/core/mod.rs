@@ -22,9 +22,7 @@ use async_trait::async_trait;
 use tokio::sync::watch;
 
 pub(crate) use backoff::{Jitter, RetryBackoff};
-pub(crate) use contracts::{
-    PullBackend, PullOutcome, ServiceNamePolicy, ServiceScope, SubscribeBackend,
-};
+pub(crate) use contracts::{PullBackend, ServiceNamePolicy, ServiceScope, SubscribeBackend};
 pub(crate) use lifecycle::Lifecycle;
 pub(crate) use subscribe::SubscribeSource;
 
@@ -211,20 +209,13 @@ impl SourceCore {
         let Some(backend) = &self.backend else {
             return Ok(());
         };
-        match backend
+        let raw = backend
             .pull()
             .await
-            .map_err(|error| error.with_source_id(&self.id))?
-        {
-            PullOutcome::Unchanged => {
-                self.ready.store(true, Ordering::Release);
-            }
-            PullOutcome::Updated(raw) => {
-                self.ready.store(true, Ordering::Release);
-                let changed = self.store.apply_all(raw);
-                self.publish_changed(&changed);
-            }
-        }
+            .map_err(|error| error.with_source_id(&self.id))?;
+        self.ready.store(true, Ordering::Release);
+        let changed = self.store.apply_all(raw);
+        self.publish_changed(&changed);
         Ok(())
     }
 
@@ -353,7 +344,7 @@ mod tests {
 
     #[async_trait]
     impl PullBackend for MockPullBackend {
-        async fn pull(&self) -> DiscoveryResult<PullOutcome> {
+        async fn pull(&self) -> DiscoveryResult<HashMap<String, Vec<ServiceInstance>>> {
             self.calls.fetch_add(1, Ordering::Relaxed);
             let failed = self
                 .fail_remaining
@@ -371,7 +362,7 @@ mod tests {
             }
             let mut map = HashMap::new();
             map.insert("svc".to_string(), self.instances.lock().clone());
-            Ok(PullOutcome::Updated(map))
+            Ok(map)
         }
     }
 
