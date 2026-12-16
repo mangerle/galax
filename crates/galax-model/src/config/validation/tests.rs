@@ -185,3 +185,22 @@ fn test_domain_uniqueness_is_ascii_case_insensitive() {
     let err = cfg.validate().expect_err("大小写不同的同一域名应判定重复");
     assert_validation_error(err);
 }
+
+#[test]
+fn test_domain_force_https_requires_certificate_id() {
+    let invalid = DomainConfig {
+        host: "secure.example.com".to_string(),
+        certificate_id: None,
+        https_mode: HttpsMode::Force,
+    };
+    assert_validation_error(
+        validate_domain_entity(&invalid).expect_err("强制 HTTPS 缺少证书标识必须校验失败"),
+    );
+
+    let valid = DomainConfig {
+        host: "secure.example.com".to_string(),
+        certificate_id: Some("cert-1".to_string()),
+        https_mode: HttpsMode::Force,
+    };
+    validate_domain_entity(&valid).expect("绑定证书的强制 HTTPS 域名应校验通过");
+}

@@ -9,7 +9,7 @@ mod tests;
 use std::collections::HashSet;
 
 use super::error::ConfigValidationError;
-use super::models::{CertificateConfig, DomainConfig, DynamicConfig, RuntimeConfig};
+use super::models::{CertificateConfig, DomainConfig, DynamicConfig, HttpsMode, RuntimeConfig};
 use crate::plugin::PluginDefinition;
 
 pub use discovery::{validate_discovery_source_entity, validate_discovery_sources};
@@ -107,7 +107,7 @@ fn validate_certificates(certs: &[CertificateConfig]) -> ConfigValidationResult<
     Ok(seen)
 }
 
-/// 实体级校验子集:域名 host 去除空白后非空，且若显式填写了 certificate_id 则不得为空白串。
+/// 实体级校验子集:域名 host 去除空白后非空；启用强制 HTTPS 重定向时必须绑定非空 certificate_id。
 pub fn validate_domain_entity(domain: &DomainConfig) -> ConfigValidationResult<()> {
     if domain.host.trim().is_empty() {
         return Err(validation_err("域名 host 不能为空"));
@@ -117,6 +117,12 @@ pub fn validate_domain_entity(domain: &DomainConfig) -> ConfigValidationResult<(
     {
         return Err(validation_err(format!(
             "域名 [{}] 绑定的 certificate_id 不能为空白字符串",
+            domain.host
+        )));
+    }
+    if domain.https_mode == HttpsMode::Force && domain.certificate_id.is_none() {
+        return Err(validation_err(format!(
+            "域名 [{}] 启用 https_mode=force 时必须绑定 certificate_id",
             domain.host
         )));
     }
