@@ -17,10 +17,12 @@ const DECOMPRESS_OFFLOAD_THRESHOLD: usize = 4096;
 /// 允许的最大解压目标体积超过此值时同样强制卸载到阻塞线程池。
 const DECOMPRESS_MAX_SIZE_OFFLOAD_THRESHOLD: usize = 64 * 1024;
 
-/// 解压失败分类：用于准确区分客户端格式错误（400）与体积/膨胀比超限（413）。
+/// 解压失败分类：用于准确区分客户端格式错误（400）、体积/膨胀比超限（413）与全局预算不足（503）。
+#[derive(Debug, PartialEq, Eq)]
 enum DecompressError {
     PayloadTooLarge(&'static str),
     InvalidStream(&'static str),
+    BudgetExceeded,
 }
 
 impl DecompressError {
@@ -28,33 +30,46 @@ impl DecompressError {
         match self {
             Self::PayloadTooLarge(msg) => (413, "Payload Too Large", msg),
             Self::InvalidStream(msg) => (400, "Bad Request", msg),
+            Self::BudgetExceeded => (
+                503,
+                "Service Unavailable",
+                "网关全局请求体内存预算不足，已拒绝解压请求",
+            ),
         }
     }
 }
 
-/// 统一的有界流式读取辅助函数：限制最大解压字节数与最大膨胀比，消除 Gzip/Brotli/Zstd 重复实现。
+/// 解压有界读取约束参数（收敛多参列表，保证解压期增量占用严格受全局预算控制）。
+struct DecompressLimits<'a> {
+    max_decompressed_size: usize,
+    max_decompression_ratio: usize,
+    budget: &'a BodyMemoryBudget,
+}
+
+/// 统一的有界流式读取辅助函数：限制最大解压字节数、最大膨胀比，并在每次写入前向
+/// `BodyMemoryBudget` 增量预留配额，防止并发压缩炸弹在 `spawn_blocking` 中先分配再记账触发 OOM。
 fn read_bounded<R: Read>(
     mut reader: R,
     input_len: usize,
-    max_decompressed_size: usize,
-    max_decompression_ratio: usize,
+    limits: &DecompressLimits<'_>,
     stream_err: &'static str,
-) -> Result<Vec<u8>, DecompressError> {
+) -> Result<(Vec<u8>, BodyMemoryReservation), DecompressError> {
     let initial_cap = input_len
         .saturating_mul(2)
-        .min(max_decompressed_size)
+        .min(limits.max_decompressed_size)
         .min(64 * 1024);
     let mut output = Vec::with_capacity(initial_cap);
+    let mut reservation = BodyMemoryReservation::new(limits.budget.clone());
     let mut buf = [0u8; 8192];
     let mut total_read: usize = 0;
-    let ratio_limit = input_len.saturating_mul(max_decompression_ratio);
+    let ratio_limit = input_len.saturating_mul(limits.max_decompression_ratio);
 
     loop {
         match reader.read(&mut buf) {
-            Ok(0) => return Ok(output),
+            Ok(0) => return Ok((output, reservation)),
             Ok(n) => {
                 total_read = total_read.saturating_add(n);
-                if total_read > max_decompressed_size {
+                if total_read > limits.max_decompressed_size {
                     return Err(DecompressError::PayloadTooLarge(
                         "解压后请求体超出 max_decompressed_size 限制 (Zip Bomb 防御)",
                     ));
@@ -64,6 +79,9 @@ fn read_bounded<R: Read>(
                         "解压膨胀比例超出 max_decompression_ratio 限制 (Zip Bomb 防御)",
                     ));
                 }
+                if !reservation.try_grow(n) {
+                    return Err(DecompressError::BudgetExceeded);
+                }
                 output.extend_from_slice(&buf[..n]);
             }
             Err(_) => return Err(DecompressError::InvalidStream(stream_err)),
@@ -71,35 +89,18 @@ fn read_bounded<R: Read>(
     }
 }
 
-/// 统一处理解压结果：将解压增量纳入全局 `BodyMemoryBudget` 检查并把租约保留到请求上下文结束。
+/// 统一处理解压结果：将流式解压期间已预留的 `BodyMemoryReservation` 移交请求上下文持有。
 fn apply_decompressed_result(
     algo: DecompressAlgo,
     compressed_len: usize,
-    res: Result<Vec<u8>, DecompressError>,
+    res: Result<(Vec<u8>, BodyMemoryReservation), DecompressError>,
     body: &mut Option<Bytes>,
-    budget: &BodyMemoryBudget,
     ctx: &mut PluginCtx,
 ) -> PluginAction {
     match res {
-        Ok(decompressed) => {
-            let extra = decompressed.len().saturating_sub(compressed_len);
-            if extra > 0 {
-                let Some(reservation) = budget.try_reserve(extra) else {
-                    log::warn!(
-                        "RequestDecompression: 解压后体积 ({} 字节) 超出全局 Body 内存预算",
-                        decompressed.len()
-                    );
-                    return PluginAction::reject_with_reason(
-                        503,
-                        "Service Unavailable",
-                        "网关全局请求体内存预算不足，已拒绝解压请求",
-                        "解压后请求体超出全局 BodyMemoryBudget 预算",
-                    );
-                };
-                // 将增量租约挂载到请求级状态，保障解压后体在后续流水线与转发期间始终计入配额
-                if let Some(state) = ctx.get_state_mut::<RequestDecompressState>() {
-                    state.decompressed_reservation = Some(reservation);
-                }
+        Ok((decompressed, reservation)) => {
+            if let Some(state) = ctx.get_state_mut::<RequestDecompressState>() {
+                state.decompressed_reservation = Some(reservation);
             }
             log::debug!(
                 "RequestDecompression: 成功解压 {:?} 请求体, {} 字节 -> {} 字节",
@@ -127,25 +128,25 @@ fn apply_decompressed_result(
 fn decompress_bytes(
     algo: DecompressAlgo,
     input: &[u8],
-    max_decompressed_size: usize,
-    max_decompression_ratio: usize,
-) -> Result<Vec<u8>, DecompressError> {
+    limits: &DecompressLimits<'_>,
+) -> Result<(Vec<u8>, BodyMemoryReservation), DecompressError> {
     if input.is_empty() {
-        return Ok(Vec::new());
+        return Ok((
+            Vec::new(),
+            BodyMemoryReservation::new(limits.budget.clone()),
+        ));
     }
     match algo {
         DecompressAlgo::Gzip => read_bounded(
             GzDecoder::new(input),
             input.len(),
-            max_decompressed_size,
-            max_decompression_ratio,
+            limits,
             "Gzip 解压解析失败，可能并非合法的 gzip 数据流",
         ),
         DecompressAlgo::Brotli => read_bounded(
             brotli::Decompressor::new(input, 4096),
             input.len(),
-            max_decompressed_size,
-            max_decompression_ratio,
+            limits,
             "Brotli 解压解析失败，可能并非合法的 br 数据流",
         ),
         DecompressAlgo::Zstd => {
@@ -154,8 +155,7 @@ fn decompress_bytes(
             read_bounded(
                 decoder,
                 input.len(),
-                max_decompressed_size,
-                max_decompression_ratio,
+                limits,
                 "Zstd 解压解析失败，可能并非合法的 zstd 数据流",
             )
         }
@@ -191,15 +191,15 @@ impl RequestDecompressionPlugin {
     /// 执行解压并进行安全校验
     #[cfg(test)]
     fn decompress(&self, algo: DecompressAlgo, input: &[u8]) -> Result<Vec<u8>, &'static str> {
-        decompress_bytes(
-            algo,
-            input,
-            self.max_decompressed_size,
-            self.max_decompression_ratio,
-        )
-        .map_err(|e| match e {
-            DecompressError::PayloadTooLarge(msg) | DecompressError::InvalidStream(msg) => msg,
-        })
+        let budget = self.body_budget.get();
+        let limits = DecompressLimits {
+            max_decompressed_size: self.max_decompressed_size,
+            max_decompression_ratio: self.max_decompression_ratio,
+            budget: &budget,
+        };
+        decompress_bytes(algo, input, &limits)
+            .map(|(output, _reservation)| output)
+            .map_err(|e| e.status_and_code().2)
     }
 }
 
@@ -270,6 +270,14 @@ impl GatewayPlugin for RequestDecompressionPlugin {
         }
 
         if let Some(hint) = crate::parse_content_length(&req_header.headers) {
+            if hint > self.max_decompressed_size {
+                return HookOutput::Ready(Ok(PluginAction::reject_with_reason(
+                    413,
+                    "Payload Too Large",
+                    "压缩请求体体积已超出 max_decompressed_size 上限",
+                    "请求头 Content-Length 超出 RequestDecompression 解压体积上限",
+                )));
+            }
             ctx.hint_request_body_capacity(hint);
         }
         // 延迟到 upstream_request_filter 移除上游头部，避免破坏 Pingora 下游 BodyReader 长度计算
@@ -328,8 +336,15 @@ impl GatewayPlugin for RequestDecompressionPlugin {
             "RequestDecompression",
             "等待解压阻塞任务",
             offload,
-            move || decompress_bytes(algo, &compressed_bytes, max_size, max_ratio),
-            move |res| apply_decompressed_result(algo, compressed_len, res, body, &budget, ctx),
+            move || {
+                let limits = DecompressLimits {
+                    max_decompressed_size: max_size,
+                    max_decompression_ratio: max_ratio,
+                    budget: &budget,
+                };
+                decompress_bytes(algo, &compressed_bytes, &limits)
+            },
+            move |res| apply_decompressed_result(algo, compressed_len, res, body, ctx),
         )
     }
 }
@@ -467,5 +482,28 @@ mod tests {
             );
         }
         assert_eq!(budget.used_bytes(), 0, "请求上下文析构后配额必须完整归还");
+    }
+
+    #[test]
+    fn test_streaming_decompress_aborts_immediately_when_budget_exceeded() {
+        let raw_payload = vec![b'B'; 64 * 1024];
+        let mut encoder = GzEncoder::new(Vec::new(), GzLevel::best());
+        encoder.write_all(&raw_payload).unwrap();
+        let compressed = encoder.finish().unwrap();
+
+        let tight_budget = BodyMemoryBudget::new(16 * 1024);
+        let limits = DecompressLimits {
+            max_decompressed_size: 1024 * 1024,
+            max_decompression_ratio: 1000,
+            budget: &tight_budget,
+        };
+        let err = decompress_bytes(DecompressAlgo::Gzip, &compressed, &limits)
+            .expect_err("流式解压超出全局预算时必须中途立即中止");
+        assert_eq!(err, DecompressError::BudgetExceeded);
+        assert_eq!(
+            tight_budget.used_bytes(),
+            0,
+            "解压中止后已预留的增量配额必须立即归还"
+        );
     }
 }
