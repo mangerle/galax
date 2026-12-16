@@ -137,10 +137,20 @@ impl SubscribeBackend for NacosBackend {
 
     async fn list_services(&self) -> DiscoveryResult<Vec<String>> {
         const PAGE_SIZE: i32 = 1000;
+        const MAX_PAGES: i32 = 200;
         let naming = self.naming_service().await?.clone();
         let mut all = Vec::new();
         let mut page = 1;
         loop {
+            if page > MAX_PAGES {
+                log::warn!(
+                    "Nacos 源 [{}] 服务列表分页达到上限 ({} 页)，提前截断返回当前 {} 个服务",
+                    self.id,
+                    MAX_PAGES,
+                    all.len()
+                );
+                break;
+            }
             let list = tokio::time::timeout(
                 NACOS_OP_TIMEOUT,
                 naming.get_service_list(page, PAGE_SIZE, Some(self.group_name.clone())),
@@ -164,8 +174,9 @@ impl SubscribeBackend for NacosBackend {
                 )
             })?;
             let names = list.0;
-            all.extend(names.iter().cloned());
-            if names.len() < PAGE_SIZE as usize {
+            let page_len = names.len();
+            all.extend(names);
+            if page_len < PAGE_SIZE as usize {
                 break;
             }
             page += 1;

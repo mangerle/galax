@@ -34,9 +34,7 @@ impl EurekaDiscoveryClient {
             return Err(EurekaFetchError::NoUrls);
         }
         let start_idx = active_url_index.load(Ordering::Relaxed);
-        let mut last_err = EurekaFetchError::AllUnavailable {
-            details: "尚未尝试任何 URL".to_string(),
-        };
+        let mut errors = Vec::with_capacity(total);
 
         for offset in 0..total {
             let idx = (start_idx + offset) % total;
@@ -79,18 +77,11 @@ impl EurekaDiscoveryClient {
                     }
                     bytes.extend_from_slice(&chunk);
                 }
-                tokio::task::spawn_blocking(move || {
-                    let text = std::str::from_utf8(&bytes).map_err(|error| {
-                        EurekaFetchError::InvalidUtf8 {
-                            details: error.to_string(),
-                        }
-                    })?;
-                    parse_eureka_json(text)
-                })
-                .await
-                .map_err(|error| EurekaFetchError::Decode {
-                    details: format!("Eureka JSON 解析任务异常退出: {error}"),
-                })?
+                tokio::task::spawn_blocking(move || parse_eureka_json_bytes(&bytes))
+                    .await
+                    .map_err(|error| EurekaFetchError::Decode {
+                        details: format!("Eureka JSON 解析任务异常退出: {error}"),
+                    })?
             }
             .await;
 
@@ -107,22 +98,32 @@ impl EurekaDiscoveryClient {
                     return Ok((hash, map));
                 }
                 Err(error) => {
-                    last_err = EurekaFetchError::AllUnavailable {
-                        details: format!("请求或解析 Eureka URL [{url}] 失败: {error}"),
-                    };
+                    errors.push(format!("[{url}] 失败: {error}"));
                 }
             }
         }
-        Err(last_err)
+        Err(EurekaFetchError::AllUnavailable {
+            details: errors.join("; "),
+        })
     }
 }
 
-/// 解析 Eureka 官方 JSON 文本并转化为标准的 ServiceInstance 字典
-pub(crate) fn parse_eureka_json(json_text: &str) -> FetchAppsResult {
+/// 从原始 UTF-8 字节流直接反序列化 Eureka JSON，跳过多余的二次字符串验证扫描。
+fn parse_eureka_json_bytes(json_bytes: &[u8]) -> FetchAppsResult {
     let root: EurekaResponseRoot =
-        serde_json::from_str(json_text).map_err(|error| EurekaFetchError::Decode {
+        serde_json::from_slice(json_bytes).map_err(|error| EurekaFetchError::Decode {
             details: error.to_string(),
         })?;
+    map_eureka_root(root)
+}
+
+/// 解析 Eureka 官方 JSON 文本并转化为标准的 ServiceInstance 字典
+#[cfg(test)]
+pub(crate) fn parse_eureka_json(json_text: &str) -> FetchAppsResult {
+    parse_eureka_json_bytes(json_text.as_bytes())
+}
+
+fn map_eureka_root(root: EurekaResponseRoot) -> FetchAppsResult {
     let hashcode = root.applications.apps_hashcode;
     let mut map: HashMap<String, Vec<ServiceInstance>> = HashMap::new();
 

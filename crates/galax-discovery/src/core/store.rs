@@ -114,7 +114,18 @@ impl SnapshotStore {
     /// 订阅者收到空快照并清空负载均衡池。
     pub(crate) fn apply_all(&self, raw: HashMap<String, Vec<ServiceInstance>>) -> Vec<String> {
         let _guard = self.write_lock.lock();
-        let current = self.map.load_full();
+        let current = self.map.load();
+        // 快路径：无变更时零 HashMap 分配与零 Arc/String 克隆直接短路返回
+        if raw.len() == current.len()
+            && raw.iter().all(|(service_name, instances)| {
+                current
+                    .get(service_name)
+                    .is_some_and(|old| instances_equal_raw(old, instances))
+            })
+        {
+            return Vec::new();
+        }
+
         let mut changed = Vec::new();
         let mut next = HashMap::with_capacity(raw.len().max(current.len()));
 

@@ -19,9 +19,6 @@ pub(crate) enum EurekaFetchError {
     /// 响应体超过安全上限。
     #[error("Eureka 响应体超过 {limit} 字节上限，已拒绝解析")]
     BodyTooLarge { limit: usize },
-    /// 响应体不是合法 UTF-8。
-    #[error("Eureka 响应体不是合法 UTF-8: {details}")]
-    InvalidUtf8 { details: String },
     /// JSON 反序列化失败。
     #[error("解码 Eureka JSON 响应失败: {details}")]
     Decode { details: String },
@@ -38,9 +35,7 @@ impl EurekaFetchError {
             | Self::Request { .. }
             | Self::Status { .. }
             | Self::AllUnavailable { .. } => DiscoveryErrorKind::Unavailable,
-            Self::BodyTooLarge { .. } | Self::InvalidUtf8 { .. } | Self::Decode { .. } => {
-                DiscoveryErrorKind::Protocol
-            }
+            Self::BodyTooLarge { .. } | Self::Decode { .. } => DiscoveryErrorKind::Protocol,
         }
     }
 }

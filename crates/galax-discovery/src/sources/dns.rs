@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -102,7 +103,7 @@ impl DnsDiscoveryClient {
         let want_v4 = ip_version != IpVersion::Ipv6;
         let want_v6 = ip_version != IpVersion::Ipv4;
 
-        let mut seen = HashSet::new();
+        let mut seen: HashSet<IpAddr> = HashSet::new();
         let mut instances = Vec::new();
         for addr in lookup {
             let is_v4 = addr.is_ipv4();
@@ -112,10 +113,10 @@ impl DnsDiscoveryClient {
             if !is_v4 && !want_v6 {
                 continue;
             }
-            let ip = addr.ip().to_string();
-            if !seen.insert(ip.clone()) {
+            if !seen.insert(addr.ip()) {
                 continue;
             }
+            let ip = addr.ip().to_string();
             instances.push(ServiceInstance {
                 instance_id: ServiceInstance::default_instance_id(&ip, lookup_port, service_name),
                 service_name: service_name.to_string(),
