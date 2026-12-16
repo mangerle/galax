@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use crate::route::{Route, normalize_host};
+use crate::route::{MethodMask, Route, normalize_host};
 
 use super::bucket::{HostBucket, LeafBucket, request_lookup_shards};
 use super::fallback::match_fallback_path;
@@ -16,6 +16,7 @@ pub(super) type BucketMatch<'a, T> = (&'a Arc<RouteEntry<T>>, Vec<(String, Strin
 struct MatchRequest<'a> {
     path: &'a str,
     method: &'a str,
+    method_bit: Option<u16>,
     need_params: bool,
     skip_host_check: bool,
     best_order: i32,
@@ -179,6 +180,7 @@ where
     F: FnMut(&str, &mut dyn FnMut(&str) -> bool),
 {
     route.matches_predicates_borrowed_ext(
+        req.method_bit,
         req.method,
         get_headers,
         |q_name, check| query.matches(q_name, check),
@@ -263,6 +265,7 @@ impl RequestHosts {
 struct RequestMeta<'a> {
     path: &'a str,
     method: &'a str,
+    method_bit: Option<u16>,
     need_params: bool,
 }
 
@@ -300,6 +303,7 @@ where
         let req = MatchRequest {
             path: self.request.path,
             method: self.request.method,
+            method_bit: self.request.method_bit,
             need_params: self.request.need_params,
             skip_host_check,
             best_order: self.best_order,
@@ -355,11 +359,13 @@ pub(super) fn match_across_buckets<'a, T, F>(
 where
     F: FnMut(&str, &mut dyn FnMut(&str) -> bool),
 {
+    let method_bit = MethodMask::method_bit(method);
     let mut matcher = RequestMatcher::new(
         registry,
         RequestMeta {
             path,
             method,
+            method_bit,
             need_params,
         },
         query_str,

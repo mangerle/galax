@@ -17,27 +17,22 @@ pub(crate) struct MethodMask {
 impl MethodMask {
     const MATCH_ALL_BIT: u16 = 1 << 15;
 
-    fn method_bit(method: &str) -> Option<u16> {
-        if method.eq_ignore_ascii_case("GET") {
-            Some(1 << 0)
-        } else if method.eq_ignore_ascii_case("POST") {
-            Some(1 << 1)
-        } else if method.eq_ignore_ascii_case("PUT") {
-            Some(1 << 2)
-        } else if method.eq_ignore_ascii_case("DELETE") {
-            Some(1 << 3)
-        } else if method.eq_ignore_ascii_case("PATCH") {
-            Some(1 << 4)
-        } else if method.eq_ignore_ascii_case("HEAD") {
-            Some(1 << 5)
-        } else if method.eq_ignore_ascii_case("OPTIONS") {
-            Some(1 << 6)
-        } else if method.eq_ignore_ascii_case("CONNECT") {
-            Some(1 << 7)
-        } else if method.eq_ignore_ascii_case("TRACE") {
-            Some(1 << 8)
-        } else {
-            None
+    /// 将标准 HTTP 方法快速映射为位掩码单比特（按长度与首字节一次分派，避免串行扫描）。
+    #[inline]
+    pub(crate) fn method_bit(method: &str) -> Option<u16> {
+        let bytes = method.as_bytes();
+        let first = bytes.first()?.to_ascii_uppercase();
+        match (bytes.len(), first) {
+            (3, b'G') if method.eq_ignore_ascii_case("GET") => Some(1 << 0),
+            (3, b'P') if method.eq_ignore_ascii_case("PUT") => Some(1 << 2),
+            (4, b'P') if method.eq_ignore_ascii_case("POST") => Some(1 << 1),
+            (4, b'H') if method.eq_ignore_ascii_case("HEAD") => Some(1 << 5),
+            (5, b'P') if method.eq_ignore_ascii_case("PATCH") => Some(1 << 4),
+            (5, b'T') if method.eq_ignore_ascii_case("TRACE") => Some(1 << 8),
+            (6, b'D') if method.eq_ignore_ascii_case("DELETE") => Some(1 << 3),
+            (7, b'O') if method.eq_ignore_ascii_case("OPTIONS") => Some(1 << 6),
+            (7, b'C') if method.eq_ignore_ascii_case("CONNECT") => Some(1 << 7),
+            _ => None,
         }
     }
 
@@ -60,12 +55,13 @@ impl MethodMask {
         Self { bits, extra }
     }
 
+    /// 使用路由匹配入口一次性预解析的 `method_bit` 执行 O(1) 位掩码判定。
     #[inline]
-    fn matches(&self, method: &str) -> bool {
+    fn matches_preparsed(&self, method_bit: Option<u16>, method: &str) -> bool {
         if (self.bits & Self::MATCH_ALL_BIT) != 0 {
             return true;
         }
-        if let Some(bit) = Self::method_bit(method)
+        if let Some(bit) = method_bit
             && (self.bits & bit) != 0
         {
             return true;
@@ -269,6 +265,7 @@ impl Route {
     /// 仅允许注册中心内部匹配器调用，禁止外泄为公共接口以免绕过 Host 安全边界。
     pub(crate) fn matches_predicates_borrowed_ext<FH, FQ>(
         &self,
+        method_bit: Option<u16>,
         method: &str,
         mut get_headers: FH,
         mut match_query_param: FQ,
@@ -278,8 +275,8 @@ impl Route {
         FH: FnMut(&str, &mut dyn FnMut(&str) -> bool),
         FQ: FnMut(&str, &mut dyn FnMut(&str) -> bool) -> bool,
     {
-        // 1. Method 断言校验 (位掩码 O(1) 判定)
-        if !self.method_mask.matches(method) {
+        // 1. Method 断言校验 (使用入口预解析的位掩码执行 O(1) 判定)
+        if !self.method_mask.matches_preparsed(method_bit, method) {
             return false;
         }
 
