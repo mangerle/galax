@@ -189,7 +189,7 @@ pub(super) async fn run_lb_watch_task(params: LbWatchTaskParams) {
                     svc,
                     new_instances.len()
                 );
-                lb.update_instances_snapshot(&new_instances);
+                lb.update_instances_snapshot_off_thread(new_instances).await;
             }
             Err(_) => {
                 if shutdown.is_cancelled() {

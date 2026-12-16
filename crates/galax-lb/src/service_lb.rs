@@ -289,6 +289,39 @@ impl ServiceLoadBalancer {
             .collect()
     }
 
+    /// 在阻塞线程池应用全量实例快照更新，避免大集群选择器/健康映射重编占用 Tokio 工作线程。
+    ///
+    /// # 设计原理（Why）
+    /// 发现推送（如 Nacos 高频变更）触发的 `update_instances_snapshot` 会同步构建节点表、
+    /// 主动健康映射、被动状态清理并重编选择器与历史策略视图；大集群下 CPU 开销可观，
+    /// 直接在异步 watch 任务中执行会阻塞 Tokio worker，故统一卸载到阻塞线程池。
+    pub(crate) async fn update_instances_snapshot_off_thread(
+        self: &Arc<Self>,
+        new_instances: Arc<[Arc<ServiceInstance>]>,
+    ) {
+        let lb = Arc::clone(self);
+        let service_name = self.service_name.clone();
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            lb.update_instances_snapshot(new_instances.as_ref());
+        })
+        .await
+        {
+            if error.is_panic() {
+                log::error!(
+                    "服务 [{}] 实例快照后台更新任务发生 panic: {:?}",
+                    service_name,
+                    error
+                );
+            } else {
+                log::warn!(
+                    "服务 [{}] 实例快照后台更新任务异常退出: {:?}",
+                    service_name,
+                    error
+                );
+            }
+        }
+    }
+
     /// 记录一次上游请求的被动健康检查结果（Outlier Detection）。
     ///
     /// 热路径仅更新分片原子状态并在触发摘除/恢复时置位脏标记，不在此处同步重编
@@ -762,5 +795,24 @@ mod tests {
         let healthy = lb.healthy_instances();
         assert_eq!(healthy.len(), 1);
         assert_eq!(healthy[0].instance_id, "b");
+    }
+
+    #[tokio::test]
+    async fn test_update_instances_snapshot_off_thread_applies_snapshot() {
+        let lb = Arc::new(ServiceLoadBalancer::new(
+            "svc".to_string(),
+            vec![mk_inst("a", 8081)],
+            LbPolicy::RoundRobin,
+            None,
+        ));
+        let snapshot: Arc<[Arc<ServiceInstance>]> =
+            vec![Arc::new(mk_inst("a", 8081)), Arc::new(mk_inst("b", 8082))].into();
+        lb.update_instances_snapshot_off_thread(snapshot).await;
+        let ids: Vec<String> = lb
+            .healthy_instances()
+            .into_iter()
+            .map(|inst| inst.instance_id.clone())
+            .collect();
+        assert_eq!(ids, vec!["a".to_string(), "b".to_string()]);
     }
 }
