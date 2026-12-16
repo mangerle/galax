@@ -5,8 +5,10 @@ use std::sync::Arc;
 use axum::{Json, extract::State};
 
 use super::super::common::*;
-use super::{issue_login_response, record_auth_audit, resolve_gateway_listen_info};
-use crate::models::{LoginResponse, SetupRequest, UserRole};
+use super::{
+    IssueLoginParams, issue_login_response, record_auth_audit, resolve_gateway_listen_info,
+};
+use crate::models::{INITIAL_TOKEN_VERSION, LoginResponse, SetupRequest, UserRole};
 use crate::service::AppState;
 
 /// 查询控制台初始化状态。前端据此判断显示引导页或登录页。
@@ -54,12 +56,13 @@ pub async fn setup_init_handler(
     )
     .await;
     let (proto, port) = resolve_gateway_listen_info(&state).await;
-    issue_login_response(
-        &payload.username,
-        UserRole::Admin,
-        false,
-        &state.jwt_encoding_key,
-        &proto,
-        port,
-    )
+    issue_login_response(IssueLoginParams {
+        username: &payload.username,
+        role: UserRole::Admin,
+        token_version: INITIAL_TOKEN_VERSION,
+        remember: false,
+        encoding_key: &state.jwt_encoding_key,
+        gateway_protocol: &proto,
+        gateway_port: port,
+    })
 }

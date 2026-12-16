@@ -38,6 +38,8 @@ pub struct AppState {
     pub(crate) jwt_validation: Validation,
     /// 首次初始化并发闸(限制 setup/init 并发,缓解 argon2 哈希 DoS)
     pub(crate) setup_semaphore: Arc<Semaphore>,
+    /// 登录 Argon2 验签并发闸（防止高频多用户名登录打满阻塞线程池与 CPU）
+    pub(crate) login_argon2_semaphore: Arc<Semaphore>,
     /// 节点内部接口与心跳共享令牌
     pub(crate) node_token: String,
     service_app: ServiceApplication,
@@ -94,6 +96,7 @@ impl AppState {
             jwt_decoding_key: init.jwt_decoding_key,
             jwt_validation: init.jwt_validation,
             setup_semaphore: Arc::new(Semaphore::new(1)),
+            login_argon2_semaphore: Arc::new(Semaphore::new(8)),
             node_token: init.node_token,
             service_app,
             discovery_app,

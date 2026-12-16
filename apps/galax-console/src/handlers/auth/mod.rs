@@ -30,33 +30,45 @@ pub struct Claims {
     pub sub: String,
     /// 用户角色,用于接口鉴权
     pub role: UserRole,
+    /// 令牌版本号（与数据库 `console_users.token_version` 精确比对，消除秒级时间戳竞态并支持主动登出）
+    #[serde(default)]
+    pub tv: i64,
     /// 鉴权到期时间戳(Unix 秒)
     pub exp: u64,
     /// 签发时间戳(Unix 秒)
     pub iat: u64,
 }
 
+/// 签发登录会话响应参数对象。
+pub(super) struct IssueLoginParams<'a> {
+    pub username: &'a str,
+    pub role: UserRole,
+    pub token_version: i64,
+    pub remember: bool,
+    pub encoding_key: &'a EncodingKey,
+    pub gateway_protocol: &'a str,
+    pub gateway_port: u16,
+}
+
 /// 签发 JWT 并组装登录成功响应(登录与首次初始化共用)。
-fn issue_login_response(
-    username: &str,
-    role: UserRole,
-    remember: bool,
-    encoding_key: &EncodingKey,
-    gateway_protocol: &str,
-    gateway_port: u16,
-) -> ApiResult<LoginResponse> {
+fn issue_login_response(params: IssueLoginParams<'_>) -> ApiResult<LoginResponse> {
     let now = now_secs();
-    let ttl_secs = session_ttl(remember).as_secs();
+    let ttl_secs = session_ttl(params.remember).as_secs();
     let claims = Claims {
-        sub: username.to_string(),
-        role,
+        sub: params.username.to_string(),
+        role: params.role,
+        tv: params.token_version,
         exp: now + ttl_secs,
         iat: now,
     };
-    let token = encode(&Header::default(), &claims, encoding_key)
+    let token = encode(&Header::default(), &claims, params.encoding_key)
         .map_err(|e| ApiError::internal("控制台内部错误: 无法签发会话 Token", e))?;
-    let user_info =
-        UserInfo::from_username_and_role(username, role, gateway_protocol, gateway_port);
+    let user_info = UserInfo::from_username_and_role(
+        params.username,
+        params.role,
+        params.gateway_protocol,
+        params.gateway_port,
+    );
     ok_json(LoginResponse {
         token,
         user: user_info,

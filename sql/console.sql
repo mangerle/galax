@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS console_users (
     username_lower VARCHAR(64)  NOT NULL,
     role           VARCHAR(16)  NOT NULL,
     password_hash  VARCHAR(255) NOT NULL,
+    token_version  BIGINT       NOT NULL DEFAULT 1,
     created_at     BIGINT       NOT NULL,
     updated_at     BIGINT       NOT NULL,
     UNIQUE KEY uk_console_users_username_lower (username_lower)

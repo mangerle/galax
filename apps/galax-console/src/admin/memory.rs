@@ -9,7 +9,7 @@ use super::{
     AdminError, AdminResult, AuditLogEntry, AuditLogStore, LoginLimitStore, NODE_ONLINE_TTL_SECS,
     NewAuditLog, NodeRecord, NodeRegistration, NodeRegistryStore, UserStore, normalize_username,
 };
-use crate::models::{UserDefinition, UserRole};
+use crate::models::{INITIAL_TOKEN_VERSION, UserDefinition, UserRole};
 
 const LOGIN_WINDOW_SECS: i64 = 300;
 const USERNAME_MAX_FAILURES: i64 = 30;
@@ -79,6 +79,7 @@ impl UserStore for MemoryAdminStore {
             username: username.to_string(),
             role,
             password_hash: password_hash.to_string(),
+            token_version: INITIAL_TOKEN_VERSION,
             created_at: now,
             updated_at: now,
         });
@@ -118,6 +119,7 @@ impl UserStore for MemoryAdminStore {
         if let Some(role) = role {
             state.users[index].role = role;
         }
+        state.users[index].token_version = state.users[index].token_version.saturating_add(1);
         state.users[index].updated_at = now;
         Ok(())
     }
@@ -159,6 +161,7 @@ impl UserStore for MemoryAdminStore {
             username: username.to_string(),
             role: UserRole::Admin,
             password_hash: password_hash.to_string(),
+            token_version: INITIAL_TOKEN_VERSION,
             created_at: now,
             updated_at: now,
         });
@@ -179,6 +182,20 @@ impl UserStore for MemoryAdminStore {
             return Err(AdminError::NotFound(format!("用户 [{username}] 不存在")));
         };
         user.password_hash = password_hash.to_string();
+        user.token_version = user.token_version.saturating_add(1);
+        user.updated_at = now;
+        Ok(())
+    }
+    async fn revoke_tokens(&self, username: &str, now: i64) -> AdminResult<()> {
+        let mut state = self.state.lock();
+        let Some(user) = state
+            .users
+            .iter_mut()
+            .find(|user| user.username.eq_ignore_ascii_case(username))
+        else {
+            return Err(AdminError::NotFound(format!("用户 [{username}] 不存在")));
+        };
+        user.token_version = user.token_version.saturating_add(1);
         user.updated_at = now;
         Ok(())
     }

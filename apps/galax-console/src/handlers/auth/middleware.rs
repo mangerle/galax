@@ -38,12 +38,12 @@ pub async fn auth_middleware(
 
     match decode::<Claims>(&token, &state.jwt_decoding_key, &state.jwt_validation) {
         Ok(token_data) => {
-            // 撤销语义:被删除的用户、被降级的管理员、以及改密前的旧 token 在有效期内
-            // 不得继续生效。回查管理端数据库中的用户存在性、角色与最后更新时间(updated_at)。
+            // 撤销语义:被删除的用户、被降级的管理员、改密或主动登出前的旧 token 在有效期内
+            // 不得继续生效。回查管理端数据库中的用户存在性、角色与单调递增令牌版本号(token_version)。
             let username = token_data.claims.sub;
             let role = token_data.claims.role;
-            let iat = token_data.claims.iat;
-            let still_valid = check_user_valid(&state, &username, role, iat).await;
+            let token_version = token_data.claims.tv;
+            let still_valid = check_user_valid(&state, &username, role, token_version).await;
             if !still_valid {
                 return unauthorized("账号不存在、已改密或权限已变更,请重新登录");
             }
@@ -88,16 +88,21 @@ pub async fn auth_middleware(
     }
 }
 
-/// 校验用户记录与令牌声明是否一致（存在、角色未变、且签发时刻不早于最近改密/改角色时间）。
-fn is_user_record_valid(user: Option<&UserDefinition>, role: UserRole, iat: u64) -> bool {
-    user.is_some_and(|user| user.role == role && (iat as i64) >= user.updated_at)
+/// 校验用户记录与令牌声明是否一致（存在、角色未变、且令牌版本号精确匹配）。
+fn is_user_record_valid(user: Option<&UserDefinition>, role: UserRole, token_version: i64) -> bool {
+    user.is_some_and(|user| user.role == role && user.token_version == token_version)
 }
 
-/// 鉴权回查管理端数据库：管理请求 QPS 低，直接查库保证删除/改密/降级后尽快失效。
+/// 鉴权回查管理端数据库：管理请求 QPS 低，直接查库保证删除/改密/降级/登出后即时失效。
 /// 数据库故障时按 fail-closed 拒绝放行并递增指标，防止异常期间旧令牌绕过撤销检查。
-async fn check_user_valid(state: &Arc<AppState>, username: &str, role: UserRole, iat: u64) -> bool {
+async fn check_user_valid(
+    state: &Arc<AppState>,
+    username: &str,
+    role: UserRole,
+    token_version: i64,
+) -> bool {
     match state.user_store.find_user(username).await {
-        Ok(user) => is_user_record_valid(user.as_ref(), role, iat),
+        Ok(user) => is_user_record_valid(user.as_ref(), role, token_version),
         Err(error) => {
             log::error!("鉴权回查管理端数据库失败，按 fail-closed 策略拒绝放行: {error}");
             state.metrics.record_auth_fail_closed();
@@ -122,23 +127,23 @@ pub async fn require_admin(
 mod tests {
     use super::*;
 
-    fn sample_user(updated_at: i64) -> UserDefinition {
+    fn sample_user(token_version: i64) -> UserDefinition {
         UserDefinition {
             username: "Admin".to_string(),
             role: UserRole::Admin,
             password_hash: "$argon2id$dummy".to_string(),
+            token_version,
             created_at: 1000,
-            updated_at,
+            updated_at: 1000,
         }
     }
 
     #[test]
-    fn test_is_user_record_valid_revokes_token_issued_before_password_change() {
-        let user = sample_user(2000);
-        assert!(!is_user_record_valid(Some(&user), UserRole::Admin, 1999));
-        assert!(is_user_record_valid(Some(&user), UserRole::Admin, 2000));
-        assert!(is_user_record_valid(Some(&user), UserRole::Admin, 2001));
-        assert!(!is_user_record_valid(Some(&user), UserRole::User, 2001));
-        assert!(!is_user_record_valid(None, UserRole::Admin, 2001));
+    fn test_is_user_record_valid_revokes_token_by_token_version() {
+        let user = sample_user(2);
+        assert!(!is_user_record_valid(Some(&user), UserRole::Admin, 1));
+        assert!(is_user_record_valid(Some(&user), UserRole::Admin, 2));
+        assert!(!is_user_record_valid(Some(&user), UserRole::User, 2));
+        assert!(!is_user_record_valid(None, UserRole::Admin, 2));
     }
 }

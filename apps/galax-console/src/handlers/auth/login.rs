@@ -8,7 +8,9 @@ use axum::{
 };
 
 use super::super::common::*;
-use super::{issue_login_response, record_auth_audit, resolve_gateway_listen_info};
+use super::{
+    IssueLoginParams, issue_login_response, record_auth_audit, resolve_gateway_listen_info,
+};
 use crate::application::security::{dummy_argon2_verify, now_secs, verify_password};
 use crate::models::{LoginRequest, LoginResponse, UserInfo};
 use crate::service::AppState;
@@ -39,6 +41,11 @@ pub async fn login_handler(
         return Err(ApiError::too_many_requests("登录尝试过于频繁,请稍后再试"));
     }
 
+    let _argon2_permit = state
+        .login_argon2_semaphore
+        .try_acquire()
+        .map_err(|_| ApiError::too_many_requests("登录校验并发繁忙,请稍后再试"))?;
+
     let user = state
         .user_store
         .find_user(&payload.username)
@@ -48,6 +55,7 @@ pub async fn login_handler(
         Some(user)
             if verify_password(payload.password.clone(), user.password_hash.clone()).await =>
         {
+            drop(_argon2_permit);
             if let Err(error) = state
                 .login_limit_store
                 .clear_login_limits(&user.username, client_ip.as_deref())
@@ -65,14 +73,15 @@ pub async fn login_handler(
             )
             .await;
             let (proto, port) = resolve_gateway_listen_info(&state).await;
-            issue_login_response(
-                &user.username,
-                user.role,
-                payload.remember,
-                &state.jwt_encoding_key,
-                &proto,
-                port,
-            )
+            issue_login_response(IssueLoginParams {
+                username: &user.username,
+                role: user.role,
+                token_version: user.token_version,
+                remember: payload.remember,
+                encoding_key: &state.jwt_encoding_key,
+                gateway_protocol: &proto,
+                gateway_port: port,
+            })
         }
         // 用户不存在与密码错误返回相同消息，防止用户名枚举；两条失败路径都恰好执行一次
         // argon2 验证（用户不存在时使用固定盐 dummy 验证），避免时延区分用户是否存在。
@@ -116,8 +125,16 @@ async fn record_login_failure(state: &Arc<AppState>, username: &str, ip: Option<
     }
 }
 
-/// 登出:无状态客户端登出（客户端清除 Token 即可）。
-pub async fn logout_handler() -> ApiResult<()> {
+/// 登出:递增用户令牌版本号，立即撤销服务端该用户全部既有 JWT 会话。
+pub async fn logout_handler(
+    State(state): State<Arc<AppState>>,
+    Extension(current): Extension<CurrentUser>,
+) -> ApiResult<()> {
+    state
+        .user_store
+        .revoke_tokens(&current.username, now_secs() as i64)
+        .await
+        .map_err(|error| ApiError::internal("撤销用户会话令牌失败", error))?;
     ok_json(())
 }
 

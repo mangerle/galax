@@ -11,12 +11,22 @@ pub enum UserRole {
     User,
 }
 
+/// 初始令牌版本号。
+pub const INITIAL_TOKEN_VERSION: i64 = 1;
+
+fn default_token_version() -> i64 {
+    INITIAL_TOKEN_VERSION
+}
+
 /// 管理端用户记录（由独立管理端数据库持久化）。
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserDefinition {
     pub username: String,
     pub role: UserRole,
     pub password_hash: String,
+    /// 单调递增的会话令牌版本号：改密、改角色、主动登出时递增，用于无竞态精确撤销旧 JWT。
+    #[serde(default = "default_token_version")]
+    pub token_version: i64,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -28,6 +38,7 @@ impl Debug for UserDefinition {
             .field("username", &self.username)
             .field("role", &self.role)
             .field("password_hash", &"******")
+            .field("token_version", &self.token_version)
             .field("created_at", &self.created_at)
             .field("updated_at", &self.updated_at)
             .finish()

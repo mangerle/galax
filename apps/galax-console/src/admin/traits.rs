@@ -43,6 +43,8 @@ pub(crate) trait UserStore: Send + Sync {
         password_hash: &str,
         now: i64,
     ) -> AdminResult<()>;
+    /// 递增用户令牌版本号，立即撤销该用户所有既有会话 JWT（用于主动登出）。
+    async fn revoke_tokens(&self, username: &str, now: i64) -> AdminResult<()>;
 }
 
 /// 登录失败共享限流存储契约。

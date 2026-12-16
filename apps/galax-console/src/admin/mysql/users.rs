@@ -21,9 +21,9 @@ impl UserStore for MysqlAdminStore {
     }
 
     async fn list_users(&self) -> Result<Vec<UserDefinition>, AdminError> {
-        let rows: Vec<(String, String, String, i64, i64)> = run_db("查询用户列表", async {
+        let rows: Vec<(String, String, String, i64, i64, i64)> = run_db("查询用户列表", async {
             sqlx::query_as(
-                "SELECT username, role, password_hash, created_at, updated_at FROM console_users ORDER BY username",
+                "SELECT username, role, password_hash, token_version, created_at, updated_at FROM console_users ORDER BY username",
             )
             .fetch_all(&self.pool)
             .await
@@ -34,9 +34,9 @@ impl UserStore for MysqlAdminStore {
 
     async fn find_user(&self, username: &str) -> Result<Option<UserDefinition>, AdminError> {
         let lower = normalize_username(username);
-        let row: Option<(String, String, String, i64, i64)> = run_db("查询用户", async {
+        let row: Option<(String, String, String, i64, i64, i64)> = run_db("查询用户", async {
             sqlx::query_as(
-                "SELECT username, role, password_hash, created_at, updated_at FROM console_users WHERE username_lower = ?",
+                "SELECT username, role, password_hash, token_version, created_at, updated_at FROM console_users WHERE username_lower = ?",
             )
             .bind(lower)
             .fetch_optional(&self.pool)
@@ -57,7 +57,7 @@ impl UserStore for MysqlAdminStore {
         let result = tokio::time::timeout(
             ADMIN_DB_TIMEOUT,
             sqlx::query(
-                "INSERT INTO console_users (username, username_lower, role, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO console_users (username, username_lower, role, password_hash, token_version, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)",
             )
             .bind(username)
             .bind(&lower)
@@ -111,7 +111,7 @@ impl UserStore for MysqlAdminStore {
             let next_hash = password_hash.unwrap_or(target.2.as_str());
             let next_role = role.map(role_to_str).unwrap_or(target.1.as_str());
             sqlx::query(
-                "UPDATE console_users SET password_hash = ?, role = ?, updated_at = ? WHERE username_lower = ?",
+                "UPDATE console_users SET password_hash = ?, role = ?, token_version = token_version + 1, updated_at = ? WHERE username_lower = ?",
             )
             .bind(next_hash)
             .bind(next_role)
@@ -184,7 +184,7 @@ impl UserStore for MysqlAdminStore {
                 )));
             }
             sqlx::query(
-                "INSERT INTO console_users (username, username_lower, role, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO console_users (username, username_lower, role, password_hash, token_version, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)",
             )
             .bind(username)
             .bind(&lower)
@@ -213,7 +213,7 @@ impl UserStore for MysqlAdminStore {
         let lower = normalize_username(username);
         let result = run_db("修改用户密码", async {
             sqlx::query(
-                "UPDATE console_users SET password_hash = ?, updated_at = ? WHERE username_lower = ?",
+                "UPDATE console_users SET password_hash = ?, token_version = token_version + 1, updated_at = ? WHERE username_lower = ?",
             )
             .bind(password_hash)
             .bind(now)
@@ -227,14 +227,33 @@ impl UserStore for MysqlAdminStore {
         }
         Ok(())
     }
+
+    async fn revoke_tokens(&self, username: &str, now: i64) -> Result<(), AdminError> {
+        let lower = normalize_username(username);
+        let result = run_db("撤销用户会话令牌", async {
+            sqlx::query(
+                "UPDATE console_users SET token_version = token_version + 1, updated_at = ? WHERE username_lower = ?",
+            )
+            .bind(now)
+            .bind(&lower)
+            .execute(&self.pool)
+            .await
+        })
+        .await?;
+        if result.rows_affected() == 0 {
+            return Err(AdminError::NotFound(format!("用户 [{username}] 不存在")));
+        }
+        Ok(())
+    }
 }
 
-fn row_to_user(row: (String, String, String, i64, i64)) -> AdminResult<UserDefinition> {
-    let (username, role, password_hash, created_at, updated_at) = row;
+fn row_to_user(row: (String, String, String, i64, i64, i64)) -> AdminResult<UserDefinition> {
+    let (username, role, password_hash, token_version, created_at, updated_at) = row;
     Ok(UserDefinition {
         username,
         role: role_from_str(&role)?,
         password_hash,
+        token_version,
         created_at,
         updated_at,
     })
