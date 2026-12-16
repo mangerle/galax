@@ -75,7 +75,7 @@ fn test_fail_to_connect_retries_and_tracks_failed_instances() {
     let peer3 = HttpPeer::new(("127.0.0.1", 18083), false, String::new());
 
     // 第 1 次建连失败：应标记重试并归还 node1 连接计数
-    ctx.bind_target_instance(node1.instance.clone(), Some(node1.acquire_in_flight()));
+    ctx.bind_target_node(node1.clone(), true);
     assert_eq!(node1.active_conns(), 1);
     let err1 = gw.proxy_engine().handle_fail_to_connect(
         &peer1,
@@ -88,7 +88,7 @@ fn test_fail_to_connect_retries_and_tracks_failed_instances() {
     assert_eq!(node1.active_conns(), 0);
 
     // 第 2 次建连失败：仍允许重试
-    ctx.bind_target_instance(node2.instance.clone(), Some(node2.acquire_in_flight()));
+    ctx.bind_target_node(node2.clone(), true);
     let err2 = gw.proxy_engine().handle_fail_to_connect(
         &peer2,
         &mut ctx,
@@ -103,7 +103,7 @@ fn test_fail_to_connect_retries_and_tracks_failed_instances() {
     assert_eq!(node2.active_conns(), 0);
 
     // 第 3 次建连失败：超过 MAX_CONNECT_RETRIES=2，不再重试
-    ctx.bind_target_instance(node3.instance.clone(), Some(node3.acquire_in_flight()));
+    ctx.bind_target_node(node3.clone(), true);
     let err3 = gw.proxy_engine().handle_fail_to_connect(
         &peer3,
         &mut ctx,

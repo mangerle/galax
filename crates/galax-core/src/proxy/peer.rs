@@ -79,12 +79,7 @@ impl ProxyEngine {
             let sni = peer_sni(&node, service_name, is_tls);
             (socket_addr, sni)
         };
-        let guard = if track_conns {
-            Some(node.acquire_in_flight())
-        } else {
-            None
-        };
-        ctx.bind_target_instance(node.instance.clone(), guard);
+        ctx.bind_target_node(node, track_conns);
         Ok((socket_addr, sni, protocol))
     }
 
@@ -230,13 +225,7 @@ impl ProxyEngine {
         );
         let sni = peer_sni(&node, service_name, is_tls);
 
-        let guard = if track_conns {
-            Some(node.acquire_in_flight())
-        } else {
-            None
-        };
-        ctx.bind_target_instance(node.instance.clone(), guard);
-
+        ctx.bind_target_node(node, track_conns);
         Ok((socket_addr, sni, protocol))
     }
 

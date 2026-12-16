@@ -1,8 +1,7 @@
 use std::sync::Arc;
 
-use galax_lb::{InFlightGuard, ServiceLoadBalancer};
+use galax_lb::{InFlightGuard, LbNode, ServiceLoadBalancer};
 use galax_mcp::{EndpointMatch, McpGatewaySnapshot};
-use galax_model::ServiceInstance;
 use galax_plugin::{CompiledPluginPipeline, PluginCtx, RequestInfo};
 use galax_router::{Route, RouteEntry};
 
@@ -181,16 +180,16 @@ impl ProxyCtx {
         self.cold.as_deref_mut().and_then(|c| c.mcp_dispatch.take())
     }
 
-    /// 绑定当前请求选中的目标物理实例与可选在途连接守卫。
+    /// 绑定当前请求选中的负载均衡节点及在途连接追踪开关。
     ///
-    /// 若此前已绑定旧实例（例如重试切换节点），旧守卫会在替换瞬间自动析构并归还计数。
-    pub fn bind_target_instance(
-        &mut self,
-        instance: Arc<ServiceInstance>,
-        guard: Option<InFlightGuard>,
-    ) {
-        self.in_flight_guard = guard;
-        self.plugin.set_target_instance(instance);
+    /// # 设计原理（Why）
+    /// 直接消费选点返回的 `Arc<LbNode>`：开启连接追踪时将该句柄移入在途守卫，
+    /// 插件上下文只共享克隆一次 `Arc<ServiceInstance>`，避免旧的
+    /// “守卫克隆节点 Arc + 绑定再次克隆实例 Arc”双份原子引用计数写。
+    /// 若此前已绑定旧节点（例如重试切换节点），旧守卫会在替换瞬间自动析构并归还计数。
+    pub fn bind_target_node(&mut self, node: Arc<LbNode>, track_conns: bool) {
+        self.plugin.set_target_instance(node.instance.clone());
+        self.in_flight_guard = track_conns.then(|| LbNode::acquire_in_flight_owned(node));
     }
 
     /// 显式释放当前请求的在途连接守卫（幂等）。
@@ -211,6 +210,53 @@ impl ProxyCtx {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use galax_lb::LbNode;
+    use galax_model::ServiceInstance;
+    use galax_plugin::UpstreamInfo;
+    use std::collections::HashMap;
+
+    fn test_node(id: &str) -> Arc<LbNode> {
+        Arc::new(LbNode::new(Arc::new(ServiceInstance {
+            instance_id: id.to_string(),
+            service_name: "svc".to_string(),
+            ip: "127.0.0.1".to_string(),
+            port: 8080,
+            metadata: HashMap::new(),
+            weight: 100,
+            sni_host: None,
+        })))
+    }
+
+    #[test]
+    fn bind_target_node_tracks_in_flight_only_when_enabled() {
+        let tracked = test_node("tracked");
+        let untracked = test_node("untracked");
+        let mut ctx = ProxyCtx::default();
+        ctx.bind_target_node(tracked.clone(), true);
+        assert_eq!(tracked.active_conns(), 1);
+        assert_eq!(
+            ctx.plugin.target_instance().map(|i| i.instance_id.as_str()),
+            Some("tracked")
+        );
+
+        ctx.bind_target_node(untracked.clone(), false);
+        assert_eq!(
+            tracked.active_conns(),
+            0,
+            "替换目标时必须归还旧节点连接计数"
+        );
+        assert_eq!(
+            untracked.active_conns(),
+            0,
+            "未启用连接追踪的节点不计入在途数"
+        );
+        assert_eq!(
+            ctx.plugin.target_instance().map(|i| i.instance_id.as_str()),
+            Some("untracked")
+        );
+        ctx.release_target_instance();
+        assert_eq!(untracked.active_conns(), 0);
+    }
 
     #[test]
     fn route_id_delegates_to_plugin_ctx_single_source() {

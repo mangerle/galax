@@ -54,8 +54,13 @@ impl LbNode {
 
     /// 获取一个在途连接 RAII 守卫，构造时原子递增，析构时饱和递减。
     pub fn acquire_in_flight(self: &Arc<Self>) -> InFlightGuard {
+        Self::acquire_in_flight_owned(Arc::clone(self))
+    }
+
+    /// 消费已持有的节点 `Arc` 句柄创建在途连接守卫，避免选点热路径额外克隆节点引用。
+    pub fn acquire_in_flight_owned(self: Arc<Self>) -> InFlightGuard {
         self.active_conns.fetch_add(1, Ordering::Relaxed);
-        InFlightGuard { node: self.clone() }
+        InFlightGuard { node: self }
     }
 
     /// 解析节点目标地址为 [`SocketAddr`]，优先复用构造期预解析 IP。
