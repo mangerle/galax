@@ -3,7 +3,7 @@ use std::sync::Arc;
 use galax_lb::{InFlightGuard, ServiceLoadBalancer};
 use galax_mcp::{EndpointMatch, McpGatewaySnapshot};
 use galax_model::ServiceInstance;
-use galax_plugin::{CompiledPluginPipeline, PluginCtx};
+use galax_plugin::{CompiledPluginPipeline, PluginCtx, RequestInfo};
 use galax_router::{Route, RouteEntry};
 
 use crate::engine::{CompiledRoute, GatewayGeneration, RouteExecutor};
@@ -199,11 +199,28 @@ impl ProxyCtx {
     }
 
     /// 返回当前请求的路由 ID，未匹配路由时返回 `"unmatched"`。
+    ///
+    /// 路由 ID 唯一归属 [`PluginCtx`] 请求元数据（路由匹配后由核心一次性写入），
+    /// 此处委托读取，消除 `ProxyCtx` 与 `PluginCtx` 双份字段在无插件路由上的语义漂移。
     #[inline]
     pub fn route_id(&self) -> &str {
-        self.matched_entry
-            .as_ref()
-            .map(|e| e.route.id.as_ref())
-            .unwrap_or("unmatched")
+        self.plugin.route_id()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_id_delegates_to_plugin_ctx_single_source() {
+        let mut ctx = ProxyCtx::default();
+        assert_eq!(ctx.route_id(), "unmatched");
+        ctx.plugin.set_route_id(Arc::from("route-a"));
+        assert_eq!(
+            ctx.route_id(),
+            "route-a",
+            "ProxyCtx 路由 ID 必须读取 PluginCtx 单一数据源"
+        );
     }
 }

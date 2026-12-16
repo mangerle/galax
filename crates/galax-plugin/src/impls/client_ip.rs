@@ -6,7 +6,7 @@ use std::net::IpAddr;
 
 use pingora::proxy::Session;
 
-use crate::context::PluginCtx;
+use crate::context::{PluginCtx, RequestInfo};
 use crate::headers::{X_FORWARDED_FOR, X_REAL_IP};
 
 /// 解析请求的真实客户端 IP。

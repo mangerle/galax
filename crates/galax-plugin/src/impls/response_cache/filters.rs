@@ -1,6 +1,6 @@
 use super::*;
 use crate::body_collector::{BodyBufferCollector, BufferResult};
-use crate::context::PluginCtx;
+use crate::context::{PluginCtx, RequestInfo};
 use crate::headers::X_CACHE;
 use crate::impls::u64_header_value;
 use crate::runtime::PluginBuildContext;

@@ -1,3 +1,4 @@
+use galax_plugin::{OutcomeInfo, RequestInfo};
 mod access_log;
 pub(crate) mod ctx;
 pub(crate) mod dns;

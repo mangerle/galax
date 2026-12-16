@@ -7,7 +7,7 @@ use http::header::HeaderName;
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
 
-use crate::context::PluginCtx;
+use crate::context::{PluginCtx, RequestInfo, UpstreamInfo};
 use crate::headers::{
     X_DEBUG_DURATION_MS, X_DEBUG_NODE, X_DEBUG_PLUGINS, X_DEBUG_ROUTE_ID, X_DEBUG_UPSTREAM,
 };

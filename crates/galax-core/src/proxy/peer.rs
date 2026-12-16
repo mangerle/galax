@@ -1,3 +1,4 @@
+use galax_plugin::RequestInfo;
 use std::net::SocketAddr;
 use std::sync::Arc;
 

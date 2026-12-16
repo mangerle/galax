@@ -1,3 +1,4 @@
+use galax_plugin::{OutcomeInfo, RequestInfo, UpstreamInfo};
 use pingora::proxy::Session;
 
 use crate::ProxyCtx;

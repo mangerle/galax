@@ -1,4 +1,5 @@
 use super::*;
+use crate::context::RequestInfo;
 use crate::traits::{
     GatewayPlugin, HookOutput, PluginAction, PluginErrorPolicy, PluginPhase, PluginPhases,
 };

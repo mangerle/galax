@@ -1,5 +1,5 @@
 use crate::body_collector::BodyCollectStep;
-use crate::context::PluginCtx;
+use crate::context::{PluginCtx, UpstreamInfo};
 use crate::runtime::BodyBudgetCell;
 use crate::traits::{HookOutput, PluginAction};
 use bytes::Bytes;
@@ -135,7 +135,7 @@ pub(super) fn run_sync_with_block_in_place<R>(
 
 #[cfg(test)]
 mod tests {
-    use crate::context::PluginCtx;
+    use crate::context::{PluginCtx, UpstreamInfo};
     use crate::impls::request_transform::{RequestTransformConfig, RequestTransformPlugin};
     use crate::impls::request_validator::{RequestValidatorConfig, RequestValidatorPlugin};
     use crate::impls::transform_ops::TransformOp;

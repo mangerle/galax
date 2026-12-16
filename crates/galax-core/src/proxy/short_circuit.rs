@@ -3,6 +3,7 @@
 //! 统一收口控制面不可用（503）、非法 URI（400）、路由未命中（404）以及前置插件短路/Fail-Closed
 //! 错误响应的写回与 Prometheus 无锁槽位记账，避免请求主流程 `filter.rs` 膨胀。
 
+use galax_plugin::RequestInfo;
 use std::borrow::Cow;
 
 use log::{debug, error};

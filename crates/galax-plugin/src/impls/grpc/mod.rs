@@ -6,7 +6,7 @@ pub mod timeout;
 pub use status::GrpcStatusCode;
 pub use timeout::parse_grpc_timeout;
 
-use crate::context::{GrpcStatusState, PluginCtx};
+use crate::context::{GrpcStatusState, PluginCtx, RequestInfo, UpstreamInfo};
 use crate::headers::{GRPC_MESSAGE, GRPC_STATUS, GRPC_TIMEOUT};
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,

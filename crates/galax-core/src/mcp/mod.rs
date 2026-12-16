@@ -2,6 +2,7 @@
 //!
 //! 包含控制面短路处理、数据面 tools/call 双向转换与 SSE 长连接会话管理。
 
+use galax_plugin::{RequestInfo, UpstreamInfo};
 pub mod control;
 pub mod data;
 pub mod session;

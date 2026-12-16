@@ -9,7 +9,7 @@ pub use recovery::RecoveryManager;
 pub use state_machine::{BreakerRuntime, BreakerState};
 pub use statistics::{BreakerThresholds, CallRecord, SlidingWindow};
 
-use crate::context::PluginCtx;
+use crate::context::{PluginCtx, UpstreamInfo};
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };

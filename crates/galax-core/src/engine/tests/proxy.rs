@@ -1,5 +1,6 @@
 use super::*;
 use crate::ProxyCtx;
+use galax_plugin::UpstreamInfo;
 use pingora::proxy::Session;
 use tokio::io::AsyncWriteExt;
 #[tokio::test]

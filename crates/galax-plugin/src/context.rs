@@ -159,6 +159,202 @@ pub struct PluginCtx {
     cold: Option<Box<ColdPluginExt>>,
 }
 
+/// 请求元数据只读视图：插件与内核通过该领域接口读取请求标识、连接属性与认证标记。
+///
+/// # 设计原理（Why）
+/// `PluginCtx` 同时服务核心代理生命周期与内置插件；将只读访问按「请求元数据、上游状态、
+/// 处理结果」拆分为独立领域 trait，使各调用方仅依赖所需契约，不再面对膨胀的扁平方法
+/// 列表；核心元数据统一由 `PluginCtx` 单一持有，避免与 `ProxyCtx` 双写漂移。
+pub trait RequestInfo {
+    /// 只读获取当前请求 ID（若尚未生成则返回 `"-"`）。
+    fn request_id_str(&self) -> &str;
+    /// 读取已缓存的 TCP 直连对端 IP（仅来自内核套接字对端地址，不受未受信任代理头影响）。
+    fn direct_client_ip(&self) -> Option<IpAddr>;
+    /// 返回零分配的客户端 IP Display 包装器，供访问日志直接写入格式化器。
+    fn client_ip_display(&self) -> ClientIpDisplay<'_>;
+    /// 按需格式化客户端 IP 字符串。
+    fn client_ip_str(&self) -> Cow<'_, str>;
+    /// 零堆分配获取客户端 IP 原始字节序列（用于一致性哈希算子）。
+    fn client_ip_hash_bytes<'a>(&'a self, buf: &'a mut [u8; 16]) -> Option<&'a [u8]>;
+    /// 返回当前请求的路由 ID，未匹配路由时返回 `"unmatched"`。
+    fn route_id(&self) -> &str;
+    /// 返回预编译的逗号分隔插件名称列表。
+    fn plugin_names_header(&self) -> Option<&str>;
+    /// 返回请求进入网关的起始时刻。
+    fn request_start(&self) -> Option<Instant>;
+    /// 请求是否为 WebSocket 握手请求。
+    fn is_websocket(&self) -> bool;
+    /// 返回路由内置 URI 改写前的原始路径。
+    fn original_path(&self) -> Option<&str>;
+    /// 返回 query 凭证剥离前的原始 query 串。
+    fn original_query(&self) -> Option<&str>;
+    /// 请求是否携带身份认证凭据。
+    fn has_auth_credentials(&self) -> bool;
+}
+
+/// 上游选点与响应元数据只读视图：目标实例、上游耗时/状态与超时/头改写标记。
+pub trait UpstreamInfo {
+    /// 返回当前请求选中的目标物理实例。
+    fn target_instance(&self) -> Option<&ServiceInstance>;
+    /// 返回上游请求起始时刻。
+    fn upstream_start(&self) -> Option<Instant>;
+    /// 返回上游响应状态码。
+    fn upstream_status(&self) -> Option<u16>;
+    /// 返回插件请求头阶段声明的上游读超时上限。
+    fn upstream_read_timeout(&self) -> Option<Duration>;
+    /// 返回 gRPC 响应状态（仅设置时存在）。
+    fn grpc_status(&self) -> Option<&GrpcStatusState>;
+    /// 发往上游前是否需要移除 `Content-Length`。
+    fn strip_upstream_content_length(&self) -> bool;
+    /// 发往上游前是否需要移除 `Content-Encoding`。
+    fn strip_upstream_content_encoding(&self) -> bool;
+}
+
+/// 请求处理结果只读视图：短路拦截与响应体截断状态。
+pub trait OutcomeInfo {
+    /// 请求是否已被网关或插件短路拦截。
+    fn is_short_circuited(&self) -> bool;
+    /// 返回触发短路的插件名称（静态切片）。
+    fn short_circuit_plugin(&self) -> Option<&'static str>;
+    /// 返回触发短路的具体原因。
+    fn short_circuit_reason(&self) -> Option<&str>;
+    /// 响应体是否已被截断/中断。
+    fn is_response_body_truncated(&self) -> bool;
+}
+
+impl RequestInfo for PluginCtx {
+    #[inline]
+    fn request_id_str(&self) -> &str {
+        self.request.request_id.as_deref().unwrap_or("-")
+    }
+    #[inline]
+    fn direct_client_ip(&self) -> Option<IpAddr> {
+        self.request.direct_client_ip
+    }
+    fn client_ip_display(&self) -> ClientIpDisplay<'_> {
+        ClientIpDisplay {
+            parsed: self.request.client_ip_addr,
+            raw: self
+                .cold
+                .as_deref()
+                .and_then(|c| c.client_ip_raw.as_deref()),
+        }
+    }
+    fn client_ip_str(&self) -> Cow<'_, str> {
+        if let Some(ip) = self.request.client_ip_addr {
+            Cow::Owned(ip.to_string())
+        } else if let Some(raw) = self
+            .cold
+            .as_deref()
+            .and_then(|c| c.client_ip_raw.as_deref())
+        {
+            Cow::Borrowed(raw)
+        } else {
+            Cow::Borrowed("-")
+        }
+    }
+    fn client_ip_hash_bytes<'a>(&'a self, buf: &'a mut [u8; 16]) -> Option<&'a [u8]> {
+        match self.request.client_ip_addr {
+            Some(IpAddr::V4(v4)) => {
+                let octets = v4.octets();
+                buf[..4].copy_from_slice(&octets);
+                Some(&buf[..4])
+            }
+            Some(IpAddr::V6(v6)) => {
+                *buf = v6.octets();
+                Some(buf)
+            }
+            None => self
+                .cold
+                .as_deref()
+                .and_then(|c| c.client_ip_raw.as_deref())
+                .map(str::as_bytes),
+        }
+    }
+    #[inline]
+    fn route_id(&self) -> &str {
+        self.request.route_id.as_deref().unwrap_or("unmatched")
+    }
+    #[inline]
+    fn plugin_names_header(&self) -> Option<&str> {
+        self.request.plugin_names_header.as_deref()
+    }
+    #[inline]
+    fn request_start(&self) -> Option<Instant> {
+        self.request.request_start
+    }
+    #[inline]
+    fn is_websocket(&self) -> bool {
+        self.request.is_websocket
+    }
+    #[inline]
+    fn original_path(&self) -> Option<&str> {
+        self.cold
+            .as_deref()
+            .and_then(|c| c.original_path.as_deref())
+    }
+    #[inline]
+    fn original_query(&self) -> Option<&str> {
+        self.cold
+            .as_deref()
+            .and_then(|c| c.original_query.as_deref())
+    }
+    #[inline]
+    fn has_auth_credentials(&self) -> bool {
+        self.request.has_auth_credentials
+    }
+}
+
+impl UpstreamInfo for PluginCtx {
+    #[inline]
+    fn target_instance(&self) -> Option<&ServiceInstance> {
+        self.upstream.target_instance.as_deref()
+    }
+    #[inline]
+    fn upstream_start(&self) -> Option<Instant> {
+        self.upstream.upstream_start
+    }
+    #[inline]
+    fn upstream_status(&self) -> Option<u16> {
+        self.upstream.upstream_status
+    }
+    #[inline]
+    fn upstream_read_timeout(&self) -> Option<Duration> {
+        self.upstream.upstream_read_timeout
+    }
+    #[inline]
+    fn grpc_status(&self) -> Option<&GrpcStatusState> {
+        self.cold.as_deref().and_then(|c| c.grpc_status.as_ref())
+    }
+    #[inline]
+    fn strip_upstream_content_length(&self) -> bool {
+        self.outcome.strip_upstream_content_length
+    }
+    #[inline]
+    fn strip_upstream_content_encoding(&self) -> bool {
+        self.outcome.strip_upstream_content_encoding
+    }
+}
+
+impl OutcomeInfo for PluginCtx {
+    #[inline]
+    fn is_short_circuited(&self) -> bool {
+        self.outcome.short_circuited
+    }
+    #[inline]
+    fn short_circuit_plugin(&self) -> Option<&'static str> {
+        self.outcome.short_circuit_plugin
+    }
+    #[inline]
+    fn short_circuit_reason(&self) -> Option<&str> {
+        self.outcome.short_circuit_reason.as_deref()
+    }
+    #[inline]
+    fn is_response_body_truncated(&self) -> bool {
+        self.outcome.response_body_truncated
+    }
+}
+
 impl PluginCtx {
     #[inline]
     fn cold_mut(&mut self) -> &mut ColdPluginExt {
@@ -293,23 +489,11 @@ impl PluginCtx {
             .as_str()
     }
 
-    /// 只读获取当前请求 ID（若尚未生成则返回 `"-"`）。
-    #[inline]
-    pub fn request_id_str(&self) -> &str {
-        self.request.request_id.as_deref().unwrap_or("-")
-    }
-
     /// 记录 TCP 直连对端 IP（同时同步至日志展示字段 `client_ip_addr`，零堆分配）。
     #[inline]
     pub fn set_direct_client_ip(&mut self, ip: IpAddr) {
         self.request.direct_client_ip = Some(ip);
         self.request.client_ip_addr = Some(ip);
-    }
-
-    /// 读取已缓存的 TCP 直连对端 IP（仅来自内核套接字对端地址，不受未受信任代理头影响）。
-    #[inline]
-    pub fn direct_client_ip(&self) -> Option<IpAddr> {
-        self.request.direct_client_ip
     }
 
     /// 记录解析后的标准客户端 IP 地址（零堆分配）。
@@ -322,58 +506,6 @@ impl PluginCtx {
     #[inline]
     pub fn set_client_ip_raw(&mut self, raw: String) {
         self.cold_mut().client_ip_raw = Some(raw);
-    }
-
-    /// 返回零分配的客户端 IP Display 包装器，供访问日志直接写入格式化器。
-    pub fn client_ip_display(&self) -> ClientIpDisplay<'_> {
-        ClientIpDisplay {
-            parsed: self.request.client_ip_addr,
-            raw: self
-                .cold
-                .as_deref()
-                .and_then(|c| c.client_ip_raw.as_deref()),
-        }
-    }
-
-    /// 按需格式化客户端 IP 字符串。
-    pub fn client_ip_str(&self) -> Cow<'_, str> {
-        if let Some(ip) = self.request.client_ip_addr {
-            Cow::Owned(ip.to_string())
-        } else if let Some(raw) = self
-            .cold
-            .as_deref()
-            .and_then(|c| c.client_ip_raw.as_deref())
-        {
-            Cow::Borrowed(raw)
-        } else {
-            Cow::Borrowed("-")
-        }
-    }
-
-    /// 零堆分配获取客户端 IP 原始字节序列（用于一致性哈希算子）。
-    pub fn client_ip_hash_bytes<'a>(&'a self, buf: &'a mut [u8; 16]) -> Option<&'a [u8]> {
-        match self.request.client_ip_addr {
-            Some(IpAddr::V4(v4)) => {
-                let octets = v4.octets();
-                buf[..4].copy_from_slice(&octets);
-                Some(&buf[..4])
-            }
-            Some(IpAddr::V6(v6)) => {
-                *buf = v6.octets();
-                Some(buf)
-            }
-            None => self
-                .cold
-                .as_deref()
-                .and_then(|c| c.client_ip_raw.as_deref())
-                .map(str::as_bytes),
-        }
-    }
-
-    /// 返回当前请求的路由 ID，未匹配路由时返回 `"unmatched"`。
-    #[inline]
-    pub fn route_id(&self) -> &str {
-        self.request.route_id.as_deref().unwrap_or("unmatched")
     }
 
     /// 写入当前命中的路由 ID。
@@ -394,12 +526,6 @@ impl PluginCtx {
         self.request.request_start = Some(at);
     }
 
-    /// 返回请求进入网关的起始时刻。
-    #[inline]
-    pub fn request_start(&self) -> Option<Instant> {
-        self.request.request_start
-    }
-
     /// 记录上游请求体读取完成、即将发往上游的时刻。
     #[inline]
     pub fn mark_upstream_start(&mut self, at: Instant) {
@@ -412,22 +538,10 @@ impl PluginCtx {
         self.upstream.upstream_start.get_or_insert(at);
     }
 
-    /// 返回上游请求起始时刻。
-    #[inline]
-    pub fn upstream_start(&self) -> Option<Instant> {
-        self.upstream.upstream_start
-    }
-
     /// 记录上游响应状态码。
     #[inline]
     pub fn set_upstream_status(&mut self, status: u16) {
         self.upstream.upstream_status = Some(status);
-    }
-
-    /// 返回上游响应状态码。
-    #[inline]
-    pub fn upstream_status(&self) -> Option<u16> {
-        self.upstream.upstream_status
     }
 
     /// 绑定当前请求选中的目标物理实例。
@@ -436,34 +550,10 @@ impl PluginCtx {
         self.upstream.target_instance = Some(instance);
     }
 
-    /// 返回当前请求选中的目标物理实例。
-    #[inline]
-    pub fn target_instance(&self) -> Option<&ServiceInstance> {
-        self.upstream.target_instance.as_deref()
-    }
-
     /// 取出当前请求选中的目标物理实例所有权（连接失败重试避让时使用）。
     #[inline]
     pub fn take_target_instance(&mut self) -> Option<Arc<ServiceInstance>> {
         self.upstream.target_instance.take()
-    }
-
-    /// 请求是否已被网关或插件短路拦截。
-    #[inline]
-    pub fn is_short_circuited(&self) -> bool {
-        self.outcome.short_circuited
-    }
-
-    /// 返回触发短路的插件名称（静态切片）。
-    #[inline]
-    pub fn short_circuit_plugin(&self) -> Option<&'static str> {
-        self.outcome.short_circuit_plugin
-    }
-
-    /// 返回触发短路的具体原因。
-    #[inline]
-    pub fn short_circuit_reason(&self) -> Option<&str> {
-        self.outcome.short_circuit_reason.as_deref()
     }
 
     /// 记录请求是否为 WebSocket 握手请求。
@@ -472,46 +562,10 @@ impl PluginCtx {
         self.request.is_websocket = is_websocket;
     }
 
-    /// 请求是否为 WebSocket 握手请求。
-    #[inline]
-    pub fn is_websocket(&self) -> bool {
-        self.request.is_websocket
-    }
-
-    /// 发往上游前是否需要移除 `Content-Length`。
-    #[inline]
-    pub fn strip_upstream_content_length(&self) -> bool {
-        self.outcome.strip_upstream_content_length
-    }
-
-    /// 发往上游前是否需要移除 `Content-Encoding`。
-    #[inline]
-    pub fn strip_upstream_content_encoding(&self) -> bool {
-        self.outcome.strip_upstream_content_encoding
-    }
-
     /// 标记响应体已被截断/中断。
     #[inline]
     pub fn mark_response_body_truncated(&mut self) {
         self.outcome.response_body_truncated = true;
-    }
-
-    /// 响应体是否已被截断/中断。
-    #[inline]
-    pub fn is_response_body_truncated(&self) -> bool {
-        self.outcome.response_body_truncated
-    }
-
-    /// 返回插件请求头阶段声明的上游读超时上限。
-    #[inline]
-    pub fn upstream_read_timeout(&self) -> Option<Duration> {
-        self.upstream.upstream_read_timeout
-    }
-
-    /// 返回 gRPC 响应状态（仅设置时存在）。
-    #[inline]
-    pub fn grpc_status(&self) -> Option<&GrpcStatusState> {
-        self.cold.as_deref().and_then(|c| c.grpc_status.as_ref())
     }
 
     /// 写入路由内置 URI 改写前的原始路径。
@@ -539,40 +593,12 @@ impl PluginCtx {
         self.request.has_auth_credentials = has_auth_credentials;
     }
 
-    /// 返回预编译的逗号分隔插件名称列表。
-    #[inline]
-    pub fn plugin_names_header(&self) -> Option<&str> {
-        self.request.plugin_names_header.as_deref()
-    }
-
-    /// 返回路由内置 URI 改写前的原始路径。
-    #[inline]
-    pub fn original_path(&self) -> Option<&str> {
-        self.cold
-            .as_deref()
-            .and_then(|c| c.original_path.as_deref())
-    }
-
-    /// 返回 query 凭证剥离前的原始 query 串。
-    #[inline]
-    pub fn original_query(&self) -> Option<&str> {
-        self.cold
-            .as_deref()
-            .and_then(|c| c.original_query.as_deref())
-    }
-
     /// 若尚未记录原始 query 串则写入（供凭证剥离插件在改写 URI 前快照）。
     #[inline]
     pub(crate) fn ensure_original_query(&mut self, query: &str) {
         self.cold_mut()
             .original_query
             .get_or_insert_with(|| query.to_string());
-    }
-
-    /// 请求是否携带身份认证凭据。
-    #[inline]
-    pub fn has_auth_credentials(&self) -> bool {
-        self.request.has_auth_credentials
     }
 
     /// 标记发往上游前需要移除 `Content-Length`。

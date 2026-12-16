@@ -1,3 +1,4 @@
+use galax_plugin::{OutcomeInfo, RequestInfo, UpstreamInfo};
 use std::borrow::Cow;
 use std::time::Duration;
 

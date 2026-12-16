@@ -1,5 +1,5 @@
 use crate::body_collector::BodyCollectStep;
-use crate::context::PluginCtx;
+use crate::context::{PluginCtx, RequestInfo};
 use crate::headers::X_BODY_SHA256;
 use crate::runtime::{BodyBudgetCell, PluginBuildContext};
 use crate::traits::{

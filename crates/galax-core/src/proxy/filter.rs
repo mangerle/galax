@@ -3,6 +3,7 @@
 //! 负责请求入口埋点、路径规范化安全检查、单次代际快照路由匹配、内置 URI 前缀改写
 //! 以及插件链与下游/上游流式钩子编排；短路写回与指标记账已拆分至 [`super::short_circuit`]。
 
+use galax_plugin::UpstreamInfo;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -120,8 +121,8 @@ impl ProxyEngine {
 
         let route = &entry.route;
         ctx.plugin.set_websocket(route.target.is_ws());
+        ctx.plugin.set_route_id(Arc::clone(&entry.route.id));
         if !entry.payload.plugins.all.is_empty() {
-            ctx.plugin.set_route_id(Arc::clone(&entry.route.id));
             ctx.plugin
                 .set_plugin_names_header(entry.payload.plugins.plugin_names_header.clone());
         }
