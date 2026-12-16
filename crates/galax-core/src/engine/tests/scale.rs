@@ -42,9 +42,14 @@ fn build_100k_routes_baseline() {
     let rss_before = current_rss_kib();
     let started = Instant::now();
     let cache = PluginInstanceCache::default();
-    let registry =
-        build_compiled_route_registry(&config, &RouteBuildContext::with_cache(&cache), None, false)
-            .expect("十万级路由应构建成功");
+    let mut staged = PluginCacheStaged::default();
+    let mut build_ctx = RouteBuildContext {
+        instance_cache: &cache,
+        staged_plugins: &mut staged,
+        policy_slots: None,
+    };
+    let registry = build_compiled_route_registry(&config, &mut build_ctx, None, false)
+        .expect("十万级路由应构建成功");
     let elapsed = started.elapsed();
     let rss_after = current_rss_kib();
 

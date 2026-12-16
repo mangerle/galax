@@ -220,9 +220,20 @@ fn test_cleanup_orphan_plugins_exact_set_difference() {
         ..Default::default()
     };
     let instance_cache = PluginInstanceCache::default();
-    let build_ctx = RouteBuildContext::with_cache(&instance_cache);
-    let registry = build_compiled_route_registry(&base, &build_ctx, None, false).unwrap();
+    let mut staged = PluginCacheStaged::default();
+    let mut build_ctx = RouteBuildContext {
+        instance_cache: &instance_cache,
+        staged_plugins: &mut staged,
+        policy_slots: None,
+    };
+    let registry = build_compiled_route_registry(&base, &mut build_ctx, None, false).unwrap();
     assert_eq!(registry.route_count(), 1);
+    assert_eq!(
+        instance_cache.len(),
+        0,
+        "未调用 commit_staged 前共享缓存不得被锁外编译污染"
+    );
+    instance_cache.commit_staged(staged);
     assert_eq!(instance_cache.len(), 2);
 
     // 收集活跃键
@@ -257,52 +268,55 @@ fn test_plugin_cache_forks_config_generation_without_mutating_old_instance() {
         })),
     };
 
-    let old_plugin = cache.get_or_create("route-a", 0, &original).unwrap();
-    let reused = cache.get_or_create("route-a", 0, &original).unwrap();
-    assert!(Arc::ptr_eq(&old_plugin, &reused), "同配置必须复用同一实例");
+    let mut staged = PluginCacheStaged::default();
+    let old_plugin = cache
+        .resolve_staged(&mut staged, "route-a", 0, &original)
+        .unwrap();
+    let reused_in_stage = cache
+        .resolve_staged(&mut staged, "route-a", 0, &original)
+        .unwrap();
+    assert!(
+        Arc::ptr_eq(&old_plugin, &reused_in_stage),
+        "同轮暂存内同配置必须复用同一实例"
+    );
+    cache.commit_staged(staged);
 
-    let new_plugin = cache.get_or_create("route-a", 0, &updated).unwrap();
+    let mut staged_reuse = PluginCacheStaged::default();
+    let reused = cache
+        .resolve_staged(&mut staged_reuse, "route-a", 0, &original)
+        .unwrap();
+    assert!(
+        Arc::ptr_eq(&old_plugin, &reused),
+        "已提交同配置必须复用同一实例"
+    );
+    assert!(staged_reuse.is_empty(), "命中已提交缓存不应产生多余暂存项");
+
+    let mut staged_updated = PluginCacheStaged::default();
+    let new_plugin = cache
+        .resolve_staged(&mut staged_updated, "route-a", 0, &updated)
+        .unwrap();
     assert!(
         !Arc::ptr_eq(&old_plugin, &new_plugin),
         "配置变化必须派生新实例，旧代际继续持有旧实例"
     );
-    let updated_again = cache.get_or_create("route-a", 0, &updated).unwrap();
+    // 未提交前，共享缓存仍保持旧配置
+    let mut staged_check_old = PluginCacheStaged::default();
+    let still_old = cache
+        .resolve_staged(&mut staged_check_old, "route-a", 0, &original)
+        .unwrap();
+    assert!(
+        Arc::ptr_eq(&old_plugin, &still_old),
+        "新配置未提交前，共享缓存不得被覆盖"
+    );
+
+    cache.commit_staged(staged_updated);
+    let mut staged_after = PluginCacheStaged::default();
+    let updated_again = cache
+        .resolve_staged(&mut staged_after, "route-a", 0, &updated)
+        .unwrap();
     assert!(
         Arc::ptr_eq(&new_plugin, &updated_again),
-        "新配置稳定后必须复用新代际实例"
-    );
-}
-
-#[test]
-fn test_plugin_cache_serializes_concurrent_config_generation() {
-    let cache = PluginInstanceCache::default();
-    let original = PluginDefinition {
-        name: "RateLimit".to_string(),
-        order: 0,
-        args: Some(serde_json::json!({
-            "algorithm": { "type": "TokenBucket", "capacity": 10, "refill_rate": 1 }
-        })),
-    };
-    let updated = PluginDefinition {
-        name: "RateLimit".to_string(),
-        order: 0,
-        args: Some(serde_json::json!({
-            "algorithm": { "type": "TokenBucket", "capacity": 20, "refill_rate": 2 }
-        })),
-    };
-    let _ = cache.get_or_create("route-a", 0, &original).unwrap();
-
-    let left_cache = cache.clone();
-    let right_cache = cache.clone();
-    let left_def = updated.clone();
-    let right_def = updated.clone();
-    let left = std::thread::spawn(move || left_cache.get_or_create("route-a", 0, &left_def));
-    let right = std::thread::spawn(move || right_cache.get_or_create("route-a", 0, &right_def));
-    let left = left.join().expect("左线程不应 panic").unwrap();
-    let right = right.join().expect("右线程不应 panic").unwrap();
-    assert!(
-        Arc::ptr_eq(&left, &right),
-        "同一插件槽位的并发热更新必须收敛到同一新代际实例"
+        "新配置提交后必须复用新代际实例"
     );
 }
 

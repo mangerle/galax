@@ -1,6 +1,7 @@
 use super::builder::{
-    DynamicRoutesParams, RouteBuildContext, build_compiled_route_registry, build_dynamic_routes,
-    build_global_plugin_chain, build_mcp_catchall_route,
+    DynamicRoutesParams, PluginCacheStaged, PolicySlotTable, RouteBuildContext,
+    build_compiled_route_registry, build_dynamic_routes, build_global_plugin_chain,
+    build_mcp_catchall_route,
 };
 use super::*;
 use std::collections::HashMap;

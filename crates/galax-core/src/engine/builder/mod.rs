@@ -22,23 +22,30 @@ use crate::proxy::timeout::GlobalTimeouts;
 mod state;
 
 pub(crate) use state::{
-    FullBuildParams, SelectiveRebuildParams, rebuild_state_with_timeouts, try_build_state,
-    try_rebuild_state_selective,
+    CompiledGeneration, FullBuildParams, SelectiveRebuildParams, rebuild_state_with_timeouts,
+    try_build_state, try_rebuild_state_selective,
 };
 
-/// 跨代际只增不移的紧凑策略槽位注册表。
+/// 路由超时槽位表触发紧凑重排的最小总槽位数阈值。
+const COMPACT_MIN_SLOTS: usize = 1024;
+
+/// 代际内不可变的紧凑策略槽位表（随 [`super::GatewayGeneration`] 原子发布）。
 ///
 /// # 设计原理（Why）
 /// 将服务策略与自定义路由超时从 `HashMap<String, _>` 改为按 `u32` 槽位索引的不可变切片，
 /// 数据面 `CompiledRoute` 仅持有 8 字节槽位索引，彻底消灭请求路径上的哈希表计算与重复
 /// `state.load()`；仅在服务/全局超时变更时 O(S + R_t) 重建紧凑切片，绝不重建百万级路由树。
-#[derive(Default)]
-pub(crate) struct PolicySlotRegistry {
-    service_slots: Mutex<ServiceSlotTable>,
-    route_timeout_slots: Mutex<RouteTimeoutTable>,
+///
+/// 采用纯值语义 + `Arc` 快照替代跨代际共享 `Mutex`：锁外乐观编译在局部副本上完成槽位
+/// 登记与清理，编译失败或并发回滚时直接丢弃局部副本，彻底消除状态污染；并在全量重建且
+/// 空洞占比过高时支持槽位压缩（Compaction），防止长期运行内存单调膨胀。
+#[derive(Clone, Default)]
+pub(crate) struct PolicySlotTable {
+    service_slots: ServiceSlotTable,
+    route_timeout_slots: RouteTimeoutTable,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ServiceSlotTable {
     slots_by_name: HashMap<String, u32>,
     names_by_slot: Vec<String>,
@@ -50,38 +57,39 @@ struct RouteTimeoutSpec {
     timeout: TimeoutConfig,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct RouteTimeoutTable {
     slots_by_route_id: HashMap<Arc<str>, u32>,
     specs: Vec<Option<RouteTimeoutSpec>>,
 }
 
-impl PolicySlotRegistry {
-    /// 为指定服务名分配或复用永久连续槽位下标。
-    pub(crate) fn register_service(&self, name: &str) -> u32 {
-        let mut table = self.service_slots.lock();
-        if let Some(&slot) = table.slots_by_name.get(name) {
+impl PolicySlotTable {
+    /// 为指定服务名分配或复用连续槽位下标。
+    pub(crate) fn register_service(&mut self, name: &str) -> u32 {
+        if let Some(&slot) = self.service_slots.slots_by_name.get(name) {
             return slot;
         }
-        let slot = table.names_by_slot.len() as u32;
-        table.names_by_slot.push(name.to_string());
-        table.slots_by_name.insert(name.to_string(), slot);
+        let slot = self.service_slots.names_by_slot.len() as u32;
+        self.service_slots.names_by_slot.push(name.to_string());
+        self.service_slots
+            .slots_by_name
+            .insert(name.to_string(), slot);
         slot
     }
 
-    /// 查询已有服务名的槽位下标（控制面与 MCP 无路由槽位回退专用）。
+    /// 无锁查询已有服务名的槽位下标（控制面与 MCP 无路由槽位回退专用）。
     pub(crate) fn service_slot(&self, name: &str) -> Option<u32> {
-        self.service_slots.lock().slots_by_name.get(name).copied()
+        self.service_slots.slots_by_name.get(name).copied()
     }
 
     /// 返回当前已登记服务槽位总数。
     pub(crate) fn service_count(&self) -> usize {
-        self.service_slots.lock().names_by_slot.len()
+        self.service_slots.names_by_slot.len()
     }
 
-    /// 为携带 `route.timeout` 的路由注册或原地更新预合并超时槽位。
+    /// 为携带 `route.timeout` 的路由注册或更新预合并超时槽位。
     pub(crate) fn register_route_timeout(
-        &self,
+        &mut self,
         route_id: &Arc<str>,
         service_slot: Option<u32>,
         timeout: &TimeoutConfig,
@@ -90,24 +98,24 @@ impl PolicySlotRegistry {
             service_slot,
             timeout: timeout.clone(),
         };
-        let mut table = self.route_timeout_slots.lock();
-        if let Some(&slot) = table.slots_by_route_id.get(route_id) {
-            if let Some(entry) = table.specs.get_mut(slot as usize) {
+        if let Some(&slot) = self.route_timeout_slots.slots_by_route_id.get(route_id) {
+            if let Some(entry) = self.route_timeout_slots.specs.get_mut(slot as usize) {
                 *entry = Some(spec);
             }
             return slot;
         }
-        let slot = table.specs.len() as u32;
-        table.specs.push(Some(spec));
-        table.slots_by_route_id.insert(Arc::clone(route_id), slot);
+        let slot = self.route_timeout_slots.specs.len() as u32;
+        self.route_timeout_slots.specs.push(Some(spec));
+        self.route_timeout_slots
+            .slots_by_route_id
+            .insert(Arc::clone(route_id), slot);
         slot
     }
 
     /// 当路由删除或清空 `route.timeout` 时置空对应超时槽位。
-    pub(crate) fn clear_route_timeout(&self, route_id: &str) {
-        let mut table = self.route_timeout_slots.lock();
-        if let Some(&slot) = table.slots_by_route_id.get(route_id)
-            && let Some(entry) = table.specs.get_mut(slot as usize)
+    pub(crate) fn clear_route_timeout(&mut self, route_id: &str) {
+        if let Some(&slot) = self.route_timeout_slots.slots_by_route_id.get(route_id)
+            && let Some(entry) = self.route_timeout_slots.specs.get_mut(slot as usize)
         {
             *entry = None;
         }
@@ -115,39 +123,60 @@ impl PolicySlotRegistry {
 
     /// 返回当前已分配路由超时槽位总数。
     pub(crate) fn route_timeout_count(&self) -> usize {
-        self.route_timeout_slots.lock().specs.len()
+        self.route_timeout_slots.specs.len()
     }
 
-    /// 为已分配槽位构建与槽位号严格对齐的密集 [`ServiceRuntimePolicy`] 切片。
-    pub(crate) fn build_service_policies(
-        &self,
+    /// 判断超时槽位空洞是否超过压缩阈值（总槽位 > 1024 且空洞占比 > 50%）。
+    pub(crate) fn should_compact(&self) -> bool {
+        let total = self.route_timeout_slots.specs.len();
+        if total <= COMPACT_MIN_SLOTS {
+            return false;
+        }
+        let empty = self
+            .route_timeout_slots
+            .specs
+            .iter()
+            .filter(|spec| spec.is_none())
+            .count();
+        empty.saturating_mul(2) > total
+    }
+
+    /// 确保配置服务与发现服务均已登记槽位，并构建与槽位号严格对齐的密集 [`ServiceRuntimePolicy`] 切片。
+    pub(crate) fn ensure_and_build_service_policies(
+        &mut self,
         services: &BTreeMap<String, ServiceConfig>,
         discovered: &HashSet<ServiceName>,
         lb_registry: &LoadBalancerRegistry,
         global_timeouts: &GlobalTimeouts,
     ) -> Arc<[ServiceRuntimePolicy]> {
-        let names: Vec<String> = {
-            let mut table = self.service_slots.lock();
-            for name in services.keys() {
-                if !table.slots_by_name.contains_key(name.as_str()) {
-                    let slot = table.names_by_slot.len() as u32;
-                    table.names_by_slot.push(name.clone());
-                    table.slots_by_name.insert(name.clone(), slot);
-                }
+        for name in services.keys() {
+            if !self.service_slots.slots_by_name.contains_key(name.as_str()) {
+                let slot = self.service_slots.names_by_slot.len() as u32;
+                self.service_slots.names_by_slot.push(name.clone());
+                self.service_slots.slots_by_name.insert(name.clone(), slot);
             }
-            for svc in discovered {
-                if !table.slots_by_name.contains_key(svc.as_str()) {
-                    let slot = table.names_by_slot.len() as u32;
-                    let s = svc.as_str().to_string();
-                    table.names_by_slot.push(s.clone());
-                    table.slots_by_name.insert(s, slot);
-                }
+        }
+        for svc in discovered {
+            if !self.service_slots.slots_by_name.contains_key(svc.as_str()) {
+                let slot = self.service_slots.names_by_slot.len() as u32;
+                let s = svc.as_str().to_string();
+                self.service_slots.names_by_slot.push(s.clone());
+                self.service_slots.slots_by_name.insert(s, slot);
             }
-            table.names_by_slot.clone()
-        };
+        }
+        self.build_service_policies_readonly(services, lb_registry, global_timeouts)
+    }
 
+    /// 只读构建与当前已登记槽位对齐的 [`ServiceRuntimePolicy`] 切片（不新增槽位）。
+    pub(crate) fn build_service_policies_readonly(
+        &self,
+        services: &BTreeMap<String, ServiceConfig>,
+        lb_registry: &LoadBalancerRegistry,
+        global_timeouts: &GlobalTimeouts,
+    ) -> Arc<[ServiceRuntimePolicy]> {
+        let names = &self.service_slots.names_by_slot;
         let mut policies = Vec::with_capacity(names.len());
-        for name in &names {
+        for name in names {
             let cfg = services.get(name.as_str());
             let timeout = cfg.and_then(|c| c.timeout.as_ref());
             let policy = cfg.map(|c| c.lb_policy).unwrap_or_default();
@@ -169,7 +198,7 @@ impl PolicySlotRegistry {
         service_policies: &[ServiceRuntimePolicy],
         global_timeouts: &GlobalTimeouts,
     ) -> Arc<[ProtocolPeerPolicies]> {
-        let specs: Vec<Option<RouteTimeoutSpec>> = self.route_timeout_slots.lock().specs.clone();
+        let specs = &self.route_timeout_slots.specs;
         if specs.is_empty() {
             return Arc::from([]);
         }
@@ -195,20 +224,11 @@ impl PolicySlotRegistry {
     }
 }
 
-/// 路由编译上下文（收敛插件缓存与槽位分配句柄，保持构建接口参数精简）。
+/// 路由编译上下文（收敛插件缓存、事务暂存区与可变槽位草稿，隔离锁外编译副作用）。
 pub(crate) struct RouteBuildContext<'a> {
     pub instance_cache: &'a PluginInstanceCache,
-    pub policy_slots: Option<&'a PolicySlotRegistry>,
-}
-
-impl<'a> RouteBuildContext<'a> {
-    #[cfg(test)]
-    pub(crate) fn with_cache(instance_cache: &'a PluginInstanceCache) -> Self {
-        Self {
-            instance_cache,
-            policy_slots: None,
-        }
-    }
+    pub staged_plugins: &'a mut PluginCacheStaged,
+    pub policy_slots: Option<&'a mut PolicySlotTable>,
 }
 
 /// 动态发现兜底路由构建参数对象。
@@ -218,7 +238,7 @@ pub(crate) struct DynamicRoutesParams<'a> {
     pub discovered: &'a HashSet<ServiceName>,
     pub global_plugin_chain: &'a PluginChain,
     pub prev_dynamic_routes: Option<&'a HashMap<ServiceName, Arc<RouteEntry<CompiledRoute>>>>,
-    pub policy_slots: Option<&'a PolicySlotRegistry>,
+    pub policy_slots: Option<&'a mut PolicySlotTable>,
 }
 
 /// 锁外预取的远程 OpenAPI 解析结果:service_id -> 解析结果。
@@ -239,22 +259,34 @@ pub(crate) struct PluginInstanceKey {
 }
 
 /// 单个插件缓存槽位。
-///
-/// 槽位只在控制面编译期访问；使用独立互斥锁串行化同一插件的配置派生与替换，
-/// 不同插件槽位可并行编译，同时保证并发配置构建不会以旧配置覆盖新配置。
+#[derive(Clone)]
 struct PluginInstanceSlot {
     args: Option<serde_json::Value>,
     plugin: Arc<dyn GatewayPlugin>,
 }
 
-type PluginSlotCell = Arc<Mutex<Option<PluginInstanceSlot>>>;
-type PluginSlots = HashMap<PluginInstanceKey, PluginSlotCell>;
+type PluginSlots = HashMap<PluginInstanceKey, PluginInstanceSlot>;
+
+/// 锁外编译期插件派生暂存集（仅在原子提交成功时合入共享 [`PluginInstanceCache`]）。
+#[derive(Default)]
+pub(crate) struct PluginCacheStaged {
+    entries: HashMap<PluginInstanceKey, PluginInstanceSlot>,
+}
+
+impl PluginCacheStaged {
+    /// 返回本次编译暂存的新建/派生插件槽位数量。
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
 
 /// 实例级插件缓存：每个“作用域 + 序号 + 插件名”槽位最多保存一个实例。
 ///
-/// 热更新时通过结构化键 O(1) 找到旧实例，并基于旧实例派生代际独立的新实例。
-/// 旧代际继续持有旧 `Arc`，新代际只看到新配置，从架构上消除请求生命周期内的配置撕裂。
-/// 缓存归属于单个 [`super::Gateway`] 实例，避免多网关并存时互相误清理。
+/// # 设计原理（Why）
+/// 热更新编译在控制面 `state_mutex` 锁外执行，通过 [`resolve_staged`](Self::resolve_staged)
+/// 仅对共享缓存执行只读查找并将新派生实例写入局部 [`PluginCacheStaged`]；待 `state_mutex`
+/// 下版本号与基准快照校验通过后，再调用 [`commit_staged`](Self::commit_staged) 一次性提交。
+/// 编译失败或并发冲突回滚时直接丢弃暂存集，彻底消除锁外编译污染共享缓存的风险。
 #[derive(Clone, Default)]
 pub(crate) struct PluginInstanceCache {
     inner: Arc<Mutex<PluginSlots>>,
@@ -270,29 +302,29 @@ impl PluginInstanceCache {
         }
     }
 
-    pub(crate) fn get_or_create(
+    /// 锁外只读解析或派生插件实例，新实例仅写入调用方局部 `staged`，绝不原地修改共享缓存。
+    pub(crate) fn resolve_staged(
         &self,
+        staged: &mut PluginCacheStaged,
         scope: &str,
         ordinal: usize,
         def: &PluginDefinition,
     ) -> Result<Arc<dyn GatewayPlugin>> {
         let key = plugin_cache_key_at(scope, ordinal, def);
-        let slot = {
-            let mut slots = self.inner.lock();
-            slots
-                .entry(key)
-                .or_insert_with(|| Arc::new(Mutex::new(None)))
-                .clone()
-        };
-        let mut slot = slot.lock();
-
-        if let Some(existing) = slot.as_ref()
+        if let Some(existing) = staged.entries.get(&key)
             && existing.args == def.args
         {
             return Ok(existing.plugin.clone());
         }
 
-        let forked = match slot.as_ref() {
+        let committed = self.inner.lock().get(&key).cloned();
+        if let Some(existing) = committed.as_ref()
+            && existing.args == def.args
+        {
+            return Ok(existing.plugin.clone());
+        }
+
+        let forked = match committed.as_ref() {
             Some(existing) => existing.plugin.fork_with_config(def.args.as_ref())?,
             None => None,
         };
@@ -303,10 +335,13 @@ impl PluginInstanceCache {
             }
             None => create_plugin_with_context(def, &self.context)?,
         };
-        *slot = Some(PluginInstanceSlot {
-            args: def.args.clone(),
-            plugin: plugin.clone(),
-        });
+        staged.entries.insert(
+            key,
+            PluginInstanceSlot {
+                args: def.args.clone(),
+                plugin: plugin.clone(),
+            },
+        );
         log::info!(
             "插件实例已派生新配置代际: scope={}, name={}, ordinal={}",
             scope,
@@ -314,6 +349,15 @@ impl PluginInstanceCache {
             ordinal
         );
         Ok(plugin)
+    }
+
+    /// 在持有控制面 `state_mutex` 的原子提交阶段，将编译期暂存的插件实例合入共享缓存。
+    pub(crate) fn commit_staged(&self, staged: PluginCacheStaged) {
+        if staged.is_empty() {
+            return;
+        }
+        let mut guard = self.inner.lock();
+        guard.extend(staged.entries);
     }
 
     /// 清理未在活跃键集合中的孤儿插件实例。
@@ -372,11 +416,12 @@ pub(crate) fn collect_active_plugin_keys(
 fn resolve_global_plugin_list(
     global_plugins: &[PluginDefinition],
     instance_cache: &PluginInstanceCache,
+    staged_plugins: &mut PluginCacheStaged,
 ) -> Result<Vec<(Arc<dyn GatewayPlugin>, i32)>> {
     let mut list = Vec::with_capacity(global_plugins.len());
     for (idx, def) in global_plugins.iter().enumerate() {
         let plugin = instance_cache
-            .get_or_create("global", idx, def)
+            .resolve_staged(staged_plugins, "global", idx, def)
             .with_context(|| format!("全局插件 [name={}] 构建失败", def.name))?;
         list.push((plugin, def.order));
     }
@@ -435,7 +480,6 @@ pub(crate) fn preparse_direct_target(route: &galax_router::Route) -> Option<Comp
     })
 }
 
-/// 为已发现但尚未在静态配置覆盖的服务构建兜底路由与策略（旧函数签名已收敛至 `PolicySlotRegistry`）。
 /// 构造唯一的一条 MCP catch-all 路由定义（仅当启用了至少一个 `mcp_services` 时）。
 pub(crate) fn build_mcp_catchall_route(base: &RuntimeConfig) -> Option<RouteDefinition> {
     if base.mcp_services.is_empty() {
@@ -465,65 +509,74 @@ pub(crate) fn build_mcp_catchall_route(base: &RuntimeConfig) -> Option<RouteDefi
     })
 }
 
-/// 构建编译期固化路由注册表 [`RouteRegistry<CompiledRoute>`]：
-/// 在控制面构建阶段直接把每条路由的预分桶插件流水线、协议执行器与直连目标挂到路由节点；
-/// 增量模式下仅克隆发生变更的路由条目，若无增删改则直接复用旧 `Arc<RouteRegistry<CompiledRoute>>`。
-pub(crate) fn build_compiled_route_registry(
-    base: &RuntimeConfig,
-    build_ctx: &RouteBuildContext<'_>,
-    prev: Option<&Arc<RouteRegistry<CompiledRoute>>>,
-    global_plugins_unchanged: bool,
-) -> Result<Arc<RouteRegistry<CompiledRoute>>> {
-    let instance_cache = build_ctx.instance_cache;
-    let policy_slots = build_ctx.policy_slots;
-    let mcp_route = build_mcp_catchall_route(base);
-    let mut global_list_opt: Option<Vec<(Arc<dyn GatewayPlugin>, i32)>> = None;
-    let mut shared_global_chain_opt: Option<PluginChain> = None;
+/// 惰性初始化全局插件列表，避免在路由编译闭包中使用 `expect`。
+fn get_or_init_global_plugins<'a>(
+    global_list_opt: &'a mut Option<Vec<(Arc<dyn GatewayPlugin>, i32)>>,
+    global_plugins: &[PluginDefinition],
+    instance_cache: &PluginInstanceCache,
+    staged_plugins: &mut PluginCacheStaged,
+) -> Result<&'a [(Arc<dyn GatewayPlugin>, i32)]> {
+    if global_list_opt.is_none() {
+        let built = resolve_global_plugin_list(global_plugins, instance_cache, staged_plugins)?;
+        *global_list_opt = Some(built);
+    }
+    Ok(global_list_opt.as_deref().unwrap_or(&[]))
+}
 
-    let build_compiled = |route: &Arc<galax_router::Route>| -> Result<
-        CompiledRoute,
-        Box<dyn std::error::Error + Send + Sync>,
-    > {
-        let plugins = if global_plugins_unchanged
-            && let Some(prev_reg) = prev
+/// 单轮路由表编译期间复用的可变上下文，消除闭包多参平铺。
+struct RouteCompileState<'a> {
+    base: &'a RuntimeConfig,
+    prev: Option<&'a Arc<RouteRegistry<CompiledRoute>>>,
+    global_plugins_unchanged: bool,
+    instance_cache: &'a PluginInstanceCache,
+    staged_plugins: &'a mut PluginCacheStaged,
+    policy_slots: Option<&'a mut PolicySlotTable>,
+    global_list_opt: Option<Vec<(Arc<dyn GatewayPlugin>, i32)>>,
+    shared_global_chain_opt: Option<PluginChain>,
+}
+
+impl RouteCompileState<'_> {
+    /// 编译单条路由的插件流水线、策略槽位与指标缓存。
+    fn compile_route(
+        &mut self,
+        route: &Arc<galax_router::Route>,
+    ) -> std::result::Result<CompiledRoute, Box<dyn std::error::Error + Send + Sync>> {
+        let plugins = if self.global_plugins_unchanged
+            && let Some(prev_reg) = self.prev
             && let Some(old_entry) = prev_reg.entries().get(route.id.as_ref())
             && old_entry.route.plugins == route.plugins
         {
             old_entry.payload.plugins.clone()
         } else if route.plugins.is_empty() {
-            if let Some(ref chain) = shared_global_chain_opt {
+            if let Some(ref chain) = self.shared_global_chain_opt {
                 chain.clone()
             } else {
-                let global_list = match global_list_opt {
-                    Some(ref list) => list,
-                    None => {
-                        let built =
-                            resolve_global_plugin_list(&base.global_plugins, instance_cache)?;
-                        global_list_opt = Some(built);
-                        global_list_opt.as_ref().expect("已初始化 global_list_opt")
-                    }
-                };
-                let mut sorted = global_list.clone();
+                let global_list = get_or_init_global_plugins(
+                    &mut self.global_list_opt,
+                    &self.base.global_plugins,
+                    self.instance_cache,
+                    self.staged_plugins,
+                )?;
+                let mut sorted = global_list.to_vec();
                 sorted.sort_by_key(|item| item.1);
                 let ordered: Vec<Arc<dyn GatewayPlugin>> =
                     sorted.into_iter().map(|item| item.0).collect();
                 let chain = Arc::new(galax_plugin::CompiledPluginPipeline::from_plugins(ordered));
-                shared_global_chain_opt = Some(chain.clone());
+                self.shared_global_chain_opt = Some(chain.clone());
                 chain
             }
         } else {
-            let global_list = match global_list_opt {
-                Some(ref list) => list,
-                None => {
-                    let built = resolve_global_plugin_list(&base.global_plugins, instance_cache)?;
-                    global_list_opt = Some(built);
-                    global_list_opt.as_ref().expect("已初始化 global_list_opt")
-                }
-            };
-            let mut merged_list = global_list.clone();
+            let global_list = get_or_init_global_plugins(
+                &mut self.global_list_opt,
+                &self.base.global_plugins,
+                self.instance_cache,
+                self.staged_plugins,
+            )?;
+            let mut merged_list = global_list.to_vec();
             for (idx, def) in route.plugins.iter().enumerate() {
-                let plugin = instance_cache
-                    .get_or_create(&route.id, idx, def)
+                let plugin = self
+                    .instance_cache
+                    .resolve_staged(self.staged_plugins, &route.id, idx, def)
                     .with_context(|| {
                         format!("路由 [id={}] 插件 [name={}] 构建失败", route.id, def.name)
                     })?;
@@ -537,18 +590,21 @@ pub(crate) fn build_compiled_route_registry(
             ))
         };
 
-        let metrics = prev
+        let metrics = self
+            .prev
             .and_then(|prev_reg| prev_reg.entries().get(route.id.as_ref()))
             .map(|old| old.payload.metrics.clone())
             .unwrap_or_default();
-        let service_slot = match (&route.target, policy_slots) {
+        let service_slot = match (&route.target, self.policy_slots.as_deref_mut()) {
             (UpstreamTarget::LoadBalance { service_name, .. }, Some(slots)) => {
                 Some(slots.register_service(service_name))
             }
             _ => None,
         };
-        let timeout_slot = match (route.timeout.as_ref(), policy_slots) {
-            (Some(tc), Some(slots)) => Some(slots.register_route_timeout(&route.id, service_slot, tc)),
+        let timeout_slot = match (route.timeout.as_ref(), self.policy_slots.as_deref_mut()) {
+            (Some(tc), Some(slots)) => {
+                Some(slots.register_route_timeout(&route.id, service_slot, tc))
+            }
             (None, Some(slots)) => {
                 slots.clear_route_timeout(route.id.as_ref());
                 None
@@ -563,7 +619,19 @@ pub(crate) fn build_compiled_route_registry(
             timeout_slot,
             metrics,
         })
-    };
+    }
+}
+
+/// 构建编译期固化路由注册表 [`RouteRegistry<CompiledRoute>`]：
+/// 在控制面构建阶段直接把每条路由的预分桶插件流水线、协议执行器与直连目标挂到路由节点；
+/// 增量模式下仅克隆发生变更的路由条目，若无增删改则直接复用旧 `Arc<RouteRegistry<CompiledRoute>>`。
+pub(crate) fn build_compiled_route_registry(
+    base: &RuntimeConfig,
+    build_ctx: &mut RouteBuildContext<'_>,
+    prev: Option<&Arc<RouteRegistry<CompiledRoute>>>,
+    global_plugins_unchanged: bool,
+) -> Result<Arc<RouteRegistry<CompiledRoute>>> {
+    let mcp_route = build_mcp_catchall_route(base);
 
     if global_plugins_unchanged && let Some(prev_reg) = prev {
         let total = base.routes.len() + usize::from(mcp_route.is_some());
@@ -594,20 +662,42 @@ pub(crate) fn build_compiled_route_registry(
         if upserts.is_empty() && removals.is_empty() {
             return Ok(Arc::clone(prev_reg));
         }
-        if let Some(slots) = policy_slots {
+        if let Some(slots) = build_ctx.policy_slots.as_deref_mut() {
             for id in &removals {
                 slots.clear_route_timeout(id);
             }
         }
+        let mut state = RouteCompileState {
+            base,
+            prev,
+            global_plugins_unchanged,
+            instance_cache: build_ctx.instance_cache,
+            staged_plugins: build_ctx.staged_plugins,
+            policy_slots: build_ctx.policy_slots.as_deref_mut(),
+            global_list_opt: None,
+            shared_global_chain_opt: None,
+        };
         return prev_reg
-            .apply_route_changes_with(upserts, &removals, build_compiled)
+            .apply_route_changes_with(upserts, &removals, |route| state.compile_route(route))
             .map(Arc::new)
             .context("增量重建路由注册表失败");
     }
 
-    RouteRegistry::with_payload_refs(base.routes.iter().chain(mcp_route.as_ref()), build_compiled)
-        .map(Arc::new)
-        .context("构建路由注册表失败")
+    let mut state = RouteCompileState {
+        base,
+        prev,
+        global_plugins_unchanged,
+        instance_cache: build_ctx.instance_cache,
+        staged_plugins: build_ctx.staged_plugins,
+        policy_slots: build_ctx.policy_slots.as_deref_mut(),
+        global_list_opt: None,
+        shared_global_chain_opt: None,
+    };
+    RouteRegistry::with_payload_refs(base.routes.iter().chain(mcp_route.as_ref()), |route| {
+        state.compile_route(route)
+    })
+    .map(Arc::new)
+    .context("构建路由注册表失败")
 }
 
 /// 构建自动发现兜底路由映射（`service_name -> Arc<RouteEntry<CompiledRoute>>`），与显式路由树分离，
@@ -622,7 +712,7 @@ pub(crate) fn build_dynamic_routes(
         discovered,
         global_plugin_chain,
         prev_dynamic_routes,
-        policy_slots,
+        mut policy_slots,
     } = params;
     if discovered.is_empty() {
         return HashMap::new();
@@ -664,7 +754,9 @@ pub(crate) fn build_dynamic_routes(
             .and_then(|prev| prev.get(svc))
             .map(|entry| entry.payload.metrics.clone())
             .unwrap_or_default();
-        let service_slot = policy_slots.map(|slots| slots.register_service(svc.as_str()));
+        let service_slot = policy_slots
+            .as_deref_mut()
+            .map(|slots| slots.register_service(svc.as_str()));
         dynamic_routes.insert(
             svc.clone(),
             Arc::new(RouteEntry {
@@ -687,14 +779,9 @@ pub(crate) fn build_dynamic_routes(
 pub(crate) fn build_global_plugin_chain(
     global_plugins: &[PluginDefinition],
     instance_cache: &PluginInstanceCache,
+    staged_plugins: &mut PluginCacheStaged,
 ) -> Result<PluginChain> {
-    let mut list = Vec::with_capacity(global_plugins.len());
-    for (idx, def) in global_plugins.iter().enumerate() {
-        let plugin = instance_cache
-            .get_or_create("global", idx, def)
-            .with_context(|| format!("全局插件 [name={}] 构建失败", def.name))?;
-        list.push((plugin, def.order));
-    }
+    let mut list = resolve_global_plugin_list(global_plugins, instance_cache, staged_plugins)?;
     list.sort_by_key(|item| item.1);
     let ordered: Vec<Arc<dyn GatewayPlugin>> = list.into_iter().map(|item| item.0).collect();
     Ok(Arc::new(

@@ -245,7 +245,7 @@ impl ProxyEngine {
 }
 
 pub(crate) use builder::{
-    DynamicRoutesParams, FullBuildParams, PluginInstanceCache, PolicySlotRegistry,
+    CompiledGeneration, DynamicRoutesParams, FullBuildParams, PluginInstanceCache, PolicySlotTable,
     PrefetchedOpenapi, SelectiveRebuildParams, build_dynamic_routes, try_build_state,
     try_rebuild_state_selective,
 };
@@ -263,14 +263,8 @@ pub(crate) struct GatewayGenerationRuntime {
     pub(crate) discovery: Arc<CompositeDiscoveryClient>,
     pub(crate) plugin_instance_cache: PluginInstanceCache,
     pub(crate) session_registry: Arc<galax_mcp::SessionRegistry>,
-    /// 跨代际稳定的服务与自定义路由超时槽位注册表，保证路由切片索引在部分更新后持续有效。
-    pub(crate) policy_slots: PolicySlotRegistry,
 }
 
-/// 网关原子发布代际。
-///
-/// 路由、插件、TLS、MCP、LB、发现源、插件实例缓存与会话注册表句柄全部由同一个
-/// `ArcSwap` 原子切换；`generation_id` 单调递增，`applied_local_revision` 记录外部
 /// 控制面与服务策略共享的轻量化运行期元数据快照（剥离全量 `routes` 定义列表）。
 ///
 /// 显式路由已编译并驻留于 [`RouteRegistry`]，若在 `GatewayGeneration` 中继续保留
@@ -304,6 +298,8 @@ pub(crate) struct GatewayGeneration {
     pub(crate) generation_id: u64,
     /// 本代际共享的 LB、发现、插件缓存与 MCP 会话组件。
     pub(crate) runtime: Arc<GatewayGenerationRuntime>,
+    /// 本代际不可变的服务与自定义路由超时槽位表（随代际原子发布，无锁查询且天然支持编译失败回滚）。
+    pub(crate) policy_slots: Arc<PolicySlotTable>,
     pub(crate) route_registry: Arc<RouteRegistry<CompiledRoute>>,
     /// 自动发现衍生的兜底路由（service_name -> 编译期路由条目），与显式路由树分离，服务上下线不触发主路由树重建
     pub(crate) dynamic_routes: Arc<HashMap<ServiceName, Arc<RouteEntry<CompiledRoute>>>>,
@@ -341,7 +337,7 @@ impl GatewayGeneration {
 
     /// 按服务名查找当前代际服务策略（供 MCP 动态选点及控制面/测试检查复用）。
     pub(crate) fn service_policy_by_name(&self, name: &str) -> Option<&ServiceRuntimePolicy> {
-        let slot = self.runtime.policy_slots.service_slot(name)?;
+        let slot = self.policy_slots.service_slot(name)?;
         self.service_policy_by_slot(slot)
     }
 }
@@ -406,12 +402,11 @@ impl Gateway {
             discovery,
             plugin_instance_cache: plugin_instance_cache.clone(),
             session_registry,
-            policy_slots: PolicySlotRegistry::default(),
         });
         let initial_config = Arc::new(initial_config);
         let discovered = HashSet::new();
         let prefetched = PrefetchedOpenapi::new();
-        let (state, route_count) = try_build_state(FullBuildParams {
+        let (compiled, route_count) = try_build_state(FullBuildParams {
             base_config: initial_config,
             discovered: &discovered,
             default_cert_paths: default_paths,
@@ -421,6 +416,8 @@ impl Gateway {
             lb_registry: &lb_registry,
             runtime,
         })?;
+        plugin_instance_cache.commit_staged(compiled.staged_plugins);
+        let state = compiled.generation;
         resources.metrics.routes_count.set(route_count as i64);
         resources.metrics.set_applied_local_revision(0);
 

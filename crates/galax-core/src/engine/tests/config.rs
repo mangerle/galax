@@ -425,12 +425,149 @@ fn test_incremental_route_registry_reuses_arc_when_routes_unchanged() {
         ..Default::default()
     };
     let cache = PluginInstanceCache::default();
-    let build_ctx = RouteBuildContext::with_cache(&cache);
-    let reg1 = build_compiled_route_registry(&config, &build_ctx, None, false).unwrap();
-    let reg2 = build_compiled_route_registry(&config, &build_ctx, Some(&reg1), true).unwrap();
+    let mut staged = PluginCacheStaged::default();
+    let mut build_ctx = RouteBuildContext {
+        instance_cache: &cache,
+        staged_plugins: &mut staged,
+        policy_slots: None,
+    };
+    let reg1 = build_compiled_route_registry(&config, &mut build_ctx, None, false).unwrap();
+    let reg2 = build_compiled_route_registry(&config, &mut build_ctx, Some(&reg1), true).unwrap();
     assert!(
         Arc::ptr_eq(&reg1, &reg2),
         "显式路由未变更时，增量编译应零拷贝直接复用旧注册表 Arc"
+    );
+}
+
+#[tokio::test]
+async fn test_failed_compile_does_not_pollute_policy_slots_or_plugin_cache() {
+    let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
+    let mut initial = RuntimeConfig::default();
+    initial.routes.push(RouteDefinition {
+        id: "r-keep".to_string(),
+        uri: "lb://svc-a".to_string(),
+        order: 0,
+        predicates: Predicates {
+            path: Some(vec!["/a/**".to_string()]),
+            ..Default::default()
+        },
+        plugins: vec![PluginDefinition {
+            name: "RateLimit".to_string(),
+            order: 1,
+            args: Some(serde_json::json!({
+                "algorithm": { "type": "TokenBucket", "capacity": 10, "refill_rate": 1 }
+            })),
+        }],
+        strip_prefix: None,
+        strip_index: None,
+        timeout: Some(TimeoutConfig {
+            connect: Some(1500),
+            read: Some(2500),
+            ..Default::default()
+        }),
+    });
+    let gw = Gateway::new(lb, initial, TimeoutConfig::default(), None).unwrap();
+    let before = gw.engine.state.load_full();
+    let before_slot = before
+        .route_registry
+        .entries()
+        .get("r-keep")
+        .unwrap()
+        .payload
+        .timeout_slot
+        .expect("初始路由应分配超时槽位");
+    let before_read = before
+        .route_timeout_policy_by_slot(before_slot)
+        .unwrap()
+        .http
+        .read_timeout;
+    let before_cache_len = before.runtime.plugin_instance_cache.len();
+
+    // 构造一个会修改 r-keep 超时与插件、但第二条路由插件非法导致编译失败的配置
+    let mut broken = RuntimeConfig::default();
+    broken.routes.push(RouteDefinition {
+        id: "r-keep".to_string(),
+        uri: "lb://svc-a".to_string(),
+        order: 0,
+        predicates: Predicates {
+            path: Some(vec!["/a/**".to_string()]),
+            ..Default::default()
+        },
+        plugins: vec![PluginDefinition {
+            name: "RateLimit".to_string(),
+            order: 1,
+            args: Some(serde_json::json!({
+                "algorithm": { "type": "TokenBucket", "capacity": 99, "refill_rate": 9 }
+            })),
+        }],
+        strip_prefix: None,
+        strip_index: None,
+        timeout: None,
+    });
+    broken.routes.push(RouteDefinition {
+        id: "r-broken".to_string(),
+        uri: "http://127.0.0.1:8080".to_string(),
+        order: 1,
+        predicates: Predicates {
+            path: Some(vec!["/broken/**".to_string()]),
+            ..Default::default()
+        },
+        plugins: vec![PluginDefinition {
+            name: "NoSuchPlugin".to_string(),
+            order: 1,
+            args: None,
+        }],
+        strip_prefix: None,
+        strip_index: None,
+        timeout: None,
+    });
+    assert!(
+        gw.apply_dynamic(Arc::new(broken), 1).await.is_err(),
+        "非法插件必须导致全量编译失败"
+    );
+
+    // 触发一次仅更新全局超时的操作，验证旧代际路由超时槽位未被失败编译清空或污染
+    gw.update_global_timeouts(&TimeoutConfig {
+        read: Some(9000),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let after = gw.engine.state.load_full();
+    assert_eq!(
+        after
+            .route_timeout_policy_by_slot(before_slot)
+            .unwrap()
+            .http
+            .read_timeout,
+        before_read,
+        "编译失败后不得清空或污染旧路由的自定义超时槽位"
+    );
+    assert_eq!(
+        after.runtime.plugin_instance_cache.len(),
+        before_cache_len,
+        "编译失败后不得向共享插件缓存写入未提交的派生实例"
+    );
+}
+
+#[test]
+fn test_policy_slot_table_compacts_when_empty_ratio_exceeds_threshold() {
+    let mut table = PolicySlotTable::default();
+    let tc = TimeoutConfig {
+        read: Some(1234),
+        ..Default::default()
+    };
+    for idx in 0..1100 {
+        let id: Arc<str> = Arc::from(format!("r-{idx}"));
+        table.register_route_timeout(&id, None, &tc);
+    }
+    assert!(!table.should_compact(), "无空洞时不应触发压缩");
+    for idx in 0..600 {
+        table.clear_route_timeout(&format!("r-{idx}"));
+    }
+    assert!(
+        table.should_compact(),
+        "空洞超过 50% 且总数 > 1024 时应触发压缩"
     );
 }
 

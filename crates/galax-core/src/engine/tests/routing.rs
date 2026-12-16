@@ -44,9 +44,13 @@ fn test_build_plugin_cache_sorts_by_order() {
     };
 
     let cache = PluginInstanceCache::default();
-    let registry =
-        build_compiled_route_registry(&base, &RouteBuildContext::with_cache(&cache), None, false)
-            .unwrap();
+    let mut staged = PluginCacheStaged::default();
+    let mut build_ctx = RouteBuildContext {
+        instance_cache: &cache,
+        staged_plugins: &mut staged,
+        policy_slots: None,
+    };
+    let registry = build_compiled_route_registry(&base, &mut build_ctx, None, false).unwrap();
     let chain = &registry
         .entries()
         .get("r1")
@@ -86,12 +90,13 @@ fn test_build_plugin_cache_fails_on_unknown_plugin() {
     // fail-closed:未知插件必须让整体构建失败,由调用方保留旧 state。
     // 若静默跳过,安全插件(鉴权等)构建失败会变成无鉴权放行。
     let cache = PluginInstanceCache::default();
-    let err = match build_compiled_route_registry(
-        &base,
-        &RouteBuildContext::with_cache(&cache),
-        None,
-        false,
-    ) {
+    let mut staged = PluginCacheStaged::default();
+    let mut build_ctx = RouteBuildContext {
+        instance_cache: &cache,
+        staged_plugins: &mut staged,
+        policy_slots: None,
+    };
+    let err = match build_compiled_route_registry(&base, &mut build_ctx, None, false) {
         Err(e) => e,
         Ok(_) => panic!("未知插件应让构建失败"),
     };
@@ -124,10 +129,14 @@ fn test_merge_routes_avoids_duplicate_uri() {
     discovered.insert(ServiceName::try_new("order-service").expect("合法服务名"));
 
     let cache = PluginInstanceCache::default();
-    let global_chain = build_global_plugin_chain(&[], &cache).unwrap();
-    let route_registry =
-        build_compiled_route_registry(&base, &RouteBuildContext::with_cache(&cache), None, false)
-            .unwrap();
+    let mut staged = PluginCacheStaged::default();
+    let global_chain = build_global_plugin_chain(&[], &cache, &mut staged).unwrap();
+    let mut build_ctx = RouteBuildContext {
+        instance_cache: &cache,
+        staged_plugins: &mut staged,
+        policy_slots: None,
+    };
+    let route_registry = build_compiled_route_registry(&base, &mut build_ctx, None, false).unwrap();
     let dynamic_routes = build_dynamic_routes(DynamicRoutesParams {
         route_registry: &route_registry,
         services: &base.services,
@@ -173,10 +182,14 @@ fn test_merge_routes_respects_service_tls_and_protocol() {
     discovered.insert(ServiceName::try_new("secure-svc").expect("合法服务名"));
 
     let cache = PluginInstanceCache::default();
-    let global_chain = build_global_plugin_chain(&[], &cache).unwrap();
-    let empty_registry =
-        build_compiled_route_registry(&base, &RouteBuildContext::with_cache(&cache), None, false)
-            .unwrap();
+    let mut staged = PluginCacheStaged::default();
+    let global_chain = build_global_plugin_chain(&[], &cache, &mut staged).unwrap();
+    let mut build_ctx = RouteBuildContext {
+        instance_cache: &cache,
+        staged_plugins: &mut staged,
+        policy_slots: None,
+    };
+    let empty_registry = build_compiled_route_registry(&base, &mut build_ctx, None, false).unwrap();
     let dynamic_routes = build_dynamic_routes(DynamicRoutesParams {
         route_registry: &empty_registry,
         services: &base.services,

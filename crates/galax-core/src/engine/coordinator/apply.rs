@@ -11,7 +11,7 @@ use galax_config::{ChangeMask, DiscoveryDiff};
 use galax_model::{RuntimeConfig, ServiceName};
 
 use super::super::{
-    Gateway, GatewayGeneration, PrefetchedOpenapi, SelectiveRebuildParams,
+    CompiledGeneration, Gateway, GatewayGeneration, PrefetchedOpenapi, SelectiveRebuildParams,
     collect_active_plugin_keys, try_rebuild_state_selective,
 };
 use super::collect_active_lb_services;
@@ -34,7 +34,7 @@ impl Gateway {
         prev: Arc<GatewayGeneration>,
         plan: RebuildPlan,
         prefetched: Arc<PrefetchedOpenapi>,
-    ) -> anyhow::Result<GatewayGeneration> {
+    ) -> anyhow::Result<CompiledGeneration> {
         let default_paths = self.control.default_cert_paths.clone();
         let instance_cache = prev.runtime.plugin_instance_cache.clone();
         let lb_registry = prev.runtime.lb_registry.clone();
@@ -281,7 +281,7 @@ impl Gateway {
     async fn commit_incremental_ctx(
         &self,
         ctx: &IncrementalApplyCtx,
-        new_state: GatewayGeneration,
+        compiled: CompiledGeneration,
     ) -> Option<(usize, bool)> {
         let lb_configs = ctx.plan.need_lb.then(|| extract_lb_configs(&ctx.config));
         let _guard = self.control.state_mutex.lock().await;
@@ -305,7 +305,7 @@ impl Gateway {
         }
         let merged_count = self
             .commit_generation_under_lock(
-                new_state,
+                compiled,
                 lb_configs,
                 current_local_revision.max(ctx.local_revision),
                 ctx.plan.need_route,
@@ -322,15 +322,19 @@ impl Gateway {
         Some((merged_count, needs_full_discovery_sync))
     }
 
-    /// 在持 `state_mutex` 的前提下原子发布新代际快照，并同步 LB 策略、回收未用服务与孤儿插件。
+    /// 在持 `state_mutex` 的前提下原子发布新代际快照，并同步 LB 策略、提交插件暂存集、回收未用服务与孤儿插件。
     async fn commit_generation_under_lock(
         &self,
-        mut new_state: GatewayGeneration,
+        compiled: CompiledGeneration,
         lb_configs: Option<LbConfigMaps>,
         applied_revision: u64,
         cleanup_plugins: bool,
         config: &RuntimeConfig,
     ) -> usize {
+        let CompiledGeneration {
+            generation: mut new_state,
+            staged_plugins,
+        } = compiled;
         let merged_count = new_state.route_registry.route_count() + new_state.dynamic_routes.len();
         if let Some((policies, health_checks)) = lb_configs {
             let lb_registry = new_state.runtime.lb_registry.clone();
@@ -339,6 +343,10 @@ impl Gateway {
         }
         new_state.applied_local_revision = applied_revision;
         let new_state = Arc::new(new_state);
+        new_state
+            .runtime
+            .plugin_instance_cache
+            .commit_staged(staged_plugins);
         self.engine
             .resources
             .metrics
