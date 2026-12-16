@@ -17,7 +17,7 @@ use pingora::services::listening::Service;
 use galax_common::runtime_info::{DynamicConfigInfo, GatewaySystemInfoInput, build_system_info};
 use galax_common::{NodeHeartbeat, PortInfo, SystemInfo};
 use galax_config::{ConfigViewHandle, GatewayConfig};
-use galax_core::{ControlPlaneConfig, ControlPlaneService, Gateway};
+use galax_core::{ControlPlaneConfig, ControlPlaneService, Gateway, ManagedBackgroundTask};
 use galax_lb::LoadBalancerRegistry;
 use galax_model::RuntimeConfig;
 
@@ -91,32 +91,36 @@ fn setup_observability(ctx: RuntimeServiceContext<'_>) -> Result<()> {
     Ok(())
 }
 
-/// 构建独立控制台模式的节点注册心跳服务。
-fn setup_node_heartbeat(ctx: RuntimeServiceContext<'_>) -> Result<()> {
-    let Some(console_url) = ctx.config.console.url.clone() else {
-        return Ok(());
+/// 构建独立控制台模式的节点注册心跳任务，并入 `ControlPlaneService` 统一 `JoinSet`。
+fn build_node_heartbeat_task(
+    config: &GatewayConfig,
+    system_info: &SystemInfo,
+    node_token: &str,
+) -> Result<Option<ManagedBackgroundTask>> {
+    let Some(console_url) = config.console.url.clone() else {
+        return Ok(None);
     };
-    if ctx.node_token.is_empty() {
+    if node_token.is_empty() {
         anyhow::bail!("配置 console.url 时必须配置 console.token");
     }
-    let (_, service_port) = ctx.system_info.gateway_listen_info();
+    let (_, service_port) = system_info.gateway_listen_info();
     let heartbeat = NodeHeartbeat {
         ip: String::new(),
         service_port,
-        observability_port: ctx.system_info.observability.port,
-        version: ctx.system_info.version.clone(),
-        started_at: ctx.system_info.started_at_ms,
+        observability_port: system_info.observability.port,
+        version: system_info.version.clone(),
+        started_at: system_info.started_at_ms,
         metadata: String::new(),
     };
-    let svc = node_heartbeat::NodeHeartbeatService::new(
-        heartbeat,
-        console_url,
-        ctx.node_token.to_string(),
-        ctx.gateway.shutdown_token(),
-        ctx.config.background_threads,
-    );
-    ctx.server.add_service(svc);
-    Ok(())
+    let token = node_token.to_string();
+    Ok(Some(Box::new(move |shutdown_token| {
+        Box::pin(node_heartbeat::run_node_heartbeat_loop(
+            heartbeat,
+            console_url,
+            token,
+            shutdown_token,
+        ))
+    })))
 }
 
 /// 组装 Pingora 服务器:消费 `pingora` 段配置创建并 bootstrap 服务器,随后挂载代理、
@@ -211,6 +215,7 @@ pub fn assemble_server(
 
     setup_gateway_proxy(&mut server, gateway, &config)?;
     // 注册统一控制面后台服务（整合动态配置、路由自发现、健康检查、MCP 刷新）
+    let node_heartbeat_task = build_node_heartbeat_task(&config, &system_info, &node_token)?;
     server.add_service(ControlPlaneService::new(
         gateway.clone(),
         lb_registry.clone(),
@@ -224,18 +229,11 @@ pub fn assemble_server(
             dynamic_route: config.dynamic_route,
             background_threads: config.background_threads,
             update_log_level: std::sync::Arc::new(galax_common::logging::update_log_level),
+            node_heartbeat_task,
         },
     ));
 
     setup_observability(RuntimeServiceContext {
-        server: &mut server,
-        gateway,
-        config_view_handle,
-        config: &config,
-        system_info: &system_info,
-        node_token: &node_token,
-    })?;
-    setup_node_heartbeat(RuntimeServiceContext {
         server: &mut server,
         gateway,
         config_view_handle,

@@ -9,4 +9,6 @@ mod dynamic_route;
 mod health_check;
 mod mcp;
 
-pub use control_plane::{ControlPlaneConfig, ControlPlaneService, LogLevelUpdater};
+pub use control_plane::{
+    ControlPlaneConfig, ControlPlaneService, LogLevelUpdater, ManagedBackgroundTask,
+};

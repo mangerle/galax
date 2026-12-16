@@ -10,7 +10,9 @@ mod resources;
 mod sharded_metrics;
 mod tls;
 
-pub use control::{ControlPlaneConfig, ControlPlaneService, LogLevelUpdater};
+pub use control::{
+    ControlPlaneConfig, ControlPlaneService, LogLevelUpdater, ManagedBackgroundTask,
+};
 pub use engine::{Gateway, LifecycleState, ProxyEngine};
 pub use error::{GatewayErrorResponse, respond_short_circuit};
 pub use proxy::ProxyCtx;

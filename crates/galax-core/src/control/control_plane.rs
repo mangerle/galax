@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -7,6 +8,7 @@ use futures::FutureExt;
 use pingora::server::ShutdownWatch;
 use pingora::services::Service;
 use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
 use crate::Gateway;
 use galax_config::{ConfigViewHandle, DynamicConfigSpec};
@@ -25,6 +27,18 @@ mod startup_config;
 /// 启动配置热更新时调用的日志级别更新器。
 pub type LogLevelUpdater = Arc<dyn Fn(&str) -> anyhow::Result<()> + Send + Sync>;
 
+/// 由外部应用注入、交由统一控制面运行时纳管的可选后台任务工厂。
+///
+/// # 设计原理（Why）
+/// 将节点心跳等非核心后台循环通过工厂闭包注入 `ControlPlaneService`，
+/// 复用控制面共享的 Tokio Runtime 与 `JoinSet`，避免为低频定时任务额外
+/// 拉起独立的 Pingora `Service` 与独立线程池。
+pub type ManagedBackgroundTask = Box<
+    dyn FnOnce(CancellationToken) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>>
+        + Send
+        + Sync,
+>;
+
 /// 控制面聚合后台服务配置参数。
 pub struct ControlPlaneConfig {
     pub startup_config_path: String,
@@ -35,6 +49,8 @@ pub struct ControlPlaneConfig {
     pub dynamic_route: bool,
     pub background_threads: usize,
     pub update_log_level: LogLevelUpdater,
+    /// 可选节点心跳上报任务（并入统一控制面 JoinSet，标记为 `Degraded`）。
+    pub node_heartbeat_task: Option<ManagedBackgroundTask>,
 }
 
 /// 统一控制面后台服务。
@@ -61,6 +77,7 @@ enum ControlTask {
     McpRefresh,
     DynamicRoute,
     StartupConfig,
+    NodeHeartbeat,
 }
 
 /// 控制面任务的重要性。
@@ -135,7 +152,7 @@ impl ControlPlaneService {
     }
 
     /// 在统一 JoinSet 中派生全部控制面后台协程。
-    fn spawn_control_tasks(&self, store_init: ConfigRuntimeInit) -> JoinSet<TaskCompletion> {
+    fn spawn_control_tasks(&mut self, store_init: ConfigRuntimeInit) -> JoinSet<TaskCompletion> {
         let mut tasks = JoinSet::new();
         tasks.spawn(run_managed_task(
             ControlTask::ConfigRuntime,
@@ -172,6 +189,14 @@ impl ControlPlaneService {
                 self.config.update_log_level.clone(),
             ),
         ));
+        if let Some(heartbeat_factory) = self.config.node_heartbeat_task.take() {
+            let shutdown_token = self.runtime.shutdown_token();
+            tasks.spawn(run_managed_task(
+                ControlTask::NodeHeartbeat,
+                TaskKind::Degraded,
+                heartbeat_factory(shutdown_token),
+            ));
+        }
         tasks
     }
 
