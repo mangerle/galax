@@ -7,6 +7,7 @@ use std::borrow::Cow;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use galax_model::logging::AccessLogQueryPolicy;
+use galax_model::url_util::percent_decode;
 
 const QUERY_POLICY_FULL: u8 = 0;
 const QUERY_POLICY_REDACTED: u8 = 1;
@@ -48,23 +49,49 @@ pub fn access_log_uri(path_and_query: &str) -> Cow<'_, str> {
     match ACCESS_LOG_QUERY_POLICY.load(Ordering::Relaxed) {
         QUERY_POLICY_FULL => Cow::Borrowed(path_and_query),
         QUERY_POLICY_NONE => Cow::Borrowed(path),
-        _ => Cow::Owned(format!("{path}?{}", redact_query(query))),
+        _ => {
+            if !has_sensitive_query_key(query) {
+                return Cow::Borrowed(path_and_query);
+            }
+            Cow::Owned(redact_uri_with_query(path, query))
+        }
     }
 }
 
-/// 对敏感 Query 键值脱敏，保留参数顺序和非敏感参数原文。
-fn redact_query(query: &str) -> String {
-    let mut redacted = String::with_capacity(query.len());
+/// 判断单个原始 Query 键名是否命中敏感关键字（无 `%` 编码时零堆分配）。
+fn is_sensitive_query_key(raw_key: &str) -> bool {
+    if !raw_key.as_bytes().contains(&b'%') {
+        let trimmed = raw_key.trim();
+        return SENSITIVE_QUERY_KEYS
+            .iter()
+            .any(|sensitive| trimmed.eq_ignore_ascii_case(sensitive));
+    }
+    let decoded = percent_decode(raw_key);
+    let trimmed = decoded.trim();
+    SENSITIVE_QUERY_KEYS
+        .iter()
+        .any(|sensitive| trimmed.eq_ignore_ascii_case(sensitive))
+}
+
+/// 快速只读扫描 Query 中是否包含任意敏感参数键。
+fn has_sensitive_query_key(query: &str) -> bool {
+    query.split('&').any(|pair| {
+        let raw_key = pair.split_once('=').map_or(pair, |(key, _)| key);
+        is_sensitive_query_key(raw_key)
+    })
+}
+
+/// 单次预分配构建脱敏后的完整 `path?query`，保留参数顺序和非敏感参数原文。
+fn redact_uri_with_query(path: &str, query: &str) -> String {
+    let mut redacted = String::with_capacity(path.len() + 1 + query.len() + 16);
+    redacted.push_str(path);
+    redacted.push('?');
     for (index, pair) in query.split('&').enumerate() {
         if index > 0 {
             redacted.push('&');
         }
         let (raw_key, _) = pair.split_once('=').unwrap_or((pair, ""));
-        let decoded_key = galax_model::url_util::percent_decode(raw_key);
-        if SENSITIVE_QUERY_KEYS
-            .iter()
-            .any(|sensitive| decoded_key.trim().eq_ignore_ascii_case(sensitive))
-        {
+        if is_sensitive_query_key(raw_key) {
             redacted.push_str(raw_key);
             redacted.push_str("=******");
         } else {
@@ -86,6 +113,19 @@ mod tests {
         set_access_log_query_policy(AccessLogQueryPolicy::Redacted);
         let uri = access_log_uri("/api?token=secret&name=alice&to%6Ben=abc&empty=");
         assert_eq!(uri, "/api?token=******&name=alice&to%6Ben=******&empty=");
+    }
+
+    #[test]
+    fn redacted_policy_borrows_without_allocation_when_no_sensitive_key() {
+        let _guard = QUERY_POLICY_TEST_LOCK.lock().expect("测试锁不得中毒");
+        set_access_log_query_policy(AccessLogQueryPolicy::Redacted);
+        let raw = "/api/v1/items?page=2&size=20&sort=asc";
+        let uri = access_log_uri(raw);
+        assert!(
+            matches!(uri, Cow::Borrowed(_)),
+            "无敏感参数时应直接返回 Cow::Borrowed 零分配"
+        );
+        assert_eq!(uri, raw);
     }
 
     #[test]
