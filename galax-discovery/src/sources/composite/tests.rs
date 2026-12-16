@@ -688,11 +688,16 @@ async fn test_composite_dispose_cancels_and_disposes_children() {
     }) as Arc<dyn DiscoveryClient>;
 
     let composite = CompositeDiscoveryClient::new(vec![c1, c2]);
-    let _rx = composite.watch_service("svc").await.unwrap();
+    let mut rx = composite.watch_service("svc").await.unwrap();
+    let _ = rx.borrow_and_update();
     composite.dispose().await.unwrap();
 
     assert!(disposed1.load(Ordering::Acquire));
     assert!(disposed2.load(Ordering::Acquire));
+    let changed = tokio::time::timeout(Duration::from_secs(1), rx.changed())
+        .await
+        .expect("优雅停机后活跃订阅通道应及时关闭");
+    assert!(changed.is_err(), "优雅停机必须让接收端感知订阅终止");
     assert!(
         composite.watch_service("svc").await.is_err(),
         "停机后不得重新建立订阅"

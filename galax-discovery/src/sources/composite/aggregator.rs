@@ -159,11 +159,13 @@ pub(crate) struct AggregatorTaskParams {
 /// 聚合条目的发送端由 `ServiceWatchEntry` 持有；只有聚合任务本身退出而没有外部清理时，
 /// 条目会留在注册表中并保持通道打开，接收端永远收不到关闭信号且快照停止更新。
 /// 将清理动作绑定到守卫析构，可覆盖 panic、abort 与意外提前返回等所有退出路径，
-/// 使调用方能够依据通道关闭这一终态信号回收并重建订阅。
+/// 使调用方能够依据通道关闭这一终态信号回收并重建订阅。停机令牌已取消时属于预期退出，
+/// 仅回收条目而不输出异常错误日志。
 struct AggregatorExitGuard {
     service_name: String,
     entry: Arc<ServiceWatchEntry>,
     subscriptions: Arc<SubscriptionRegistry<ServiceWatchEntry>>,
+    shutdown: CancellationToken,
 }
 
 impl Drop for AggregatorExitGuard {
@@ -173,7 +175,7 @@ impl Drop for AggregatorExitGuard {
             .subscriptions
             .remove_current(&self.service_name, &self.entry)
             .is_some();
-        if still_registered && !was_cancelled {
+        if still_registered && !was_cancelled && !self.shutdown.is_cancelled() {
             log::error!(
                 "服务 [{}] 的聚合 watch 转发任务异常退出，已取消并回收订阅条目以关闭订阅通道",
                 self.service_name
@@ -201,6 +203,7 @@ pub(crate) fn spawn_service_aggregator_task(
         service_name: svc.clone(),
         entry: entry.clone(),
         subscriptions: subscriptions.clone(),
+        shutdown: shutdown.clone(),
     };
     tokio::spawn(async move {
         let _exit_guard = exit_guard;
