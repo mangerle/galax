@@ -16,25 +16,6 @@ use pingora::Result;
 use pingora::proxy::Session;
 use std::sync::OnceLock;
 
-/// JSON-RPC 方法白名单:仅这些方法按原样作为 Prometheus 标签,未知方法归并为 "other",
-/// 防止客户端在请求体中构造任意 method 字符串导致指标基数无限膨胀。
-const KNOWN_JSONRPC_METHODS: &[&str] = &[
-    "initialize",
-    "server/discover",
-    "notifications/initialized",
-    "ping",
-    "tools/list",
-    "tools/call",
-    "resources/list",
-    "resources/read",
-    "resources/subscribe",
-    "resources/unsubscribe",
-    "prompts/list",
-    "prompts/get",
-    "completion/complete",
-    "logging/setLevel",
-];
-
 /// MCP 指标 service 标签降基数:注册表中的服务 id 与聚合入口的固定标签
 /// ("aggregate")保留原名,其余(客户端伪造路径段)统一归并为 "unknown"。
 pub(super) fn metric_service_label(registry: &McpRegistry, name: &str) -> String {
@@ -45,9 +26,9 @@ pub(super) fn metric_service_label(registry: &McpRegistry, name: &str) -> String
     }
 }
 
-/// MCP 指标 method 标签降基数:白名单内保留原名,未知方法归并为 "other"。
+/// MCP 指标 method 标签降基数:协议白名单内保留原名,未知方法归并为 "other"。
 pub(super) fn metric_method_label(method: &str) -> String {
-    if KNOWN_JSONRPC_METHODS.contains(&method) {
+    if galax_mcp::protocol::is_known_method(method) {
         method.to_string()
     } else {
         "other".to_string()

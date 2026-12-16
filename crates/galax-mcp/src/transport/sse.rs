@@ -19,9 +19,10 @@ pub fn build_message_endpoint(
     session_id: &str,
     mode: SseEndpointMode,
 ) -> String {
+    let trimmed_prefix = prefix.trim_end_matches('/');
     let base = match service_name {
-        Some(name) => format!("{prefix}/{name}"),
-        None => prefix.to_string(),
+        Some(name) => format!("{trimmed_prefix}/{name}"),
+        None => trimmed_prefix.to_string(),
     };
     let suffix = match mode {
         SseEndpointMode::Merged => "sse",

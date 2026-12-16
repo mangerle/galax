@@ -22,9 +22,39 @@ pub mod method {
     pub const COMPLETION_COMPLETE: &str = "completion/complete";
     pub const RESOURCES_LIST: &str = "resources/list";
     pub const RESOURCES_READ: &str = "resources/read";
+    pub const RESOURCES_SUBSCRIBE: &str = "resources/subscribe";
+    pub const RESOURCES_UNSUBSCRIBE: &str = "resources/unsubscribe";
     pub const PROMPTS_LIST: &str = "prompts/list";
     pub const PROMPTS_GET: &str = "prompts/get";
     pub const SAMPLING_CREATE_MESSAGE: &str = "sampling/createMessage";
+    pub const LOGGING_SET_LEVEL: &str = "logging/setLevel";
+}
+
+/// 协议层维护的已知 JSON-RPC 方法白名单（供指标标签降基数等逻辑统一复用，防止跨 crate 漂移）。
+pub const KNOWN_JSONRPC_METHODS: &[&str] = &[
+    method::INITIALIZE,
+    method::SERVER_DISCOVER,
+    method::NOTIFICATIONS_INITIALIZED,
+    method::NOTIFICATIONS_CANCELLED,
+    method::NOTIFICATIONS_ROOTS_LIST_CHANGED,
+    method::PING,
+    method::TOOLS_LIST,
+    method::TOOLS_CALL,
+    method::RESOURCES_LIST,
+    method::RESOURCES_READ,
+    method::RESOURCES_SUBSCRIBE,
+    method::RESOURCES_UNSUBSCRIBE,
+    method::PROMPTS_LIST,
+    method::PROMPTS_GET,
+    method::COMPLETION_COMPLETE,
+    method::SAMPLING_CREATE_MESSAGE,
+    method::LOGGING_SET_LEVEL,
+];
+
+/// 判断 JSON-RPC 方法名是否在协议白名单中。
+#[inline]
+pub fn is_known_method(method_name: &str) -> bool {
+    KNOWN_JSONRPC_METHODS.contains(&method_name)
 }
 
 /// 端点识别结果:由请求路径决定走哪个传输层处理器。

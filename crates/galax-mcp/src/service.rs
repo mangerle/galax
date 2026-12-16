@@ -24,8 +24,6 @@ pub struct McpServiceRuntime {
     pub protocol_tools: Vec<Arc<rmcp::model::Tool>>,
     /// 内部 tools/call 转发使用的元数据索引表 (以净化后的 tool_name 为 key)。
     pub meta_map: HashMap<String, Arc<McpRouteMetaInfo>>,
-    /// 构建期序列化的 tools/list 单项，避免每次分页请求重复序列化（供控制台复用）。
-    tool_values: Arc<[Value]>,
     /// 构建期预序列化的原始 JSON 切片，供 `tools/list` 热路径零深拷贝直出。
     tool_raw_values: Arc<[Box<RawValue>]>,
 }
@@ -33,7 +31,6 @@ pub struct McpServiceRuntime {
 struct CompiledToolParts {
     protocol_tools: Vec<Arc<Tool>>,
     meta_map: HashMap<String, Arc<McpRouteMetaInfo>>,
-    tool_values: Arc<[Value]>,
     tool_raw_values: Arc<[Box<RawValue>]>,
 }
 
@@ -41,7 +38,6 @@ impl McpServiceRuntime {
     fn compile_tool_parts(pairs: Vec<ParsedToolPair>) -> CompiledToolParts {
         let mut protocol_tools = Vec::with_capacity(pairs.len());
         let mut meta_map = HashMap::with_capacity(pairs.len());
-        let mut tool_values = Vec::with_capacity(pairs.len());
         let mut tool_raw_values = Vec::with_capacity(pairs.len());
 
         for pair in pairs {
@@ -49,7 +45,6 @@ impl McpServiceRuntime {
             let r_meta = Arc::new(pair.route_meta);
             let val = serialize_tool_value(p_tool.as_ref());
             tool_raw_values.push(value_to_raw_value(&val));
-            tool_values.push(val);
             protocol_tools.push(p_tool);
             meta_map.insert(r_meta.tool_name.clone(), r_meta);
         }
@@ -57,7 +52,6 @@ impl McpServiceRuntime {
         CompiledToolParts {
             protocol_tools,
             meta_map,
-            tool_values: tool_values.into(),
             tool_raw_values: tool_raw_values.into(),
         }
     }
@@ -76,7 +70,6 @@ impl McpServiceRuntime {
             upstream,
             protocol_tools: parts.protocol_tools,
             meta_map: parts.meta_map,
-            tool_values: parts.tool_values,
             tool_raw_values: parts.tool_raw_values,
         }
     }
@@ -86,7 +79,6 @@ impl McpServiceRuntime {
         let parts = Self::compile_tool_parts(pairs);
         self.protocol_tools = parts.protocol_tools;
         self.meta_map = parts.meta_map;
-        self.tool_values = parts.tool_values;
         self.tool_raw_values = parts.tool_raw_values;
     }
 
@@ -105,11 +97,6 @@ impl McpServiceRuntime {
         self.protocol_tools.len()
     }
 
-    /// 返回构建期序列化的 tools/list 单项。
-    pub fn tool_values(&self) -> &[Value] {
-        &self.tool_values
-    }
-
     /// 返回构建期预序列化的原始 JSON 工具切片（供分页响应零拷贝借用）。
     pub fn tool_raw_values(&self) -> &Arc<[Box<RawValue>]> {
         &self.tool_raw_values
@@ -125,7 +112,6 @@ impl McpServiceRuntime {
 #[derive(Debug, Default, Clone)]
 pub struct McpRegistry {
     services: HashMap<String, Arc<McpServiceRuntime>>,
-    aggregate_tool_values: Arc<[Value]>,
     aggregate_tool_raw_values: Arc<[Box<RawValue>]>,
     tool_index: HashMap<String, ToolIndexEntry>,
 }
@@ -143,11 +129,9 @@ impl McpRegistry {
     }
 
     pub fn new_from_map(services: HashMap<String, Arc<McpServiceRuntime>>) -> Self {
-        let (aggregate_tool_values, aggregate_tool_raw_values, tool_index) =
-            build_indexes(&services);
+        let (aggregate_tool_raw_values, tool_index) = build_indexes(&services);
         Self {
             services,
-            aggregate_tool_values,
             aggregate_tool_raw_values,
             tool_index,
         }
@@ -174,11 +158,6 @@ impl McpRegistry {
         self.tool_index
             .get(full_name)
             .map(|entry| (&entry.service, &entry.meta))
-    }
-
-    /// 返回构建期聚合后的 tools/list 快照。
-    pub fn aggregate_tool_values(&self) -> &[Value] {
-        &self.aggregate_tool_values
     }
 
     /// 返回构建期聚合后的 tools/list 原始 JSON 切片。
@@ -210,11 +189,7 @@ fn serialize_tool_value(tool: &rmcp::model::Tool) -> Value {
     })
 }
 
-type IndexedRegistryParts = (
-    Arc<[Value]>,
-    Arc<[Box<RawValue>]>,
-    HashMap<String, ToolIndexEntry>,
-);
+type IndexedRegistryParts = (Arc<[Box<RawValue>]>, HashMap<String, ToolIndexEntry>);
 
 fn build_indexes(services: &HashMap<String, Arc<McpServiceRuntime>>) -> IndexedRegistryParts {
     let mut tool_index = HashMap::new();
@@ -246,25 +221,19 @@ fn build_indexes(services: &HashMap<String, Arc<McpServiceRuntime>>) -> IndexedR
         .map(|service| service.protocol_tools.len())
         .sum();
     let mut seen = HashSet::with_capacity(total_tools);
-    let mut aggregate_values = Vec::with_capacity(total_tools);
     let mut aggregate_raw_values = Vec::with_capacity(total_tools);
     for service in enabled {
-        for (idx, tool) in service.protocol_tools.iter().enumerate() {
+        for tool in &service.protocol_tools {
             let full_name = format!("{}_{}", service.id, tool.name);
             if !seen.insert(full_name.clone()) {
                 continue;
             }
-            let mut value = service.tool_values[idx].clone();
+            let mut value = serialize_tool_value(tool.as_ref());
             value["name"] = Value::String(full_name);
             aggregate_raw_values.push(value_to_raw_value(&value));
-            aggregate_values.push(value);
         }
     }
-    (
-        aggregate_values.into(),
-        aggregate_raw_values.into(),
-        tool_index,
-    )
+    (aggregate_raw_values.into(), tool_index)
 }
 
 #[cfg(test)]
@@ -306,10 +275,16 @@ mod tests {
         // tools/list 只出现 b_get,a_get 消失;但 a_get 实际可被 tools/call
         // 分发(按全名前缀匹配),客户端因此无法发现它。
         let reg = McpRegistry::new(vec![service("a", &["get"]), service("b", &["get"])]);
-        let precomputed_names: Vec<&str> = reg
-            .aggregate_tool_values()
+        let precomputed_names: Vec<String> = reg
+            .aggregate_tool_raw_values()
             .iter()
-            .filter_map(|tool| tool.get("name").and_then(Value::as_str))
+            .filter_map(|raw| {
+                serde_json::from_str::<Value>(raw.get())
+                    .ok()?
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+            })
             .collect();
         assert_eq!(
             precomputed_names,
@@ -324,7 +299,7 @@ mod tests {
         // tools/list 与 tools/call 分发(find_service_by_tool)都必须选中 a_b
         // 的定义(id 最长前缀优先),否则客户端按展示的 schema 调用会打到别的工具。
         let reg = McpRegistry::new(vec![service("a", &["b_c"]), service("a_b", &["c"])]);
-        let aggregated = reg.aggregate_tool_values();
+        let aggregated = reg.aggregate_tool_raw_values();
         assert_eq!(aggregated.len(), 1, "聚合名冲突时应只保留一个定义");
 
         // 与分发规则核对:find_service_by_tool("a_b_c") 也必须选中 a_b

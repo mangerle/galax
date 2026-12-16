@@ -8,8 +8,22 @@ use crate::McpCtx;
 use crate::tools::{McpRouteMetaInfo, ParamLocation};
 use bytes::Bytes;
 use galax_model::url_util::percent_decode_preserving_plus;
+use http::header::{HeaderName, HeaderValue};
 use serde_json::Value;
 use thiserror::Error;
+
+/// 判断请求头名称是否属于禁止由 OpenAPI 参数覆盖的逐跳或传输控制头。
+fn is_forbidden_upstream_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("host")
+        || name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("connection")
+        || name.eq_ignore_ascii_case("keep-alive")
+        || name.eq_ignore_ascii_case("upgrade")
+        || name.eq_ignore_ascii_case("te")
+        || name.eq_ignore_ascii_case("trailer")
+        || name.eq_ignore_ascii_case("proxy-connection")
+}
 
 /// MCP 工具参数构建请求时的领域错误。
 #[derive(Debug, Error)]
@@ -108,11 +122,22 @@ impl RequestBuilder {
                 }
                 ParamLocation::Header => {
                     let v = value_to_str(val);
-                    // 校验无 CR/LF,防 HTTP 请求头注入（显式拒绝而非静默跳过）
-                    if v.contains('\r') || v.contains('\n') {
+                    if is_forbidden_upstream_header(&pm.name) {
                         return Err(RequestBuildError::InvalidHeaderParameter {
                             parameter: pm.name.clone(),
-                            reason: "包含非法回车换行符 (CR/LF)".to_string(),
+                            reason: "禁止通过工具参数覆盖逐跳或传输控制请求头".to_string(),
+                        });
+                    }
+                    if HeaderName::from_bytes(pm.name.as_bytes()).is_err() {
+                        return Err(RequestBuildError::InvalidHeaderParameter {
+                            parameter: pm.name.clone(),
+                            reason: "请求头名称不符合 HTTP 规范".to_string(),
+                        });
+                    }
+                    if HeaderValue::from_str(&v).is_err() {
+                        return Err(RequestBuildError::InvalidHeaderParameter {
+                            parameter: pm.name.clone(),
+                            reason: "包含非法控制字符或回车换行符".to_string(),
                         });
                     }
                     if let Some(pos) = headers
