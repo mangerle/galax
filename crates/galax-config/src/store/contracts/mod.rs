@@ -1,4 +1,3 @@
-pub mod backoff;
 pub mod codec;
 pub mod diff;
 pub mod error;
@@ -8,7 +7,6 @@ pub mod traits;
 #[cfg(test)]
 mod tests;
 
-pub use backoff::{Jitter, RetryBackoff};
 pub(crate) use codec::content_fingerprint;
 pub use codec::{
     decode_json_snapshot, decode_json_snapshot_blocking, parse_dynamic_config_blocking,
@@ -18,6 +16,7 @@ pub use codec::{
 pub(crate) use codec::{deserialize_dynamic_config_blocking, deserialize_json_snapshot_blocking};
 pub use diff::*;
 pub use error::{ConfigStoreResult, StoreError};
+pub use galax_common::retry::{Jitter, RetryBackoff};
 pub use helpers::with_timeout;
 pub use traits::*;
 

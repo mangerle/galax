@@ -1,10 +1,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio_util::sync::CancellationToken;
+use galax_common::{Jitter, RetryBackoff, sleep_or_shutdown};
 
 use super::SourceCore;
-use super::backoff::{Jitter, RetryBackoff};
 
 /// 启动拉取型发现源的周期刷新任务。
 ///
@@ -23,7 +22,7 @@ pub(crate) fn spawn_polling_task(core: &Arc<SourceCore>, interval: Duration) {
     // JoinSet 持有 core」的 Arc 环。
     core.lifecycle.spawn(async move {
         let mut jitter = Jitter::from_entropy();
-        let mut backoff = RetryBackoff::with_jitter(interval, max_delay, jitter_max_ms);
+        let mut backoff = RetryBackoff::new(interval, max_delay, jitter_max_ms);
         let mut use_backoff = false;
         loop {
             let delay = if use_backoff {
@@ -54,12 +53,4 @@ pub(crate) fn spawn_polling_task(core: &Arc<SourceCore>, interval: Duration) {
         }
         log::debug!("服务发现周期刷新任务已退出");
     });
-}
-
-/// 等待指定时长；收到停机信号时返回 `false`。
-async fn sleep_or_shutdown(token: &CancellationToken, duration: Duration) -> bool {
-    tokio::select! {
-        _ = tokio::time::sleep(duration) => true,
-        _ = token.cancelled() => false,
-    }
 }

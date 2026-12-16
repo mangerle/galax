@@ -4,7 +4,6 @@
 //! 周期刷新与生命周期管理；具体协议差异只保留在 [`PullBackend`] 实现中。
 //! 订阅型发现源（Nacos）复用 [`registry::SubscriptionRegistry`] 与生命周期管理器。
 
-mod backoff;
 mod contracts;
 mod driver;
 pub(crate) mod hub;
@@ -21,7 +20,6 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::sync::watch;
 
-pub(crate) use backoff::{Jitter, RetryBackoff};
 pub(crate) use contracts::{PullBackend, ServiceNamePolicy, ServiceScope, SubscribeBackend};
 pub(crate) use lifecycle::Lifecycle;
 pub(crate) use subscribe::SubscribeSource;

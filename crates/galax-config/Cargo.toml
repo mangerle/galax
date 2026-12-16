@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+galax-common = { path = "../galax-common" }
 galax-model = { path = "../galax-model" }
 serde = { workspace = true }
 yaml_serde = { workspace = true }

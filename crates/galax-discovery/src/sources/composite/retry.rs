@@ -1,6 +1,8 @@
+use galax_common::{RetryBackoff, sleep_or_shutdown};
+
 use super::subscription::ServiceWatchEntry;
 use crate::client::DiscoveryClient;
-use crate::core::{Lifecycle, RetryBackoff};
+use crate::core::Lifecycle;
 use arc_swap::ArcSwap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,19 +51,15 @@ pub(crate) fn spawn_initial_fetch_retry(lifecycle: &Lifecycle, params: InitialFe
     let client_name = client.client_name().to_string();
 
     lifecycle.spawn(async move {
-        let mut backoff = RetryBackoff::with_jitter(
-            INITIAL_RETRY_BASE_DELAY,
-            INITIAL_RETRY_MAX_DELAY,
-            250,
-        );
+        let mut backoff =
+            RetryBackoff::new(INITIAL_RETRY_BASE_DELAY, INITIAL_RETRY_MAX_DELAY, 250);
         for attempt in 1..=INITIAL_RETRY_MAX_ATTEMPTS {
             if cancelled.load(Ordering::Acquire) || shutdown_token.is_cancelled() {
                 return;
             }
             let delay = backoff.next_delay();
-            tokio::select! {
-                _ = shutdown_token.cancelled() => return,
-                _ = tokio::time::sleep(delay) => {}
+            if !sleep_or_shutdown(&shutdown_token, delay).await {
+                return;
             }
             if cancelled.load(Ordering::Acquire) || !is_client_current(&clients_ref, &client) {
                 log::debug!(

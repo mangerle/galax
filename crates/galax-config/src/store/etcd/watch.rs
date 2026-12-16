@@ -32,6 +32,7 @@ use tokio_util::sync::CancellationToken;
 use crate::parse_dynamic_config;
 use crate::store::change::ChangeEmitter;
 use crate::store::contracts::{ConfigRevision, ConfigStoreResult, RetryBackoff};
+use galax_common::sleep_or_shutdown;
 
 use super::{ETCD_OP_TIMEOUT, fetch_key_state, revision_from_i64};
 
@@ -403,14 +404,6 @@ async fn process_external_content(
     .await;
     if let Err(error) = parsed {
         log::error!("etcd 动态配置解析任务异常退出: {error}");
-    }
-}
-
-/// 可取消退避等待；返回 `false` 表示等待期间收到了停机信号。
-async fn sleep_or_shutdown(shutdown: &CancellationToken, duration: Duration) -> bool {
-    tokio::select! {
-        _ = tokio::time::sleep(duration) => true,
-        _ = shutdown.cancelled() => false,
     }
 }
 

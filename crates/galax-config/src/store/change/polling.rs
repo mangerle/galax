@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::startup::PollPolicyConfig;
 use crate::store::contracts::{ConfigBackend, ConfigStoreResult, Jitter, RetryBackoff};
+use galax_common::sleep_or_shutdown;
 
 use super::{ChangeEmitter, ChangeSubscription, ConfigChangeSource};
 
@@ -133,13 +134,6 @@ impl<B: RevisionedBackend + 'static> ConfigChangeSource for PollingSource<B> {
             }
         });
         Ok(ChangeSubscription::new("配置轮询", shutdown, task))
-    }
-}
-
-async fn sleep_or_shutdown(token: &CancellationToken, duration: Duration) -> bool {
-    tokio::select! {
-        _ = tokio::time::sleep(duration) => true,
-        _ = token.cancelled() => false,
     }
 }
 

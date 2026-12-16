@@ -8,6 +8,7 @@ pub mod logging;
 mod metrics;
 mod net;
 mod node;
+pub mod retry;
 mod runtime;
 pub mod runtime_info;
 mod system_info;
@@ -15,6 +16,7 @@ mod system_info;
 pub use metrics::*;
 pub use net::{detect_local_ip_for_ip, detect_local_ip_for_url};
 pub use node::NodeHeartbeat;
+pub use retry::{Jitter, RetryBackoff, sleep_or_shutdown};
 pub use runtime::{
     McpRuntimeStatus, McpServiceSummary, NodeSelector, ServiceInstanceSummary, ServiceNameItem,
     ServiceSummary, paths,

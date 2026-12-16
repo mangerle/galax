@@ -11,10 +11,10 @@ use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::client::{DiscoveryClient, InstanceSnapshot};
-use crate::core::Jitter;
 use crate::core::registry::SubscriptionRegistry;
 use crate::metrics::DiscoveryMetrics;
 use crate::{DiscoveryError, DiscoveryResult};
+use galax_common::Jitter;
 
 use super::CompositeDiscoveryClient;
 use super::retry::{INSTANCE_FETCH_TIMEOUT, is_client_current};
