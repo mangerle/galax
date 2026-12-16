@@ -31,14 +31,14 @@ impl McpControlPlane {
         // 复用成功:会话仍存在,接管其出站通道(不 create、不重复计数、
         // 不再下发 endpoint 事件);复用失败(会话不存在/已断开清理)按原逻辑新建。
         let (session_id, mut rx, generation, reused) = match reconnect_sid {
-            Some(sid) => match session_registry.take_out_rx(&sid) {
+            Some(sid) => match session_registry.take_out_rx(&sid, service_name.as_deref()) {
                 Some((rx, generation)) => (sid, rx, generation, true),
-                None => match session_registry.create() {
+                None => match session_registry.create(service_name.clone()) {
                     Some((sid, rx)) => (sid, rx, 0, false),
                     None => return respond_session_limit(session, ctx).await,
                 },
             },
-            None => match session_registry.create() {
+            None => match session_registry.create(service_name.clone()) {
                 Some((sid, rx)) => (sid, rx, 0, false),
                 None => return respond_session_limit(session, ctx).await,
             },
@@ -176,11 +176,11 @@ impl McpControlPlane {
             }
         };
 
-        if !session_registry.contains(&sid) {
+        if !session_registry.contains_for_service(&sid, service_name.as_deref()) {
             let err = crate::GatewayErrorResponse::new_json(
                 None,
                 "NotFound",
-                &format!("SSE 会话不存在或已断开: {sid}"),
+                &format!("SSE 会话不存在、已断开或不属于当前 MCP 服务: {sid}"),
             );
             return respond_mcp_short_circuit(session, ctx, 404, err, None).await;
         }

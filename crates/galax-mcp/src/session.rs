@@ -127,11 +127,8 @@ impl SseEvent {
 #[derive(Clone, Default)]
 pub struct SessionRegistry {
     sessions: Arc<DashMap<String, Arc<SessionQueue>>>,
-    /// 当前活跃会话数（O(1) 原子检查，避免在创建互斥锁内调用 `DashMap::len()` 扫描全部分片）
+    /// 当前活跃会话数（无锁 CAS 预占/归还，消除粗粒度全局互斥锁与三层嵌套锁）
     active_count: Arc<AtomicUsize>,
-    /// 会话创建互斥:上限检查与插入原子化(check-then-act),
-    /// 消除并发建连时计数检查与 `insert` 之间的窗口。
-    create_lock: Arc<Mutex<()>>,
     /// 当前网关实例共享的 SSE 队列内存预算。
     queue_budget: McpMemoryBudget,
 }
@@ -143,6 +140,8 @@ struct SessionQueueState {
 }
 
 struct SessionQueue {
+    /// 会话所属的 MCP 服务名（`None` 表示全局聚合端点），不可变，防止跨服务会话劫持与串流注入。
+    service_name: Option<String>,
     state: Mutex<SessionQueueState>,
     notify: Notify,
     /// 当前会话独立字节预算（复用 `McpMemoryBudget`，消除重复 CAS 代码）。
@@ -150,8 +149,9 @@ struct SessionQueue {
 }
 
 impl SessionQueue {
-    fn new() -> Self {
+    fn new(service_name: Option<String>) -> Self {
         Self {
+            service_name,
             state: Mutex::new(SessionQueueState {
                 queue: VecDeque::new(),
                 generation: 0,
@@ -160,6 +160,10 @@ impl SessionQueue {
             notify: Notify::new(),
             session_budget: McpMemoryBudget::new(MAX_SSE_SESSION_QUEUE_BYTES),
         }
+    }
+
+    fn matches_service(&self, expected: Option<&str>) -> bool {
+        self.service_name.as_deref() == expected
     }
 
     fn is_closed_or_full(&self) -> bool {
@@ -237,36 +241,46 @@ impl SessionRegistry {
         Self {
             sessions: Arc::new(DashMap::new()),
             active_count: Arc::new(AtomicUsize::new(0)),
-            create_lock: Arc::new(Mutex::new(())),
             queue_budget,
         }
     }
 
-    /// 触发全量停机：关闭并清空所有活跃会话队列，唤醒全部等待中的 SSE 连接退出。
+    /// 触发全量停机：关闭所有活跃会话队列以唤醒等待中的 SSE 连接优雅退出。
+    ///
+    /// 注意：此处不直接 `clear()` 注册表，而是交由被唤醒连接的 `SseSessionGuard::drop`
+    /// 调用 `remove_if_generation` 自然移除并同步递减 `active_count` 与 Prometheus 活跃会话指标，
+    /// 避免停机后活跃会话指标永久漂移。
     pub fn shutdown(&self) {
-        let _guard = self.create_lock.lock();
         let queues: Vec<Arc<SessionQueue>> =
             self.sessions.iter().map(|e| e.value().clone()).collect();
-        self.sessions.clear();
-        self.active_count.store(0, Ordering::Release);
         for queue in queues {
             queue.close();
         }
     }
 
-    /// 创建新会话,返回 `(session_id, 出站接收端)`。
+    /// 创建绑定到指定 MCP 服务（或聚合端点 `None`）的新会话，返回 `(session_id, 出站接收端)`。
     ///
-    /// 返回 `None` 表示当前会话数已达 [`MAX_SSE_SESSIONS`] 上限,调用方应回 503。
-    pub fn create(&self) -> Option<(String, SseReceiver)> {
-        let _guard = self.create_lock.lock();
-        if self.active_count.load(Ordering::Acquire) >= MAX_SSE_SESSIONS {
-            log::warn!("SSE 会话数已达上限 {MAX_SSE_SESSIONS},拒绝新建会话");
-            return None;
+    /// 返回 `None` 表示当前会话数已达 [`MAX_SSE_SESSIONS`] 上限，调用方应回 503。
+    pub fn create(&self, service_name: Option<String>) -> Option<(String, SseReceiver)> {
+        let mut current = self.active_count.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_SSE_SESSIONS {
+                log::warn!("SSE 会话数已达上限 {MAX_SSE_SESSIONS},拒绝新建会话");
+                return None;
+            }
+            match self.active_count.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
         }
         let session_id = uuid::Uuid::new_v4().to_string();
-        let queue = Arc::new(SessionQueue::new());
+        let queue = Arc::new(SessionQueue::new(service_name));
         self.sessions.insert(session_id.clone(), queue.clone());
-        self.active_count.fetch_add(1, Ordering::AcqRel);
         Some((
             session_id,
             SseReceiver {
@@ -274,6 +288,14 @@ impl SessionRegistry {
                 generation: 0,
             },
         ))
+    }
+
+    /// 判断指定会话是否存在、未关闭且归属于指定服务（`None` 表示聚合端点）。
+    pub fn contains_for_service(&self, session_id: &str, service_name: Option<&str>) -> bool {
+        self.sessions.get(session_id).is_some_and(|entry| {
+            let queue = entry.value();
+            queue.matches_service(service_name) && !queue.state.lock().closed
+        })
     }
 
     /// 判断指定会话是否存在。
@@ -338,9 +360,16 @@ impl SessionRegistry {
         true
     }
 
-    /// 重连接管:若会话仍存在,推进代数唤醒旧接收端退出,并返回新的出站接收端。
-    pub fn take_out_rx(&self, session_id: &str) -> Option<(SseReceiver, u64)> {
+    /// 重连接管:若会话仍存在且归属服务一致,推进代数唤醒旧接收端退出,并返回新的出站接收端。
+    pub fn take_out_rx(
+        &self,
+        session_id: &str,
+        service_name: Option<&str>,
+    ) -> Option<(SseReceiver, u64)> {
         let queue = self.sessions.get(session_id).map(|e| e.value().clone())?;
+        if !queue.matches_service(service_name) {
+            return None;
+        }
         let generation = {
             let mut state = queue.state.lock();
             if state.closed {
@@ -355,7 +384,6 @@ impl SessionRegistry {
 
     /// 按 (session_id, 代数) 移除会话:仅当代数与当前一致才真正删除。
     pub fn remove_if_generation(&self, session_id: &str, generation: u64) -> bool {
-        let _guard = self.create_lock.lock();
         let removed = self.sessions.remove_if(session_id, |_, queue| {
             queue.state.lock().generation == generation
         });
@@ -412,8 +440,13 @@ mod tests {
     #[tokio::test]
     async fn registry_create_get_remove() {
         let reg = SessionRegistry::new();
-        let (id, _rx) = reg.create().expect("create 应成功");
+        let (id, _rx) = reg
+            .create(Some("svc-a".to_string()))
+            .expect("create 应成功");
         assert!(reg.contains(&id));
+        assert!(reg.contains_for_service(&id, Some("svc-a")));
+        assert!(!reg.contains_for_service(&id, Some("svc-b")));
+        assert!(!reg.contains_for_service(&id, None));
         assert!(reg.remove_if_generation(&id, 0));
         assert!(!reg.contains(&id));
     }
@@ -421,7 +454,7 @@ mod tests {
     #[tokio::test]
     async fn forwarder_preserves_push_order() {
         let reg = SessionRegistry::new();
-        let (id, mut rx) = reg.create().expect("create 应成功");
+        let (id, mut rx) = reg.create(None).expect("create 应成功");
         for i in 0..5 {
             assert!(reg.push_raw_for_test(&id, SseEvent::new(&id, format!("msg-{i}"))));
         }
@@ -435,7 +468,7 @@ mod tests {
     #[tokio::test]
     async fn push_message_accounts_and_releases_queue_bytes() {
         let reg = SessionRegistry::new();
-        let (id, mut rx) = reg.create().expect("create 应成功");
+        let (id, mut rx) = reg.create(None).expect("create 应成功");
         let payload = serde_json::json!({ "message": "有序响应" });
         let expected_bytes = serde_json::to_string(&payload)
             .expect("测试负载应可序列化")
@@ -451,13 +484,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn take_out_rx_swaps_outbound_channel() {
+    async fn take_out_rx_swaps_outbound_channel_and_blocks_cross_service_hijack() {
         // 回归:客户端断线重连(2024-11-05 SSE)携带原 session_id 时,
-        // 应复用会话并接管其出站通道,而非新建会话
+        // 仅同服务归属允许接管,跨服务劫持必须拒绝
         let reg = SessionRegistry::new();
-        let (id, mut rx1) = reg.create().expect("create 应成功");
+        let (id, mut rx1) = reg
+            .create(Some("petstore".to_string()))
+            .expect("create 应成功");
+        assert!(
+            reg.take_out_rx(&id, Some("other-svc")).is_none(),
+            "跨服务重连接管必须被拒绝"
+        );
+        assert!(
+            reg.take_out_rx(&id, None).is_none(),
+            "聚合端点不得接管单服务会话"
+        );
         // 重连接管:换出新接收端并推进代数
-        let (mut rx2, generation) = reg.take_out_rx(&id).expect("会话存在应可接管");
+        let (mut rx2, generation) = reg
+            .take_out_rx(&id, Some("petstore"))
+            .expect("同服务会话存在应可接管");
         assert_eq!(generation, 1);
         assert!(reg.push_raw_for_test(&id, SseEvent::new(&id, "msg-after-reconnect")));
         // 事件流向新接收端,旧接收端不再收到(代数已推进)
@@ -470,6 +515,25 @@ mod tests {
         assert!(reg.remove_if_generation(&id, 1));
         assert!(!reg.contains(&id));
         // 会话不存在时接管失败
-        assert!(reg.take_out_rx(&id).is_none());
+        assert!(reg.take_out_rx(&id, Some("petstore")).is_none());
+    }
+
+    #[tokio::test]
+    async fn shutdown_wakes_receiver_and_preserves_entry_for_guard_cleanup() {
+        let reg = SessionRegistry::new();
+        let (id, mut rx) = reg
+            .create(Some("svc-a".to_string()))
+            .expect("create 应成功");
+        reg.shutdown();
+        assert!(rx.recv().await.is_none(), "shutdown 必须唤醒并终止接收端");
+        assert!(
+            !reg.contains_for_service(&id, Some("svc-a")),
+            "关闭后的会话不得继续接受 POST"
+        );
+        assert!(
+            reg.remove_if_generation(&id, 0),
+            "shutdown 后 SseSessionGuard::drop 必须仍能命中并递减计数"
+        );
+        assert_eq!(reg.active_count.load(Ordering::Acquire), 0);
     }
 }
