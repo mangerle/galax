@@ -1869,7 +1869,6 @@ dependencies = [
  "log",
  "matchit 0.9.2",
  "proptest",
- "serde_json",
  "thiserror 2.0.21",
 ]
 

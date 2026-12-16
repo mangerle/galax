@@ -210,4 +210,40 @@ mod tests {
             serde_json::from_str::<RegexSpec>(&json_str).expect_err("超长正则反序列化必须报错");
         assert!(format!("{err}").contains("超出安全限制"));
     }
+
+    /// 验证 HeaderMatch 的 internally tagged 形态:match 标签 + value 内容,三者写法对齐。
+    #[test]
+    fn test_header_match_deserialize() {
+        let json = r#"{"header":{
+            "x-test":{"match":"exact","value":"ss"},
+            "x-gray":{"match":"prefix","value":"ssss"},
+            "x-version":{"match":"regex","value":"^v\\d+$"}
+        }}"#;
+        let preds: Predicates = serde_json::from_str(json).unwrap();
+        let headers = preds.header.unwrap();
+        assert!(matches!(headers.get("x-test"), Some(HeaderMatch::Exact(_))));
+        assert!(matches!(
+            headers.get("x-gray"),
+            Some(HeaderMatch::Prefix(_))
+        ));
+        assert!(matches!(
+            headers.get("x-version"),
+            Some(HeaderMatch::Regex(_))
+        ));
+
+        // 匹配行为
+        assert!(headers["x-test"].matches("ss"));
+        assert!(!headers["x-test"].matches("ss2"));
+        assert!(headers["x-gray"].matches("ssss123"));
+        assert!(headers["x-version"].matches("v1"));
+        assert!(!headers["x-version"].matches("vX"));
+    }
+
+    /// 非法正则在反序列化时即被拒绝,不会延迟到路由构建或请求期。
+    #[test]
+    fn test_invalid_regex_rejected_at_deserialize() {
+        let json = r#"{"header":{"X-Bad":{"match":"regex","value":"[invalid"}}}"#;
+        let result: Result<Predicates, _> = serde_json::from_str(json);
+        assert!(result.is_err(), "非法正则应在反序列化时被拒绝");
+    }
 }
