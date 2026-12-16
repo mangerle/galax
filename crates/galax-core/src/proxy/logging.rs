@@ -1,5 +1,3 @@
-use std::borrow::Cow;
-
 use pingora::proxy::Session;
 
 use crate::ProxyCtx;
@@ -28,7 +26,7 @@ impl ProxyEngine {
         if ctx.plugin.request_start().is_some() {
             ctx.metrics.active_requests.dec();
         }
-        if ctx.plugin.has_incremented_ws_active() {
+        if ctx.has_incremented_ws_active {
             ctx.metrics.ws_active_connections.dec();
         }
 
@@ -53,7 +51,7 @@ impl ProxyEngine {
         // 长连接(WS/SSE GET)不记 REQUEST_DURATION:连接时长语义不符,
         // 最坏 30 分钟全部落进上限 10s 直方图的 +Inf 桶,扭曲请求耗时统计。
         if !ctx.plugin.is_websocket()
-            && !ctx.plugin.is_long_connection()
+            && !ctx.is_long_connection
             && let Some(start) = ctx.plugin.request_start()
         {
             let elapsed = start.elapsed().as_secs_f64();
@@ -138,10 +136,7 @@ impl ProxyEngine {
             .map(|pq| pq.as_str())
             .unwrap_or_else(|| session.req_header().uri.path());
         let uri = access_log_uri(raw_uri);
-        let upstream_uri = match ctx.plugin.upstream_uri() {
-            Some(saved) => access_log_uri(saved),
-            None => Cow::Borrowed(uri.as_ref()),
-        };
+        let upstream_uri = uri.as_ref();
         let route_id = ctx.route_id();
         let grpc_status_state = ctx.plugin.grpc_status();
         let grpc_status = grpc_status_state.map(|state| state.status());

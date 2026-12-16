@@ -18,6 +18,7 @@ pub mod meta;
 pub mod peer_candidates;
 pub mod plugin_error;
 pub mod runtime;
+mod slot_state;
 pub mod traits;
 
 pub use body_collector::{

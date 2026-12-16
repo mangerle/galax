@@ -41,6 +41,10 @@ pub struct ProxyCtx {
     pub upstream_retry_count: u8,
     /// 上游连接是否来自连接池复用
     pub upstream_reused: Option<bool>,
+    /// 是否为长连接请求（如 MCP SSE），用于 logging 阶段跳过请求耗时直方图统计
+    pub(crate) is_long_connection: bool,
+    /// WebSocket 连接是否已计入活跃指标，避免重复递增与确保释放时精确扣减
+    pub(crate) has_incremented_ws_active: bool,
     /// 本请求已解析的负载均衡器句柄（供重试、被动健康检查与日志阶段复用）
     resolved_lb: Option<Arc<ServiceLoadBalancer>>,
     /// 冷路径/MCP 按需扩展上下文
@@ -62,6 +66,8 @@ impl ProxyCtx {
             in_flight_guard: None,
             upstream_retry_count: 0,
             upstream_reused: None,
+            is_long_connection: false,
+            has_incremented_ws_active: false,
             resolved_lb: None,
             cold: None,
         }

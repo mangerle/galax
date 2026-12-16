@@ -56,7 +56,7 @@ impl McpControlPlane {
 
         // 长连接标记:SSE GET 生命周期最长 30 分钟,logging 阶段据此跳过
         // REQUEST_DURATION 直方图(连接时长会全部落进 +Inf 桶,扭曲统计)。
-        ctx.plugin.set_long_connection(true);
+        ctx.is_long_connection = true;
 
         let mut header = pingora::http::ResponseHeader::build(200, Some(16))
             .map_err(|_| pingora::Error::new_str("HeaderBuildError"))?;

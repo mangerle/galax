@@ -125,10 +125,10 @@ impl RouteExecutor {
             Self::Http => {
                 if ctx.plugin.is_websocket()
                     && ctx.plugin.upstream_status() == Some(101)
-                    && !ctx.plugin.has_incremented_ws_active()
+                    && !ctx.has_incremented_ws_active
                 {
                     ctx.metrics.ws_active_connections.inc();
-                    ctx.plugin.mark_ws_active_incremented();
+                    ctx.has_incremented_ws_active = true;
                 }
             }
             Self::Mcp => McpSessionHandler::on_response_filter(ctx, upstream_response),

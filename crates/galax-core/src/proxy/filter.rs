@@ -139,7 +139,6 @@ impl ProxyEngine {
             )?;
         }
 
-        // 未额外覆盖 `ctx.plugin.upstream_uri` 时，logging 阶段直接复用最终请求 URI，避免每请求 `.to_string()` 堆分配。
         ctx.matched_entry = Some(entry);
         if self.run_request_plugins(session, ctx).await? {
             return Ok(true);
