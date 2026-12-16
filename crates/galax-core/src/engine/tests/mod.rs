@@ -13,6 +13,7 @@ use galax_model::{
     LbPolicy, McpServiceConfig, OpenapiConfig, OpenapiLocation, PluginDefinition, Predicates,
     RouteDefinition, RuntimeConfig, ServiceConfig, ServiceName, UpstreamProtocol,
 };
+use galax_router::RouteRegistry;
 
 mod config;
 mod discovery;
