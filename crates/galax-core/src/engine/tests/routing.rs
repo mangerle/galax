@@ -59,10 +59,10 @@ fn test_build_plugin_cache_sorts_by_order() {
         .expect("应存在 r1 条目")
         .payload
         .plugins;
-    assert_eq!(chain.all.len(), 3, "应有 2 个路由插件 + 1 个全局插件");
-    assert_eq!(chain.all[0].name(), "Header", "order=50 最优先");
-    assert_eq!(chain.all[1].name(), "RateLimit", "order=100 居中");
-    assert_eq!(chain.all[2].name(), "Header", "order=200 最后");
+    assert_eq!(chain.plugins().len(), 3, "应有 2 个路由插件 + 1 个全局插件");
+    assert_eq!(chain.plugins()[0].name(), "Header", "order=50 最优先");
+    assert_eq!(chain.plugins()[1].name(), "RateLimit", "order=100 居中");
+    assert_eq!(chain.plugins()[2].name(), "Header", "order=200 最后");
 }
 
 #[test]
@@ -213,5 +213,61 @@ fn test_merge_routes_respects_service_tls_and_protocol() {
         route.uri.as_ref(),
         "lbs://secure-svc",
         "声明 tls: true 时应生成 lbs:// 目标"
+    );
+}
+
+#[test]
+fn test_identical_route_plugins_share_layout_but_isolate_instances() {
+    let plugin = PluginDefinition {
+        name: "Header".to_string(),
+        order: 1,
+        args: Some(serde_json::json!({
+            "rules": [{ "action": "add", "target": "request", "name": "X-Test", "value": "1" }]
+        })),
+    };
+    let mut route_a = RouteDefinition::new("route-a", "lb://svc-a");
+    route_a.predicates.path = Some(vec!["/a/**".to_string()]);
+    route_a.plugins.push(plugin.clone());
+    let mut route_b = RouteDefinition::new("route-b", "lb://svc-b");
+    route_b.predicates.path = Some(vec!["/b/**".to_string()]);
+    route_b.plugins.push(plugin);
+    let config = RuntimeConfig {
+        routes: vec![route_a, route_b],
+        ..Default::default()
+    };
+
+    let cache = PluginInstanceCache::default();
+    let mut staged = PluginCacheStaged::default();
+    let mut build_ctx = RouteBuildContext {
+        instance_cache: &cache,
+        staged_plugins: &mut staged,
+        policy_slots: None,
+    };
+    let registry = build_compiled_route_registry(&config, &mut build_ctx, None, false)
+        .expect("同配置双路由应构建成功")
+        .registry;
+    let pipeline_a = &registry
+        .entries()
+        .get("route-a")
+        .expect("路由 A 存在")
+        .payload
+        .plugins;
+    let pipeline_b = &registry
+        .entries()
+        .get("route-b")
+        .expect("路由 B 存在")
+        .payload
+        .plugins;
+
+    assert!(
+        Arc::ptr_eq(
+            pipeline_a.plugin_names_header(),
+            pipeline_b.plugin_names_header()
+        ),
+        "相同插件配置组合应共享插件流水线布局骨架与名称摘要"
+    );
+    assert!(
+        !Arc::ptr_eq(&pipeline_a.plugins()[0], &pipeline_b.plugins()[0]),
+        "路由级插件实例必须保持按路由作用域隔离，不得因布局共享而复用同一运行实例"
     );
 }

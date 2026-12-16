@@ -40,6 +40,7 @@ pub use runtime::{
 };
 pub use traits::{
     AutoPluginCreator, CompiledPluginPipeline, GatewayPlugin, GatewayPluginWithConfig, HookOutput,
-    PluginAction, PluginCreator, PluginErrorPolicy, PluginPhase, PluginPhases, ResponseBodyAction,
-    ShortCircuitHeader, ShortCircuitHeaders, SlottedPlugin, parse_plugin_config,
+    PluginAction, PluginCreator, PluginErrorPolicy, PluginPhase, PluginPhases,
+    PluginPipelineLayout, ResponseBodyAction, ShortCircuitHeader, ShortCircuitHeaders,
+    parse_plugin_config,
 };

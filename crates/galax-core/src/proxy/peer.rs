@@ -341,21 +341,22 @@ impl ProxyEngine {
         );
 
         if let Some(matched) = ctx.matched_entry.as_ref() {
-            for entry in matched.payload.plugins.upstream_peer_filters.iter() {
-                ctx.plugin.set_active_slot(entry.slot);
+            for (slot, plugin) in matched
+                .payload
+                .plugins
+                .phase_plugins(PluginPhase::UpstreamPeerFilter)
+            {
+                ctx.plugin.set_active_slot(slot);
                 if let Err(plugin_error) =
-                    entry
-                        .plugin
-                        .upstream_peer_filter(session, &mut candidates, &mut ctx.plugin)
+                    plugin.upstream_peer_filter(session, &mut candidates, &mut ctx.plugin)
                 {
-                    if entry
-                        .plugin
+                    if plugin
                         .error_policy(PluginPhase::UpstreamPeerFilter)
                         .should_abort()
                     {
                         error!(
                             "插件 [{}] 执行 upstream_peer_filter 失败，按 Fail-Closed 策略终止选点: {:?}",
-                            entry.plugin.name(),
+                            plugin.name(),
                             plugin_error
                         );
                         return Err(pingora::Error::new_str(
@@ -364,7 +365,7 @@ impl ProxyEngine {
                     }
                     log::warn!(
                         "插件 [{}] 执行 upstream_peer_filter 失败，按 Fail-Open 策略跳过: {:?}",
-                        entry.plugin.name(),
+                        plugin.name(),
                         plugin_error
                     );
                 }

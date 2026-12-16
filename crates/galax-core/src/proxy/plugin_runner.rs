@@ -38,9 +38,12 @@ pub(crate) async fn run_request_filters(
     pipeline: &CompiledPluginPipeline,
     ctx: &mut PluginCtx,
 ) -> RequestPluginOutcome {
-    for (index, entry) in pipeline.request_filters.iter().enumerate() {
-        ctx.set_active_slot(entry.slot);
-        let result = match entry.plugin.request_filter(session, ctx) {
+    for (index, (slot, plugin)) in pipeline
+        .phase_plugins(PluginPhase::RequestFilter)
+        .enumerate()
+    {
+        ctx.set_active_slot(slot);
+        let result = match plugin.request_filter(session, ctx) {
             HookOutput::Ready(result) => result,
             HookOutput::Pending(future) => future.await,
         };
@@ -61,8 +64,7 @@ pub(crate) async fn run_request_filters(
                 });
             }
             Err(error) => {
-                if entry
-                    .plugin
+                if plugin
                     .error_policy(PluginPhase::RequestFilter)
                     .should_abort()
                 {
@@ -73,7 +75,7 @@ pub(crate) async fn run_request_filters(
                 }
                 log::warn!(
                     "插件 [{}] 请求过滤失败，按 Fail-Open 策略跳过: {:?}",
-                    entry.plugin.name(),
+                    plugin.name(),
                     error
                 );
             }
@@ -90,12 +92,12 @@ pub(crate) async fn run_request_body_filters(
     pipeline: &CompiledPluginPipeline,
     ctx: &mut PluginCtx,
 ) -> RequestPluginOutcome {
-    for (index, entry) in pipeline.request_body_filters.iter().enumerate() {
-        ctx.set_active_slot(entry.slot);
-        let result = match entry
-            .plugin
-            .request_body_filter(session, body, end_of_stream, ctx)
-        {
+    for (index, (slot, plugin)) in pipeline
+        .phase_plugins(PluginPhase::RequestBodyFilter)
+        .enumerate()
+    {
+        ctx.set_active_slot(slot);
+        let result = match plugin.request_body_filter(session, body, end_of_stream, ctx) {
             HookOutput::Ready(result) => result,
             HookOutput::Pending(future) => future.await,
         };
@@ -116,8 +118,7 @@ pub(crate) async fn run_request_body_filters(
                 });
             }
             Err(error) => {
-                if entry
-                    .plugin
+                if plugin
                     .error_policy(PluginPhase::RequestBodyFilter)
                     .should_abort()
                 {
@@ -128,7 +129,7 @@ pub(crate) async fn run_request_body_filters(
                 }
                 log::warn!(
                     "插件 [{}] 请求体过滤失败，按 Fail-Open 策略跳过: {:?}",
-                    entry.plugin.name(),
+                    plugin.name(),
                     error
                 );
             }
@@ -144,20 +145,16 @@ pub(crate) fn run_response_filters(
     pipeline: &CompiledPluginPipeline,
     ctx: &mut PluginCtx,
 ) -> pingora::Result<()> {
-    for entry in pipeline.response_filters.iter() {
-        ctx.set_active_slot(entry.slot);
-        if let Err(plugin_error) = entry
-            .plugin
-            .response_filter(session, upstream_response, ctx)
-        {
-            if entry
-                .plugin
+    for (slot, plugin) in pipeline.phase_plugins(PluginPhase::ResponseFilter) {
+        ctx.set_active_slot(slot);
+        if let Err(plugin_error) = plugin.response_filter(session, upstream_response, ctx) {
+            if plugin
                 .error_policy(PluginPhase::ResponseFilter)
                 .should_abort()
             {
                 log::error!(
                     "后置插件 [{}] 执行失败，按 Fail-Closed 策略终止响应: {:?}",
-                    entry.plugin.name(),
+                    plugin.name(),
                     plugin_error
                 );
                 return Err(pingora::Error::because(
@@ -168,7 +165,7 @@ pub(crate) fn run_response_filters(
             }
             log::warn!(
                 "后置插件 [{}] 执行失败，按 Fail-Open 策略跳过: {:?}",
-                entry.plugin.name(),
+                plugin.name(),
                 plugin_error
             );
         }
@@ -190,12 +187,12 @@ pub(crate) fn run_response_body_filters(
     pipeline: &CompiledPluginPipeline,
     ctx: &mut PluginCtx,
 ) -> Option<ResponseBodyFailure> {
-    for (index, entry) in pipeline.response_body_filters.iter().enumerate() {
-        ctx.set_active_slot(entry.slot);
-        match entry
-            .plugin
-            .response_body_filter(session, body, end_of_stream, ctx)
-        {
+    for (index, (slot, plugin)) in pipeline
+        .phase_plugins(PluginPhase::ResponseBodyFilter)
+        .enumerate()
+    {
+        ctx.set_active_slot(slot);
+        match plugin.response_body_filter(session, body, end_of_stream, ctx) {
             Ok(ResponseBodyAction::Continue) => {}
             Ok(ResponseBodyAction::Truncate { reason }) => {
                 return Some(ResponseBodyFailure {
@@ -204,14 +201,13 @@ pub(crate) fn run_response_body_filters(
                 });
             }
             Err(error) => {
-                if entry
-                    .plugin
+                if plugin
                     .error_policy(PluginPhase::ResponseBodyFilter)
                     .should_abort()
                 {
                     log::error!(
                         "插件 [name={}] 执行 response_body_filter 失败，按 Fail-Closed 策略截断响应: {:?}",
-                        entry.plugin.name(),
+                        plugin.name(),
                         error
                     );
                     return Some(ResponseBodyFailure {
@@ -221,7 +217,7 @@ pub(crate) fn run_response_body_filters(
                 }
                 log::warn!(
                     "插件 [name={}] 执行 response_body_filter 失败，按 Fail-Open 策略跳过: {:?}",
-                    entry.plugin.name(),
+                    plugin.name(),
                     error
                 );
             }

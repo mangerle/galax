@@ -19,7 +19,7 @@ use crate::ProxyCtx;
 use crate::engine::{GatewayGeneration, ProxyEngine};
 use crate::error::{GatewayErrorResponse, respond_short_circuit};
 use galax_model::{UpstreamProtocol, UpstreamTarget};
-use galax_plugin::{OutcomeInfo, RequestInfo, UpstreamInfo};
+use galax_plugin::{OutcomeInfo, PluginPhase, RequestInfo, UpstreamInfo};
 
 /// HTTP/WebSocket 路由协议执行器。
 pub(super) struct HttpExecutor;
@@ -193,11 +193,13 @@ impl HttpExecutor {
         let plugin = ctx
             .matched_entry
             .as_ref()
-            .map(|matched| {
-                matched.payload.plugins.request_body_filters[short_circuit.index]
-                    .plugin
-                    .clone()
+            .and_then(|matched| {
+                matched
+                    .payload
+                    .plugins
+                    .phase_plugin(PluginPhase::RequestBodyFilter, short_circuit.index)
             })
+            .cloned()
             .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
         ctx.plugin.mark_short_circuit(
             short_circuit.status,
@@ -235,11 +237,13 @@ impl HttpExecutor {
         let plugin = ctx
             .matched_entry
             .as_ref()
-            .map(|matched| {
-                matched.payload.plugins.request_body_filters[index]
-                    .plugin
-                    .clone()
+            .and_then(|matched| {
+                matched
+                    .payload
+                    .plugins
+                    .phase_plugin(PluginPhase::RequestBodyFilter, index)
             })
+            .cloned()
             .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
         log::error!(
             "[{}] 插件 [name={}] 执行 request_body_filter 异常: {:?}",
@@ -289,11 +293,13 @@ impl HttpExecutor {
         let plugin = ctx
             .matched_entry
             .as_ref()
-            .map(|matched| {
-                matched.payload.plugins.response_body_filters[failure.plugin_index]
-                    .plugin
-                    .clone()
+            .and_then(|matched| {
+                matched
+                    .payload
+                    .plugins
+                    .phase_plugin(PluginPhase::ResponseBodyFilter, failure.plugin_index)
             })
+            .cloned()
             .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
         *body = None;
         let status = ctx.plugin.upstream_status().unwrap_or(502);

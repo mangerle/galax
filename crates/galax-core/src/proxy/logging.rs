@@ -1,4 +1,4 @@
-use galax_plugin::{OutcomeInfo, RequestInfo, UpstreamInfo};
+use galax_plugin::{OutcomeInfo, PluginPhase, RequestInfo, UpstreamInfo};
 use pingora::proxy::Session;
 
 use crate::ProxyCtx;
@@ -69,9 +69,9 @@ impl ProxyEngine {
         ctx: &mut ProxyCtx,
     ) {
         if let Some(ref matched) = ctx.matched_entry {
-            for entry in matched.payload.plugins.logging_filters.iter() {
-                ctx.plugin.set_active_slot(entry.slot);
-                entry.plugin.logging(session, &mut ctx.plugin);
+            for (slot, plugin) in matched.payload.plugins.phase_plugins(PluginPhase::Logging) {
+                ctx.plugin.set_active_slot(slot);
+                plugin.logging(session, &mut ctx.plugin);
             }
         }
 
@@ -282,14 +282,14 @@ impl ProxyEngine {
             && !matches!(e.esource(), pingora::ErrorSource::Downstream)
             && let Some(ref matched) = ctx.matched_entry
         {
-            for entry in matched.payload.plugins.on_proxy_error_filters.iter() {
-                ctx.plugin.set_active_slot(entry.slot);
-                if let Err(e) = entry.plugin.on_proxy_error(&mut ctx.plugin) {
-                    log::warn!(
-                        "插件 [{}] on_proxy_error 执行失败: {:?}",
-                        entry.plugin.name(),
-                        e
-                    );
+            for (slot, plugin) in matched
+                .payload
+                .plugins
+                .phase_plugins(PluginPhase::OnProxyError)
+            {
+                ctx.plugin.set_active_slot(slot);
+                if let Err(e) = plugin.on_proxy_error(&mut ctx.plugin) {
+                    log::warn!("插件 [{}] on_proxy_error 执行失败: {:?}", plugin.name(), e);
                 }
             }
         }

@@ -1,6 +1,8 @@
 //! 路由表与兜底发现路由编译器：负责增量差异比对、插件流水线装配与直连目标预解析。
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -9,7 +11,7 @@ use galax_model::{
     PluginDefinition, Predicates, RouteDefinition, RuntimeConfig, ServiceConfig, ServiceName,
     UpstreamTarget,
 };
-use galax_plugin::{CompiledPluginPipeline, GatewayPlugin};
+use galax_plugin::{CompiledPluginPipeline, GatewayPlugin, PluginPipelineLayout};
 use galax_router::{Route, RouteEntry, RouteRegistry};
 
 use super::super::{CompiledDirectTarget, CompiledRoute, MCP_ROUTE_ID, RouteExecutor};
@@ -89,6 +91,9 @@ fn get_or_init_global_plugins<'a>(
 }
 
 /// 单轮路由表编译期间复用的可变上下文，消除闭包多参平铺。
+type PipelineLayoutBucket = Vec<(Vec<PluginDefinition>, Arc<PluginPipelineLayout>)>;
+type PipelineLayoutCache = HashMap<u64, PipelineLayoutBucket>;
+
 struct RouteCompileState<'a> {
     base: &'a RuntimeConfig,
     prev: Option<&'a Arc<RouteRegistry<CompiledRoute>>>,
@@ -98,6 +103,75 @@ struct RouteCompileState<'a> {
     policy_slots: Option<&'a mut PolicySlotTable>,
     global_list_opt: Option<Vec<(Arc<dyn GatewayPlugin>, i32)>>,
     shared_global_chain_opt: Option<PluginChain>,
+    /// 插件流水线布局 interning 表：指纹 -> (规范化插件定义, 共享布局)。
+    ///
+    /// 相同插件定义组合的路由共享阶段布局骨架与插件名摘要，仅保留各自独立的插件实例；
+    /// 单轮编译结束即释放，不长期占用配置定义副本。
+    pipeline_layouts: PipelineLayoutCache,
+}
+
+/// 计算规范化插件定义序列的哈希指纹（含名称、顺序与参数内容）。
+fn plugin_defs_fingerprint(defs: &[&PluginDefinition]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for def in defs {
+        def.name.hash(&mut hasher);
+        def.order.hash(&mut hasher);
+        match def.args.as_ref() {
+            None => 0u8.hash(&mut hasher),
+            Some(value) => {
+                1u8.hash(&mut hasher);
+                hash_json_value(value, &mut hasher);
+            }
+        }
+    }
+    hasher.finish()
+}
+
+/// 对 JSON 参数做结构化哈希，避免序列化临时字符串；对象键在默认 `BTreeMap` 下有序遍历。
+fn hash_json_value<H: Hasher>(value: &serde_json::Value, hasher: &mut H) {
+    use serde_json::Value;
+    match value {
+        Value::Null => 0u8.hash(hasher),
+        Value::Bool(value) => {
+            1u8.hash(hasher);
+            value.hash(hasher);
+        }
+        Value::Number(number) => {
+            2u8.hash(hasher);
+            if let Some(value) = number.as_i64() {
+                0u8.hash(hasher);
+                value.hash(hasher);
+            } else if let Some(value) = number.as_u64() {
+                1u8.hash(hasher);
+                value.hash(hasher);
+            } else if let Some(value) = number.as_f64() {
+                2u8.hash(hasher);
+                value.to_bits().hash(hasher);
+            } else {
+                3u8.hash(hasher);
+                number.to_string().hash(hasher);
+            }
+        }
+        Value::String(value) => {
+            3u8.hash(hasher);
+            value.hash(hasher);
+        }
+        Value::Array(items) => {
+            4u8.hash(hasher);
+            items.len().hash(hasher);
+            for item in items {
+                hash_json_value(item, hasher);
+            }
+        }
+        Value::Object(map) => {
+            5u8.hash(hasher);
+            map.len().hash(hasher);
+            for (key, value) in map {
+                key.hash(hasher);
+                hash_json_value(value, hasher);
+            }
+        }
+    }
 }
 
 impl RouteCompileState<'_> {
@@ -185,9 +259,43 @@ impl RouteCompileState<'_> {
         merged_list.sort_by_key(|item| item.1);
         let ordered_plugins: Vec<Arc<dyn GatewayPlugin>> =
             merged_list.into_iter().map(|item| item.0).collect();
-        Ok(Arc::new(CompiledPluginPipeline::from_plugins(
+        // 规范化插件定义序列（全局在前、路由在后，按 order 稳定排序）用于布局 interning。
+        let mut merged_defs: Vec<&PluginDefinition> =
+            Vec::with_capacity(self.base.global_plugins.len() + route.plugins.len());
+        merged_defs.extend(self.base.global_plugins.iter());
+        merged_defs.extend(route.plugins.iter());
+        merged_defs.sort_by_key(|def| def.order);
+        let layout = self.resolve_pipeline_layout(&merged_defs, &ordered_plugins);
+        Ok(Arc::new(CompiledPluginPipeline::from_layout(
             ordered_plugins,
+            layout,
         )))
+    }
+
+    /// 查找或编译并缓存可共享的插件流水线布局。
+    fn resolve_pipeline_layout(
+        &mut self,
+        merged_defs: &[&PluginDefinition],
+        ordered_plugins: &[Arc<dyn GatewayPlugin>],
+    ) -> Arc<PluginPipelineLayout> {
+        let fingerprint = plugin_defs_fingerprint(merged_defs);
+        let bucket = self.pipeline_layouts.entry(fingerprint).or_default();
+        for (cached_defs, layout) in bucket.iter() {
+            if cached_defs.len() == merged_defs.len()
+                && cached_defs
+                    .iter()
+                    .zip(merged_defs.iter())
+                    .all(|(cached, current)| cached == *current)
+            {
+                return Arc::clone(layout);
+            }
+        }
+        let layout = Arc::new(PluginPipelineLayout::compile(ordered_plugins));
+        bucket.push((
+            merged_defs.iter().map(|def| (*def).clone()).collect(),
+            Arc::clone(&layout),
+        ));
+        layout
     }
 }
 
@@ -267,6 +375,7 @@ pub(crate) fn build_compiled_route_registry(
             policy_slots: build_ctx.policy_slots.as_deref_mut(),
             global_list_opt: None,
             shared_global_chain_opt: None,
+            pipeline_layouts: HashMap::new(),
         };
         return prev_reg
             .apply_route_changes_with(upserts, &removals, |route| state.compile_route(route))
@@ -286,6 +395,7 @@ pub(crate) fn build_compiled_route_registry(
         policy_slots: build_ctx.policy_slots.as_deref_mut(),
         global_list_opt: None,
         shared_global_chain_opt: None,
+        pipeline_layouts: HashMap::new(),
     };
     RouteRegistry::with_payload_refs(base.routes.iter().chain(mcp_route.as_ref()), |route| {
         state.compile_route(route)

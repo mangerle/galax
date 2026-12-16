@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use log::{debug, error};
 use pingora::proxy::Session;
 
-use galax_plugin::GatewayPlugin;
+use galax_plugin::{GatewayPlugin, PluginPhase};
 
 use super::plugin_runner::RequestPluginShortCircuit;
 use super::proxy_err;
@@ -116,11 +116,13 @@ impl ProxyEngine {
         let plugin = ctx
             .matched_entry
             .as_ref()
-            .map(|matched| {
-                matched.payload.plugins.request_filters[short_circuit.index]
-                    .plugin
-                    .clone()
+            .and_then(|matched| {
+                matched
+                    .payload
+                    .plugins
+                    .phase_plugin(PluginPhase::RequestFilter, short_circuit.index)
             })
+            .cloned()
             .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
         if log::log_enabled!(log::Level::Debug) {
             let client_ip = ctx.plugin.client_ip_str().into_owned();
@@ -170,11 +172,13 @@ impl ProxyEngine {
         let plugin = ctx
             .matched_entry
             .as_ref()
-            .map(|matched| {
-                matched.payload.plugins.request_filters[index]
-                    .plugin
-                    .clone()
+            .and_then(|matched| {
+                matched
+                    .payload
+                    .plugins
+                    .phase_plugin(PluginPhase::RequestFilter, index)
             })
+            .cloned()
             .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
         let request_id = ctx.plugin.ensure_request_id().to_string();
         error!(

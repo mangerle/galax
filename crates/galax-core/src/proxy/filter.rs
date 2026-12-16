@@ -121,9 +121,9 @@ impl ProxyEngine {
         let route = &entry.route;
         ctx.plugin.set_websocket(route.target.is_ws());
         ctx.plugin.set_route_id(Arc::clone(&entry.route.id));
-        if !entry.payload.plugins.all.is_empty() {
+        if !entry.payload.plugins.is_empty() {
             ctx.plugin
-                .set_plugin_names_header(entry.payload.plugins.plugin_names_header.clone());
+                .set_plugin_names_header(entry.payload.plugins.plugin_names_header().clone());
         }
         debug!(
             "请求已成功匹配到路由 [{}] (目标 URI: {})",
@@ -135,7 +135,7 @@ impl ProxyEngine {
                 session,
                 ctx,
                 route,
-                entry.payload.plugins.needs_original_path,
+                entry.payload.plugins.needs_original_path(),
             )?;
         }
 
