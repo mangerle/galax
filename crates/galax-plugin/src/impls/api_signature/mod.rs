@@ -8,6 +8,7 @@ use crate::traits::{
 use galax_model::url_util::hex_val;
 use hmac::{Hmac, KeyInit, Mac};
 use mini_moka::sync::Cache;
+use parking_lot::Mutex;
 use pingora::proxy::Session;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -26,6 +27,38 @@ pub(crate) struct BodyDigestState {
 /// 防重放缓存条目上限:通过 `mini_moka` 有界 TTL 缓存实现 O(1) 驱逐与过期淘汰,
 /// 避免缓存满载时扫描全表导致 CPU DoS。
 const REPLAY_CACHE_LIMIT: u64 = 100_000;
+
+/// 防重放原子查重与写入的分片锁数量（2 的幂，按 SHA-256 首字节位与路由）。
+const REPLAY_SHARD_COUNT: usize = 64;
+
+/// 原子防重放守护器：结合 `mini_moka` 有界 TTL 缓存与 64 分片轻量互斥锁，
+/// 保证同一签名摘要的「查重 -> 写入」严格线性化，杜绝高并发 TOCTOU 重放穿透。
+struct ReplayGuard {
+    cache: Cache<[u8; 32], ()>,
+    shards: [Mutex<()>; REPLAY_SHARD_COUNT],
+}
+
+impl ReplayGuard {
+    fn new(capacity: u64, ttl: Duration) -> Self {
+        let cache = Cache::builder()
+            .max_capacity(capacity)
+            .time_to_live(ttl)
+            .build();
+        let shards = std::array::from_fn(|_| Mutex::new(()));
+        Self { cache, shards }
+    }
+
+    /// 原子检查并登记签名摘要；返回 `true` 表示窗口内已存在（重放）。
+    fn check_and_record(&self, key: [u8; 32]) -> bool {
+        let shard = &self.shards[(key[0] as usize) & (REPLAY_SHARD_COUNT - 1)];
+        let _guard = shard.lock();
+        if self.cache.get(&key).is_some() {
+            return true;
+        }
+        self.cache.insert(key, ());
+        false
+    }
+}
 
 fn require_header<'a>(
     headers: &'a http::HeaderMap,
@@ -128,9 +161,9 @@ pub struct ApiSignaturePlugin {
     app_secrets: HashMap<String, String>,
     // 是否强制带 body 的方法必须声明 X-Body-Sha256(默认 false,见配置注释)
     require_body_sha256: bool,
-    // 防重放缓存:SHA-256(app_key|timestamp|signature) 定长 32 字节摘要 -> 首次验签记录。
+    // 防重放守护器:SHA-256(app_key|timestamp|signature) 定长 32 字节摘要 -> 原子查重与登记。
     // 使用定长 `[u8; 32]` 替代动态 `String` 键，彻底消除每请求 `format!` 堆分配。
-    replay_cache: Cache<[u8; 32], ()>,
+    replay_guard: ReplayGuard,
     // 声明 X-Body-Sha256 时请求体的缓冲上限(见配置 max_body_buffer_bytes)
     body_buffer_limit: usize,
     // 全局请求体内存预算单元格（防止高并发 X-Body-Sha256 缓冲绕过全局内存水位引发 OOM）
@@ -161,21 +194,18 @@ impl ApiSignaturePlugin {
         replay_capacity: u64,
     ) -> Self {
         let replay_ttl = Duration::from_secs(clock_skew_seconds.max(1));
-        let replay_cache = Cache::builder()
-            .max_capacity(replay_capacity)
-            .time_to_live(replay_ttl)
-            .build();
+        let replay_guard = ReplayGuard::new(replay_capacity, replay_ttl);
         Self {
             clock_skew_seconds,
             app_secrets,
             require_body_sha256,
-            replay_cache,
+            replay_guard,
             body_buffer_limit,
             body_budget: BodyBudgetCell::default(),
         }
     }
 
-    /// 防重放检查 + 记录(单次调用内完成「查重 → 拒绝或记录」)。
+    /// 防重放检查 + 记录(分片锁保护单次原子「查重 → 拒绝或记录」)。
     /// 返回 `true` 表示命中窗口内重放,调用方应拒绝。
     ///
     /// 使用 SHA-256 摘要作为定长 32 字节缓存键，零堆分配。
@@ -187,11 +217,7 @@ impl ApiSignaturePlugin {
         hasher.update(b"\n");
         hasher.update(signature.as_bytes());
         let key: [u8; 32] = hasher.finalize().into();
-        if self.replay_cache.get(&key).is_some() {
-            return true;
-        }
-        self.replay_cache.insert(key, ());
-        false
+        self.replay_guard.check_and_record(key)
     }
 }
 impl GatewayPlugin for ApiSignaturePlugin {
