@@ -2,6 +2,7 @@ use crate::discovery::DiscoveryConfig;
 use crate::mcp::{DEFAULT_PATH_PREFIX, SseEndpointMode};
 use crate::plugin::PluginDefinition;
 use crate::route::RouteDefinition;
+use crate::secret::SecretString;
 use crate::service::ServiceConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -29,8 +30,8 @@ pub struct CertificateConfig {
     pub id: String,
     /// 证书 PEM 文件路径或内容
     pub cert: String,
-    /// 私钥 PEM 文件路径或内容
-    pub key: String,
+    /// 私钥 PEM 文件路径或内容（使用 [`SecretString`] 防止派生 `Debug` 泄漏私钥明文）
+    pub key: SecretString,
 }
 
 /// 动态域名配置模型。

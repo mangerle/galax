@@ -172,7 +172,7 @@ mod tests {
                 cfg.certificates.push(CertificateConfig {
                     id: "cert-main".to_string(),
                     cert: "dummy-cert".to_string(),
-                    key: "dummy-key".to_string(),
+                    key: "dummy-key".into(),
                 });
                 Ok(())
             }))

@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::engine::GatewayGeneration;
-use galax_model::{CertificateConfig, DomainConfig};
+use galax_model::{CertificateConfig, DomainConfig, SecretString};
 
 /// 证书上下文管理器，负责域名与 SSL 证书上下文的映射管理。
 pub struct TlsCertificateManager {
@@ -24,7 +24,7 @@ pub struct TlsCertificateManager {
     // 证书 ID 与底层已预构建的 SslContext 的映射关系，避免每次握手都重新加载证书文件
     cert_contexts: HashMap<String, SslContext>,
     // 证书 ID -> 证书原始内容配置，用于热更新时增量比对复用未变更的 SslContext
-    cert_configs: HashMap<String, (String, String)>,
+    cert_configs: HashMap<String, (String, SecretString)>,
     // 默认证书路径快照，用于复用 default_context
     default_cert_paths: Option<(String, String)>,
     // 默认证书的 SslContext，作为客户端未提供 SNI 或 SNI 匹配失败时的兜底证书
@@ -89,8 +89,9 @@ impl TlsCertificateManager {
             let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls())
                 .context("构建 SslAcceptor 失败")?;
 
+            let key_raw = c.key.expose_secret();
             let is_pem =
-                c.cert.trim().starts_with("-----BEGIN") || c.key.trim().starts_with("-----BEGIN");
+                c.cert.trim().starts_with("-----BEGIN") || key_raw.trim().starts_with("-----BEGIN");
 
             if is_pem {
                 // 1. 从 PEM 内存字节解析证书链，支持包含中间证书的链式证书
@@ -113,7 +114,7 @@ impl TlsCertificateManager {
                 }
 
                 // 2. 从 PEM 内存字节解析私钥
-                let pkey = openssl::pkey::PKey::private_key_from_pem(c.key.as_bytes())
+                let pkey = openssl::pkey::PKey::private_key_from_pem(key_raw.as_bytes())
                     .with_context(|| format!("从内存解析私钥 [{}] 失败", c.id))?;
 
                 acceptor
@@ -126,8 +127,8 @@ impl TlsCertificateManager {
                     .with_context(|| format!("加载证书链文件 [{}] 失败", c.cert))?;
 
                 acceptor
-                    .set_private_key_file(&c.key, openssl::ssl::SslFiletype::PEM)
-                    .with_context(|| format!("加载私钥文件 [{}] 失败", c.key))?;
+                    .set_private_key_file(key_raw, openssl::ssl::SslFiletype::PEM)
+                    .with_context(|| format!("加载证书 [{}] 的私钥文件失败", c.id))?;
             }
 
             acceptor

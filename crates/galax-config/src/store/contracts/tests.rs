@@ -118,7 +118,7 @@ fn test_diff_services_domains_certs_mcp() {
         certificates: vec![CertificateConfig {
             id: "c1".to_string(),
             cert: "/c.pem".to_string(),
-            key: "/c.key".to_string(),
+            key: "/c.key".into(),
         }],
         mcp_services: vec![mcp_service("m1")],
         ..Default::default()

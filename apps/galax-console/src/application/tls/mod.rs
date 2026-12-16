@@ -85,7 +85,7 @@ impl CertificateApplication {
 
     /// 严格新建 TLS 证书（私钥必填，重复 ID 返回 409 Conflict）。
     pub(crate) async fn create(&self, cert: CertificateConfig) -> ConfigStoreResult<()> {
-        if cert.key.trim().is_empty() {
+        if cert.key.expose_secret().trim().is_empty() {
             return Err(StoreError::Validation(
                 "私钥不能为空:新建证书必须提供与证书配对的私钥".to_string(),
             ));
@@ -127,10 +127,13 @@ impl CertificateApplication {
     ) -> ConfigStoreResult<()> {
         // 若提交时私钥留空，记录预校验阶段依赖的旧私钥，并在原子提交时核验未被并发修改，
         // 消除先读快照再写配置之间的 TOCTOU 竞态。
-        let expected_existing_key = if cert.key.trim().is_empty() {
+        let expected_existing_key = if cert.key.expose_secret().trim().is_empty() {
             let snapshot = load_config_snapshot(self.store.as_ref());
-            let existing_key =
-                resolve_private_key(&snapshot.certificates, certificate_id, &cert.key)?;
+            let existing_key = resolve_private_key(
+                &snapshot.certificates,
+                certificate_id,
+                cert.key.expose_secret(),
+            )?;
             cert.key = existing_key.clone();
             Some(existing_key)
         } else {
@@ -157,8 +160,8 @@ impl CertificateApplication {
                     .ok_or_else(|| {
                         StoreError::NotFound(format!("未找到要修改的证书: {target_id}"))
                     })?;
-                if let Some(expected_key) = expected_existing_key.as_deref()
-                    && existing.key != expected_key
+                if let Some(expected_key) = expected_existing_key.as_ref()
+                    && existing.key != *expected_key
                 {
                     return Err(StoreError::Conflict(format!(
                         "证书 [{}] 私钥已被其他操作修改，请刷新后重试",
@@ -263,7 +266,7 @@ mod tests {
         let missing_key = CertificateConfig {
             id: "cert-a".to_string(),
             cert: cert_pem.clone(),
-            key: String::new(),
+            key: String::new().into(),
         };
         assert!(matches!(
             app.create(missing_key).await,
@@ -274,7 +277,7 @@ mod tests {
         let valid = CertificateConfig {
             id: "cert-a".to_string(),
             cert: cert_pem.clone(),
-            key: key_pem,
+            key: key_pem.into(),
         };
         app.create(valid.clone()).await.expect("新建证书应成功");
         assert!(matches!(
@@ -304,7 +307,7 @@ mod tests {
         let keep_key = CertificateConfig {
             id: "cert-a".to_string(),
             cert: cert_pem,
-            key: String::new(),
+            key: String::new().into(),
         };
         app.update("cert-a", keep_key)
             .await

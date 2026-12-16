@@ -86,7 +86,7 @@ pub fn validate_certificate_entity(certificate: &CertificateConfig) -> ConfigVal
             certificate.id
         )));
     }
-    if certificate.key.trim().is_empty() {
+    if certificate.key.expose_secret().trim().is_empty() {
         return Err(validation_err(format!(
             "证书 [{}] 的 key 路径或内容不能为空",
             certificate.id

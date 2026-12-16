@@ -136,7 +136,7 @@ fn test_validate_cert_and_domain_reject_whitespace() {
     let cert = CertificateConfig {
         id: "c1".to_string(),
         cert: "   ".to_string(),
-        key: "key".to_string(),
+        key: "key".into(),
     };
     assert_validation_error(validate_certificate_entity(&cert).unwrap_err());
 

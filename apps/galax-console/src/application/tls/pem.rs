@@ -10,7 +10,7 @@ use openssl::x509::X509;
 use sha2::{Digest, Sha256};
 
 use galax_config::{ConfigStoreResult, StoreError};
-use galax_model::CertificateConfig;
+use galax_model::{CertificateConfig, SecretString};
 
 /// 证书有效期 LRU 缓存上限，避免频繁更新证书导致内存无界增长。
 const MAX_CERT_VALIDITY_CACHE: u64 = 512;
@@ -100,7 +100,7 @@ pub(super) fn verify_certificate_pem(
 ) -> ConfigStoreResult<CertificateConfig> {
     let x509 = X509::from_pem(cert.cert.as_bytes())
         .map_err(|_| StoreError::Validation("证书内容不是合法的 PEM 格式,无法解析".to_string()))?;
-    let private_key = PKey::private_key_from_pem(cert.key.as_bytes())
+    let private_key = PKey::private_key_from_pem(cert.key.expose_secret().as_bytes())
         .map_err(|_| StoreError::Validation("私钥不是合法的 PEM 格式,无法解析".to_string()))?;
     ensure_key_pair(&x509, &private_key)?;
     Ok(cert)
@@ -110,15 +110,15 @@ pub(super) fn resolve_private_key(
     certificates: &[CertificateConfig],
     name: &str,
     submitted_key: &str,
-) -> ConfigStoreResult<String> {
+) -> ConfigStoreResult<SecretString> {
     if !submitted_key.trim().is_empty() {
-        return Ok(submitted_key.to_string());
+        return Ok(SecretString::new(submitted_key));
     }
     certificates
         .iter()
         .find(|item| item.id == name)
         .map(|item| item.key.clone())
-        .filter(|key| !key.trim().is_empty())
+        .filter(|key| !key.expose_secret().trim().is_empty())
         .ok_or_else(|| {
             StoreError::Validation("私钥不能为空:新建证书必须提供与证书配对的私钥".to_string())
         })
