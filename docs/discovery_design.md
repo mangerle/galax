@@ -76,6 +76,7 @@ pub trait DiscoveryClient: DiscoveryQuery {
 - 聚合查询语义：`get_instances` 至少一个子源成功即返回部分并集；`get_services` 严格失败；`get_services_with_source` 面向运行态展示，采用 best-effort 部分结果。
 - 服务名大小写规范化由源策略统一处理（Eureka 小写，其余保持原样），并贯穿 `get_instances`、`get_services`、`watch_service`、`unwatch_service`。
 - 首次订阅时源必须确保至少成功拉取一次；失败返回 `Err`，由 Composite 的首拉重试统一接管。
+- `watch_service` 通道生命周期：客户端活跃且订阅有效期间，发现层内部负责子源重连并保持通道打开；通道关闭代表订阅终态（客户端停机、订阅撤销或聚合任务异常退出），调用方不得重试已关闭通道，应按需回收并重新建立订阅。
 
 ---
 

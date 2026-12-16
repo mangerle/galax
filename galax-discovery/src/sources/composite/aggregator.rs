@@ -153,6 +153,35 @@ pub(crate) struct AggregatorTaskParams {
     pub metrics: Arc<DiscoveryMetrics>,
 }
 
+/// 聚合任务退出守卫：任务异常退出（含 panic 或外部 abort）时取消并摘除订阅条目。
+///
+/// # 设计原理（Why）
+/// 聚合条目的发送端由 `ServiceWatchEntry` 持有；只有聚合任务本身退出而没有外部清理时，
+/// 条目会留在注册表中并保持通道打开，接收端永远收不到关闭信号且快照停止更新。
+/// 将清理动作绑定到守卫析构，可覆盖 panic、abort 与意外提前返回等所有退出路径，
+/// 使调用方能够依据通道关闭这一终态信号回收并重建订阅。
+struct AggregatorExitGuard {
+    service_name: String,
+    entry: Arc<ServiceWatchEntry>,
+    subscriptions: Arc<SubscriptionRegistry<ServiceWatchEntry>>,
+}
+
+impl Drop for AggregatorExitGuard {
+    fn drop(&mut self) {
+        let was_cancelled = self.entry.cancelled.swap(true, Ordering::AcqRel);
+        let still_registered = self
+            .subscriptions
+            .remove_current(&self.service_name, &self.entry)
+            .is_some();
+        if still_registered && !was_cancelled {
+            log::error!(
+                "服务 [{}] 的聚合 watch 转发任务异常退出，已取消并回收订阅条目以关闭订阅通道",
+                self.service_name
+            );
+        }
+    }
+}
+
 /// 单服务聚合转发协程：以每服务 1 个协程同时承担全部子源的 watch 推送、断线重连与零接收端自动回收，
 /// 彻底消除每服务独立的清理监控协程与 `M×N` 转发协程膨胀。
 pub(crate) fn spawn_service_aggregator_task(
@@ -168,7 +197,13 @@ pub(crate) fn spawn_service_aggregator_task(
         metrics,
     } = params;
 
+    let exit_guard = AggregatorExitGuard {
+        service_name: svc.clone(),
+        entry: entry.clone(),
+        subscriptions: subscriptions.clone(),
+    };
     tokio::spawn(async move {
+        let _exit_guard = exit_guard;
         let mut gauges = ActiveWatchGauges::new(metrics.clone(), svc.clone());
         let mut next_gen: u64 = 0;
         let mut reconnect_jitter = Jitter::from_entropy();

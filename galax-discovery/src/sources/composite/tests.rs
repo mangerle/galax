@@ -785,3 +785,33 @@ async fn test_watch_reconnects_after_source_channel_closes() {
     .await
     .expect("watch 断开后应自动重新订阅");
 }
+
+#[tokio::test]
+async fn test_aggregator_abnormal_exit_closes_subscription_channel() {
+    let client = MockDiscoveryClient::new_arc("s1", "Static", vec![inst("1", "svc", 8080)]);
+    let composite = CompositeDiscoveryClient::new(vec![client]);
+    let mut rx = composite.watch_service("svc").await.expect("建立订阅");
+    let _ = rx.borrow_and_update();
+
+    let entries = composite.subscriptions.entries();
+    assert_eq!(entries.len(), 1);
+    entries[0].abort_aggregator();
+    // 测试持有的条目强引用不属于生产接收端生命周期，释放后才能验证发送端随任务退出而销毁
+    drop(entries);
+
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while !composite.subscriptions.entries_with_services().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("异常退出的订阅条目应被回收");
+
+    let changed = tokio::time::timeout(Duration::from_secs(1), rx.changed())
+        .await
+        .expect("聚合任务异常退出后接收端不应永久挂起");
+    assert!(
+        changed.is_err(),
+        "聚合任务异常退出后订阅通道必须关闭，使接收端感知订阅终止"
+    );
+}
