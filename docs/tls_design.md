@@ -142,7 +142,7 @@ cat leaf.crt intermediate.crt > server.crt
 
 ## 4. 上游 TLS 协议决策
 
-「到后端走 HTTP 还是 HTTPS」与下游监听完全独立,由**路由 `uri` 的 scheme** 决定,解析逻辑在 `galax-router::UpstreamTarget::parse`:
+「到后端走 HTTP 还是 HTTPS」与下游监听完全独立,由**路由 `uri` 的 scheme** 决定,解析逻辑在 `galax_model::UpstreamTarget::parse`:
 
 | 路由 uri 写法 | 到后端协议 |
 | :--- | :--- |
