@@ -1,7 +1,6 @@
 //! 路由表与兜底发现路由编译器：负责增量差异比对、插件流水线装配与直连目标预解析。
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::net::{Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -18,7 +17,7 @@ use super::plugin_cache::{
     PluginCacheStaged, PluginChain, PluginInstanceCache, resolve_global_plugin_list,
 };
 use super::policy_slots::PolicySlotTable;
-use crate::proxy::proxy_err;
+use crate::proxy::dns::parse_direct_target;
 
 /// 路由编译上下文（收敛插件缓存、事务暂存区与可变槽位草稿，隔离锁外编译副作用）。
 pub(crate) struct RouteBuildContext<'a> {
@@ -42,51 +41,7 @@ fn preparse_direct_target(route: &Route) -> Option<CompiledDirectTarget> {
     let UpstreamTarget::Direct { host, is_tls, .. } = &route.target else {
         return None;
     };
-    let default_port: u16 = if *is_tls { 443 } else { 80 };
-    if let Ok(addr) = host.parse::<SocketAddr>() {
-        return Some(CompiledDirectTarget::SocketAddr(addr));
-    }
-    let parsed = if host.starts_with('[') {
-        if let Some((inner, p)) = host.strip_prefix('[').and_then(|s| s.split_once(']')) {
-            if inner.parse::<Ipv6Addr>().is_err() {
-                return Some(CompiledDirectTarget::Invalid(
-                    proxy_err::INVALID_IPV6_LITERAL,
-                ));
-            }
-            if p.is_empty() {
-                (inner, default_port)
-            } else if let Some(port_str) = p.strip_prefix(':') {
-                match port_str.parse::<u16>() {
-                    Ok(port) => (inner, port),
-                    Err(_) => return Some(CompiledDirectTarget::Invalid(proxy_err::INVALID_PORT)),
-                }
-            } else {
-                return Some(CompiledDirectTarget::Invalid(proxy_err::INVALID_PORT));
-            }
-        } else {
-            return Some(CompiledDirectTarget::Invalid(
-                proxy_err::INVALID_IPV6_LITERAL,
-            ));
-        }
-    } else if host.parse::<Ipv6Addr>().is_ok() {
-        return Some(CompiledDirectTarget::Invalid(
-            proxy_err::INVALID_IPV6_LITERAL,
-        ));
-    } else {
-        match host.rsplit_once(':') {
-            Some((d, p)) => match p.parse::<u16>() {
-                Ok(port) => (d, port),
-                Err(_) => return Some(CompiledDirectTarget::Invalid(proxy_err::INVALID_PORT)),
-            },
-            None => (host.as_str(), default_port),
-        }
-    };
-    let (domain, port) = parsed;
-    Some(CompiledDirectTarget::Domain {
-        domain: Arc::from(domain),
-        port,
-        cache_key: Arc::from(format!("{domain}:{port}")),
-    })
+    Some(parse_direct_target(host, *is_tls))
 }
 
 /// 构造唯一的一条 MCP catch-all 路由定义（仅当启用了至少一个 `mcp_services` 时）。

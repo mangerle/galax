@@ -1,15 +1,15 @@
 mod access_log;
-pub mod ctx;
+pub(crate) mod ctx;
 pub(crate) mod dns;
-pub mod filter;
-pub mod handler;
-pub mod logging;
+pub(crate) mod filter;
+pub(crate) mod handler;
+pub(crate) mod logging;
 pub(crate) mod metrics_labels;
-pub mod path;
-pub mod peer;
-pub mod plugin_runner;
+pub(crate) mod path;
+pub(crate) mod peer;
+pub(crate) mod plugin_runner;
 pub(crate) mod short_circuit;
-pub mod timeout;
+pub(crate) mod timeout;
 
 pub use access_log::set_access_log_query_policy;
 pub use ctx::ProxyCtx;

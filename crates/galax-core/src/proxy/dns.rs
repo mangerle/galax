@@ -11,7 +11,55 @@ use galax_lb::ShardedCursor;
 use galax_model::UpstreamProtocol;
 
 use super::proxy_err;
-use crate::engine::ProxyEngine;
+use crate::engine::{CompiledDirectTarget, ProxyEngine};
+
+/// 解析直连上游字符串（`SocketAddr`、`[IPv6]:port`、`domain:port` 或裸主机名）为结构化直连目标。
+///
+/// 由路由编译期预解析与运行期回退路径共用，保证错误语义与 `cache_key` 规范完全一致。
+pub(crate) fn parse_direct_target(host: &str, is_tls: bool) -> CompiledDirectTarget {
+    let default_port: u16 = if is_tls { 443 } else { 80 };
+    if let Ok(addr) = SocketAddr::from_str(host) {
+        return CompiledDirectTarget::SocketAddr(addr);
+    }
+    let parsed = if host.starts_with('[') {
+        // 带方括号的 IPv6: 如 "[::1]" 或 "[2001:db8::1]:8080"
+        if let Some((inner, p)) = host.strip_prefix('[').and_then(|s| s.split_once(']')) {
+            if inner.parse::<Ipv6Addr>().is_err() {
+                return CompiledDirectTarget::Invalid(proxy_err::INVALID_IPV6_LITERAL);
+            }
+            if p.is_empty() {
+                (inner, default_port)
+            } else if let Some(port_str) = p.strip_prefix(':') {
+                match port_str.parse::<u16>() {
+                    Ok(port) => (inner, port),
+                    Err(_) => return CompiledDirectTarget::Invalid(proxy_err::INVALID_PORT),
+                }
+            } else {
+                return CompiledDirectTarget::Invalid(proxy_err::INVALID_PORT);
+            }
+        } else {
+            return CompiledDirectTarget::Invalid(proxy_err::INVALID_IPV6_LITERAL);
+        }
+    } else if host.parse::<Ipv6Addr>().is_ok() {
+        // 裸 IPv6 字面量（无方括号，如 `2001:db8::1`）：显式识别为配置错误。
+        return CompiledDirectTarget::Invalid(proxy_err::INVALID_IPV6_LITERAL);
+    } else {
+        // 显式端口非法时直接报错，避免静默回退默认端口把请求发往错误目标。
+        match host.rsplit_once(':') {
+            Some((d, p)) => match p.parse::<u16>() {
+                Ok(port) => (d, port),
+                Err(_) => return CompiledDirectTarget::Invalid(proxy_err::INVALID_PORT),
+            },
+            None => (host, default_port),
+        }
+    };
+    let (domain, port) = parsed;
+    CompiledDirectTarget::Domain {
+        domain: Arc::from(domain),
+        port,
+        cache_key: Arc::from(format!("{domain}:{port}")),
+    }
+}
 
 /// Direct 域名解析缓存条目。
 #[derive(Clone)]
@@ -41,12 +89,12 @@ impl ProxyEngine {
     /// 使用编译期预解析的 `CompiledDirectTarget` 构建直连上游目标（热路径零解析、零 `format!`）。
     pub(crate) async fn resolve_direct_peer_compiled(
         &self,
-        target: &crate::engine::CompiledDirectTarget,
+        target: &CompiledDirectTarget,
         is_tls: bool,
         protocol: UpstreamProtocol,
     ) -> pingora::Result<(SocketAddr, String, UpstreamProtocol)> {
         match target {
-            crate::engine::CompiledDirectTarget::SocketAddr(addr) => {
+            CompiledDirectTarget::SocketAddr(addr) => {
                 let sni = if is_tls {
                     addr.ip().to_string()
                 } else {
@@ -54,7 +102,7 @@ impl ProxyEngine {
                 };
                 Ok((*addr, sni, protocol))
             }
-            crate::engine::CompiledDirectTarget::Domain {
+            CompiledDirectTarget::Domain {
                 domain,
                 port,
                 cache_key,
@@ -69,9 +117,7 @@ impl ProxyEngine {
                 };
                 Ok((resolved, sni, protocol))
             }
-            crate::engine::CompiledDirectTarget::Invalid(err_code) => {
-                Err(pingora::Error::new_str(err_code))
-            }
+            CompiledDirectTarget::Invalid(err_code) => Err(pingora::Error::new_str(err_code)),
         }
     }
 
@@ -81,61 +127,20 @@ impl ProxyEngine {
         is_tls: bool,
         protocol: UpstreamProtocol,
     ) -> pingora::Result<(SocketAddr, String, UpstreamProtocol)> {
-        let default_port: u16 = if is_tls { 443 } else { 80 };
-
-        let (socket_addr, sni) = if let Ok(addr) = SocketAddr::from_str(host) {
-            (addr, addr.ip().to_string())
-        } else {
-            let (domain, port) = if host.starts_with('[') {
-                // 带方括号的 IPv6: 如 "[::1]" 或 "[2001:db8::1]:8080"
-                if let Some((inner, p)) = host.strip_prefix('[').and_then(|s| s.split_once(']')) {
-                    if inner.parse::<Ipv6Addr>().is_err() {
-                        return Err(pingora::Error::new_str(proxy_err::INVALID_IPV6_LITERAL));
-                    }
-                    if p.is_empty() {
-                        (inner.to_string(), default_port)
-                    } else if let Some(port_str) = p.strip_prefix(':') {
-                        let port = port_str
-                            .parse::<u16>()
-                            .map_err(|_| pingora::Error::new_str(proxy_err::INVALID_PORT))?;
-                        (inner.to_string(), port)
-                    } else {
-                        return Err(pingora::Error::new_str(proxy_err::INVALID_PORT));
-                    }
-                } else {
-                    return Err(pingora::Error::new_str(proxy_err::INVALID_IPV6_LITERAL));
-                }
-            } else {
-                // 裸 IPv6 字面量(无方括号,如 2001:db8::1):显式识别为配置错误。
-                if host.parse::<Ipv6Addr>().is_ok() {
-                    return Err(pingora::Error::new_str(proxy_err::INVALID_IPV6_LITERAL));
-                }
-                // 显式端口非法时直接报错,避免静默回退默认端口把请求发往错误目标。
-                match host.rsplit_once(':') {
-                    Some((d, p)) => {
-                        let port = p
-                            .parse::<u16>()
-                            .map_err(|_| pingora::Error::new_str(proxy_err::INVALID_PORT))?;
-                        (d.to_string(), port)
-                    }
-                    None => (host.to_string(), default_port),
-                }
-            };
-
-            let resolved = self.resolve_and_cache_dns(&domain, port).await?;
-            (resolved, domain)
-        };
-
-        Ok((socket_addr, sni, protocol))
-    }
-
-    /// 解析直连域名并维护正/负 TTL 缓存：
-    /// 无论查询超时、OS 解析报错还是返回空列表，均先写入负缓存（`DNS_NEGATIVE_TTL`）再返回错误，
-    /// 防止 DNS 故障期间请求雪崩并重复阻塞在解析超时上。
-    async fn resolve_and_cache_dns(&self, domain: &str, port: u16) -> pingora::Result<SocketAddr> {
-        let cache_key: Arc<str> = Arc::from(format!("{domain}:{port}"));
-        self.resolve_and_cache_dns_keyed(domain, cache_key, port)
-            .await
+        match parse_direct_target(host, is_tls) {
+            CompiledDirectTarget::SocketAddr(addr) => Ok((addr, addr.ip().to_string(), protocol)),
+            CompiledDirectTarget::Domain {
+                domain,
+                port,
+                cache_key,
+            } => {
+                let resolved = self
+                    .resolve_and_cache_dns_keyed(&domain, cache_key, port)
+                    .await?;
+                Ok((resolved, domain.to_string(), protocol))
+            }
+            CompiledDirectTarget::Invalid(err_code) => Err(pingora::Error::new_str(err_code)),
+        }
     }
 
     async fn resolve_and_cache_dns_keyed(

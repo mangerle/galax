@@ -146,7 +146,17 @@ pub(crate) async fn run_mcp_refresh_loop(runtime: Arc<Gateway>) {
     loop {
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_secs(5)) => {
-                while refresh_tasks.try_join_next().is_some() {}
+                while let Some(result) = refresh_tasks.try_join_next() {
+                    match result {
+                        Ok(()) => {}
+                        Err(error) if error.is_panic() => {
+                            log::error!("MCP 远程 OpenAPI 刷新子任务发生 panic: {:?}", error);
+                        }
+                        Err(error) => {
+                            log::warn!("MCP 远程 OpenAPI 刷新子任务异常退出: {:?}", error);
+                        }
+                    }
+                }
 
                 let base = runtime.control_meta();
                 {
