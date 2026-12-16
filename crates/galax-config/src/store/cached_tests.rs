@@ -149,6 +149,63 @@ async fn invalidated_backend_reload_retries_until_snapshot_committed() {
 }
 
 #[tokio::test]
+async fn modify_all_with_mask_emits_declared_mask_and_discovery_diff() {
+    let backend = Arc::new(MemoryStore::default());
+    let source = Arc::new(ManualChangeSource::default());
+    let store = new_store(backend, source).await;
+    let mut rx = store.subscribe().await.expect("订阅事件");
+
+    store
+        .modify_all_with_mask(
+            super::super::ChangeMask::ROUTES,
+            Box::new(|config| {
+                config
+                    .routes
+                    .push(RouteDefinition::new("r-mask", "lb://svc"));
+                Ok(())
+            }),
+        )
+        .await
+        .expect("带掩码写入应成功");
+    let notification = rx.recv().await.expect("写后通知");
+    assert_eq!(notification.mask, super::super::ChangeMask::ROUTES);
+
+    store
+        .modify_all_with_mask(
+            super::super::ChangeMask::DISCOVERY,
+            Box::new(|config| {
+                config.discovery_sources = vec![galax_model::DiscoveryConfig::Static {
+                    id: "src-1".to_string(),
+                    enabled: true,
+                    services: std::collections::HashMap::from([(
+                        "svc".to_string(),
+                        vec![galax_model::ServiceInstance {
+                            instance_id: "inst-1".to_string(),
+                            service_name: "svc".to_string(),
+                            ip: "127.0.0.1".to_string(),
+                            port: 8080,
+                            weight: 100,
+                            metadata: std::collections::HashMap::new(),
+                            sni_host: None,
+                        }],
+                    )]),
+                }];
+                Ok(())
+            }),
+        )
+        .await
+        .expect("带发现掩码写入应成功");
+    let notification = rx.recv().await.expect("发现源写后通知");
+    assert!(
+        notification
+            .mask
+            .contains(super::super::ChangeMask::DISCOVERY)
+    );
+    assert_eq!(notification.discovery.upserted.len(), 1);
+    assert_eq!(notification.discovery.upserted[0].id(), "src-1");
+}
+
+#[tokio::test]
 async fn write_commits_snapshot_and_notification_immediately() {
     let backend = Arc::new(MemoryStore::default());
     let source = Arc::new(ManualChangeSource::default());

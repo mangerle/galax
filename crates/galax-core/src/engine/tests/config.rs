@@ -425,8 +425,12 @@ fn test_incremental_route_registry_reuses_arc_when_routes_unchanged() {
         staged_plugins: &mut staged,
         policy_slots: None,
     };
-    let reg1 = build_compiled_route_registry(&config, &mut build_ctx, None, false).unwrap();
-    let reg2 = build_compiled_route_registry(&config, &mut build_ctx, Some(&reg1), true).unwrap();
+    let reg1 = build_compiled_route_registry(&config, &mut build_ctx, None, false)
+        .unwrap()
+        .registry;
+    let reg2 = build_compiled_route_registry(&config, &mut build_ctx, Some(&reg1), true)
+        .unwrap()
+        .registry;
     assert!(
         Arc::ptr_eq(&reg1, &reg2),
         "显式路由未变更时，增量编译应零拷贝直接复用旧注册表 Arc"

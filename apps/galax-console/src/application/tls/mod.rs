@@ -6,7 +6,7 @@ use std::sync::Arc;
 use serde::Serialize;
 
 use super::load_config_snapshot;
-use galax_config::{ConfigRuntime, ConfigStoreResult, StoreError};
+use galax_config::{ChangeMask, ConfigRuntime, ConfigStoreResult, StoreError};
 use galax_model::{CertificateConfig, validate_certificate_entity};
 
 mod pem;
@@ -101,19 +101,24 @@ impl CertificateApplication {
             })??;
 
         self.store
-            .modify_all(Box::new(move |config| {
-                if config
-                    .certificates
-                    .iter()
-                    .any(|item| item.id == validated.id)
-                {
-                    return Err(
-                        StoreError::Conflict(format!("证书 ID [{}] 已存在", validated.id)).into(),
-                    );
-                }
-                config.certificates.push(validated);
-                Ok(())
-            }))
+            .modify_all_with_mask(
+                ChangeMask::TLS,
+                Box::new(move |config| {
+                    if config
+                        .certificates
+                        .iter()
+                        .any(|item| item.id == validated.id)
+                    {
+                        return Err(StoreError::Conflict(format!(
+                            "证书 ID [{}] 已存在",
+                            validated.id
+                        ))
+                        .into());
+                    }
+                    config.certificates.push(validated);
+                    Ok(())
+                }),
+            )
             .await?;
         log::info!("成功创建证书 [id={}]", cert_id);
         Ok(())
@@ -152,26 +157,29 @@ impl CertificateApplication {
 
         let target_id = cert_id.clone();
         self.store
-            .modify_all(Box::new(move |config| {
-                let existing = config
-                    .certificates
-                    .iter_mut()
-                    .find(|item| item.id == target_id)
-                    .ok_or_else(|| {
-                        StoreError::NotFound(format!("未找到要修改的证书: {target_id}"))
-                    })?;
-                if let Some(expected_key) = expected_existing_key.as_ref()
-                    && existing.key != *expected_key
-                {
-                    return Err(StoreError::Conflict(format!(
-                        "证书 [{}] 私钥已被其他操作修改，请刷新后重试",
-                        target_id
-                    ))
-                    .into());
-                }
-                *existing = validated;
-                Ok(())
-            }))
+            .modify_all_with_mask(
+                ChangeMask::TLS,
+                Box::new(move |config| {
+                    let existing = config
+                        .certificates
+                        .iter_mut()
+                        .find(|item| item.id == target_id)
+                        .ok_or_else(|| {
+                            StoreError::NotFound(format!("未找到要修改的证书: {target_id}"))
+                        })?;
+                    if let Some(expected_key) = expected_existing_key.as_ref()
+                        && existing.key != *expected_key
+                    {
+                        return Err(StoreError::Conflict(format!(
+                            "证书 [{}] 私钥已被其他操作修改，请刷新后重试",
+                            target_id
+                        ))
+                        .into());
+                    }
+                    *existing = validated;
+                    Ok(())
+                }),
+            )
             .await?;
         log::info!("成功更新证书 [id={}]", cert_id);
         Ok(())
@@ -180,25 +188,30 @@ impl CertificateApplication {
     pub(crate) async fn delete(&self, certificate_id: &str) -> ConfigStoreResult<()> {
         let id = certificate_id.to_string();
         self.store
-            .modify_all(Box::new(move |config| {
-                if let Some(domain) = config
-                    .domains
-                    .iter()
-                    .find(|domain| domain.certificate_id.as_deref() == Some(id.as_str()))
-                {
-                    return Err(StoreError::Conflict(format!(
-                        "证书 [{}] 正在被域名 [{}] 引用，请先解绑后再删除",
-                        id, domain.host
-                    ))
-                    .into());
-                }
-                let before = config.certificates.len();
-                config.certificates.retain(|item| item.id != id);
-                if config.certificates.len() == before {
-                    return Err(StoreError::NotFound(format!("未找到要删除的证书: {id}")).into());
-                }
-                Ok(())
-            }))
+            .modify_all_with_mask(
+                ChangeMask::TLS,
+                Box::new(move |config| {
+                    if let Some(domain) = config
+                        .domains
+                        .iter()
+                        .find(|domain| domain.certificate_id.as_deref() == Some(id.as_str()))
+                    {
+                        return Err(StoreError::Conflict(format!(
+                            "证书 [{}] 正在被域名 [{}] 引用，请先解绑后再删除",
+                            id, domain.host
+                        ))
+                        .into());
+                    }
+                    let before = config.certificates.len();
+                    config.certificates.retain(|item| item.id != id);
+                    if config.certificates.len() == before {
+                        return Err(
+                            StoreError::NotFound(format!("未找到要删除的证书: {id}")).into()
+                        );
+                    }
+                    Ok(())
+                }),
+            )
             .await?;
         log::info!("成功删除证书 [id={}]", certificate_id);
         Ok(())

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use galax_config::{ConfigRuntime, ConfigStoreResult, StoreError};
+use galax_config::{ChangeMask, ConfigRuntime, ConfigStoreResult, StoreError};
 use galax_model::{PluginDefinition, RouteDefinition, validate_route_entity};
 
 use super::{load_config_snapshot, vec_store};
@@ -35,9 +35,14 @@ impl RouteApplication {
         validate_route_entity(&route)
             .map_err(|error| StoreError::Validation(error.message().to_string()))?;
         let route_name = route.id.clone();
-        vec_store(&self.store, |c| &mut c.routes, |r| &r.id)
-            .create(route, "路由名称")
-            .await?;
+        vec_store(
+            &self.store,
+            ChangeMask::ROUTES,
+            |c| &mut c.routes,
+            |r| &r.id,
+        )
+        .create(route, "路由名称")
+        .await?;
         log::info!("成功添加路由 [name={}]", route_name);
         Ok(())
     }
@@ -52,18 +57,24 @@ impl RouteApplication {
             .map_err(|error| StoreError::Validation(error.message().to_string()))?;
         let route_id_for_modify = route_id.to_string();
         self.store
-            .modify_all(Box::new(move |config| {
-                let existing = config
-                    .routes
-                    .iter_mut()
-                    .find(|item| item.id == route_id_for_modify)
-                    .ok_or_else(|| {
-                        StoreError::NotFound(format!("未找到要修改的路由: {}", route_id_for_modify))
-                    })?;
-                route.plugins = existing.plugins.clone();
-                *existing = route;
-                Ok(())
-            }))
+            .modify_all_with_mask(
+                ChangeMask::ROUTES,
+                Box::new(move |config| {
+                    let existing = config
+                        .routes
+                        .iter_mut()
+                        .find(|item| item.id == route_id_for_modify)
+                        .ok_or_else(|| {
+                            StoreError::NotFound(format!(
+                                "未找到要修改的路由: {}",
+                                route_id_for_modify
+                            ))
+                        })?;
+                    route.plugins = existing.plugins.clone();
+                    *existing = route;
+                    Ok(())
+                }),
+            )
             .await?;
         log::info!("成功更新路由 [id={}]", route_id);
         Ok(())
@@ -71,9 +82,14 @@ impl RouteApplication {
 
     /// 严格删除单条路由。
     pub(crate) async fn delete(&self, route_id: &str) -> ConfigStoreResult<()> {
-        vec_store(&self.store, |c| &mut c.routes, |r| &r.id)
-            .delete_strict(route_id, "未找到要删除的路由")
-            .await?;
+        vec_store(
+            &self.store,
+            ChangeMask::ROUTES,
+            |c| &mut c.routes,
+            |r| &r.id,
+        )
+        .delete_strict(route_id, "未找到要删除的路由")
+        .await?;
         log::info!("成功删除路由 [id={}]", route_id);
         Ok(())
     }
@@ -92,22 +108,25 @@ impl RouteApplication {
         let route_id_for_modify = route_id.to_string();
         let plugin_name_for_modify = plugin_name.to_string();
         self.store
-            .modify_all(Box::new(move |config| {
-                let route = config
-                    .routes
-                    .iter_mut()
-                    .find(|item| item.id == route_id_for_modify)
-                    .ok_or_else(|| {
-                        StoreError::NotFound(format!("未找到路由: {route_id_for_modify}"))
-                    })?;
-                route
-                    .plugins
-                    .retain(|existing| existing.name != plugin_name_for_modify);
-                if let Some(plugin) = plugin {
-                    route.plugins.push(plugin);
-                }
-                Ok(())
-            }))
+            .modify_all_with_mask(
+                ChangeMask::ROUTES,
+                Box::new(move |config| {
+                    let route = config
+                        .routes
+                        .iter_mut()
+                        .find(|item| item.id == route_id_for_modify)
+                        .ok_or_else(|| {
+                            StoreError::NotFound(format!("未找到路由: {route_id_for_modify}"))
+                        })?;
+                    route
+                        .plugins
+                        .retain(|existing| existing.name != plugin_name_for_modify);
+                    if let Some(plugin) = plugin {
+                        route.plugins.push(plugin);
+                    }
+                    Ok(())
+                }),
+            )
             .await?;
         log::info!(
             "成功更新路由 [id={}] 的插件 [{}] 配置",

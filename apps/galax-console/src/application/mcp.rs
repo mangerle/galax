@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use galax_config::{ConfigRuntime, ConfigStoreResult, StoreError};
+use galax_config::{ChangeMask, ConfigRuntime, ConfigStoreResult, StoreError};
 use galax_model::{McpServiceConfig, validate_mcp_entity};
 
 use crate::runtime::NodeRuntimeClient;
@@ -70,18 +70,21 @@ impl McpApplication {
     pub(crate) async fn create(&self, service: McpServiceConfig) -> ConfigStoreResult<()> {
         let service_id = service.id.clone();
         self.store
-            .modify_all(Box::new(move |config| {
-                validate_mcp(&service, &config.mcp.path_prefix)?;
-                if config.mcp_services.iter().any(|item| item.id == service.id) {
-                    return Err(StoreError::Conflict(format!(
-                        "MCP 服务 ID [{}] 已存在",
-                        service.id
-                    ))
-                    .into());
-                }
-                config.mcp_services.push(service);
-                Ok(())
-            }))
+            .modify_all_with_mask(
+                ChangeMask::MCP,
+                Box::new(move |config| {
+                    validate_mcp(&service, &config.mcp.path_prefix)?;
+                    if config.mcp_services.iter().any(|item| item.id == service.id) {
+                        return Err(StoreError::Conflict(format!(
+                            "MCP 服务 ID [{}] 已存在",
+                            service.id
+                        ))
+                        .into());
+                    }
+                    config.mcp_services.push(service);
+                    Ok(())
+                }),
+            )
             .await?;
         log::info!("成功添加 MCP 服务 [id={}]", service_id);
         Ok(())
@@ -94,38 +97,46 @@ impl McpApplication {
     ) -> ConfigStoreResult<()> {
         let service_id_for_modify = service_id.to_string();
         self.store
-            .modify_all(Box::new(move |config| {
-                let index = config
-                    .mcp_services
-                    .iter()
-                    .position(|item| item.id == service_id_for_modify)
-                    .ok_or_else(|| {
-                        StoreError::NotFound(format!(
-                            "未找到要修改的 MCP 服务: {service_id_for_modify}"
+            .modify_all_with_mask(
+                ChangeMask::MCP,
+                Box::new(move |config| {
+                    let index = config
+                        .mcp_services
+                        .iter()
+                        .position(|item| item.id == service_id_for_modify)
+                        .ok_or_else(|| {
+                            StoreError::NotFound(format!(
+                                "未找到要修改的 MCP 服务: {service_id_for_modify}"
+                            ))
+                        })?;
+                    if service.id != service_id_for_modify
+                        && config.mcp_services.iter().any(|item| item.id == service.id)
+                    {
+                        return Err(StoreError::Conflict(format!(
+                            "新的 MCP 服务 ID [{}] 已存在",
+                            service.id
                         ))
-                    })?;
-                if service.id != service_id_for_modify
-                    && config.mcp_services.iter().any(|item| item.id == service.id)
-                {
-                    return Err(StoreError::Conflict(format!(
-                        "新的 MCP 服务 ID [{}] 已存在",
-                        service.id
-                    ))
-                    .into());
-                }
-                validate_mcp(&service, &config.mcp.path_prefix)?;
-                config.mcp_services[index] = service;
-                Ok(())
-            }))
+                        .into());
+                    }
+                    validate_mcp(&service, &config.mcp.path_prefix)?;
+                    config.mcp_services[index] = service;
+                    Ok(())
+                }),
+            )
             .await?;
         log::info!("成功更新 MCP 服务 [id={}]", service_id);
         Ok(())
     }
 
     pub(crate) async fn delete(&self, service_id: &str) -> ConfigStoreResult<()> {
-        vec_store(&self.store, |c| &mut c.mcp_services, |s| &s.id)
-            .delete_strict(service_id, "未找到要删除的 MCP 服务")
-            .await?;
+        vec_store(
+            &self.store,
+            ChangeMask::MCP,
+            |c| &mut c.mcp_services,
+            |s| &s.id,
+        )
+        .delete_strict(service_id, "未找到要删除的 MCP 服务")
+        .await?;
         log::info!("成功删除 MCP 服务 [id={}]", service_id);
         Ok(())
     }

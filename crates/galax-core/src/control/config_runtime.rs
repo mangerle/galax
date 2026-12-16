@@ -71,13 +71,16 @@ pub(crate) async fn init_config_runtime(
         let seeded_flag = seeded.clone();
         cancellable_startup(shutdown, "写入 discovery 种子", async {
             store
-                .modify_all(Box::new(move |config| {
-                    if config.discovery_sources.is_empty() {
-                        config.discovery_sources = seed;
-                        seeded_flag.store(true, std::sync::atomic::Ordering::Relaxed);
-                    }
-                    Ok(())
-                }))
+                .modify_all_with_mask(
+                    ChangeMask::DISCOVERY,
+                    Box::new(move |config| {
+                        if config.discovery_sources.is_empty() {
+                            config.discovery_sources = seed;
+                            seeded_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Ok(())
+                    }),
+                )
                 .await
                 .map_err(anyhow::Error::from)
         })

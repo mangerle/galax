@@ -9,7 +9,7 @@ use galax_config::ChangeMask;
 use galax_model::RuntimeConfig;
 
 use super::super::super::{
-    CompiledGeneration, Gateway, GatewayGeneration, GenerationPatch, collect_active_plugin_keys,
+    CompiledGeneration, Gateway, GatewayGeneration, GenerationPatch, PluginCacheGcPlan,
 };
 use super::super::plan::{LbConfigMaps, extract_lb_configs, local_revision_is_stale};
 use super::super::{LockedCommitOutcome, collect_active_lb_services};
@@ -21,7 +21,6 @@ pub(super) struct CommitGenerationParams<'a> {
     pub(super) compiled: CompiledGeneration,
     pub(super) lb_configs: Option<LbConfigMaps>,
     pub(super) applied_revision: u64,
-    pub(super) cleanup_plugins: bool,
     pub(super) config: &'a RuntimeConfig,
 }
 
@@ -67,16 +66,11 @@ impl Gateway {
                 .need_lb
                 .then(|| extract_lb_configs(&prepared.config)),
         };
-        let cleanup_plugins = match prepared.mode {
-            ApplyMode::Full => true,
-            ApplyMode::Incremental => prepared.plan.need_route,
-        };
         let merged_count = self.commit_generation_locked(CommitGenerationParams {
             base: current,
             compiled,
             lb_configs,
             applied_revision: current_revision.max(prepared.local_revision),
-            cleanup_plugins,
             config: prepared.config.as_ref(),
         });
         let needs_full_discovery_sync = match prepared.mode {
@@ -146,12 +140,12 @@ impl Gateway {
             compiled,
             lb_configs,
             applied_revision,
-            cleanup_plugins,
             config,
         } = params;
         let CompiledGeneration {
             patch,
             staged_plugins,
+            plugin_gc,
         } = compiled;
         let new_state = base.derive(patch.with_applied_local_revision(applied_revision));
         let merged_count =
@@ -176,13 +170,11 @@ impl Gateway {
             &self.control.discovered_services(),
         );
         self.engine.lb_registry().gc_unused(&active_services);
-        if cleanup_plugins {
-            let active_keys =
-                collect_active_plugin_keys(&config.global_plugins, new_state.route_registry());
+        if !matches!(plugin_gc, PluginCacheGcPlan::None) {
             new_state
                 .runtime()
                 .plugin_instance_cache
-                .cleanup_orphans(&active_keys);
+                .cleanup_by_plan(plugin_gc, config);
         }
         merged_count
     }

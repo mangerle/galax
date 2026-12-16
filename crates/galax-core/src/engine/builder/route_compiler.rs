@@ -14,7 +14,8 @@ use galax_router::{Route, RouteEntry, RouteRegistry};
 
 use super::super::{CompiledDirectTarget, CompiledRoute, MCP_ROUTE_ID, RouteExecutor};
 use super::plugin_cache::{
-    PluginCacheStaged, PluginChain, PluginInstanceCache, resolve_global_plugin_list,
+    PluginCacheGcPlan, PluginCacheStaged, PluginChain, PluginInstanceCache,
+    resolve_global_plugin_list,
 };
 use super::policy_slots::PolicySlotTable;
 use crate::proxy::dns::parse_direct_target;
@@ -224,28 +225,39 @@ fn collect_incremental_route_diff(
     (upserts, removals)
 }
 
+/// 编译期路由注册表产物：路由注册表本体与对应的增量插件缓存 GC 计划。
+pub(crate) struct CompiledRouteRegistry {
+    pub registry: Arc<RouteRegistry<CompiledRoute>>,
+    pub plugin_gc: PluginCacheGcPlan,
+}
+
 /// 构建编译期固化路由注册表 [`RouteRegistry<CompiledRoute>`]：
 /// 在控制面构建阶段直接把每条路由的预分桶插件流水线、协议执行器与直连目标挂到路由节点；
-/// 增量模式下仅克隆发生变更的路由条目，若无增删改则直接复用旧 `Arc<RouteRegistry<CompiledRoute>>`。
+/// 增量模式下仅克隆发生变更的路由条目，若无增删改则直接复用旧 `Arc<RouteRegistry<CompiledRoute>>`，
+/// 并随产物返回增量插件缓存 GC 作用域计划，避免提交期全量扫描路由表。
 pub(crate) fn build_compiled_route_registry(
     base: &RuntimeConfig,
     build_ctx: &mut RouteBuildContext<'_>,
     prev: Option<&Arc<RouteRegistry<CompiledRoute>>>,
     global_plugins_unchanged: bool,
-) -> Result<Arc<RouteRegistry<CompiledRoute>>> {
+) -> Result<CompiledRouteRegistry> {
     let mcp_route = build_mcp_catchall_route(base);
 
     if global_plugins_unchanged && let Some(prev_reg) = prev {
         let (upserts, removals) =
             collect_incremental_route_diff(base, mcp_route.as_ref(), prev_reg);
         if upserts.is_empty() && removals.is_empty() {
-            return Ok(Arc::clone(prev_reg));
+            return Ok(CompiledRouteRegistry {
+                registry: Arc::clone(prev_reg),
+                plugin_gc: PluginCacheGcPlan::None,
+            });
         }
         if let Some(slots) = build_ctx.policy_slots.as_deref_mut() {
             for id in &removals {
                 slots.clear_route_timeout(id);
             }
         }
+        let plugin_gc = PluginCacheGcPlan::scoped(&upserts, &removals);
         let mut state = RouteCompileState {
             base,
             prev,
@@ -258,7 +270,10 @@ pub(crate) fn build_compiled_route_registry(
         };
         return prev_reg
             .apply_route_changes_with(upserts, &removals, |route| state.compile_route(route))
-            .map(Arc::new)
+            .map(|registry| CompiledRouteRegistry {
+                registry: Arc::new(registry),
+                plugin_gc,
+            })
             .context("增量重建路由注册表失败");
     }
 
@@ -275,7 +290,10 @@ pub(crate) fn build_compiled_route_registry(
     RouteRegistry::with_payload_refs(base.routes.iter().chain(mcp_route.as_ref()), |route| {
         state.compile_route(route)
     })
-    .map(Arc::new)
+    .map(|registry| CompiledRouteRegistry {
+        registry: Arc::new(registry),
+        plugin_gc: PluginCacheGcPlan::Full,
+    })
     .context("构建路由注册表失败")
 }
 

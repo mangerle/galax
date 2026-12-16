@@ -273,7 +273,21 @@ pub trait ConfigView: Send + Sync {
 #[async_trait]
 pub trait ConfigRuntime: ConfigView {
     /// 原子修改并立即提交权威快照、广播细粒度通知。
+    ///
+    /// 变更维度由装饰器对比前后快照推断，适用于外部来源或未声明维度的通用写路径；
+    /// 已知变更维度的调用方应优先使用 [`ConfigRuntime::modify_all_with_mask`]。
     async fn modify_all(&self, modify: ConfigModify) -> ConfigStoreResult<()>;
+
+    /// 携带明确变更维度声明地原子修改配置，跳过全量结构 diff 比较。
+    ///
+    /// 默认实现退化为 [`modify_all`](Self::modify_all)，由支持声明的装饰器覆盖。
+    async fn modify_all_with_mask(
+        &self,
+        _mask: ChangeMask,
+        modify: ConfigModify,
+    ) -> ConfigStoreResult<()> {
+        self.modify_all(modify).await
+    }
 
     /// 订阅细粒度配置变更通知流（含差异掩码与发现源增量）。
     async fn subscribe(&self) -> ConfigStoreResult<broadcast::Receiver<ConfigNotification>>;

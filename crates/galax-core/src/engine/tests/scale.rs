@@ -49,7 +49,8 @@ fn build_100k_routes_baseline() {
         policy_slots: None,
     };
     let registry = build_compiled_route_registry(&config, &mut build_ctx, None, false)
-        .expect("十万级路由应构建成功");
+        .expect("十万级路由应构建成功")
+        .registry;
     let elapsed = started.elapsed();
     let rss_after = current_rss_kib();
 

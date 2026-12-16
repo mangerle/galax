@@ -29,8 +29,8 @@ mod lifecycle;
 mod tests;
 
 pub(crate) use builder::{
-    CompiledGeneration, DynamicRoutesParams, FullBuildParams, PluginInstanceCache,
-    PrefetchedOpenapi, SelectiveRebuildParams, build_dynamic_routes, collect_active_plugin_keys,
+    CompiledGeneration, DynamicRoutesParams, FullBuildParams, PluginCacheGcPlan,
+    PluginInstanceCache, PrefetchedOpenapi, SelectiveRebuildParams, build_dynamic_routes,
     try_build_state, try_rebuild_state_selective,
 };
 pub use generation::{CompiledDirectTarget, CompiledLbBinding, CompiledRoute, RouteExecutor};

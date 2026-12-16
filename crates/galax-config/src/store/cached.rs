@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use parking_lot::Mutex;
+use tokio::sync::Mutex as AsyncMutex;
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -12,23 +13,16 @@ use galax_model::DynamicConfig;
 
 use super::change::{ChangeEmitter, ChangeSubscription, ConfigChangeSource};
 use super::contracts::{
-    ConfigBackend, ConfigChange, ConfigModify, ConfigNotification, ConfigRevision, ConfigRuntime,
-    ConfigStoreResult, ConfigView, RetryBackoff, diff_configs,
+    ChangeMask, ConfigBackend, ConfigChange, ConfigModify, ConfigNotification, ConfigRevision,
+    ConfigRuntime, ConfigStoreResult, ConfigView, DiscoveryDiff, RetryBackoff, diff_configs,
+    diff_for_declared_mask,
 };
 use super::metrics::ConfigStoreMetrics;
 
 /// 权威快照监听任务的默认优雅停机等待上限。
 const LISTENER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// 快照安装结果，用于区分真正提交、无内容变化与旧快照丢弃三种路径。
-enum SnapshotInstall {
-    /// 内容发生变化并成功提交且已完成保序广播
-    Applied,
-    /// 修订号更新但配置内容未变化
-    Unchanged,
-    /// 修订号不大于已应用快照，重复或晚到事件被丢弃
-    Stale,
-}
+/// 全量差异计算遇到并发快照更新时的最大重试次数。
+const MAX_DIFF_RETRY_ATTEMPTS: usize = 3;
 
 /// 配置仓库权威快照装饰器。
 ///
@@ -40,10 +34,10 @@ enum SnapshotInstall {
 /// 最新内容后提交，失败时指数退避重试。
 ///
 /// # 并发与锁边界
-/// [`commit_lock`](Self::commit_lock) 仅保护内存中的快照安装、差异计算与修订号递增，
-/// 绝不跨越后端网络或数据库 I/O；写操作与重载 I/O 均在锁外完成，返回后端修订号后
-/// 再进入短临界区按修订号比较提交，较旧结果会被直接丢弃，从而避免慢 I/O 阻塞外部
-/// 快照提交，同时消除旧快照覆盖新状态的竞态。
+/// [`commit_lock`](Self::commit_lock) 仅保护内存中的快照安装、修订号递增与广播发送，
+/// 绝不跨越后端网络/数据库 I/O，也不在锁内执行大配置结构比较：未知维度的全量 diff
+/// 在锁外的阻塞线程池完成，提交前复核基础快照指针未变化，冲突时重算，避免大配置比较
+/// 阻塞 Tokio 工作线程或扩大临界区；声明变更掩码的写路径直接跳过全量 diff。
 ///
 /// # 权衡
 /// `Invalidated` 外部变更会多一次后端读取，配置变更属低频冷路径，以少量 I/O 换取
@@ -54,8 +48,8 @@ pub struct CachedConfigStore {
     change_subscription: ChangeSubscription,
     snapshot: Arc<ArcSwap<DynamicConfig>>,
     event_tx: broadcast::Sender<ConfigNotification>,
-    /// 只保护内存快照安装与修订号推进的短临界区锁，不跨越任何外部 I/O。
-    commit_lock: Mutex<()>,
+    /// 只保护内存快照安装与修订号推进的短临界区异步锁，不跨越外部 I/O 或 CPU 密集 diff。
+    commit_lock: AsyncMutex<()>,
     shutdown_token: CancellationToken,
     listener_task: Mutex<Option<JoinHandle<()>>>,
     local_revision: AtomicU64,
@@ -86,7 +80,7 @@ impl CachedConfigStore {
             change_subscription,
             snapshot: Arc::new(ArcSwap::from(initial.config)),
             event_tx,
-            commit_lock: Mutex::new(()),
+            commit_lock: AsyncMutex::new(()),
             shutdown_token: CancellationToken::new(),
             listener_task: Mutex::new(None),
             local_revision: AtomicU64::new(0),
@@ -135,7 +129,7 @@ impl CachedConfigStore {
                 };
                 match received {
                     Ok(ConfigChange::Snapshot { config, revision }) => {
-                        store.commit_external_snapshot(config, revision);
+                        store.commit_external_snapshot(config, revision).await;
                         pending_reload = false;
                         backoff.reset();
                     }
@@ -183,10 +177,8 @@ impl CachedConfigStore {
     }
 
     /// 直接提交后端通知已携带的完整快照，消除重复读盘/查库/RPC 与二次解析。
-    ///
-    /// 仅执行纯内存安装与广播投递，不包含任何异步等待。
-    fn commit_external_snapshot(&self, config: Arc<DynamicConfig>, revision: ConfigRevision) {
-        self.commit_snapshot(config, revision);
+    async fn commit_external_snapshot(&self, config: Arc<DynamicConfig>, revision: ConfigRevision) {
+        self.commit_snapshot(config, revision, None).await;
     }
 
     /// 从后端重新加载最新快照并提交（用于 `Invalidated`、Lagged 恢复或失败重试）。
@@ -195,18 +187,44 @@ impl CachedConfigStore {
     /// 更新的本地写入或外部快照安装，本次较旧结果会被直接丢弃。
     async fn reload_pending(&self) -> ConfigStoreResult<()> {
         let loaded = self.backend.load_config().await?;
-        self.commit_snapshot(loaded.config, loaded.revision);
+        self.commit_snapshot(loaded.config, loaded.revision, None)
+            .await;
         Ok(())
     }
 
-    /// 在短临界区内比较修订号、安装快照并保序发送广播通知，同时更新对应指标。
+    /// 比较修订号、安装快照并保序发送广播通知，同时更新对应指标。
     ///
-    /// 将 `broadcast::Sender::send` 留在 `commit_lock` 内执行（纯内存微秒级操作），
-    /// 保证通知在广播通道中的顺序与 `local_revision` 严格一致；修订号不高于当前已安装
-    /// 快照时视为重复或晚到旧快照直接丢弃。
-    fn commit_snapshot(&self, config: Arc<DynamicConfig>, revision: ConfigRevision) {
-        let install = {
-            let _install_guard = self.commit_lock.lock();
+    /// # 设计原理（Why）
+    /// - 声明变更维度的写路径直接使用声明掩码（仅发现源维度需要计算轻量增删明细），
+    ///   省去十万/百万级路由与插件的全量结构比较；
+    /// - 未声明维度的外部快照在锁外的阻塞线程池执行 [`diff_configs`]，计算完成后在
+    ///   `commit_lock` 内复核基础快照指针与修订号；若期间已有新快照提交则重算，
+    ///   连续冲突时降级为全量重载标记，保证后端已写入的配置不丢失。
+    async fn commit_snapshot(
+        &self,
+        config: Arc<DynamicConfig>,
+        revision: ConfigRevision,
+        declared_mask: Option<ChangeMask>,
+    ) {
+        for attempt in 0..MAX_DIFF_RETRY_ATTEMPTS {
+            let base_snapshot = self.snapshot.load_full();
+            let (mask, discovery) = match declared_mask {
+                Some(declared) => diff_for_declared_mask(&base_snapshot, &config, declared),
+                None => {
+                    let previous = Arc::clone(&base_snapshot);
+                    let next = Arc::clone(&config);
+                    match tokio::task::spawn_blocking(move || diff_configs(&previous, &next)).await
+                    {
+                        Ok(result) => result,
+                        Err(error) => {
+                            log::warn!("配置差异计算任务异常退出，降级按全量重载标记提交: {error}");
+                            (ChangeMask::FULL_RELOAD, DiscoveryDiff::default())
+                        }
+                    }
+                }
+            };
+
+            let install_guard = self.commit_lock.lock().await;
             let applied_revision = self.applied_revision.load(Ordering::Acquire);
             if revision <= applied_revision {
                 log::debug!(
@@ -214,37 +232,70 @@ impl CachedConfigStore {
                     revision,
                     applied_revision
                 );
-                SnapshotInstall::Stale
-            } else {
-                let previous = self.snapshot.load_full();
-                let (mask, discovery) = diff_configs(&previous, &config);
-                // 即使内容相同也要推进已应用修订号，后续更旧事件才能被准确识别。
-                self.applied_revision.store(revision, Ordering::Release);
-                if mask.is_empty() && discovery.is_empty() {
-                    SnapshotInstall::Unchanged
-                } else {
-                    self.snapshot.store(config.clone());
-                    let local_revision = self.local_revision.fetch_add(1, Ordering::AcqRel) + 1;
-                    let _ = self.event_tx.send(ConfigNotification {
-                        local_revision,
-                        config,
-                        mask,
-                        discovery,
-                    });
-                    SnapshotInstall::Applied
-                }
+                self.metrics.record_stale();
+                return;
             }
-        };
-        match install {
-            SnapshotInstall::Applied | SnapshotInstall::Unchanged => self.metrics.record_success(),
-            SnapshotInstall::Stale => self.metrics.record_stale(),
+            if !Arc::ptr_eq(&self.snapshot.load_full(), &base_snapshot) {
+                if attempt + 1 < MAX_DIFF_RETRY_ATTEMPTS {
+                    log::debug!(
+                        "配置差异计算期间快照已更新，重新计算 [attempt={}/{}]",
+                        attempt + 1,
+                        MAX_DIFF_RETRY_ATTEMPTS
+                    );
+                    drop(install_guard);
+                    continue;
+                }
+                log::warn!(
+                    "配置差异计算连续 {} 次遇到并发快照更新，降级按全量重载标记提交",
+                    MAX_DIFF_RETRY_ATTEMPTS
+                );
+                self.install_snapshot_locked(
+                    config,
+                    revision,
+                    ChangeMask::FULL_RELOAD,
+                    DiscoveryDiff::default(),
+                );
+                return;
+            }
+            self.install_snapshot_locked(config, revision, mask, discovery);
+            return;
         }
     }
 
-    async fn commit_modify(&self, modify: ConfigModify) -> ConfigStoreResult<Arc<DynamicConfig>> {
+    /// 在持 `commit_lock` 时推进修订号并原子安装快照、保序广播通知。
+    fn install_snapshot_locked(
+        &self,
+        config: Arc<DynamicConfig>,
+        revision: ConfigRevision,
+        mask: ChangeMask,
+        discovery: DiscoveryDiff,
+    ) {
+        // 即使内容相同也要推进已应用修订号，后续更旧事件才能被准确识别。
+        self.applied_revision.store(revision, Ordering::Release);
+        if mask.is_empty() && discovery.is_empty() {
+            self.metrics.record_success();
+            return;
+        }
+        self.snapshot.store(config.clone());
+        let local_revision = self.local_revision.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.event_tx.send(ConfigNotification {
+            local_revision,
+            config,
+            mask,
+            discovery,
+        });
+        self.metrics.record_success();
+    }
+
+    async fn commit_modify(
+        &self,
+        modify: ConfigModify,
+        declared_mask: Option<ChangeMask>,
+    ) -> ConfigStoreResult<Arc<DynamicConfig>> {
         // 后端写入（可能包含网络/数据库 I/O）在提交锁外执行，完成后按返回修订号提交。
         let updated = self.backend.modify_all(modify).await?;
-        self.commit_snapshot(updated.config.clone(), updated.revision);
+        self.commit_snapshot(updated.config.clone(), updated.revision, declared_mask)
+            .await;
         Ok(updated.config)
     }
 }
@@ -276,7 +327,15 @@ impl ConfigView for CachedConfigStore {
 #[async_trait::async_trait]
 impl ConfigRuntime for CachedConfigStore {
     async fn modify_all(&self, modify: ConfigModify) -> ConfigStoreResult<()> {
-        self.commit_modify(modify).await.map(|_| ())
+        self.commit_modify(modify, None).await.map(|_| ())
+    }
+
+    async fn modify_all_with_mask(
+        &self,
+        mask: ChangeMask,
+        modify: ConfigModify,
+    ) -> ConfigStoreResult<()> {
+        self.commit_modify(modify, Some(mask)).await.map(|_| ())
     }
 
     async fn subscribe(&self) -> ConfigStoreResult<broadcast::Receiver<ConfigNotification>> {

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use galax_config::{ConfigRuntime, ConfigStoreResult, StoreError};
+use galax_config::{ChangeMask, ConfigRuntime, ConfigStoreResult, StoreError};
 use galax_model::{ServiceConfig, validate_service_entity};
 
 use crate::runtime::NodeRuntimeClient;
@@ -33,10 +33,13 @@ impl ServiceApplication {
             .map_err(|error| StoreError::Validation(error.message().to_string()))?;
         let service_name_for_modify = service_name.to_string();
         self.store
-            .modify_all(Box::new(move |config| {
-                config.services.insert(service_name_for_modify, service);
-                Ok(())
-            }))
+            .modify_all_with_mask(
+                ChangeMask::SERVICES,
+                Box::new(move |config| {
+                    config.services.insert(service_name_for_modify, service);
+                    Ok(())
+                }),
+            )
             .await?;
         log::info!("成功更新服务 [{}] 的负载均衡配置", service_name);
         Ok(())
@@ -46,15 +49,18 @@ impl ServiceApplication {
     pub(crate) async fn delete_config(&self, service_name: &str) -> ConfigStoreResult<()> {
         let target = service_name.to_string();
         self.store
-            .modify_all(Box::new(move |config| {
-                if config.services.remove(&target).is_none() {
-                    return Err(StoreError::NotFound(format!(
-                        "未找到服务 [{target}] 的自定义配置"
-                    ))
-                    .into());
-                }
-                Ok(())
-            }))
+            .modify_all_with_mask(
+                ChangeMask::SERVICES,
+                Box::new(move |config| {
+                    if config.services.remove(&target).is_none() {
+                        return Err(StoreError::NotFound(format!(
+                            "未找到服务 [{target}] 的自定义配置"
+                        ))
+                        .into());
+                    }
+                    Ok(())
+                }),
+            )
             .await?;
         log::info!("成功清理服务 [{}] 的自定义配置", service_name);
         Ok(())

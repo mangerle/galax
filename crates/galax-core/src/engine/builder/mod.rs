@@ -12,8 +12,10 @@ mod state;
 pub(crate) type PrefetchedOpenapi = galax_mcp::openapi::PrefetchedOpenapi;
 
 pub use plugin_cache::PluginChain;
+#[cfg(test)]
+pub(crate) use plugin_cache::collect_active_plugin_keys_from_config;
 pub(crate) use plugin_cache::{
-    PluginCacheStaged, PluginInstanceCache, build_global_plugin_chain, collect_active_plugin_keys,
+    PluginCacheGcPlan, PluginCacheStaged, PluginInstanceCache, build_global_plugin_chain,
 };
 pub(crate) use policy_slots::PolicySlotTable;
 #[cfg(test)]

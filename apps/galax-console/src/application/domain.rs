@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use galax_config::{ConfigRuntime, ConfigStoreResult, StoreError};
+use galax_config::{ChangeMask, ConfigRuntime, ConfigStoreResult, StoreError};
 use galax_model::{DomainConfig, validate_domain_entity};
 
 use super::load_config_snapshot;
@@ -28,20 +28,23 @@ impl DomainApplication {
         normalize_and_validate(&mut domain)?;
         let domain_name = domain.host.clone();
         self.store
-            .modify_all(Box::new(move |config| {
-                if config
-                    .domains
-                    .iter()
-                    .any(|item| item.host.eq_ignore_ascii_case(&domain.host))
-                {
-                    return Err(
-                        StoreError::Conflict(format!("域名 [{}] 已存在", domain.host)).into(),
-                    );
-                }
-                ensure_certificate_exists(config, domain.certificate_id.as_deref())?;
-                config.domains.push(domain);
-                Ok(())
-            }))
+            .modify_all_with_mask(
+                ChangeMask::TLS,
+                Box::new(move |config| {
+                    if config
+                        .domains
+                        .iter()
+                        .any(|item| item.host.eq_ignore_ascii_case(&domain.host))
+                    {
+                        return Err(
+                            StoreError::Conflict(format!("域名 [{}] 已存在", domain.host)).into(),
+                        );
+                    }
+                    ensure_certificate_exists(config, domain.certificate_id.as_deref())?;
+                    config.domains.push(domain);
+                    Ok(())
+                }),
+            )
             .await?;
         log::info!("成功创建域名配置 [host={}]", domain_name);
         Ok(())
@@ -56,18 +59,21 @@ impl DomainApplication {
         normalize_and_validate(&mut domain)?;
         let target_host = host.to_string();
         self.store
-            .modify_all(Box::new(move |config| {
-                ensure_certificate_exists(config, domain.certificate_id.as_deref())?;
-                let existing = config
-                    .domains
-                    .iter_mut()
-                    .find(|item| item.host.eq_ignore_ascii_case(&target_host))
-                    .ok_or_else(|| {
-                        StoreError::NotFound(format!("未找到要修改的域名: {target_host}"))
-                    })?;
-                *existing = domain;
-                Ok(())
-            }))
+            .modify_all_with_mask(
+                ChangeMask::TLS,
+                Box::new(move |config| {
+                    ensure_certificate_exists(config, domain.certificate_id.as_deref())?;
+                    let existing = config
+                        .domains
+                        .iter_mut()
+                        .find(|item| item.host.eq_ignore_ascii_case(&target_host))
+                        .ok_or_else(|| {
+                            StoreError::NotFound(format!("未找到要修改的域名: {target_host}"))
+                        })?;
+                    *existing = domain;
+                    Ok(())
+                }),
+            )
             .await?;
         log::info!("成功更新域名配置 [host={}]", host);
         Ok(())
@@ -77,31 +83,35 @@ impl DomainApplication {
     pub(crate) async fn delete(&self, host: &str) -> ConfigStoreResult<()> {
         let target_host = host.to_string();
         self.store
-            .modify_all(Box::new(move |config| {
-                if let Some(route) = config.routes.iter().find(|route| {
-                    route.predicates.host.as_ref().is_some_and(|hosts| {
-                        hosts
-                            .iter()
-                            .any(|item| item.eq_ignore_ascii_case(&target_host))
-                    })
-                }) {
-                    return Err(StoreError::Conflict(format!(
-                        "域名 [{}] 正在被路由 [{}] 引用，请先解绑后再删除",
-                        target_host, route.id
-                    ))
-                    .into());
-                }
-                let before = config.domains.len();
-                config
-                    .domains
-                    .retain(|item| !item.host.eq_ignore_ascii_case(&target_host));
-                if config.domains.len() == before {
-                    return Err(
-                        StoreError::NotFound(format!("未找到要删除的域名: {target_host}")).into(),
-                    );
-                }
-                Ok(())
-            }))
+            .modify_all_with_mask(
+                ChangeMask::TLS,
+                Box::new(move |config| {
+                    if let Some(route) = config.routes.iter().find(|route| {
+                        route.predicates.host.as_ref().is_some_and(|hosts| {
+                            hosts
+                                .iter()
+                                .any(|item| item.eq_ignore_ascii_case(&target_host))
+                        })
+                    }) {
+                        return Err(StoreError::Conflict(format!(
+                            "域名 [{}] 正在被路由 [{}] 引用，请先解绑后再删除",
+                            target_host, route.id
+                        ))
+                        .into());
+                    }
+                    let before = config.domains.len();
+                    config
+                        .domains
+                        .retain(|item| !item.host.eq_ignore_ascii_case(&target_host));
+                    if config.domains.len() == before {
+                        return Err(StoreError::NotFound(format!(
+                            "未找到要删除的域名: {target_host}"
+                        ))
+                        .into());
+                    }
+                    Ok(())
+                }),
+            )
             .await?;
         log::info!("成功删除域名 [host={}]", host);
         Ok(())

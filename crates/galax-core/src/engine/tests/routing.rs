@@ -50,7 +50,9 @@ fn test_build_plugin_cache_sorts_by_order() {
         staged_plugins: &mut staged,
         policy_slots: None,
     };
-    let registry = build_compiled_route_registry(&base, &mut build_ctx, None, false).unwrap();
+    let registry = build_compiled_route_registry(&base, &mut build_ctx, None, false)
+        .unwrap()
+        .registry;
     let chain = &registry
         .entries()
         .get("r1")
@@ -136,7 +138,9 @@ fn test_merge_routes_avoids_duplicate_uri() {
         staged_plugins: &mut staged,
         policy_slots: None,
     };
-    let route_registry = build_compiled_route_registry(&base, &mut build_ctx, None, false).unwrap();
+    let route_registry = build_compiled_route_registry(&base, &mut build_ctx, None, false)
+        .unwrap()
+        .registry;
     let dynamic_routes = build_dynamic_routes(DynamicRoutesParams {
         route_registry: &route_registry,
         services: &base.services,
@@ -189,7 +193,9 @@ fn test_merge_routes_respects_service_tls_and_protocol() {
         staged_plugins: &mut staged,
         policy_slots: None,
     };
-    let empty_registry = build_compiled_route_registry(&base, &mut build_ctx, None, false).unwrap();
+    let empty_registry = build_compiled_route_registry(&base, &mut build_ctx, None, false)
+        .unwrap()
+        .registry;
     let dynamic_routes = build_dynamic_routes(DynamicRoutesParams {
         route_registry: &empty_registry,
         services: &base.services,

@@ -13,7 +13,6 @@ use galax_model::DynamicConfig;
 /// 仅对 `discovery_sources` 计算精确增删列表供控制面增删子发现客户端。
 pub fn diff_configs(prev: &DynamicConfig, new: &DynamicConfig) -> (ChangeMask, DiscoveryDiff) {
     let mut mask = ChangeMask::EMPTY;
-    let mut discovery = DiscoveryDiff::default();
 
     if prev.mcp != new.mcp || prev.mcp_services != new.mcp_services {
         mask |= ChangeMask::MCP;
@@ -31,34 +30,60 @@ pub fn diff_configs(prev: &DynamicConfig, new: &DynamicConfig) -> (ChangeMask, D
     if prev.certificates != new.certificates || prev.domains != new.domains {
         mask |= ChangeMask::TLS;
     }
-    if prev.discovery_sources != new.discovery_sources {
-        mask |= ChangeMask::DISCOVERY;
-        let has_empty_id = prev
-            .discovery_sources
-            .iter()
-            .chain(new.discovery_sources.iter())
-            .any(|s| s.id().is_empty());
-        if has_empty_id {
-            mask |= ChangeMask::FULL_RELOAD;
-        } else {
-            let prev_by_id: HashMap<&str, &DiscoveryConfig> =
-                prev.discovery_sources.iter().map(|s| (s.id(), s)).collect();
-            let new_by_id: HashMap<&str, &DiscoveryConfig> =
-                new.discovery_sources.iter().map(|s| (s.id(), s)).collect();
-
-            for src in &new.discovery_sources {
-                match prev_by_id.get(src.id()) {
-                    Some(old) if *old == src => {}
-                    _ => discovery.upserted.push(src.clone()),
-                }
-            }
-            for src in &prev.discovery_sources {
-                if !new_by_id.contains_key(src.id()) {
-                    discovery.deleted.push(src.id().to_string());
-                }
-            }
-        }
-    }
+    let (discovery_mask, discovery) =
+        diff_discovery_sources(&prev.discovery_sources, &new.discovery_sources);
+    mask |= discovery_mask;
 
     (mask, discovery)
+}
+
+/// 仅对比发现源集合，产出发现变更掩码与精确增删列表。
+///
+/// 写路径声明 `ChangeMask::DISCOVERY` 时只需调用本函数计算发现源增量，
+/// 避免对路由、插件、服务等大集合执行无谓的全量结构判等。
+pub fn diff_discovery_sources(
+    prev: &[DiscoveryConfig],
+    new: &[DiscoveryConfig],
+) -> (ChangeMask, DiscoveryDiff) {
+    if prev == new {
+        return (ChangeMask::EMPTY, DiscoveryDiff::default());
+    }
+    let mut mask = ChangeMask::DISCOVERY;
+    let mut discovery = DiscoveryDiff::default();
+    let has_empty_id = prev.iter().chain(new.iter()).any(|s| s.id().is_empty());
+    if has_empty_id {
+        mask |= ChangeMask::FULL_RELOAD;
+        return (mask, discovery);
+    }
+    let prev_by_id: HashMap<&str, &DiscoveryConfig> = prev.iter().map(|s| (s.id(), s)).collect();
+    let new_by_id: HashMap<&str, &DiscoveryConfig> = new.iter().map(|s| (s.id(), s)).collect();
+    for src in new {
+        match prev_by_id.get(src.id()) {
+            Some(old) if *old == src => {}
+            _ => discovery.upserted.push(src.clone()),
+        }
+    }
+    for src in prev {
+        if !new_by_id.contains_key(src.id()) {
+            discovery.deleted.push(src.id().to_string());
+        }
+    }
+    (mask, discovery)
+}
+
+/// 写路径已明确声明变更维度时的差异解析：跳过未声明维度的大集合比较。
+///
+/// 仅当声明包含 `DISCOVERY` 且未声明 `FULL_RELOAD` 时计算发现源增删明细；
+/// `FULL_RELOAD` 由控制面执行发现源全量对账，无需逐条 diff。
+pub fn diff_for_declared_mask(
+    prev: &DynamicConfig,
+    new: &DynamicConfig,
+    declared: ChangeMask,
+) -> (ChangeMask, DiscoveryDiff) {
+    if declared.contains(ChangeMask::FULL_RELOAD) || !declared.contains(ChangeMask::DISCOVERY) {
+        return (declared, DiscoveryDiff::default());
+    }
+    let (discovery_mask, discovery) =
+        diff_discovery_sources(&prev.discovery_sources, &new.discovery_sources);
+    (declared | discovery_mask, discovery)
 }

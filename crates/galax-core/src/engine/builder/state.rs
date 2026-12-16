@@ -7,9 +7,9 @@ use galax_lb::LoadBalancerRegistry;
 use galax_model::{RuntimeConfig, ServiceName};
 
 use super::{
-    DynamicRoutesParams, PluginCacheStaged, PluginInstanceCache, PolicySlotTable,
-    PrefetchedOpenapi, RouteBuildContext, build_compiled_route_registry, build_dynamic_routes,
-    build_global_plugin_chain,
+    DynamicRoutesParams, PluginCacheGcPlan, PluginCacheStaged, PluginInstanceCache,
+    PolicySlotTable, PrefetchedOpenapi, RouteBuildContext, build_compiled_route_registry,
+    build_dynamic_routes, build_global_plugin_chain,
 };
 use crate::engine::{
     ControlConfigSnapshot, DefaultPeerPolicies, GatewayGeneration, GatewayGenerationRuntime,
@@ -26,6 +26,7 @@ use crate::proxy::timeout::GlobalTimeouts;
 pub(crate) struct CompiledGeneration {
     pub patch: GenerationPatch,
     pub staged_plugins: PluginCacheStaged,
+    pub plugin_gc: PluginCacheGcPlan,
 }
 
 /// 首次完整构建产物：初始运行代际与待原子提交的插件派生暂存集。
@@ -68,7 +69,7 @@ pub(crate) fn try_build_state(params: FullBuildParams<'_>) -> Result<(InitialGen
         staged_plugins: &mut staged_plugins,
         policy_slots: Some(&mut policy_slots),
     };
-    let route_registry = build_compiled_route_registry(base, &mut build_ctx, None, false)?;
+    let route_registry = build_compiled_route_registry(base, &mut build_ctx, None, false)?.registry;
     let global_plugin_chain =
         build_global_plugin_chain(&base.global_plugins, instance_cache, &mut staged_plugins)?;
     let dynamic_routes = build_dynamic_routes(DynamicRoutesParams {
@@ -185,21 +186,22 @@ pub(crate) fn try_rebuild_state_selective(
         (**prev_slots).clone()
     };
     let mut staged_plugins = PluginCacheStaged::default();
-    let route_registry = if need_route {
+    let (route_registry, plugin_gc) = if need_route {
         let mut build_ctx = RouteBuildContext {
             instance_cache,
             staged_plugins: &mut staged_plugins,
             policy_slots: Some(&mut policy_slots),
         };
         let prev_for_route = (!compact_slots).then_some(prev.route_registry());
-        build_compiled_route_registry(
+        let built = build_compiled_route_registry(
             base,
             &mut build_ctx,
             prev_for_route,
             global_plugins_unchanged && !compact_slots,
-        )?
+        )?;
+        (built.registry, built.plugin_gc)
     } else {
-        prev.route_registry().clone()
+        (prev.route_registry().clone(), PluginCacheGcPlan::None)
     };
     let global_plugin_chain = if !need_route || global_plugins_unchanged {
         prev.global_plugin_chain().clone()
@@ -280,6 +282,7 @@ pub(crate) fn try_rebuild_state_selective(
     Ok(CompiledGeneration {
         patch,
         staged_plugins,
+        plugin_gc,
     })
 }
 

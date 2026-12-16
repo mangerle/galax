@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 
-use super::diff::diff_configs;
+use super::diff::{diff_configs, diff_for_declared_mask};
 use super::traits::ChangeMask;
 use galax_model::DiscoveryConfig;
 use galax_model::PluginDefinition;
@@ -173,4 +173,36 @@ fn test_diff_discovery_sources() {
     assert_eq!(mask, ChangeMask::DISCOVERY);
     assert_eq!(disc.upserted, vec![s2_updated]);
     assert_eq!(disc.deleted, vec!["src-1".to_string()]);
+}
+
+#[test]
+fn test_diff_for_declared_mask_skips_unrelated_dimensions() {
+    let prev = DynamicConfig::from_runtime(RuntimeConfig {
+        routes: vec![route("r1", "lb://a")],
+        services: BTreeMap::from([("svc".to_string(), service(LbPolicy::RoundRobin))]),
+        discovery_sources: vec![DiscoveryConfig::Static {
+            id: "src-a".to_string(),
+            enabled: true,
+            services: HashMap::new(),
+        }],
+        ..Default::default()
+    });
+    let mut next = prev.clone();
+    next.routes.push(route("r2", "lb://b"));
+    next.services
+        .insert("svc2".to_string(), service(LbPolicy::Random));
+
+    let (mask, discovery) = diff_for_declared_mask(&prev, &next, ChangeMask::ROUTES);
+    assert_eq!(mask, ChangeMask::ROUTES, "声明维度之外的改动不计入掩码");
+    assert!(discovery.is_empty());
+
+    next.discovery_sources = vec![DiscoveryConfig::Static {
+        id: "src-b".to_string(),
+        enabled: true,
+        services: HashMap::new(),
+    }];
+    let (mask, discovery) = diff_for_declared_mask(&prev, &next, ChangeMask::DISCOVERY);
+    assert!(mask.contains(ChangeMask::DISCOVERY));
+    assert_eq!(discovery.upserted.len(), 1);
+    assert_eq!(discovery.deleted, vec!["src-a".to_string()]);
 }

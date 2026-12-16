@@ -220,7 +220,9 @@ fn test_cleanup_orphan_plugins_exact_set_difference() {
         staged_plugins: &mut staged,
         policy_slots: None,
     };
-    let registry = build_compiled_route_registry(&base, &mut build_ctx, None, false).unwrap();
+    let registry = build_compiled_route_registry(&base, &mut build_ctx, None, false)
+        .unwrap()
+        .registry;
     assert_eq!(registry.route_count(), 1);
     assert_eq!(
         instance_cache.len(),
@@ -231,7 +233,7 @@ fn test_cleanup_orphan_plugins_exact_set_difference() {
     assert_eq!(instance_cache.len(), 2);
 
     // 收集活跃键
-    let active_keys = collect_active_plugin_keys(&[global_plugin], &registry);
+    let active_keys = collect_active_plugin_keys_from_config(&base);
     assert_eq!(active_keys.len(), 2);
 
     // 差集 GC 清理不应误删活跃键

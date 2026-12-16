@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
-use galax_config::{ConfigRuntime, ConfigStoreResult, StoreError};
+use galax_config::{ChangeMask, ConfigRuntime, ConfigStoreResult, StoreError};
 use galax_model::{DiscoveryConfig, validate_discovery_source_entity};
 
 use super::{load_config_snapshot, vec_store};
@@ -66,9 +66,14 @@ impl DiscoveryApplication {
     pub(crate) async fn create(&self, source: DiscoveryConfig) -> ConfigStoreResult<()> {
         validate_source(&source)?;
         let source_id = source.id().to_string();
-        vec_store(&self.store, |c| &mut c.discovery_sources, |s| s.id())
-            .create(source, "发现源 ID")
-            .await?;
+        vec_store(
+            &self.store,
+            ChangeMask::DISCOVERY,
+            |c| &mut c.discovery_sources,
+            |s| s.id(),
+        )
+        .create(source, "发现源 ID")
+        .await?;
         log::info!("成功添加发现源 [id={}]", source_id);
         Ok(())
     }
@@ -81,32 +86,35 @@ impl DiscoveryApplication {
         validate_source(&source)?;
         let source_id_for_modify = source_id.to_string();
         self.store
-            .modify_all(Box::new(move |config| {
-                let index = config
-                    .discovery_sources
-                    .iter()
-                    .position(|item| item.id() == source_id_for_modify)
-                    .ok_or_else(|| {
-                        StoreError::NotFound(format!(
-                            "未找到要修改的发现源: {source_id_for_modify}"
-                        ))
-                    })?;
-                if source.id() != source_id_for_modify
-                    && config
+            .modify_all_with_mask(
+                ChangeMask::DISCOVERY,
+                Box::new(move |config| {
+                    let index = config
                         .discovery_sources
                         .iter()
-                        .any(|item| item.id() == source.id())
-                {
-                    return Err(StoreError::Conflict(format!(
-                        "发现源 ID [{}] 已存在",
-                        source.id()
-                    ))
-                    .into());
-                }
-                restore_redacted_secrets(&mut source, &config.discovery_sources[index]);
-                config.discovery_sources[index] = source;
-                Ok(())
-            }))
+                        .position(|item| item.id() == source_id_for_modify)
+                        .ok_or_else(|| {
+                            StoreError::NotFound(format!(
+                                "未找到要修改的发现源: {source_id_for_modify}"
+                            ))
+                        })?;
+                    if source.id() != source_id_for_modify
+                        && config
+                            .discovery_sources
+                            .iter()
+                            .any(|item| item.id() == source.id())
+                    {
+                        return Err(StoreError::Conflict(format!(
+                            "发现源 ID [{}] 已存在",
+                            source.id()
+                        ))
+                        .into());
+                    }
+                    restore_redacted_secrets(&mut source, &config.discovery_sources[index]);
+                    config.discovery_sources[index] = source;
+                    Ok(())
+                }),
+            )
             .await?;
         log::info!("成功更新发现源 [id={}]", source_id);
         Ok(())
@@ -115,19 +123,22 @@ impl DiscoveryApplication {
     pub(crate) async fn toggle(&self, source_id: &str, enabled: bool) -> ConfigStoreResult<()> {
         let source_id_for_modify = source_id.to_string();
         self.store
-            .modify_all(Box::new(move |config| {
-                let source = config
-                    .discovery_sources
-                    .iter_mut()
-                    .find(|item| item.id() == source_id_for_modify)
-                    .ok_or_else(|| {
-                        StoreError::NotFound(format!(
-                            "未找到要修改的发现源: {source_id_for_modify}"
-                        ))
-                    })?;
-                source.set_enabled(enabled);
-                Ok(())
-            }))
+            .modify_all_with_mask(
+                ChangeMask::DISCOVERY,
+                Box::new(move |config| {
+                    let source = config
+                        .discovery_sources
+                        .iter_mut()
+                        .find(|item| item.id() == source_id_for_modify)
+                        .ok_or_else(|| {
+                            StoreError::NotFound(format!(
+                                "未找到要修改的发现源: {source_id_for_modify}"
+                            ))
+                        })?;
+                    source.set_enabled(enabled);
+                    Ok(())
+                }),
+            )
             .await?;
         log::info!(
             "成功{}发现源 [id={}]",
@@ -138,9 +149,14 @@ impl DiscoveryApplication {
     }
 
     pub(crate) async fn delete(&self, source_id: &str) -> ConfigStoreResult<()> {
-        vec_store(&self.store, |c| &mut c.discovery_sources, |s| s.id())
-            .delete_strict(source_id, "未找到要删除的发现源")
-            .await?;
+        vec_store(
+            &self.store,
+            ChangeMask::DISCOVERY,
+            |c| &mut c.discovery_sources,
+            |s| s.id(),
+        )
+        .delete_strict(source_id, "未找到要删除的发现源")
+        .await?;
         log::info!("成功删除发现源 [id={}]", source_id);
         Ok(())
     }

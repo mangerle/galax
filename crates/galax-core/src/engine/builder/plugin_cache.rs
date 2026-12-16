@@ -6,13 +6,12 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use parking_lot::Mutex;
 
-use galax_model::PluginDefinition;
+use galax_model::{PluginDefinition, RuntimeConfig};
+
+use super::super::MCP_ROUTE_ID;
 use galax_plugin::{
     CompiledPluginPipeline, GatewayPlugin, PluginBuildContext, create_plugin_with_context,
 };
-use galax_router::RouteRegistry;
-
-use super::super::CompiledRoute;
 
 /// 单条路由的插件执行流水线:按阶段预分桶固化的只读共享实例。
 pub type PluginChain = Arc<CompiledPluginPipeline>;
@@ -44,6 +43,46 @@ impl PluginCacheStaged {
     /// 返回本次编译暂存的新建/派生插件槽位是否为空。
     pub(crate) fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+}
+
+/// 增量插件缓存 GC 计划：仅描述发生变化的作用域，避免路由提交时扫描全量路由表。
+///
+/// # 设计原理（Why）
+/// 增量路由更新只会新增、修改或删除少数路由作用域的插件键；若每次提交都遍历全量
+/// 路由注册表构建活跃键集合，在十万/百万级路由场景下这条冷路径会退化为 O(N) 热点。
+/// 编译期将变更路由的作用域与其当前插件定义随产物一并带出，提交期仅对受影响作用域
+/// 做精确清理；仅全量重建/全局插件变化才执行一次全量配置扫描。
+#[derive(Default)]
+pub(crate) enum PluginCacheGcPlan {
+    /// 无路由/插件维度变化，无需清理。
+    #[default]
+    None,
+    /// 仅清理受影响作用域：未列出的作用域全部保留。
+    Scoped {
+        /// 发生增删改的作用域及其当前活跃插件定义（空列表表示该路由已无插件）。
+        active_scopes: Vec<(String, Vec<PluginDefinition>)>,
+        /// 已删除路由的作用域 ID，其缓存键全部回收。
+        removed_scopes: Vec<String>,
+    },
+    /// 全量重建（全量重载或全局插件变化）：按当前配置重新构建活跃键集合。
+    Full,
+}
+
+impl PluginCacheGcPlan {
+    /// 由增量路由差异构建作用域级 GC 计划。
+    pub(crate) fn scoped(upserts: &[galax_model::RouteDefinition], removals: &[String]) -> Self {
+        if upserts.is_empty() && removals.is_empty() {
+            return Self::None;
+        }
+        let active_scopes = upserts
+            .iter()
+            .map(|def| (def.id.clone(), def.plugins.clone()))
+            .collect();
+        Self::Scoped {
+            active_scopes,
+            removed_scopes: removals.to_vec(),
+        }
     }
 }
 
@@ -127,6 +166,58 @@ impl PluginInstanceCache {
         guard.extend(staged.entries);
     }
 
+    /// 按增量作用域计划回收孤儿插件实例，避免路由提交扫描全量路由表。
+    pub(crate) fn cleanup_by_plan(&self, plan: PluginCacheGcPlan, config: &RuntimeConfig) {
+        match plan {
+            PluginCacheGcPlan::None => {}
+            PluginCacheGcPlan::Full => {
+                let active_keys = collect_active_plugin_keys_from_config(config);
+                self.cleanup_orphans(&active_keys);
+            }
+            PluginCacheGcPlan::Scoped {
+                active_scopes,
+                removed_scopes,
+            } => {
+                if active_scopes.is_empty() && removed_scopes.is_empty() {
+                    return;
+                }
+                let active_by_scope: HashMap<&str, HashSet<(usize, &str)>> = active_scopes
+                    .iter()
+                    .map(|(scope, plugins)| {
+                        (
+                            scope.as_str(),
+                            plugins
+                                .iter()
+                                .enumerate()
+                                .map(|(idx, def)| (idx, def.name.as_str()))
+                                .collect(),
+                        )
+                    })
+                    .collect();
+                let removed: HashSet<&str> = removed_scopes.iter().map(String::as_str).collect();
+                let mut guard = self.inner.lock();
+                let before = guard.len();
+                guard.retain(|key, _| {
+                    if removed.contains(key.scope.as_str()) {
+                        return false;
+                    }
+                    match active_by_scope.get(key.scope.as_str()) {
+                        Some(active) => active.contains(&(key.ordinal, key.name.as_str())),
+                        None => true,
+                    }
+                });
+                let after = guard.len();
+                if before > after {
+                    log::debug!(
+                        "插件实例缓存增量 GC 完成: 清理了 {} 个废弃孤儿实例, 当前保留 {} 个活跃实例",
+                        before - after,
+                        after
+                    );
+                }
+            }
+        }
+    }
+
     /// 清理未在活跃键集合中的孤儿插件实例。
     pub(crate) fn cleanup_orphans(&self, active_keys: &HashSet<PluginInstanceKey>) {
         let mut guard = self.inner.lock();
@@ -157,23 +248,30 @@ fn plugin_cache_key_at(scope: &str, ordinal: usize, def: &PluginDefinition) -> P
     }
 }
 
-/// 收集当前配置中全局插件与路由插件的活跃缓存键集合。
-pub(crate) fn collect_active_plugin_keys(
-    global_plugins: &[PluginDefinition],
-    route_registry: &RouteRegistry<CompiledRoute>,
+/// 基于当前配置构建全量活跃插件键集合（仅全量重建/全局插件变化时使用）。
+pub(crate) fn collect_active_plugin_keys_from_config(
+    config: &RuntimeConfig,
 ) -> HashSet<PluginInstanceKey> {
-    let route_plugin_count = route_registry
-        .entries()
-        .values()
-        .map(|entry| entry.route.plugins.len())
-        .sum::<usize>();
-    let mut keys = HashSet::with_capacity(global_plugins.len().saturating_add(route_plugin_count));
-    for (idx, def) in global_plugins.iter().enumerate() {
+    let route_plugin_count: usize = config.routes.iter().map(|route| route.plugins.len()).sum();
+    let mut keys = HashSet::with_capacity(
+        config
+            .global_plugins
+            .len()
+            .saturating_add(route_plugin_count),
+    );
+    for (idx, def) in config.global_plugins.iter().enumerate() {
         keys.insert(plugin_cache_key_at("global", idx, def));
     }
-    for (route_id, entry) in route_registry.entries() {
-        for (idx, def) in entry.route.plugins.iter().enumerate() {
-            keys.insert(plugin_cache_key_at(route_id, idx, def));
+    for route in &config.routes {
+        for (idx, def) in route.plugins.iter().enumerate() {
+            keys.insert(plugin_cache_key_at(&route.id, idx, def));
+        }
+    }
+    // MCP 聚合路由由编译器按 mcp.plugins 合成，作用域固定为 MCP_ROUTE_ID，
+    // 全量 GC 必须将其计入活跃键，避免误删 MCP 路由插件实例。
+    if !config.mcp_services.is_empty() {
+        for (idx, def) in config.mcp.plugins.iter().enumerate() {
+            keys.insert(plugin_cache_key_at(MCP_ROUTE_ID, idx, def));
         }
     }
     keys
@@ -205,4 +303,52 @@ pub(crate) fn build_global_plugin_chain(
     list.sort_by_key(|item| item.1);
     let ordered: Vec<Arc<dyn GatewayPlugin>> = list.into_iter().map(|item| item.0).collect();
     Ok(Arc::new(CompiledPluginPipeline::from_plugins(ordered)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use galax_model::RouteDefinition;
+
+    fn plugin_def(name: &str) -> PluginDefinition {
+        PluginDefinition {
+            name: name.to_string(),
+            args: None,
+            order: 0,
+        }
+    }
+
+    #[test]
+    fn scoped_gc_plan_prunes_only_affected_and_removed_scopes() {
+        let cache = PluginInstanceCache::default();
+        let def = plugin_def("RequestId");
+        let mut staged = PluginCacheStaged::default();
+        for scope in ["route-a", "route-b", "route-c"] {
+            cache
+                .resolve_staged(&mut staged, scope, 0, &def)
+                .expect("RequestId 默认配置应可创建");
+        }
+        cache.commit_staged(staged);
+        assert_eq!(cache.inner.lock().len(), 3);
+
+        let config = RuntimeConfig {
+            routes: vec![
+                RouteDefinition::new("route-a".to_string(), "lb://a".to_string()),
+                RouteDefinition::new("route-b".to_string(), "lb://b".to_string()),
+            ],
+            ..Default::default()
+        };
+        let plan = PluginCacheGcPlan::scoped(
+            &[RouteDefinition::new(
+                "route-a".to_string(),
+                "lb://a".to_string(),
+            )],
+            &["route-c".to_string()],
+        );
+        cache.cleanup_by_plan(plan, &config);
+
+        let guard = cache.inner.lock();
+        assert_eq!(guard.len(), 1, "仅未受影响作用域与当前活跃键应保留");
+        assert!(guard.keys().all(|key| key.scope == "route-b"));
+    }
 }
