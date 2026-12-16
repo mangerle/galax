@@ -12,6 +12,7 @@ use crate::router::build_app_router;
 use crate::runtime::NodeRuntimeClient;
 use galax_common::SystemInfo;
 use galax_config::{ConfigRuntime, ConsoleAdminConfig};
+use galax_model::SecretString;
 use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Validation};
 use tokio_util::sync::CancellationToken;
 
@@ -28,7 +29,7 @@ struct ConsoleServerParams {
     jwt_secret: String,
     tls_cert: Option<String>,
     tls_key: Option<String>,
-    node_token: String,
+    node_token: SecretString,
     shutdown_token: CancellationToken,
 }
 
@@ -206,7 +207,7 @@ pub struct StandaloneConsoleConfig {
     /// 静态管理端配置（jwt_secret / port / TLS / 管理端数据库）
     pub console: ConsoleAdminConfig,
     /// 节点内部接口与心跳共享令牌
-    pub node_token: String,
+    pub node_token: SecretString,
     /// 管理端本地系统信息（监听端口、日志与配置源展示兜底）
     pub system_info: SystemInfo,
     /// 全局停机令牌

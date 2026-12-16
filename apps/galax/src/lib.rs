@@ -19,7 +19,7 @@ use galax_common::{NodeHeartbeat, PortInfo, SystemInfo};
 use galax_config::{ConfigViewHandle, GatewayConfig};
 use galax_core::{ControlPlaneConfig, ControlPlaneService, Gateway, ManagedBackgroundTask};
 use galax_lb::LoadBalancerRegistry;
-use galax_model::RuntimeConfig;
+use galax_model::{RuntimeConfig, SecretString};
 
 /// 构建网关代理服务(包含 HTTP/HTTPS 双协议监听配置),注册到 Pingora 服务器。
 fn setup_gateway_proxy(
@@ -61,7 +61,7 @@ struct RuntimeServiceContext<'a> {
     config_view_handle: &'a ConfigViewHandle,
     config: &'a GatewayConfig,
     system_info: &'a SystemInfo,
-    node_token: &'a str,
+    node_token: &'a SecretString,
 }
 
 /// 构建可观测性服务(health / metrics),仅在 config.observability.enabled 时生效。
@@ -75,7 +75,7 @@ fn setup_observability(ctx: RuntimeServiceContext<'_>) -> Result<()> {
         &ctx.config.observability,
         observability::ObservabilityRuntimeInfo {
             system_info: ctx.system_info.clone(),
-            node_token: ctx.node_token.to_string(),
+            node_token: ctx.node_token.clone(),
         },
     ));
     let mut svc = Service::new("Observability".to_string(), app);
@@ -95,7 +95,7 @@ fn setup_observability(ctx: RuntimeServiceContext<'_>) -> Result<()> {
 fn build_node_heartbeat_task(
     config: &GatewayConfig,
     system_info: &SystemInfo,
-    node_token: &str,
+    node_token: &SecretString,
 ) -> Result<Option<ManagedBackgroundTask>> {
     let Some(console_url) = config.console.url.clone() else {
         return Ok(None);
@@ -112,7 +112,7 @@ fn build_node_heartbeat_task(
         started_at: system_info.started_at_ms,
         metadata: String::new(),
     };
-    let token = node_token.to_string();
+    let token = node_token.clone();
     Ok(Some(Box::new(move |shutdown_token| {
         Box::pin(node_heartbeat::run_node_heartbeat_loop(
             heartbeat,
@@ -209,7 +209,7 @@ pub fn assemble_server(
             .collect(),
         log: config.log.clone(),
     });
-    let node_token = config.console.token.expose_secret().to_string();
+    let node_token = config.console.token.clone();
     // 透传 pingora 段配置;take 仅掏空 pingora 字段,其余字段在下方各 setup 中继续借用。
     let pingora_conf = match config.pingora.take() {
         Some(val) => {

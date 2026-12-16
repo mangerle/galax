@@ -6,16 +6,17 @@ use http::Response;
 
 use crate::observability::json_response;
 use crate::runtime_view::LocalRuntimeView;
-use galax_common::{SystemInfo, paths};
+use galax_common::{SystemInfo, constant_time_token_eq, paths};
 use galax_config::ConfigViewHandle;
 use galax_core::Gateway;
+use galax_model::SecretString;
 
 /// 节点内部运行态接口实现：持有本地运行态视图并在配置仓库就绪后惰性初始化。
 pub(crate) struct NodeRuntimeApi {
     runtime: Arc<Gateway>,
     config_view: ConfigViewHandle,
     system_info: SystemInfo,
-    node_token: String,
+    node_token: SecretString,
     local_view: OnceLock<Arc<LocalRuntimeView>>,
 }
 
@@ -24,7 +25,7 @@ impl NodeRuntimeApi {
         runtime: Arc<Gateway>,
         config_view: ConfigViewHandle,
         system_info: SystemInfo,
-        node_token: String,
+        node_token: SecretString,
     ) -> Self {
         Self {
             runtime,
@@ -50,13 +51,10 @@ impl NodeRuntimeApi {
     }
 
     fn authorize_node(&self, headers: &http::HeaderMap) -> bool {
-        if self.node_token.is_empty() {
-            return false;
-        }
         headers
             .get(paths::NODE_TOKEN_HEADER)
             .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value == self.node_token)
+            .is_some_and(|value| constant_time_token_eq(value, self.node_token.expose_secret()))
     }
 
     pub(crate) async fn response(
@@ -196,7 +194,7 @@ mod tests {
             gateway,
             config_view,
             test_system_info(),
-            "node-token".to_string(),
+            "node-token".to_string().into(),
         );
 
         let empty_headers = http::HeaderMap::new();

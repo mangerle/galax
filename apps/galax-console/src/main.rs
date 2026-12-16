@@ -36,7 +36,7 @@ fn main() -> Result<()> {
     });
     let dynamic_config = config.dynamic_config.clone();
     let console_config = config.console.clone();
-    let node_token = config.console.token.expose_secret().to_string();
+    let node_token = config.console.token.clone();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

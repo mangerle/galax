@@ -1,27 +1,12 @@
 use axum::{Json, extract::State, http::HeaderMap};
 use serde::Serialize;
-use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 use super::common::*;
-use galax_common::{NodeHeartbeat, paths::NODE_TOKEN_HEADER};
+use galax_common::{NodeHeartbeat, constant_time_token_eq, paths::NODE_TOKEN_HEADER};
 
 use crate::application::NodeRecord;
 use crate::server::AppState;
-
-/// 基于 SHA-256 定长摘要的恒定时间令牌比较，避免共享节点令牌存在长度与时序侧信道。
-fn constant_time_token_eq(provided: &str, expected: &str) -> bool {
-    if expected.is_empty() {
-        return false;
-    }
-    let lhs = Sha256::digest(provided.as_bytes());
-    let rhs = Sha256::digest(expected.as_bytes());
-    let mut diff = 0u8;
-    for (a, b) in lhs.iter().zip(rhs.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0
-}
 
 /// 节点注册心跳上报（内部节点接口，使用共享节点令牌鉴权）。
 pub async fn node_heartbeat_handler(
@@ -33,7 +18,7 @@ pub async fn node_heartbeat_handler(
         .get(NODE_TOKEN_HEADER)
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
-    if !constant_time_token_eq(provided, &state.node_token) {
+    if !constant_time_token_eq(provided, state.node_token.expose_secret()) {
         return Err(ApiError::unauthorized("节点心跳鉴权失败"));
     }
     state.node_app().record_heartbeat(payload).await?;

@@ -7,6 +7,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use galax_common::{NodeHeartbeat, detect_local_ip_for_url, paths::NODE_TOKEN_HEADER};
+use galax_model::SecretString;
 use reqwest::Client;
 use tokio_util::sync::CancellationToken;
 
@@ -31,7 +32,7 @@ fn shared_client() -> Result<&'static Client, &'static str> {
 pub(crate) async fn run_node_heartbeat_loop(
     mut heartbeat: NodeHeartbeat,
     console_url: String,
-    token: String,
+    token: SecretString,
     shutdown_token: CancellationToken,
 ) {
     let client = match shared_client() {
@@ -70,7 +71,7 @@ pub(crate) async fn run_node_heartbeat_loop(
                 }
                 let request = client
                     .post(&url)
-                    .header(NODE_TOKEN_HEADER, &token)
+                    .header(NODE_TOKEN_HEADER, token.expose_secret())
                     .json(&heartbeat);
                 match tokio::time::timeout(HEARTBEAT_TIMEOUT, request.send()).await {
                     Ok(Ok(response)) if response.status().is_success() => {}

@@ -111,7 +111,7 @@ async fn spawn_test_console() -> (TempDir, SocketAddr, tokio::task::JoinHandle<(
     let node_store: Arc<dyn NodeRegistryStore> = memory_admin_store.clone();
     let admin_store: Arc<dyn AdminStore> = memory_admin_store;
     let runtime_client = Arc::new(
-        NodeRuntimeClient::new(node_store, "test-node-token".to_string())
+        NodeRuntimeClient::new(node_store, "test-node-token".to_string().into())
             .expect("构造节点运行态客户端应成功"),
     );
     let state = Arc::new(AppState::new(AppStateInit {
@@ -123,7 +123,7 @@ async fn spawn_test_console() -> (TempDir, SocketAddr, tokio::task::JoinHandle<(
         jwt_encoding_key: EncodingKey::from_secret(secret).expect("编码密钥应创建成功"),
         jwt_decoding_key: DecodingKey::from_secret(secret).expect("解码密钥应创建成功"),
         jwt_validation,
-        node_token: "test-node-token".to_string(),
+        node_token: "test-node-token".to_string().into(),
     }));
     let app = build_app_router(state);
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

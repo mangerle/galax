@@ -11,11 +11,12 @@ use crate::node_runtime_api::NodeRuntimeApi;
 use galax_common::{SystemInfo, paths};
 use galax_config::{ConfigViewHandle, ObservabilityConfig};
 use galax_core::Gateway;
+use galax_model::SecretString;
 
 /// 可观测性端点应用所需的节点运行元数据。
 pub struct ObservabilityRuntimeInfo {
     pub system_info: SystemInfo,
-    pub node_token: String,
+    pub node_token: SecretString,
 }
 
 /// 可观测性端点应用。挂载到独立管理端口,按路径分发健康检查与指标暴露。
@@ -216,7 +217,7 @@ mod tests {
             &ObservabilityConfig::default(),
             ObservabilityRuntimeInfo {
                 system_info,
-                node_token: "test-token".to_string(),
+                node_token: "test-token".to_string().into(),
             },
         );
         let resp = app.metrics_response().await;

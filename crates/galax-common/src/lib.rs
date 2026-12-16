@@ -4,6 +4,7 @@
 //! 通用网络辅助；不依赖 Pingora、Axum、SQLx 或配置仓库后端实现。
 
 pub mod access_log;
+mod auth;
 pub mod logging;
 mod metrics;
 mod net;
@@ -13,6 +14,7 @@ mod runtime;
 pub mod runtime_info;
 mod system_info;
 
+pub use auth::constant_time_token_eq;
 pub use metrics::*;
 pub use net::{detect_local_ip_for_ip, detect_local_ip_for_url};
 pub use node::NodeHeartbeat;

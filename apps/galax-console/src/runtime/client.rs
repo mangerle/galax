@@ -16,6 +16,7 @@ use galax_common::{
     McpRuntimeStatus, NodeSelector, ServiceNameItem, ServiceSummary, SystemInfo, SystemMetrics,
     paths,
 };
+use galax_model::SecretString;
 
 /// 远程节点查询超时。
 const REMOTE_QUERY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -42,7 +43,7 @@ struct RemoteCache {
 pub(crate) struct NodeRuntimeClient {
     admin_store: Arc<dyn NodeRegistryStore>,
     client: reqwest::Client,
-    node_token: String,
+    node_token: SecretString,
     cache: Arc<Mutex<RemoteCache>>,
     /// 节点列表刷新 Singleflight 锁，防止 TTL 过期瞬间多请求同时穿透查询数据库。
     nodes_refresh_lock: Arc<tokio::sync::Mutex<()>>,
@@ -53,7 +54,7 @@ pub(crate) struct NodeRuntimeClient {
 impl NodeRuntimeClient {
     pub(crate) fn new(
         admin_store: Arc<dyn NodeRegistryStore>,
-        node_token: String,
+        node_token: SecretString,
     ) -> anyhow::Result<Self> {
         let client = reqwest::Client::builder()
             .timeout(REMOTE_QUERY_TIMEOUT)
@@ -195,7 +196,7 @@ impl NodeRuntimeClient {
         }
         let mut builder = self.client.get(url);
         if !self.node_token.is_empty() {
-            builder = builder.header(paths::NODE_TOKEN_HEADER, &self.node_token);
+            builder = builder.header(paths::NODE_TOKEN_HEADER, self.node_token.expose_secret());
         }
         let response = tokio::time::timeout(REMOTE_QUERY_TIMEOUT, builder.send())
             .await
@@ -527,7 +528,7 @@ mod tests {
             )
             .await
             .expect("写入节点心跳应成功");
-        let view = NodeRuntimeClient::new(admin_store, "node-token".to_string())
+        let view = NodeRuntimeClient::new(admin_store, "node-token".to_string().into())
             .expect("构造远程视图应成功");
 
         let names = view
@@ -552,7 +553,7 @@ mod tests {
 
     #[tokio::test]
     pub(crate) async fn remote_runtime_client_reports_when_no_node_online() {
-        let view = NodeRuntimeClient::new(Arc::new(MemoryAdminStore::new()), String::new())
+        let view = NodeRuntimeClient::new(Arc::new(MemoryAdminStore::new()), String::new().into())
             .expect("构造远程视图应成功");
         let error = view
             .service_names(&NodeSelector::Latest)
@@ -598,7 +599,8 @@ mod tests {
             )
             .await
             .expect("写入节点心跳应成功");
-        let view = NodeRuntimeClient::new(admin_store, String::new()).expect("构造远程视图应成功");
+        let view =
+            NodeRuntimeClient::new(admin_store, String::new().into()).expect("构造远程视图应成功");
 
         view.metrics(&NodeSelector::Cluster)
             .await
@@ -666,8 +668,8 @@ mod tests {
             )
             .await
             .expect("写入节点心跳应成功");
-        let view =
-            NodeRuntimeClient::new(store.clone(), String::new()).expect("构造远程视图应成功");
+        let view = NodeRuntimeClient::new(store.clone(), String::new().into())
+            .expect("构造远程视图应成功");
         view.list_online_nodes()
             .await
             .expect("首次在线节点查询应成功");

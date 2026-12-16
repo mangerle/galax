@@ -9,6 +9,7 @@ use crate::application::{
 use crate::runtime::NodeRuntimeClient;
 use galax_common::SystemInfo;
 use galax_config::{ConfigRuntime, ConfigView};
+use galax_model::SecretString;
 use jsonwebtoken::{DecodingKey, EncodingKey, Validation};
 use tokio::sync::Semaphore;
 
@@ -38,7 +39,7 @@ pub struct AppState {
     /// 登录 Argon2 验签并发闸（防止高频多用户名登录打满阻塞线程池与 CPU）
     pub(crate) login_argon2_semaphore: Arc<Semaphore>,
     /// 节点内部接口与心跳共享令牌
-    pub(crate) node_token: String,
+    pub(crate) node_token: SecretString,
     service_app: ServiceApplication,
     discovery_app: DiscoveryApplication,
     mcp_app: McpApplication,
@@ -62,7 +63,7 @@ pub(crate) struct AppStateInit {
     pub(crate) jwt_encoding_key: EncodingKey,
     pub(crate) jwt_decoding_key: DecodingKey,
     pub(crate) jwt_validation: Validation,
-    pub(crate) node_token: String,
+    pub(crate) node_token: SecretString,
 }
 
 impl AppState {
