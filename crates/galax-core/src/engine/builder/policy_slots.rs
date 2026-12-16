@@ -1,0 +1,208 @@
+//! 策略槽位表：将服务运行策略与自定义路由超时编码为连续 `u32` 下标，消除热路径哈希查找。
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
+
+use galax_lb::LoadBalancerRegistry;
+use galax_model::{ServiceConfig, ServiceName, TimeoutConfig};
+
+use super::super::{CompiledLbBinding, ProtocolPeerPolicies, ServiceRuntimePolicy};
+use crate::proxy::timeout::GlobalTimeouts;
+
+/// 路由超时槽位表触发紧凑重排的最小总槽位数阈值。
+const COMPACT_MIN_SLOTS: usize = 1024;
+
+/// 代际内不可变的紧凑策略槽位表（随 [`super::super::GatewayGeneration`] 原子发布）。
+///
+/// # 设计原理（Why）
+/// 将服务策略与自定义路由超时从 `HashMap<String, _>` 改为按 `u32` 槽位索引的不可变切片，
+/// 数据面 `CompiledRoute` 仅持有 8 字节槽位索引，彻底消灭请求路径上的哈希表计算与重复
+/// `state.load()`；仅在服务/全局超时变更时 O(S + R_t) 重建紧凑切片，绝不重建百万级路由树。
+///
+/// 采用纯值语义 + `Arc` 快照替代跨代际共享 `Mutex`：锁外乐观编译在局部副本上完成槽位
+/// 登记与清理，编译失败或并发回滚时直接丢弃局部副本，彻底消除状态污染；并在全量重建且
+/// 空洞占比过高时支持槽位压缩（Compaction），防止长期运行内存单调膨胀。
+#[derive(Clone, Default)]
+pub(crate) struct PolicySlotTable {
+    service_slots: ServiceSlotTable,
+    route_timeout_slots: RouteTimeoutTable,
+}
+
+#[derive(Clone, Default)]
+struct ServiceSlotTable {
+    slots_by_name: HashMap<String, u32>,
+    names_by_slot: Vec<String>,
+}
+
+#[derive(Clone)]
+struct RouteTimeoutSpec {
+    service_slot: Option<u32>,
+    timeout: TimeoutConfig,
+}
+
+#[derive(Clone, Default)]
+struct RouteTimeoutTable {
+    slots_by_route_id: HashMap<Arc<str>, u32>,
+    specs: Vec<Option<RouteTimeoutSpec>>,
+}
+
+impl PolicySlotTable {
+    /// 为指定服务名分配或复用连续槽位下标。
+    pub(crate) fn register_service(&mut self, name: &str) -> u32 {
+        if let Some(&slot) = self.service_slots.slots_by_name.get(name) {
+            return slot;
+        }
+        let slot = self.service_slots.names_by_slot.len() as u32;
+        self.service_slots.names_by_slot.push(name.to_string());
+        self.service_slots
+            .slots_by_name
+            .insert(name.to_string(), slot);
+        slot
+    }
+
+    /// 无锁查询已有服务名的槽位下标（控制面与 MCP 无路由槽位回退专用）。
+    pub(crate) fn service_slot(&self, name: &str) -> Option<u32> {
+        self.service_slots.slots_by_name.get(name).copied()
+    }
+
+    /// 返回当前已登记服务槽位总数。
+    pub(crate) fn service_count(&self) -> usize {
+        self.service_slots.names_by_slot.len()
+    }
+
+    /// 为携带 `route.timeout` 的路由注册或更新预合并超时槽位。
+    pub(crate) fn register_route_timeout(
+        &mut self,
+        route_id: &Arc<str>,
+        service_slot: Option<u32>,
+        timeout: &TimeoutConfig,
+    ) -> u32 {
+        let spec = RouteTimeoutSpec {
+            service_slot,
+            timeout: timeout.clone(),
+        };
+        if let Some(&slot) = self.route_timeout_slots.slots_by_route_id.get(route_id) {
+            if let Some(entry) = self.route_timeout_slots.specs.get_mut(slot as usize) {
+                *entry = Some(spec);
+            }
+            return slot;
+        }
+        let slot = self.route_timeout_slots.specs.len() as u32;
+        self.route_timeout_slots.specs.push(Some(spec));
+        self.route_timeout_slots
+            .slots_by_route_id
+            .insert(Arc::clone(route_id), slot);
+        slot
+    }
+
+    /// 当路由删除或清空 `route.timeout` 时置空对应超时槽位。
+    pub(crate) fn clear_route_timeout(&mut self, route_id: &str) {
+        if let Some(&slot) = self.route_timeout_slots.slots_by_route_id.get(route_id)
+            && let Some(entry) = self.route_timeout_slots.specs.get_mut(slot as usize)
+        {
+            *entry = None;
+        }
+    }
+
+    /// 返回当前已分配路由超时槽位总数。
+    pub(crate) fn route_timeout_count(&self) -> usize {
+        self.route_timeout_slots.specs.len()
+    }
+
+    /// 判断超时槽位空洞是否超过压缩阈值（总槽位 > 1024 且空洞占比 > 50%）。
+    pub(crate) fn should_compact(&self) -> bool {
+        let total = self.route_timeout_slots.specs.len();
+        if total <= COMPACT_MIN_SLOTS {
+            return false;
+        }
+        let empty = self
+            .route_timeout_slots
+            .specs
+            .iter()
+            .filter(|spec| spec.is_none())
+            .count();
+        empty.saturating_mul(2) > total
+    }
+
+    /// 确保配置服务与发现服务均已登记槽位，并构建与槽位号严格对齐的密集 [`ServiceRuntimePolicy`] 切片。
+    pub(crate) fn ensure_and_build_service_policies(
+        &mut self,
+        services: &BTreeMap<String, ServiceConfig>,
+        discovered: &HashSet<ServiceName>,
+        lb_registry: &LoadBalancerRegistry,
+        global_timeouts: &GlobalTimeouts,
+    ) -> Arc<[ServiceRuntimePolicy]> {
+        for name in services.keys() {
+            if !self.service_slots.slots_by_name.contains_key(name.as_str()) {
+                let slot = self.service_slots.names_by_slot.len() as u32;
+                self.service_slots.names_by_slot.push(name.clone());
+                self.service_slots.slots_by_name.insert(name.clone(), slot);
+            }
+        }
+        for svc in discovered {
+            if !self.service_slots.slots_by_name.contains_key(svc.as_str()) {
+                let slot = self.service_slots.names_by_slot.len() as u32;
+                let s = svc.as_str().to_string();
+                self.service_slots.names_by_slot.push(s.clone());
+                self.service_slots.slots_by_name.insert(s, slot);
+            }
+        }
+        self.build_service_policies_readonly(services, lb_registry, global_timeouts)
+    }
+
+    /// 只读构建与当前已登记槽位对齐的 [`ServiceRuntimePolicy`] 切片（不新增槽位）。
+    pub(crate) fn build_service_policies_readonly(
+        &self,
+        services: &BTreeMap<String, ServiceConfig>,
+        lb_registry: &LoadBalancerRegistry,
+        global_timeouts: &GlobalTimeouts,
+    ) -> Arc<[ServiceRuntimePolicy]> {
+        let names = &self.service_slots.names_by_slot;
+        let mut policies = Vec::with_capacity(names.len());
+        for name in names {
+            let cfg = services.get(name.as_str());
+            let timeout = cfg.and_then(|c| c.timeout.as_ref());
+            let policy = cfg.map(|c| c.lb_policy).unwrap_or_default();
+            policies.push(ServiceRuntimePolicy {
+                lb: CompiledLbBinding {
+                    lb: lb_registry.get_ready(name),
+                    policy,
+                },
+                timeout: timeout.cloned(),
+                peer_policies: ProtocolPeerPolicies::from_timeouts(None, timeout, global_timeouts),
+            });
+        }
+        policies.into()
+    }
+
+    /// 预合并所有自定义 `route.timeout` 槽位的三协议 Peer 策略（零路径重编热更新支撑）。
+    pub(crate) fn build_route_timeout_policies(
+        &self,
+        service_policies: &[ServiceRuntimePolicy],
+        global_timeouts: &GlobalTimeouts,
+    ) -> Arc<[ProtocolPeerPolicies]> {
+        let specs = &self.route_timeout_slots.specs;
+        if specs.is_empty() {
+            return Arc::from([]);
+        }
+        let fallback = ProtocolPeerPolicies::from_global(global_timeouts);
+        let mut out = Vec::with_capacity(specs.len());
+        for spec_opt in specs {
+            match spec_opt {
+                Some(spec) => {
+                    let svc_timeout = spec
+                        .service_slot
+                        .and_then(|s| service_policies.get(s as usize))
+                        .and_then(|p| p.timeout.as_ref());
+                    out.push(ProtocolPeerPolicies::from_timeouts(
+                        Some(&spec.timeout),
+                        svc_timeout,
+                        global_timeouts,
+                    ));
+                }
+                None => out.push(fallback.clone()),
+            }
+        }
+        out.into()
+    }
+}
