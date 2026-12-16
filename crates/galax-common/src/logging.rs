@@ -39,25 +39,22 @@ pub fn update_log_level(level: &str) -> Result<()> {
     updater(level)
 }
 
-/// 构建并安装全局 tracing subscriber。
-pub fn init_logger(config: &LogConfig) -> Result<()> {
-    // 1. 过滤器:配置 level > RUST_LOG 环境变量 > 内置默认 "info"
-    let filter = build_filter(&config.level)?;
-    crate::access_log::set_access_log_query_policy(config.access_log.query);
+type BoxedLogLayer<S> = Box<dyn tracing_subscriber::Layer<S> + Send + Sync>;
 
-    // 2. LogTracer:桥接 `log` facade(Pingora 与现有代码均用 `log::` 宏),
-    //    并根据 EnvFilter 最大活跃级别同步收紧 `log::max_level()`。
-    //
-    // # 设计原理（Why）
-    // `LogTracer::init()` 默认将 `log::max_level()` 设为全局 `Trace`，导致 Pingora 等外部库
-    // 在热路径上的每一条 `log::debug!` / `log::trace!` 都会穿透到 `tracing_subscriber::enabled`
-    // 消耗 ~4%–5% CPU；按过滤器的 `max_level_hint()` 同步设置 `log::max_level()`（并在热更新时
-    // 联动刷新）可使低于阈值的 `log` 宏在单个整型比较处 O(1) 内联短路。
-    let initial_log_max = env_filter_to_log_max(&filter);
-    LogTracer::init_with_filter(initial_log_max)
-        .context("安装 LogTracer 失败(可能已被重复安装)")?;
+/// 将可选的异步写日志 guard 写入全局存活表，防止后台写线程在进程运行期间退出。
+fn store_log_guard(guard: Option<WorkerGuard>) {
+    if let Some(guard) = guard
+        && let Ok(mut guards) = LOG_GUARDS.lock()
+    {
+        guards.push(guard);
+    }
+}
 
-    // 3. 公共格式选项
+/// 构建主日志 Layer 并附带 `access` 目标过滤规则。
+fn build_main_layer<S>(config: &LogConfig, main_writer: BoxMakeWriter) -> BoxedLogLayer<S>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
     let ansi = if config.file.enabled {
         false
     } else {
@@ -66,62 +63,12 @@ pub fn init_logger(config: &LogConfig) -> Result<()> {
     let show_target = config.show_target;
     let show_thread = config.show_thread;
     let ts_enabled = config.timestamp.enabled;
-
-    // 4. 主日志目标过滤器:若未开启 access_log 的 console 输出，则主日志系统过滤掉 target 为 "access" 的消息
     let access_console_enabled = config.access_log.enabled && config.access_log.console;
     let main_target_filter = tracing_subscriber::filter::filter_fn(move |meta| {
-        if meta.target() == "access" {
-            access_console_enabled
-        } else {
-            true
-        }
+        meta.target() != "access" || access_console_enabled
     });
 
-    let (main_writer, main_guard) = build_writer(config)?;
-    if let Some(guard) = main_guard
-        && let Ok(mut guards) = LOG_GUARDS.lock()
-    {
-        guards.push(guard);
-    }
-
-    // 5. 独立访问日志（Access Log）Layer 构建:
-    // 当 access_log.enabled 为 true 且配置了独立 path 时，自动挂载一个专门监听 target: "access" 的 Layer
-    let (access_layer, access_guard) = if config.access_log.enabled
-        && !config.access_log.path.is_empty()
-    {
-        let appender = build_file_writer_with_path(&config.access_log.path, &config.file)?;
-        let (non_blocking, guard) = tracing_appender::non_blocking(appender);
-        let access_filter = tracing_subscriber::filter::filter_fn(|meta| meta.target() == "access");
-
-        match config.access_log.format {
-            AccessLogFormat::Text => {
-                let layer = fmt::layer()
-                    .with_writer(non_blocking)
-                    .with_ansi(false)
-                    .with_target(false)
-                    .with_filter(access_filter);
-                (Some(layer.boxed()), Some(guard))
-            }
-            AccessLogFormat::Json => {
-                let layer = fmt::layer()
-                    .with_writer(non_blocking)
-                    .json()
-                    .with_filter(access_filter);
-                (Some(layer.boxed()), Some(guard))
-            }
-        }
-    } else {
-        (None, None)
-    };
-
-    if let Some(guard) = access_guard
-        && let Ok(mut guards) = LOG_GUARDS.lock()
-    {
-        guards.push(guard);
-    }
-
-    // 6. 构造主系统日志 Layer
-    macro_rules! build_main_layer {
+    macro_rules! build_layer_variant {
         ($($tail:ident()),*) => {{
             let base = fmt::layer()
                 .with_writer(main_writer)
@@ -137,15 +84,60 @@ pub fn init_logger(config: &LogConfig) -> Result<()> {
             }
         }};
     }
-    let main_layer = match config.format {
-        LogFormat::Full => build_main_layer!(),
-        LogFormat::Compact => build_main_layer!(compact()),
-        LogFormat::Pretty => build_main_layer!(pretty()),
-        LogFormat::Json => build_main_layer!(json()),
+    let layer = match config.format {
+        LogFormat::Full => build_layer_variant!(),
+        LogFormat::Compact => build_layer_variant!(compact()),
+        LogFormat::Pretty => build_layer_variant!(pretty()),
+        LogFormat::Json => build_layer_variant!(json()),
     };
+    layer.with_filter(main_target_filter).boxed()
+}
 
-    let main_layer_filtered = main_layer.with_filter(main_target_filter);
+/// 构建独立访问日志（`target: "access"`）的异步落盘 Layer。
+fn build_access_layer<S>(
+    config: &LogConfig,
+) -> Result<(Option<BoxedLogLayer<S>>, Option<WorkerGuard>)>
+where
+    S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+{
+    if !config.access_log.enabled || config.access_log.path.is_empty() {
+        return Ok((None, None));
+    }
+    let appender = build_file_writer_with_path(&config.access_log.path, &config.file)?;
+    let (non_blocking, guard) = tracing_appender::non_blocking(appender);
+    let access_filter = tracing_subscriber::filter::filter_fn(|meta| meta.target() == "access");
+    let layer = match config.access_log.format {
+        AccessLogFormat::Text => fmt::layer()
+            .with_writer(non_blocking)
+            .with_ansi(false)
+            .with_target(false)
+            .with_filter(access_filter)
+            .boxed(),
+        AccessLogFormat::Json => fmt::layer()
+            .with_writer(non_blocking)
+            .json()
+            .with_filter(access_filter)
+            .boxed(),
+    };
+    Ok((Some(layer), Some(guard)))
+}
 
+/// 构建并安装全局 tracing subscriber。
+pub fn init_logger(config: &LogConfig) -> Result<()> {
+    // 1. 过滤器与 LogTracer 桥接（同步收紧 log::max_level 避免热路径无用日志开销）
+    let filter = build_filter(&config.level)?;
+    crate::access_log::set_access_log_query_policy(config.access_log.query);
+    LogTracer::init_with_filter(env_filter_to_log_max(&filter))
+        .context("安装 LogTracer 失败(可能已被重复安装)")?;
+
+    // 2. 构建主日志与独立访问日志输出层并托管异步写入 guard
+    let (main_writer, main_guard) = build_writer(config)?;
+    store_log_guard(main_guard);
+    let (access_layer, access_guard) = build_access_layer(config)?;
+    store_log_guard(access_guard);
+    let main_layer = build_main_layer(config, main_writer);
+
+    // 3. 注册动态过滤热更新回调并安装全局 Subscriber
     let (filter_layer, reload_handle) = reload::Layer::new(filter);
     let _ = LOG_FILTER_UPDATER.set(Box::new(move |new_level: &str| {
         let new_filter = EnvFilter::try_new(new_level)
@@ -158,15 +150,12 @@ pub fn init_logger(config: &LogConfig) -> Result<()> {
         Ok(())
     }));
 
-    // 7. 安装全局 Subscriber
     let subscriber = tracing_subscriber::registry()
         .with(filter_layer)
-        .with(main_layer_filtered)
+        .with(main_layer)
         .with(access_layer);
-
     tracing::subscriber::set_global_default(subscriber)
         .context("安装全局 tracing subscriber 失败(可能已被重复安装)")?;
-
     Ok(())
 }
 

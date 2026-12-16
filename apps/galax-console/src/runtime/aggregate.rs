@@ -7,67 +7,55 @@ use galax_common::{
     ServiceNameItem, ServiceSummary, SystemMetrics, UpstreamErrorMetric, cap_system_metrics,
 };
 
-pub(super) fn aggregate_metrics(items: Vec<SystemMetrics>) -> SystemMetrics {
-    let mut active_requests = 0_i64;
-    let mut ws_active_connections = 0_i64;
-    let mut routes_count = 0_i64;
-    let mut config_rebuild_failures = 0_u64;
-    let mut route_match_failures = 0_u64;
-    let mut auth_fail_closed_total = 0_u64;
-    let mut cpu_seconds_total = 0.0_f64;
-    let mut memory_resident_bytes = 0_u64;
-    let mut memory_virtual_bytes = 0_u64;
-    let mut open_fds = 0_u64;
-    let mut max_fds = 0_u64;
-    let requests_capacity = items.iter().map(|item| item.requests_total.len()).sum();
-    let upstream_capacity = items.iter().map(|item| item.upstream_errors.len()).sum();
-    let short_circuit_capacity = items
-        .iter()
-        .map(|item| item.plugin_short_circuits.len())
-        .sum();
-    let duration_capacity = items.iter().map(|item| item.request_duration.len()).sum();
-    let mut requests: HashMap<(String, String, String), u64> =
-        HashMap::with_capacity(requests_capacity);
-    let mut upstream_errors: HashMap<(String, String), u64> =
-        HashMap::with_capacity(upstream_capacity);
-    let mut plugin_short_circuits: HashMap<(String, String, String), u64> =
-        HashMap::with_capacity(short_circuit_capacity);
-    let mut request_duration: HashMap<(String, String), (u64, f64)> =
-        HashMap::with_capacity(duration_capacity);
+/// 指标明细多维归并累加器，解耦标量指标汇总与高基数序列分组排序。
+struct MetricsSeriesAccumulator {
+    requests: HashMap<(String, String, String), u64>,
+    upstream_errors: HashMap<(String, String), u64>,
+    plugin_short_circuits: HashMap<(String, String, String), u64>,
+    request_duration: HashMap<(String, String), (u64, f64)>,
+}
 
-    for item in items {
-        active_requests = active_requests.saturating_add(item.active_requests);
-        ws_active_connections = ws_active_connections.saturating_add(item.ws_active_connections);
-        routes_count = routes_count.max(item.routes_count);
-        config_rebuild_failures =
-            config_rebuild_failures.saturating_add(item.config_rebuild_failures);
-        route_match_failures = route_match_failures.saturating_add(item.route_match_failures);
-        auth_fail_closed_total = auth_fail_closed_total.saturating_add(item.auth_fail_closed_total);
-        cpu_seconds_total += item.cpu_seconds_total;
-        memory_resident_bytes = memory_resident_bytes.saturating_add(item.memory_resident_bytes);
-        memory_virtual_bytes = memory_virtual_bytes.saturating_add(item.memory_virtual_bytes);
-        open_fds = open_fds.saturating_add(item.open_fds);
-        max_fds = max_fds.saturating_add(item.max_fds);
+impl MetricsSeriesAccumulator {
+    fn with_capacity_for(items: &[SystemMetrics]) -> Self {
+        Self {
+            requests: HashMap::with_capacity(items.iter().map(|i| i.requests_total.len()).sum()),
+            upstream_errors: HashMap::with_capacity(
+                items.iter().map(|i| i.upstream_errors.len()).sum(),
+            ),
+            plugin_short_circuits: HashMap::with_capacity(
+                items.iter().map(|i| i.plugin_short_circuits.len()).sum(),
+            ),
+            request_duration: HashMap::with_capacity(
+                items.iter().map(|i| i.request_duration.len()).sum(),
+            ),
+        }
+    }
+
+    fn push_series(&mut self, item: SystemMetrics) {
         for metric in item.requests_total {
-            let entry = requests
+            let entry = self
+                .requests
                 .entry((metric.route, metric.method, metric.status))
                 .or_default();
             *entry = entry.saturating_add(metric.value);
         }
         for metric in item.upstream_errors {
-            let entry = upstream_errors
+            let entry = self
+                .upstream_errors
                 .entry((metric.route, metric.error_type))
                 .or_default();
             *entry = entry.saturating_add(metric.value);
         }
         for metric in item.plugin_short_circuits {
-            let entry = plugin_short_circuits
+            let entry = self
+                .plugin_short_circuits
                 .entry((metric.route, metric.plugin, metric.status))
                 .or_default();
             *entry = entry.saturating_add(metric.value);
         }
         for metric in item.request_duration {
-            let entry = request_duration
+            let entry = self
+                .request_duration
                 .entry((metric.route, metric.method))
                 .or_insert((0, 0.0));
             entry.0 = entry.0.saturating_add(metric.count);
@@ -75,78 +63,138 @@ pub(super) fn aggregate_metrics(items: Vec<SystemMetrics>) -> SystemMetrics {
         }
     }
 
-    let mut requests_total: Vec<RequestMetric> = requests
-        .into_iter()
-        .map(|((route, method, status), value)| RequestMetric {
-            route,
-            method,
-            status,
-            value,
-        })
-        .collect();
-    requests_total.sort_unstable_by(|left, right| {
-        (&left.route, &left.method, &left.status).cmp(&(&right.route, &right.method, &right.status))
-    });
-    let mut upstream_errors: Vec<UpstreamErrorMetric> = upstream_errors
-        .into_iter()
-        .map(|((route, error_type), value)| UpstreamErrorMetric {
-            route,
-            error_type,
-            value,
-        })
-        .collect();
-    upstream_errors.sort_unstable_by(|left, right| {
-        (&left.route, &left.error_type).cmp(&(&right.route, &right.error_type))
-    });
-    let mut plugin_short_circuits: Vec<PluginShortCircuitMetric> = plugin_short_circuits
-        .into_iter()
-        .map(
-            |((route, plugin, status), value)| PluginShortCircuitMetric {
+    fn into_sorted_series(
+        self,
+    ) -> (
+        Vec<RequestMetric>,
+        Vec<UpstreamErrorMetric>,
+        Vec<PluginShortCircuitMetric>,
+        Vec<RequestDurationMetric>,
+    ) {
+        let mut requests_total: Vec<RequestMetric> = self
+            .requests
+            .into_iter()
+            .map(|((route, method, status), value)| RequestMetric {
                 route,
-                plugin,
+                method,
                 status,
                 value,
-            },
-        )
-        .collect();
-    plugin_short_circuits.sort_unstable_by(|left, right| {
-        (&left.route, &left.plugin, &left.status).cmp(&(&right.route, &right.plugin, &right.status))
-    });
-    let mut request_duration: Vec<RequestDurationMetric> = request_duration
-        .into_iter()
-        .map(|((route, method), (count, sum))| RequestDurationMetric {
-            route,
-            method,
-            count,
-            sum,
-            avg_duration_ms: if count > 0 {
-                (sum / count as f64) * 1000.0
-            } else {
-                0.0
-            },
-        })
-        .collect();
-    request_duration.sort_unstable_by(|left, right| {
-        (&left.route, &left.method).cmp(&(&right.route, &right.method))
-    });
+            })
+            .collect();
+        requests_total.sort_unstable_by(|left, right| {
+            (&left.route, &left.method, &left.status).cmp(&(
+                &right.route,
+                &right.method,
+                &right.status,
+            ))
+        });
 
-    let mut merged = SystemMetrics {
-        active_requests,
-        ws_active_connections,
-        routes_count,
-        config_rebuild_failures,
-        route_match_failures,
-        auth_fail_closed_total,
-        requests_total,
-        upstream_errors,
-        plugin_short_circuits,
-        request_duration,
-        cpu_seconds_total,
-        memory_resident_bytes,
-        memory_virtual_bytes,
-        open_fds,
-        max_fds,
-    };
+        let mut upstream_errors: Vec<UpstreamErrorMetric> = self
+            .upstream_errors
+            .into_iter()
+            .map(|((route, error_type), value)| UpstreamErrorMetric {
+                route,
+                error_type,
+                value,
+            })
+            .collect();
+        upstream_errors.sort_unstable_by(|left, right| {
+            (&left.route, &left.error_type).cmp(&(&right.route, &right.error_type))
+        });
+
+        let mut plugin_short_circuits: Vec<PluginShortCircuitMetric> = self
+            .plugin_short_circuits
+            .into_iter()
+            .map(
+                |((route, plugin, status), value)| PluginShortCircuitMetric {
+                    route,
+                    plugin,
+                    status,
+                    value,
+                },
+            )
+            .collect();
+        plugin_short_circuits.sort_unstable_by(|left, right| {
+            (&left.route, &left.plugin, &left.status).cmp(&(
+                &right.route,
+                &right.plugin,
+                &right.status,
+            ))
+        });
+
+        let mut request_duration: Vec<RequestDurationMetric> = self
+            .request_duration
+            .into_iter()
+            .map(|((route, method), (count, sum))| RequestDurationMetric {
+                route,
+                method,
+                count,
+                sum,
+                avg_duration_ms: if count > 0 {
+                    (sum / count as f64) * 1000.0
+                } else {
+                    0.0
+                },
+            })
+            .collect();
+        request_duration.sort_unstable_by(|left, right| {
+            (&left.route, &left.method).cmp(&(&right.route, &right.method))
+        });
+
+        (
+            requests_total,
+            upstream_errors,
+            plugin_short_circuits,
+            request_duration,
+        )
+    }
+}
+
+pub(super) fn aggregate_metrics(items: Vec<SystemMetrics>) -> SystemMetrics {
+    let mut series = MetricsSeriesAccumulator::with_capacity_for(&items);
+    let mut merged = SystemMetrics::default();
+
+    for mut item in items {
+        merged.active_requests = merged.active_requests.saturating_add(item.active_requests);
+        merged.ws_active_connections = merged
+            .ws_active_connections
+            .saturating_add(item.ws_active_connections);
+        merged.routes_count = merged.routes_count.max(item.routes_count);
+        merged.config_rebuild_failures = merged
+            .config_rebuild_failures
+            .saturating_add(item.config_rebuild_failures);
+        merged.route_match_failures = merged
+            .route_match_failures
+            .saturating_add(item.route_match_failures);
+        merged.auth_fail_closed_total = merged
+            .auth_fail_closed_total
+            .saturating_add(item.auth_fail_closed_total);
+        merged.cpu_seconds_total += item.cpu_seconds_total;
+        merged.memory_resident_bytes = merged
+            .memory_resident_bytes
+            .saturating_add(item.memory_resident_bytes);
+        merged.memory_virtual_bytes = merged
+            .memory_virtual_bytes
+            .saturating_add(item.memory_virtual_bytes);
+        merged.open_fds = merged.open_fds.saturating_add(item.open_fds);
+        merged.max_fds = merged.max_fds.saturating_add(item.max_fds);
+
+        let item_series = SystemMetrics {
+            requests_total: std::mem::take(&mut item.requests_total),
+            upstream_errors: std::mem::take(&mut item.upstream_errors),
+            plugin_short_circuits: std::mem::take(&mut item.plugin_short_circuits),
+            request_duration: std::mem::take(&mut item.request_duration),
+            ..Default::default()
+        };
+        series.push_series(item_series);
+    }
+
+    let (requests_total, upstream_errors, plugin_short_circuits, request_duration) =
+        series.into_sorted_series();
+    merged.requests_total = requests_total;
+    merged.upstream_errors = upstream_errors;
+    merged.plugin_short_circuits = plugin_short_circuits;
+    merged.request_duration = request_duration;
     cap_system_metrics(&mut merged);
     merged
 }
