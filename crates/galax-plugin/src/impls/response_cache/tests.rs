@@ -1,5 +1,4 @@
 use super::*;
-use crate::body_collector::BodyBufferCollector;
 use crate::context::PluginCtx;
 use crate::traits::GatewayPlugin;
 use pingora::http::ResponseHeader;
@@ -243,87 +242,43 @@ async fn test_vary_header_fail_closed_and_multi_headers() {
 
     // 1. 未配置的 Vary 维度 (如 Vary: Accept-Language) 触发 Fail-Closed 拒绝缓存
     let mut ctx = PluginCtx::with_active_slot(0);
-    ctx.set_state(PendingCacheState {
-        cache_key: "k1".into(),
-        status: 200,
-        headers: Arc::from([]),
-        etag: None,
-        last_modified: None,
-        ttl: Duration::from_secs(60),
-        collector: BodyBufferCollector::new(1024),
-        has_auth_header: false,
-        skip: false,
-    });
+    ctx.set_state(plugin.pending_state("k1".into(), false));
 
     let mut resp_uncovered = ResponseHeader::build(200, None).unwrap();
     resp_uncovered
         .insert_header("Vary", "Accept-Language")
         .unwrap();
 
-    // 模拟 response_filter: 遍历 Vary
-    for v in resp_uncovered.headers.get_all(http::header::VARY) {
-        if let Ok(v_str) = v.to_str() {
-            for directive in v_str.split(',') {
-                let h = directive.trim().to_ascii_lowercase();
-                if h.is_empty() {
-                    continue;
-                }
-                if h == "*"
-                    || !plugin
-                        .runtime
-                        .vary_headers
-                        .iter()
-                        .any(|header| header.as_str() == h)
-                {
-                    ctx.get_state_mut::<PendingCacheState>().unwrap().skip = true;
-                }
-            }
-        }
-    }
     assert!(
-        ctx.get_state::<PendingCacheState>().unwrap().skip,
+        filters::disallowed_vary(&resp_uncovered.headers, &plugin.runtime.vary_headers).is_some(),
         "未配置的 Vary 维度必须拒绝缓存"
+    );
+    assert!(
+        ctx.get_state::<PendingCacheState>()
+            .unwrap()
+            .response
+            .is_none(),
+        "MISS 阶段尚未确认可缓存前不应提前分配响应体收集器"
     );
 
     // 2. 已覆盖的 Vary 维度 (Vary: x-user) 与空值 (Vary: ) 允许缓存
     let mut ctx2 = PluginCtx::with_active_slot(0);
-    ctx2.set_state(PendingCacheState {
-        cache_key: "k2".into(),
-        status: 200,
-        headers: Arc::from([]),
-        etag: None,
-        last_modified: None,
-        ttl: Duration::from_secs(60),
-        collector: BodyBufferCollector::new(1024),
-        has_auth_header: false,
-        skip: false,
-    });
+    ctx2.set_state(plugin.pending_state("k2".into(), false));
 
     let mut resp_covered = ResponseHeader::build(200, None).unwrap();
     resp_covered.insert_header("Vary", "X-User, ").unwrap();
 
-    for v in resp_covered.headers.get_all(http::header::VARY) {
-        if let Ok(v_str) = v.to_str() {
-            for directive in v_str.split(',') {
-                let h = directive.trim().to_ascii_lowercase();
-                if h.is_empty() {
-                    continue;
-                }
-                if h == "*"
-                    || !plugin
-                        .runtime
-                        .vary_headers
-                        .iter()
-                        .any(|header| header.as_str() == h)
-                {
-                    ctx2.get_state_mut::<PendingCacheState>().unwrap().skip = true;
-                }
-            }
-        }
-    }
     assert!(
-        !ctx2.get_state::<PendingCacheState>().unwrap().skip,
+        filters::disallowed_vary(&resp_covered.headers, &plugin.runtime.vary_headers).is_none(),
         "已覆盖的 Vary 维度必须允许缓存"
+    );
+    plugin.activate_pending_response(&mut ctx2, &resp_covered, 200, Duration::from_secs(60));
+    assert!(
+        ctx2.get_state::<PendingCacheState>()
+            .unwrap()
+            .response
+            .is_some(),
+        "确认可缓存后应按需激活响应体收集状态"
     );
 }
 
@@ -343,34 +298,30 @@ fn test_auth_cache_isolation_without_vary() {
     let plugin = ResponseCachePlugin::new(config).unwrap();
 
     let mut ctx = PluginCtx::with_active_slot(0);
-    ctx.set_state(PendingCacheState {
-        cache_key: "auth_key".into(),
-        status: 200,
-        headers: Arc::from([]),
-        etag: None,
-        last_modified: None,
-        ttl: Duration::from_secs(60),
-        collector: BodyBufferCollector::new(1024),
-        has_auth_header: true,
-        skip: false,
-    });
-
-    // 模拟 response_filter: 检查凭据与 public 响应
-    let state = ctx.get_state_mut::<PendingCacheState>().unwrap();
-    if state.has_auth_header {
-        let auth_in_vary = plugin
-            .runtime
-            .vary_headers
-            .iter()
-            .any(|h| *h == http::header::AUTHORIZATION || *h == http::header::COOKIE);
-        if !auth_in_vary {
-            state.skip = true;
-        }
-    }
+    ctx.set_state(plugin.pending_state("auth_key".into(), true));
 
     assert!(
-        ctx.get_state::<PendingCacheState>().unwrap().skip,
-        "未配置 Authorization Vary 时带凭据响应必须禁止写入公共共享缓存"
+        !filters::authenticated_response_is_cacheable(&ctx, None),
+        "带凭据请求在无 public/s-maxage 响应指令时不得写入共享缓存"
+    );
+    assert!(
+        ctx.get_state::<PendingCacheState>()
+            .unwrap()
+            .response
+            .is_none(),
+        "拒绝缓存后不应构造响应体收集状态"
+    );
+}
+
+#[test]
+fn test_request_multiple_cache_control_headers_bypass_cache() {
+    let plugin = ResponseCachePlugin::new(ResponseCacheConfig::default()).unwrap();
+    let mut req = pingora::http::RequestHeader::build("GET", b"/api/items", None).unwrap();
+    req.append_header("Cache-Control", "max-age=60").unwrap();
+    req.append_header("Cache-Control", "no-cache").unwrap();
+    assert!(
+        !plugin.request_is_cacheable(&req),
+        "多行请求 Cache-Control 只要任一行包含 no-cache 就必须旁路缓存"
     );
 }
 

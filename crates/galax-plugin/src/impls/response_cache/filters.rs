@@ -138,7 +138,7 @@ impl GatewayPlugin for ResponseCachePlugin {
             mark_skip(ctx);
             return Ok(());
         }
-        update_pending_response(ctx, upstream_response, status, ttl);
+        self.activate_pending_response(ctx, upstream_response, status, ttl);
         Ok(())
     }
 
@@ -152,17 +152,18 @@ impl GatewayPlugin for ResponseCachePlugin {
         let Some(state) = ctx.get_state_mut::<PendingCacheState>() else {
             return Ok(ResponseBodyAction::Continue);
         };
-        if state.skip {
+        let Some(pending) = state.response.as_mut() else {
             return Ok(ResponseBodyAction::Continue);
-        }
-        match state.collector.tap_chunk(body.as_ref(), end_of_stream) {
+        };
+        match pending.collector.tap_chunk(body.as_ref(), end_of_stream) {
             BufferResult::Buffering => {}
             BufferResult::Exceeded { .. } | BufferResult::BudgetExhausted => {
-                log::debug!("ResponseCache: 响应体超出 max_body_size, 放弃本次缓存写入");
-                state.skip = true;
+                log::debug!("ResponseCache: 响应体超出 max_body_size 或预算上限, 放弃本次缓存写入");
+                state.response = None;
             }
             BufferResult::Completed(collected_body) => {
-                self.store_completed_entry(state, collected_body);
+                self.store_completed_entry(&state.cache_key, pending, collected_body);
+                state.response = None;
             }
         }
         Ok(ResponseBodyAction::Continue)
@@ -170,7 +171,7 @@ impl GatewayPlugin for ResponseCachePlugin {
 }
 
 impl ResponseCachePlugin {
-    fn request_is_cacheable(&self, request: &RequestHeader) -> bool {
+    pub(super) fn request_is_cacheable(&self, request: &RequestHeader) -> bool {
         if !self
             .runtime
             .cacheable_methods
@@ -179,16 +180,19 @@ impl ResponseCachePlugin {
         {
             return false;
         }
+        // 合并检查全部请求侧 Cache-Control 与 Pragma 同名头，避免多行头绕过缓存旁路指令
         let cache_control_bypass = request
             .headers
-            .get(http::header::CACHE_CONTROL)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(should_bypass_cache);
+            .get_all(http::header::CACHE_CONTROL)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .any(should_bypass_cache);
         let pragma_bypass = request
             .headers
-            .get(http::header::PRAGMA)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| {
+            .get_all(http::header::PRAGMA)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .any(|value| {
                 value
                     .split(',')
                     .any(|part| part.trim().eq_ignore_ascii_case("no-cache"))
@@ -218,46 +222,79 @@ impl ResponseCachePlugin {
             .or_else(|| Some(full_cache_hit_action(&entry, cache_key, age_secs)))
     }
 
-    fn pending_state(
+    pub(super) fn pending_state(
         &self,
         cache_key: ResponseCacheKey,
         has_auth_header: bool,
     ) -> PendingCacheState {
         PendingCacheState {
             cache_key,
-            status: 200,
-            headers: Arc::from([]),
-            etag: None,
-            last_modified: None,
-            ttl: Duration::from_secs(self.runtime.default_ttl_secs),
+            has_auth_header,
+            response: None,
+        }
+    }
+
+    pub(super) fn activate_pending_response(
+        &self,
+        ctx: &mut PluginCtx,
+        upstream_response: &ResponseHeader,
+        status: u16,
+        ttl: Duration,
+    ) {
+        let Some(state) = ctx.get_state_mut::<PendingCacheState>() else {
+            return;
+        };
+        let etag = upstream_response
+            .headers
+            .get(http::header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let last_modified = upstream_response
+            .headers
+            .get(http::header::LAST_MODIFIED)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let headers: Vec<_> = upstream_response
+            .headers
+            .iter()
+            .filter(|(name, _)| !is_hop_by_hop_cache_header(name.as_str()))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        state.response = Some(PendingCacheResponse {
+            status,
+            headers: Arc::from(headers),
+            etag,
+            last_modified,
+            ttl,
             collector: BodyBufferCollector::with_budget(
                 self.runtime.max_body_size,
                 self.body_budget.get(),
             ),
-            has_auth_header,
-            skip: false,
-        }
+        });
     }
 
-    fn store_completed_entry(&self, state: &PendingCacheState, collected_body: Bytes) {
+    fn store_completed_entry(
+        &self,
+        cache_key: &ResponseCacheKey,
+        pending: &PendingCacheResponse,
+        collected_body: Bytes,
+    ) {
         let entry = CacheEntry {
-            status: state.status,
-            headers: state.headers.clone(),
+            status: pending.status,
+            headers: pending.headers.clone(),
             body: collected_body,
-            etag: state.etag.clone(),
-            last_modified: state.last_modified.clone(),
+            etag: pending.etag.clone(),
+            last_modified: pending.last_modified.clone(),
             created_at: Instant::now(),
-            ttl: state.ttl,
+            ttl: pending.ttl,
         };
         log::debug!(
             "ResponseCache: 成功存入缓存 Key [{}], 大小: {} 字节, TTL: {}s",
-            state.cache_key,
+            cache_key,
             entry.body.len(),
             entry.ttl.as_secs()
         );
-        self.cache
-            .get()
-            .insert(state.cache_key.clone(), Arc::new(entry));
+        self.cache.get().insert(cache_key.clone(), Arc::new(entry));
     }
 }
 
@@ -314,7 +351,10 @@ fn authenticated_cache_entry_can_serve(entry: &CacheEntry, auth_policy: AuthCach
     }
 }
 
-fn authenticated_response_is_cacheable(ctx: &PluginCtx, cache_control: Option<&str>) -> bool {
+pub(super) fn authenticated_response_is_cacheable(
+    ctx: &PluginCtx,
+    cache_control: Option<&str>,
+) -> bool {
     let Some(state) = ctx.get_state::<PendingCacheState>() else {
         return true;
     };
@@ -438,7 +478,10 @@ fn u64_header_value(mut n: u64) -> Option<HeaderValue> {
     HeaderValue::from_bytes(&buf[idx..]).ok()
 }
 
-fn disallowed_vary(headers: &http::HeaderMap, configured_vary: &[HeaderName]) -> Option<String> {
+pub(super) fn disallowed_vary(
+    headers: &http::HeaderMap,
+    configured_vary: &[HeaderName],
+) -> Option<String> {
     headers
         .get_all(http::header::VARY)
         .iter()
@@ -464,37 +507,6 @@ fn joined_cache_control(headers: &http::HeaderMap) -> Option<String> {
     (!parts.is_empty()).then(|| parts.join(", "))
 }
 
-fn update_pending_response(
-    ctx: &mut PluginCtx,
-    upstream_response: &ResponseHeader,
-    status: u16,
-    ttl: Duration,
-) {
-    let etag = upstream_response
-        .headers
-        .get(http::header::ETAG)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
-    let last_modified = upstream_response
-        .headers
-        .get(http::header::LAST_MODIFIED)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_string);
-    let headers: Vec<_> = upstream_response
-        .headers
-        .iter()
-        .filter(|(name, _)| !is_hop_by_hop_cache_header(name.as_str()))
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect();
-    if let Some(state) = ctx.get_state_mut::<PendingCacheState>() {
-        state.status = status;
-        state.headers = Arc::from(headers);
-        state.etag = etag;
-        state.last_modified = last_modified;
-        state.ttl = ttl;
-    }
-}
-
 fn is_hop_by_hop_cache_header(name: &str) -> bool {
     [
         "connection",
@@ -509,6 +521,6 @@ fn is_hop_by_hop_cache_header(name: &str) -> bool {
 
 fn mark_skip(ctx: &mut PluginCtx) {
     if let Some(state) = ctx.get_state_mut::<PendingCacheState>() {
-        state.skip = true;
+        state.response = None;
     }
 }

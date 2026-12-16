@@ -19,17 +19,26 @@ pub struct CacheEntry {
     pub ttl: Duration,
 }
 
-/// 待写入缓存的请求中间状态
-pub(crate) struct PendingCacheState {
-    pub(super) cache_key: ResponseCacheKey,
+/// 确认上游响应可缓存后才按需构造的响应捕获状态。
+pub(super) struct PendingCacheResponse {
     pub(super) status: u16,
     pub(super) headers: Arc<[(http::header::HeaderName, http::header::HeaderValue)]>,
     pub(super) etag: Option<String>,
     pub(super) last_modified: Option<String>,
     pub(super) ttl: Duration,
     pub(super) collector: BodyBufferCollector,
+}
+
+/// 待写入缓存的请求中间状态。
+///
+/// # 设计原理（Why）
+/// MISS 阶段只记录极轻量的 `cache_key` 与认证标记，延迟到 `response_filter` 确认上游响应
+/// 满足状态码、Vary 与 `Cache-Control` 约束后再构造 `PendingCacheResponse` 与
+/// `BodyBufferCollector`，消除不可缓存响应（如 `no-store` / 4xx / 5xx）的无效分配与预算克隆。
+pub(crate) struct PendingCacheState {
+    pub(super) cache_key: ResponseCacheKey,
     pub(super) has_auth_header: bool,
-    pub(super) skip: bool,
+    pub(super) response: Option<PendingCacheResponse>,
 }
 
 /// 默认响应缓存池上限 (512MB)

@@ -4,6 +4,7 @@ mod runtime;
 
 use crate::runtime::BodyBudgetCell;
 use crate::traits::{GatewayPlugin, GatewayPluginWithConfig};
+use config::PendingCacheResponse;
 pub(crate) use config::PendingCacheState;
 pub use config::{CacheEntry, ResponseCachePool};
 use config::{
