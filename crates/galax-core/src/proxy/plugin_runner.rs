@@ -137,8 +137,8 @@ pub(crate) async fn run_request_body_filters(
     RequestPluginOutcome::Continue
 }
 
-/// 执行 `response_filter` 插件链。
-pub(crate) async fn run_response_filters(
+/// 执行 `response_filter` 插件链（全同步，避免生成冗余异步状态机）。
+pub(crate) fn run_response_filters(
     session: &mut Session,
     upstream_response: &mut ResponseHeader,
     pipeline: &CompiledPluginPipeline,

@@ -72,7 +72,7 @@ impl ProxyHttp for ProxyEngine {
         session: &mut Session,
         ctx: &mut Self::CTX,
     ) -> pingora::Result<()> {
-        self.handle_early_request_filter(session, ctx).await
+        self.handle_early_request_filter(session, ctx)
     }
 
     /// 2.1 上游连接就绪回调（区分新建连接与连接池复用）
@@ -117,7 +117,6 @@ impl ProxyHttp for ProxyEngine {
         ctx: &mut Self::CTX,
     ) -> pingora::Result<()> {
         self.handle_upstream_request_filter(session, upstream_request, ctx)
-            .await
     }
 
     /// 4. 响应过滤阶段
@@ -128,7 +127,6 @@ impl ProxyHttp for ProxyEngine {
         ctx: &mut Self::CTX,
     ) -> pingora::Result<()> {
         self.handle_response_filter(session, upstream_response, ctx)
-            .await
     }
 
     /// 4.1 响应体过滤阶段
@@ -149,7 +147,7 @@ impl ProxyHttp for ProxyEngine {
         e: Option<&pingora::Error>,
         ctx: &mut Self::CTX,
     ) {
-        self.handle_logging(session, e, ctx).await;
+        self.handle_logging(session, e, ctx);
     }
 
     /// 插件在 body 过滤阶段已写完短路响应(如请求体超限)时,错误仅用于终止转发流程,

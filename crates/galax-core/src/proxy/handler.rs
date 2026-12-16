@@ -93,8 +93,8 @@ impl RouteExecutor {
         }
     }
 
-    /// 发往上游前的请求头改写阶段。
-    pub(crate) async fn upstream_request_filter(
+    /// 发往上游前的请求头改写阶段（纯同步执行，避免冗余异步状态机）。
+    pub(crate) fn upstream_request_filter(
         self,
         _session: &mut Session,
         upstream_request: &mut RequestHeader,
@@ -113,8 +113,8 @@ impl RouteExecutor {
         Ok(())
     }
 
-    /// 收到上游响应头后的过滤阶段。
-    pub(crate) async fn response_filter(
+    /// 收到上游响应头后的过滤阶段（纯同步执行，避免冗余异步状态机）。
+    pub(crate) fn response_filter(
         self,
         session: &mut Session,
         upstream_response: &mut ResponseHeader,
@@ -138,8 +138,7 @@ impl RouteExecutor {
                 upstream_response,
                 &matched.payload.plugins,
                 &mut ctx.plugin,
-            )
-            .await?;
+            )?;
         }
         Ok(())
     }

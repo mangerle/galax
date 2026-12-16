@@ -51,7 +51,7 @@ fn lookup_route_header<'a>(
 
 impl ProxyEngine {
     /// 请求最早期埋点：记录到达时刻、在途计数、链路请求 ID、客户端 IP 与认证凭据标志。
-    pub(crate) async fn handle_early_request_filter(
+    pub(crate) fn handle_early_request_filter(
         &self,
         session: &mut Session,
         ctx: &mut ProxyCtx,
@@ -296,7 +296,7 @@ impl ProxyEngine {
         }
     }
 
-    pub(crate) async fn handle_response_filter(
+    pub(crate) fn handle_response_filter(
         &self,
         session: &mut Session,
         upstream_response: &mut ResponseHeader,
@@ -306,7 +306,6 @@ impl ProxyEngine {
             .set_upstream_status(upstream_response.status.as_u16());
         ctx.route_executor()
             .response_filter(session, upstream_response, ctx)
-            .await
     }
 
     pub(crate) async fn handle_request_body_filter(
@@ -325,7 +324,7 @@ impl ProxyEngine {
         Ok(())
     }
 
-    pub(crate) async fn handle_upstream_request_filter(
+    pub(crate) fn handle_upstream_request_filter(
         &self,
         session: &mut Session,
         upstream_request: &mut RequestHeader,
@@ -334,7 +333,6 @@ impl ProxyEngine {
         ctx.plugin.ensure_upstream_start(Instant::now());
         ctx.route_executor()
             .upstream_request_filter(session, upstream_request, ctx)
-            .await
     }
 
     pub(crate) fn handle_response_body_filter(

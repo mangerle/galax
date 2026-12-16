@@ -10,7 +10,8 @@ use super::handler;
 use crate::engine::ProxyEngine;
 
 impl ProxyEngine {
-    pub(crate) async fn handle_logging(
+    /// 请求生命周期收尾：释放节点引用、记录指标、执行日志钩子与访问日志（纯同步无挂起）。
+    pub(crate) fn handle_logging(
         &self,
         session: &mut Session,
         e: Option<&pingora::Error>,
