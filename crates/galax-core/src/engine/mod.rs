@@ -345,7 +345,7 @@ impl GatewayGeneration {
 /// 控制面协调状态（仅由后台控制面与控制台使用，彻底隔离于数据面热路径）。
 pub(crate) struct ControlPlane {
     pub(super) discovered_services: Arc<ArcSwap<HashSet<ServiceName>>>,
-    pub(super) last_synced_discovery: Arc<parking_lot::Mutex<Option<Vec<DiscoveryConfig>>>>,
+    pub(super) synced_discovery_sources: Arc<parking_lot::Mutex<HashMap<String, DiscoveryConfig>>>,
     /// 控制面唯一写通道：所有配置、超时、发现集合与路由快照变更均由此锁串行化。
     pub(crate) state_mutex: Arc<tokio::sync::Mutex<()>>,
     /// 发现源对账独立串行锁：避免旧批次在锁外删除新批次刚加入的源。
@@ -436,7 +436,7 @@ impl Gateway {
 
         let control = Arc::new(ControlPlane {
             discovered_services: Arc::new(ArcSwap::new(Arc::new(HashSet::new()))),
-            last_synced_discovery: Arc::new(parking_lot::Mutex::new(None)),
+            synced_discovery_sources: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             state_mutex: Arc::new(tokio::sync::Mutex::new(())),
             discovery_write_lock: Arc::new(tokio::sync::Mutex::new(())),
             rebuild_fail_count: Arc::new(AtomicU64::new(0)),

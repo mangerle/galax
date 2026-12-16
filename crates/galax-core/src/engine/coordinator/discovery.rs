@@ -6,7 +6,7 @@ use galax_discovery::{
     DiscoveryClient, DiscoveryError, DiscoveryErrorKind, DiscoveryResult,
     build_discovery_client_from_config,
 };
-use galax_model::{DiscoveryConfig, RuntimeConfig, ServiceName};
+use galax_model::{DiscoveryConfig, ServiceName};
 use tokio_util::sync::CancellationToken;
 
 use super::{Gateway, build_dynamic_routes, collect_active_lb_services};
@@ -54,76 +54,99 @@ fn spawn_discovery_client_builds(
 }
 
 impl Gateway {
-    /// 把运行时配置的发现源全量同步到 Composite。
-    ///
-    /// 本方法只获取 `discovery_write_lock`，不得在持有 `state_mutex` 时调用；与增量
-    /// 发现源批次共用同一串行域，旧批次无法删除新批次刚加入的源，同时避免网络构建
-    /// 阻塞数据面运行快照提交。
-    pub(super) async fn sync_discovery_sources(&self, config: &RuntimeConfig) -> bool {
-        let _discovery_guard = self.control.discovery_write_lock.lock().await;
-        let composite = self.engine.discovery_client_handle();
-        {
-            let last = self.control.last_synced_discovery.lock();
-            if last
-                .as_ref()
-                .is_some_and(|prev| *prev == config.discovery_sources)
-            {
-                return true;
-            }
-        }
-        let target_ids: HashSet<String> = config
+    /// 校验已构建的发现客户端是否仍与最新运行快照一致，通过后原子接入 Composite 并记录已同步配置。
+    pub(in crate::engine) async fn commit_built_discovery_client(
+        &self,
+        id: &str,
+        source: &DiscoveryConfig,
+        client: Arc<dyn DiscoveryClient>,
+    ) {
+        let is_current = self
+            .engine
+            .state
+            .load()
+            .control_meta
             .discovery_sources
             .iter()
+            .any(|current| current.id() == id && current.is_enabled() && current == source);
+        if is_current {
+            log::info!("发现源已加入/更新 [id={}]", id);
+            self.engine
+                .discovery_client_handle()
+                .add_client(client)
+                .await;
+            self.control
+                .synced_discovery_sources
+                .lock()
+                .insert(id.to_string(), source.clone());
+        } else {
+            log::info!("发现源 [id={}] 在构建期间已变更或停用，丢弃旧构建结果", id);
+        }
+    }
+
+    /// 把当前权威快照中的发现源按源 diff 同步到 Composite。
+    ///
+    /// 本方法只获取 `discovery_write_lock`，不得在持有 `state_mutex` 时调用；获取写锁后
+    /// 始终以 `engine.state` 最新快照的 `discovery_sources` 为权威目标，防止晚到的旧批次
+    /// 误删新批次刚加入的源；同时仅对缺失或配置内容发生变化的源触发重建，避免全量重连风暴。
+    pub(super) async fn sync_discovery_sources(&self) -> bool {
+        let _discovery_guard = self.control.discovery_write_lock.lock().await;
+        let composite = self.engine.discovery_client_handle();
+        let target_sources = self
+            .engine
+            .state
+            .load()
+            .control_meta
+            .discovery_sources
+            .clone();
+        let target_ids: HashSet<&str> = target_sources
+            .iter()
             .filter(|source| source.is_enabled())
-            .map(|source| source.id().to_string())
+            .map(DiscoveryConfig::id)
             .collect();
         let current_ids: HashSet<String> = composite.client_ids().into_iter().collect();
 
-        for id in current_ids.iter() {
+        for id in &current_ids {
             if !target_ids.contains(id.as_str()) {
                 log::info!("发现源已停用或移除 [id={}]", id);
                 composite.remove_client(id).await;
+                self.control.synced_discovery_sources.lock().remove(id);
             }
         }
 
-        let to_add: Vec<_> = config
-            .discovery_sources
-            .iter()
-            .filter(|source| source.is_enabled())
-            .cloned()
-            .collect();
+        let to_add: Vec<DiscoveryConfig> = {
+            let synced = self.control.synced_discovery_sources.lock();
+            target_sources
+                .iter()
+                .filter(|source| {
+                    source.is_enabled()
+                        && (!current_ids.contains(source.id())
+                            || synced.get(source.id()) != Some(*source))
+                })
+                .cloned()
+                .collect()
+        };
+        if to_add.is_empty() {
+            return true;
+        }
+
         let mut all_succeeded = true;
-        if !to_add.is_empty() {
-            let mut set = spawn_discovery_client_builds(to_add, self.shutdown_token());
-            while let Some(result) = set.join_next().await {
-                match result {
-                    Ok((id, _, Ok(client))) => {
-                        let still_current = config
-                            .discovery_sources
-                            .iter()
-                            .any(|source| source.id() == id && source.is_enabled());
-                        if still_current {
-                            log::info!("发现源已加入 [id={}]", id);
-                            composite.add_client(client).await;
-                        } else {
-                            log::info!("发现源 [id={}] 已变更或停用，丢弃旧构建结果", id);
-                        }
-                    }
-                    Ok((id, _, Err(error))) => {
-                        log::error!("构造发现客户端失败 [id={:?}]: {:?}", id, error);
-                        all_succeeded = false;
-                    }
-                    Err(error) => {
-                        log::error!("发现源构建任务异步 join 失败: {:?}", error);
-                        all_succeeded = false;
-                    }
+        let mut set = spawn_discovery_client_builds(to_add, self.shutdown_token());
+        while let Some(result) = set.join_next().await {
+            match result {
+                Ok((id, source, Ok(client))) => {
+                    self.commit_built_discovery_client(&id, &source, client)
+                        .await;
+                }
+                Ok((id, _, Err(error))) => {
+                    log::error!("构造发现客户端失败 [id={:?}]: {:?}", id, error);
+                    all_succeeded = false;
+                }
+                Err(error) => {
+                    log::error!("发现源构建任务异步 join 失败: {:?}", error);
+                    all_succeeded = false;
                 }
             }
-        }
-        if all_succeeded {
-            *self.control.last_synced_discovery.lock() = Some(config.discovery_sources.clone());
-        } else {
-            *self.control.last_synced_discovery.lock() = None;
         }
         all_succeeded
     }
@@ -136,46 +159,40 @@ impl Gateway {
         let mut any_failed = false;
 
         for id in &discovery.deleted {
-            let still_configured = current_meta
+            let still_enabled = current_meta
                 .discovery_sources
                 .iter()
-                .any(|source| source.id() == id);
-            if still_configured {
+                .any(|source| source.id() == id && source.is_enabled());
+            if still_enabled {
                 log::info!("发现源 [id={}] 已被更新批次恢复，忽略旧删除事件", id);
                 continue;
             }
             let removed = composite.remove_client(id).await;
+            self.control.synced_discovery_sources.lock().remove(id);
             log::info!("发现源已删除 [id={}, removed={}]", id, removed);
         }
 
-        if !discovery.upserted.is_empty() {
-            let mut join_set =
-                spawn_discovery_client_builds(discovery.upserted.clone(), self.shutdown_token());
+        let mut to_build = Vec::with_capacity(discovery.upserted.len());
+        for source in &discovery.upserted {
+            if !source.is_enabled() {
+                let removed = composite.remove_client(source.id()).await;
+                self.control
+                    .synced_discovery_sources
+                    .lock()
+                    .remove(source.id());
+                log::info!("发现源已停用 [id={}, removed={}]", source.id(), removed);
+            } else {
+                to_build.push(source.clone());
+            }
+        }
 
+        if !to_build.is_empty() {
+            let mut join_set = spawn_discovery_client_builds(to_build, self.shutdown_token());
             while let Some(joined) = join_set.join_next().await {
                 match joined {
                     Ok((id, source, Ok(client))) => {
-                        match self
-                            .engine
-                            .state
-                            .load_full()
-                            .control_meta
-                            .discovery_sources
-                            .iter()
-                            .find(|current| current.id() == id)
-                        {
-                            Some(current) if current == &source => {
-                                log::info!("发现源已新增/更新 [id={}]", id);
-                                composite.add_client(client).await;
-                            }
-                            Some(_) => log::info!(
-                                "发现源 [id={}] 在构建期间已被更新，已忽略旧版本构建",
-                                id
-                            ),
-                            None => {
-                                log::info!("发现源 [id={}] 在构建期间已被移除，已忽略该变更", id)
-                            }
-                        }
+                        self.commit_built_discovery_client(&id, &source, client)
+                            .await;
                     }
                     Ok((id, _, Err(error))) => {
                         any_failed = true;
@@ -189,20 +206,7 @@ impl Gateway {
             }
         }
 
-        if any_failed {
-            *self.control.last_synced_discovery.lock() = None;
-            false
-        } else {
-            let discovery_sources = self
-                .engine
-                .state
-                .load_full()
-                .control_meta
-                .discovery_sources
-                .clone();
-            *self.control.last_synced_discovery.lock() = Some(discovery_sources);
-            true
-        }
+        !any_failed
     }
 
     /// 全量替换服务发现衍生的服务名集合。

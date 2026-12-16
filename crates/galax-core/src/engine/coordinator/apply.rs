@@ -155,7 +155,7 @@ impl Gateway {
             *self.control.pending_dirty_mask.lock() = ChangeMask::DISCOVERY;
             drop(_guard);
 
-            let discovery_ok = self.sync_discovery_sources(&config).await;
+            let discovery_ok = self.sync_discovery_sources().await;
             self.finalize_discovery_dirty_mask(discovery_ok);
             self.handle_rebuild_success(merged_count, base_routes_count, discovered.len());
             return Ok(());
@@ -386,7 +386,7 @@ impl Gateway {
         needs_full_discovery_sync: bool,
     ) {
         let discovery_ok = if needs_full_discovery_sync {
-            self.sync_discovery_sources(&ctx.config).await
+            self.sync_discovery_sources().await
         } else if !ctx.discovery.is_empty() {
             self.apply_discovery_source_events(&ctx.discovery).await
         } else {

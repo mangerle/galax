@@ -130,3 +130,74 @@ async fn test_full_reload_syncs_discovery_sources() {
         "同 id 更新后旧实例(18082)不得残留"
     );
 }
+
+#[tokio::test]
+async fn test_sync_discovery_sources_skips_unchanged_and_rejects_stale_build() {
+    use galax_discovery::DiscoveryQuery;
+    use galax_model::discovery::ServiceInstance;
+
+    fn inst(port: u16) -> ServiceInstance {
+        ServiceInstance {
+            instance_id: format!("127.0.0.1#{port}#svc"),
+            service_name: "svc".to_string(),
+            ip: "127.0.0.1".to_string(),
+            port,
+            metadata: HashMap::new(),
+            weight: 100,
+            sni_host: None,
+        }
+    }
+
+    let lb = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
+    let s1 = DiscoveryConfig::Static {
+        id: "s1".to_string(),
+        enabled: true,
+        services: HashMap::from([("svc-a".to_string(), vec![inst(18081)])]),
+    };
+    let config_v1 = RuntimeConfig {
+        discovery_sources: vec![s1.clone()],
+        ..Default::default()
+    };
+    let gw = Gateway::new(lb, config_v1.clone(), TimeoutConfig::default(), None).unwrap();
+    gw.apply_dynamic(Arc::new(config_v1), 1).await.unwrap();
+
+    // 仅新增 s2 时，s1 配置未变，同步应保留 s1 且加入 s2
+    let s2 = DiscoveryConfig::Static {
+        id: "s2".to_string(),
+        enabled: true,
+        services: HashMap::from([("svc-b".to_string(), vec![inst(18082)])]),
+    };
+    let config_v2 = RuntimeConfig {
+        discovery_sources: vec![s1.clone(), s2],
+        ..Default::default()
+    };
+    gw.apply_dynamic(Arc::new(config_v2), 2).await.unwrap();
+    let composite = gw.discovery_client();
+    let ids = composite.client_ids();
+    assert!(ids.contains(&"s1".to_string()));
+    assert!(ids.contains(&"s2".to_string()));
+
+    // 模拟过时的旧构建结果试图提交：s1 已被更新为 18099，旧 18081 构建不得覆写
+    let s1_new = DiscoveryConfig::Static {
+        id: "s1".to_string(),
+        enabled: true,
+        services: HashMap::from([("svc-a".to_string(), vec![inst(18099)])]),
+    };
+    let config_v3 = RuntimeConfig {
+        discovery_sources: vec![s1_new],
+        ..Default::default()
+    };
+    gw.apply_dynamic(Arc::new(config_v3), 3).await.unwrap();
+
+    let stale_client = galax_discovery::build_discovery_client_from_config(&s1)
+        .await
+        .unwrap();
+    gw.commit_built_discovery_client("s1", &s1, stale_client)
+        .await;
+
+    let insts_a = composite.get_instances("svc-a").await.unwrap();
+    assert!(
+        insts_a.iter().any(|i| i.port == 18099) && !insts_a.iter().any(|i| i.port == 18081),
+        "过时构建结果不得覆写当前快照中的最新发现源"
+    );
+}
