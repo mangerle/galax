@@ -123,6 +123,27 @@ impl ProxyCtx {
         self.resolved_lb = Some(lb);
     }
 
+    /// 获取当前请求生效的负载均衡器只读引用。
+    ///
+    /// # 设计原理（Why）
+    /// 常规热路径下，请求已在路由阶段锚定 `generation` 与 `matched_entry.payload.service_slot`，
+    /// 直接通过槽位索引借用 `&ServiceLoadBalancer` 可彻底消除每请求 `Arc::clone/drop`
+    /// 引发的多核原子引用计数缓存行乒乓；仅在懒加载回退、watch 已关闭或无槽位（如 MCP）
+    /// 时才回落读取 `resolved_lb`。
+    #[inline]
+    pub fn active_lb(&self) -> Option<&ServiceLoadBalancer> {
+        if let Some(lb) = self.resolved_lb.as_deref() {
+            return Some(lb);
+        }
+        let slot = self.matched_entry.as_ref()?.payload.service_slot?;
+        self.generation
+            .as_deref()?
+            .service_policy_by_slot(slot)?
+            .lb
+            .lb
+            .as_deref()
+    }
+
     #[inline]
     pub fn failed_instances(&self) -> &[String] {
         self.cold

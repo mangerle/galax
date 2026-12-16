@@ -210,7 +210,8 @@ impl ProxyEngine {
         session: &Session,
         ctx: &mut ProxyCtx,
     ) -> Option<Arc<RouteEntry<CompiledRoute>>> {
-        let state = self.state.load_full();
+        // 先无原子写借用快照执行匹配，仅在命中路由后再 Arc::clone 锚定，消除 404 风暴全局原子写
+        let state = self.state.load();
         let req_header = session.req_header();
         let path = req_header.uri.path();
         let method = req_header.method.as_str();
@@ -236,7 +237,7 @@ impl ProxyEngine {
             (entry, Some((state.mcp.clone(), endpoint)))
         };
 
-        ctx.set_generation(state);
+        ctx.set_generation(Arc::clone(&state));
         if let Some((mcp_snapshot, endpoint)) = mcp_dispatch {
             ctx.set_mcp_dispatch(mcp_snapshot, endpoint);
         }

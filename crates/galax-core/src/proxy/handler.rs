@@ -9,7 +9,7 @@ use pingora::upstreams::peer::HttpPeer;
 
 use crate::ProxyCtx;
 use crate::engine::{CompiledRoute, GatewayGeneration, RouteExecutor};
-use galax_model::UpstreamTarget;
+use galax_model::{UpstreamProtocol, UpstreamTarget};
 use galax_router::RouteEntry;
 
 use super::plugin_runner::{RequestPluginOutcome, run_request_body_filters};
@@ -210,42 +210,77 @@ impl RouteExecutor {
         session: &mut Session,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<Box<HttpPeer>> {
-        let matched_entry = ctx
-            .matched_entry
-            .clone()
-            .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
-        let route = &matched_entry.route;
+        enum TargetKind {
+            LoadBalance {
+                is_tls: bool,
+                protocol: UpstreamProtocol,
+            },
+            Direct {
+                is_tls: bool,
+                protocol: UpstreamProtocol,
+            },
+        }
 
-        let is_tls = route.target.is_tls();
-        let (socket_addr, sni_domain, protocol) = match &route.target {
-            UpstreamTarget::LoadBalance {
-                service_name,
+        let (target_kind, is_tls, is_ws, timeout_slot, service_slot) = {
+            let matched = ctx
+                .matched_entry
+                .as_ref()
+                .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
+            let route = &matched.route;
+            let kind = match &route.target {
+                UpstreamTarget::LoadBalance {
+                    is_tls, protocol, ..
+                } => TargetKind::LoadBalance {
+                    is_tls: *is_tls,
+                    protocol: *protocol,
+                },
+                UpstreamTarget::Direct {
+                    is_tls, protocol, ..
+                } => TargetKind::Direct {
+                    is_tls: *is_tls,
+                    protocol: *protocol,
+                },
+                UpstreamTarget::Mcp => {
+                    return Err(pingora::Error::new_str(
+                        proxy_err::MCP_ROUTE_DIRECT_PROXY_FORBIDDEN,
+                    ));
+                }
+            };
+            (
+                kind,
+                route.target.is_tls(),
+                route.target.is_ws(),
+                matched.payload.timeout_slot,
+                matched.payload.service_slot,
+            )
+        };
+
+        let (socket_addr, sni_domain, protocol) = match target_kind {
+            TargetKind::LoadBalance {
                 is_tls: lb_tls,
                 protocol: lb_proto,
             } => {
                 engine
-                    .select_lb_peer(session, ctx, service_name, *lb_tls, *lb_proto)
+                    .select_matched_lb_peer(session, ctx, lb_tls, lb_proto)
                     .await?
             }
-            UpstreamTarget::Direct {
-                host,
+            TargetKind::Direct {
                 is_tls: dir_tls,
                 protocol: dir_proto,
             } => {
-                if let Some(ref precompiled) = matched_entry.payload.direct_target {
+                let matched = ctx
+                    .matched_entry
+                    .as_ref()
+                    .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
+                if let Some(ref precompiled) = matched.payload.direct_target {
                     engine
-                        .resolve_direct_peer_compiled(precompiled, *dir_tls, *dir_proto)
+                        .resolve_direct_peer_compiled(precompiled, dir_tls, dir_proto)
                         .await?
+                } else if let UpstreamTarget::Direct { host, .. } = &matched.route.target {
+                    engine.resolve_direct_peer(host, dir_tls, dir_proto).await?
                 } else {
-                    engine
-                        .resolve_direct_peer(host, *dir_tls, *dir_proto)
-                        .await?
+                    return Err(pingora::Error::new_str(proxy_err::ROUTE_MISSING));
                 }
-            }
-            UpstreamTarget::Mcp => {
-                return Err(pingora::Error::new_str(
-                    proxy_err::MCP_ROUTE_DIRECT_PROXY_FORBIDDEN,
-                ));
             }
         };
 
@@ -254,20 +289,19 @@ impl RouteExecutor {
             socket_addr, is_tls, sni_domain, protocol
         );
         let mut peer = HttpPeer::new(socket_addr, is_tls, sni_domain);
-        let fallback_state;
-        let state = match ctx.generation() {
+        let fallback_guard;
+        let state: &GatewayGeneration = match ctx.generation() {
             Some(snapshot) => snapshot,
             None => {
-                fallback_state = engine.state.load_full();
-                &fallback_state
+                fallback_guard = engine.state.load();
+                &fallback_guard
             }
         };
-        let is_ws = route.target.is_ws();
-        let peer_policy = if let Some(timeout_slot) = matched_entry.payload.timeout_slot
+        let peer_policy = if let Some(timeout_slot) = timeout_slot
             && let Some(compiled) = state.route_timeout_policy_by_slot(timeout_slot)
         {
             compiled.for_protocol(protocol, is_ws)
-        } else if let Some(service_slot) = matched_entry.payload.service_slot
+        } else if let Some(service_slot) = service_slot
             && let Some(svc) = state.service_policy_by_slot(service_slot)
         {
             svc.peer_policy_for(protocol, is_ws)

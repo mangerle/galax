@@ -74,7 +74,7 @@ impl ProxyEngine {
             }
         }
 
-        if let Some(lb) = ctx.resolved_lb()
+        if let Some(lb) = ctx.active_lb()
             && let Some(inst) = ctx.plugin.target_instance()
         {
             let ok = e.is_none() && ctx.plugin.upstream_status().is_none_or(|s| s < 500);
@@ -192,7 +192,7 @@ impl ProxyEngine {
         if ctx.upstream_retry_count < MAX_CONNECT_RETRIES
             && let Some(inst) = ctx.plugin.take_target_instance()
         {
-            if let Some(lb) = ctx.resolved_lb() {
+            if let Some(lb) = ctx.active_lb() {
                 lb.record_passive_outcome(&inst.instance_id, false);
             }
             ctx.release_target_instance();

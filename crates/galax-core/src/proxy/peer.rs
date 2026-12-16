@@ -6,7 +6,7 @@ use pingora::proxy::Session;
 use pingora::upstreams::peer::HttpPeer;
 
 use galax_lb::{CompiledBackendSet, LbNode, LbPolicy, ServiceLoadBalancer};
-use galax_model::{TimeoutConfig, UpstreamProtocol};
+use galax_model::{TimeoutConfig, UpstreamProtocol, UpstreamTarget};
 use galax_plugin::{PeerCandidateSelection, PeerCandidates, PluginPhase};
 
 use super::ProxyCtx;
@@ -16,7 +16,15 @@ use super::timeout::{
     resolve_connect_timeout, resolve_idle_timeout, resolve_read_timeout, resolve_tcp_keepalive,
     resolve_write_timeout,
 };
-use crate::engine::ProxyEngine;
+use crate::engine::{GatewayGeneration, ProxyEngine};
+
+/// 零原子写快路径选点结果。
+enum ActivePickResult {
+    /// 无需过滤/重试，已完成单次选点。
+    Picked((Arc<LbNode>, bool)),
+    /// 需要插件过滤或失败节点排除，已提取不可变后端视图（释放对 LB 的借用）。
+    NeedFilter(Arc<CompiledBackendSet>),
+}
 
 /// 将已选节点解析为可直接用于 Pingora 的 SocketAddr。
 fn peer_socket_addr(node: &LbNode, is_tls: bool) -> pingora::Result<SocketAddr> {
@@ -46,6 +54,43 @@ impl ProxyEngine {
         ctx.route_executor().upstream_peer(self, session, ctx).await
     }
 
+    /// 为已命中普通 HTTP 负载均衡路由的请求选点。
+    ///
+    /// 直接从 `ctx.matched_entry` 读取服务名与槽位，避免调用方为规避借用冲突克隆 `Arc<RouteEntry>`。
+    pub(crate) async fn select_matched_lb_peer(
+        &self,
+        session: &mut Session,
+        ctx: &mut ProxyCtx,
+        is_tls: bool,
+        protocol: UpstreamProtocol,
+    ) -> pingora::Result<(SocketAddr, String, UpstreamProtocol)> {
+        let (node, track_conns) = self.pick_lb_node_for_matched_route(session, ctx).await?;
+        let (socket_addr, sni) = {
+            let service_name = ctx
+                .matched_entry
+                .as_ref()
+                .and_then(|entry| match &entry.route.target {
+                    UpstreamTarget::LoadBalance { service_name, .. } => Some(service_name.as_str()),
+                    _ => None,
+                })
+                .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
+            let socket_addr = peer_socket_addr(&node, is_tls)?;
+            debug!(
+                "成功挑选微服务 [{}] 后端实例: {}",
+                service_name, socket_addr
+            );
+            let sni = peer_sni(&node, service_name, is_tls);
+            (socket_addr, sni)
+        };
+        let guard = if track_conns {
+            Some(node.acquire_in_flight())
+        } else {
+            None
+        };
+        ctx.bind_target_instance(node.instance.clone(), guard);
+        Ok((socket_addr, sni, protocol))
+    }
+
     pub(crate) async fn select_lb_peer(
         &self,
         session: &mut Session,
@@ -54,26 +99,133 @@ impl ProxyEngine {
         is_tls: bool,
         protocol: UpstreamProtocol,
     ) -> pingora::Result<(SocketAddr, String, UpstreamProtocol)> {
+        let (node, track_conns) = self.pick_lb_node(session, ctx, service_name).await?;
+        self.finalize_selected_peer(ctx, node, track_conns, service_name, is_tls, protocol)
+    }
+
+    /// 针对已命中路由的选点：优先通过 `ctx.active_lb()` 零原子写借用预绑定 LB，仅回退时异步懒加载。
+    async fn pick_lb_node_for_matched_route(
+        &self,
+        session: &mut Session,
+        ctx: &mut ProxyCtx,
+    ) -> pingora::Result<(Arc<LbNode>, bool)> {
         let has_peer_filter = ctx
             .plugins()
             .is_some_and(|plugins| plugins.has_upstream_peer_filters());
         let has_failed_exclusions = !ctx.failed_instances().is_empty();
 
-        let (node, track_conns) = if has_peer_filter || has_failed_exclusions {
-            let policy = self.resolve_lb_binding(ctx, service_name).await?;
-            let lb = ctx
-                .resolved_lb()
-                .cloned()
-                .ok_or_else(|| pingora::Error::new_str(proxy_err::LOAD_BALANCER_ERROR))?;
-            self.select_filtered_peer(session, ctx, &lb, policy).await?
-        } else {
-            let policy = self.resolve_lb_binding(ctx, service_name).await?;
-            let lb = ctx
-                .resolved_lb()
-                .ok_or_else(|| pingora::Error::new_str(proxy_err::LOAD_BALANCER_ERROR))?;
-            self.select_primary_peer(ctx, lb, policy)?
-        };
+        // 快路径：直接借用 ctx.active_lb()，全程零 Arc::clone 与原子引用计数写
+        if let Some(pick_result) =
+            self.try_pick_from_active_lb(ctx, has_peer_filter || has_failed_exclusions)?
+        {
+            return match pick_result {
+                ActivePickResult::Picked(result) => Ok(result),
+                ActivePickResult::NeedFilter(compiled) => {
+                    self.select_filtered_peer_from_compiled(session, ctx, &compiled)
+                }
+            };
+        }
 
+        // 慢路径：预绑定 LB 缺失或 watch 已关闭，提取服务名并异步解析写入 resolved_lb
+        let service_name = ctx
+            .matched_entry
+            .as_ref()
+            .and_then(|entry| match &entry.route.target {
+                UpstreamTarget::LoadBalance { service_name, .. } => Some(service_name.clone()),
+                _ => None,
+            })
+            .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
+        self.pick_lb_node_slow(
+            session,
+            ctx,
+            &service_name,
+            has_peer_filter || has_failed_exclusions,
+        )
+        .await
+    }
+
+    /// 针对显式传入 `service_name` 的选点（如 MCP 数据面转发）。
+    async fn pick_lb_node(
+        &self,
+        session: &mut Session,
+        ctx: &mut ProxyCtx,
+        service_name: &str,
+    ) -> pingora::Result<(Arc<LbNode>, bool)> {
+        let has_peer_filter = ctx
+            .plugins()
+            .is_some_and(|plugins| plugins.has_upstream_peer_filters());
+        let has_failed_exclusions = !ctx.failed_instances().is_empty();
+        self.pick_lb_node_slow(
+            session,
+            ctx,
+            service_name,
+            has_peer_filter || has_failed_exclusions,
+        )
+        .await
+    }
+
+    /// 尝试直接从已锚定代际槽位或已缓存 `resolved_lb` 零原子写完成选点或提取候选快照。
+    fn try_pick_from_active_lb(
+        &self,
+        ctx: &ProxyCtx,
+        need_filter: bool,
+    ) -> pingora::Result<Option<ActivePickResult>> {
+        let lb = match ctx.active_lb() {
+            Some(lb) if !lb.is_watch_closed() => lb,
+            _ => return Ok(None),
+        };
+        let policy = ctx
+            .matched_entry
+            .as_ref()
+            .and_then(|entry| entry.payload.service_slot)
+            .and_then(|slot| ctx.generation()?.service_policy_by_slot(slot))
+            .map(|entry| entry.lb.policy)
+            .unwrap_or_else(|| lb.policy());
+
+        if need_filter {
+            let compiled = lb.healthy_nodes_for_policy(policy);
+            Ok(Some(ActivePickResult::NeedFilter(compiled)))
+        } else {
+            let picked = self.select_primary_peer(ctx, lb, policy)?;
+            Ok(Some(ActivePickResult::Picked(picked)))
+        }
+    }
+
+    /// 慢路径选点：先确保 `ctx.resolved_lb` 已绑定有效 LB，再按需过滤或直接选点。
+    async fn pick_lb_node_slow(
+        &self,
+        session: &mut Session,
+        ctx: &mut ProxyCtx,
+        service_name: &str,
+        need_filter: bool,
+    ) -> pingora::Result<(Arc<LbNode>, bool)> {
+        let policy = self.resolve_lb_binding(ctx, service_name).await?;
+        if need_filter {
+            let compiled = {
+                let lb = ctx
+                    .resolved_lb()
+                    .ok_or_else(|| pingora::Error::new_str(proxy_err::LOAD_BALANCER_ERROR))?;
+                lb.healthy_nodes_for_policy(policy)
+            };
+            self.select_filtered_peer_from_compiled(session, ctx, &compiled)
+        } else {
+            let lb = ctx
+                .resolved_lb()
+                .ok_or_else(|| pingora::Error::new_str(proxy_err::LOAD_BALANCER_ERROR))?;
+            self.select_primary_peer(ctx, lb, policy)
+        }
+    }
+
+    /// 组装最终上游目标并绑定在途连接守卫。
+    fn finalize_selected_peer(
+        &self,
+        ctx: &mut ProxyCtx,
+        node: Arc<LbNode>,
+        track_conns: bool,
+        service_name: &str,
+        is_tls: bool,
+        protocol: UpstreamProtocol,
+    ) -> pingora::Result<(SocketAddr, String, UpstreamProtocol)> {
         let socket_addr = peer_socket_addr(&node, is_tls)?;
         debug!(
             "成功挑选微服务 [{}] 后端实例: {}",
@@ -91,7 +243,7 @@ impl ProxyEngine {
         Ok((socket_addr, sni, protocol))
     }
 
-    /// 解析并缓存当前请求应使用的负载均衡器与代际固定策略，供选点、重试与被动健康检查复用。
+    /// 解析并缓存当前请求应使用的负载均衡器与代际固定策略，供慢路径与无槽位路径（如 MCP）使用。
     async fn resolve_lb_binding(
         &self,
         ctx: &mut ProxyCtx,
@@ -103,12 +255,12 @@ impl ProxyEngine {
             .and_then(|entry| entry.payload.service_slot);
         let need_prebound = ctx.resolved_lb().is_none_or(|lb| lb.is_watch_closed());
         let (prebound_lb, policy) = {
-            let fallback_state;
-            let state = match ctx.generation() {
+            let fallback_guard;
+            let state: &GatewayGeneration = match ctx.generation() {
                 Some(snapshot) => snapshot,
                 None => {
-                    fallback_state = self.state.load_full();
-                    &fallback_state
+                    fallback_guard = self.state.load();
+                    &fallback_guard
                 }
             };
             match service_slot
@@ -159,16 +311,14 @@ impl ProxyEngine {
             .ok_or_else(|| pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE))
     }
 
-    /// 在插件候选过滤或失败节点排除存在时执行带候选视图的选点。
-    async fn select_filtered_peer(
+    /// 在插件候选过滤或失败节点排除存在时，基于已编译后端快照执行候选过滤与选点。
+    fn select_filtered_peer_from_compiled(
         &self,
         session: &mut Session,
         ctx: &mut ProxyCtx,
-        lb: &ServiceLoadBalancer,
-        policy: LbPolicy,
+        compiled: &CompiledBackendSet,
     ) -> pingora::Result<(Arc<LbNode>, bool)> {
-        let compiled = lb.healthy_nodes_for_policy(policy);
-        let candidates = self.build_peer_candidates(session, ctx, &compiled)?;
+        let candidates = self.build_peer_candidates(session, ctx, compiled)?;
         if candidates.is_empty() {
             return Err(pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE));
         }
@@ -269,12 +419,12 @@ impl ProxyEngine {
             peer.options.alpn = pingora::protocols::tls::ALPN::H2;
         }
 
-        let fallback_state;
+        let fallback_guard;
         let global_timeouts = match ctx.generation() {
             Some(snapshot) => &snapshot.global_timeouts,
             None => {
-                fallback_state = self.state.load_full();
-                &fallback_state.global_timeouts
+                fallback_guard = self.state.load();
+                &fallback_guard.global_timeouts
             }
         };
         peer.options.connection_timeout = Some(resolve_connect_timeout(
