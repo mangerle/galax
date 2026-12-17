@@ -20,6 +20,7 @@
     "src/plugins/antdRegistry.ts",
     "src/utils/configStatusTypes.ts",
     "src/utils/configStatus.ts",
+    "src/utils/configStatusCoordinator.ts",
     "src/utils/staticSiteTypes.ts",
     "src/views/static-site/components/staticSiteForm.ts"
   ]

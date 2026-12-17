@@ -2,6 +2,7 @@ import { defineStore } from 'pinia';
 import { ref } from 'vue';
 import { systemApi } from '../api/console';
 import type { ConfigStatusReport } from '../types/console';
+import { createConfigStatusCoordinator } from '../utils/configStatusCoordinator';
 import { getErrorMessage } from '../utils/request';
 
 /**
@@ -14,32 +15,28 @@ export const useConfigStatusStore = defineStore('configStatus', () => {
   const report = ref<ConfigStatusReport | null>(null);
   const queryError = ref('');
   const loaded = ref(false);
-  let inflight: Promise<void> | null = null;
-
-  async function refresh(): Promise<void> {
-    if (inflight) {
-      return inflight;
+  const coordinator = createConfigStatusCoordinator(
+    () => systemApi.getConfigStatus(),
+    getErrorMessage,
+    {
+      setReport: (next) => {
+        report.value = next;
+      },
+      setQueryError: (message) => {
+        queryError.value = message;
+      },
+      setLoaded: (next) => {
+        loaded.value = next;
+      },
     }
-    inflight = (async () => {
-      try {
-        report.value = await systemApi.getConfigStatus();
-        queryError.value = '';
-      } catch (error) {
-        report.value = null;
-        queryError.value = getErrorMessage(error, '节点配置生效状态查询失败');
-      } finally {
-        loaded.value = true;
-        inflight = null;
-      }
-    })();
-    return inflight;
+  );
+
+  function refresh(): Promise<void> {
+    return coordinator.refresh();
   }
 
   function reset(): void {
-    report.value = null;
-    queryError.value = '';
-    loaded.value = false;
-    inflight = null;
+    coordinator.reset();
   }
 
   return { report, queryError, loaded, refresh, reset };
