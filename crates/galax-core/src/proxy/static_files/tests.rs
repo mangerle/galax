@@ -3,6 +3,7 @@
 use super::*;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 use super::open::{OpenedStaticFile, open_static_file};
 use super::stream::STATIC_CHUNK_SIZE;
@@ -1140,5 +1141,72 @@ async fn custom_not_found_rejects_symlink_escape_and_falls_back_to_json() {
             .windows(b"OUTSIDE-404".len())
             .any(|window| window == b"OUTSIDE-404"),
         "越出站点 root 的自定义 404 页面不得被读取或泄露"
+    );
+}
+
+struct LogCapture;
+
+fn log_records() -> &'static Mutex<Vec<String>> {
+    static RECORDS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    RECORDS.get_or_init(|| {
+        let _ = log::set_boxed_logger(Box::new(LogCapture));
+        log::set_max_level(log::LevelFilter::Warn);
+        Mutex::new(Vec::with_capacity(64))
+    })
+}
+
+impl log::Log for LogCapture {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= log::Level::Warn
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        if let Ok(mut records) = log_records().lock() {
+            records.push(format!("{} {}", record.level(), record.args()));
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+fn count_not_found_warns(site_id: &str) -> usize {
+    log_records()
+        .lock()
+        .expect("读取日志捕获记录失败")
+        .iter()
+        .filter(|message| message.contains(site_id) && message.contains("not_found"))
+        .count()
+}
+
+#[tokio::test]
+async fn missing_custom_not_found_warns_once_at_compile_and_stays_silent_per_request() {
+    let dir = TempDir::new().expect("创建临时目录失败");
+    write_file(dir.path(), "index.html", b"home");
+    log_records().lock().expect("清理日志捕获记录失败").clear();
+    let mut site = static_site_config(dir.path());
+    site.id = "log-storm-site".to_string();
+    site.not_found = Some("errors/absent.html".to_string());
+    let mut config = runtime_config(site);
+    config.routes[0].uri = "static://log-storm-site".to_string();
+    let gateway = gateway_for(config);
+
+    let warns_after_compile = count_not_found_warns("log-storm-site");
+    assert_eq!(
+        warns_after_compile, 1,
+        "不可用的自定义 404 文件仅在代际编译期告警一次"
+    );
+
+    for _ in 0..8 {
+        let (response, _) = send_request(&gateway, "GET", "/missing", &[]).await;
+        assert_eq!(response.status, 404);
+        assert_eq!(response.header("content-type"), Some("application/json"));
+    }
+    assert_eq!(
+        count_not_found_warns("log-storm-site"),
+        warns_after_compile,
+        "重复 404 请求不得在运行期重复输出自定义 404 不可用告警"
     );
 }
