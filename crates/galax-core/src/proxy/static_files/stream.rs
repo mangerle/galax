@@ -94,36 +94,32 @@ fn run_file_stream(
     let mut remaining = content_length;
     while remaining > 0 {
         let want = remaining.min(STATIC_CHUNK_SIZE as u64) as usize;
-        let mut chunk = vec![0u8; want];
-        match file.read(&mut chunk) {
-            Ok(0) => {
-                let _ = chunk_tx.blocking_send(Err(std::io::Error::new(
-                    ErrorKind::UnexpectedEof,
-                    "静态文件实际长度小于待写响应长度",
-                )));
-                return;
-            }
-            Ok(read) => {
-                remaining -= read as u64;
-                chunk.truncate(read);
-                let is_last = remaining == 0;
-                if chunk_tx
-                    .blocking_send(Ok(StreamChunk {
-                        data: Bytes::from(chunk),
-                        is_last,
-                    }))
-                    .is_err()
-                {
-                    return;
-                }
-                if is_last {
-                    return;
-                }
-            }
-            Err(error) => {
-                let _ = chunk_tx.blocking_send(Err(error));
-                return;
-            }
+        // 预分配目标容量后由标准库 `read_to_end` 直接填充，避免每块 vec![0; want] 的零初始化。
+        let mut chunk = Vec::with_capacity(want);
+        if let Err(error) = (&mut file).take(want as u64).read_to_end(&mut chunk) {
+            let _ = chunk_tx.blocking_send(Err(error));
+            return;
+        }
+        if chunk.len() < want {
+            let _ = chunk_tx.blocking_send(Err(std::io::Error::new(
+                ErrorKind::UnexpectedEof,
+                "静态文件实际长度小于待写响应长度",
+            )));
+            return;
+        }
+        remaining -= chunk.len() as u64;
+        let is_last = remaining == 0;
+        if chunk_tx
+            .blocking_send(Ok(StreamChunk {
+                data: Bytes::from(chunk),
+                is_last,
+            }))
+            .is_err()
+        {
+            return;
+        }
+        if is_last {
+            return;
         }
     }
 }
