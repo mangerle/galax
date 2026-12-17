@@ -40,9 +40,15 @@
       </a-row>
     </div>
     <div style="margin-top: 8px">
-      <span class="add-param-btn" @click="addMockHeader">
-        <PlusOutlined style="margin-right: 4px" />添加响应头
-      </span>
+      <a-button
+            type="dashed"
+            block
+            class="add-rule-button"
+            @click="addMockHeader"
+          >
+            <template #icon><PlusOutlined /></template>
+            添加响应头
+          </a-button>
     </div>
     <a-form-item label="响应延迟" style="margin-top: 16px">
       <a-radio-group v-model:value="formState.delay_mode" button-style="solid" @change="syncFormToYaml" style="width: 100%">
@@ -208,16 +214,5 @@ const removeMockHeader = (index: number) => {
   margin-bottom: 8px;
 }
 
-.add-param-btn {
-  color: #1890ff;
-  cursor: pointer;
-  font-size: 14px;
-  display: inline-flex;
-  align-items: center;
-  user-select: none;
-}
 
-.add-param-btn:hover {
-  color: #40a9ff;
-}
 </style>

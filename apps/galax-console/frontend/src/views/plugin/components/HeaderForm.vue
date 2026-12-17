@@ -40,9 +40,15 @@
       </a-row>
     </div>
     <div style="margin-top: 8px">
-      <span class="add-param-btn" @click="addHeaderRule">
-        <PlusOutlined style="margin-right: 4px" />添加修饰规则
-      </span>
+      <a-button
+            type="dashed"
+            block
+            class="add-rule-button"
+            @click="addHeaderRule"
+          >
+            <template #icon><PlusOutlined /></template>
+            添加修饰规则
+          </a-button>
     </div>
   </div>
 </template>
@@ -151,16 +157,5 @@ const removeHeaderRule = (index: number) => {
   margin-bottom: 8px;
 }
 
-.add-param-btn {
-  color: #1890ff;
-  cursor: pointer;
-  font-size: 14px;
-  display: inline-flex;
-  align-items: center;
-  user-select: none;
-}
 
-.add-param-btn:hover {
-  color: #40a9ff;
-}
 </style>

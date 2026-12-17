@@ -40,9 +40,15 @@
       </a-row>
     </div>
     <div style="margin-top: 8px">
-      <span class="add-param-btn" @click="addAppSecretItem">
-        <PlusOutlined style="margin-right: 4px" />添加秘钥项
-      </span>
+      <a-button
+            type="dashed"
+            block
+            class="add-rule-button"
+            @click="addAppSecretItem"
+          >
+            <template #icon><PlusOutlined /></template>
+            添加秘钥项
+          </a-button>
     </div>
   </div>
 </template>
@@ -158,16 +164,5 @@ const removeAppSecretItem = (index: number) => {
   margin-bottom: 8px;
 }
 
-.add-param-btn {
-  color: #1890ff;
-  cursor: pointer;
-  font-size: 14px;
-  display: inline-flex;
-  align-items: center;
-  user-select: none;
-}
 
-.add-param-btn:hover {
-  color: #40a9ff;
-}
 </style>

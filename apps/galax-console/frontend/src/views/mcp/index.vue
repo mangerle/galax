@@ -64,7 +64,9 @@
       <template #bodyCell="{ column, record }">
         <!-- 服务 ID 超链接跳转详情 -->
         <template v-if="column.key === 'id'">
-          <a @click="goDetail(record.id)" style="font-weight: bold;">{{ record.id }}</a>
+          <a-button type="link" size="small" class="service-link" @click="goDetail(record.id)">
+            {{ record.id }}
+          </a-button>
         </template>
 
         <!-- 启用状态开关（可直接切换） -->
@@ -297,6 +299,11 @@ onMounted(() => {
 </script>
 
 <style scoped>
+.service-link {
+  padding: 0;
+  font-weight: 600;
+}
+
 .cell-ellipsis {
   display: block;
   overflow: hidden;

@@ -81,9 +81,15 @@
           </a-button>
         </div>
         <div>
-          <span class="add-param-btn" @click="formState.paths.push('')">
-            <PlusOutlined style="margin-right: 4px" />路径
-          </span>
+          <a-button
+            type="dashed"
+            block
+            class="add-rule-button"
+            @click="formState.paths.push('')"
+          >
+            <template #icon><PlusOutlined /></template>
+            路径
+          </a-button>
         </div>
         <a-alert
           v-if="aliasPathHint"
@@ -139,12 +145,15 @@
           </a-row>
         </div>
         <div style="margin-top: 8px">
-          <span
-            class="add-param-btn"
+          <a-button
+            type="dashed"
+            block
+            class="add-rule-button"
             @click="formState.headers.push({ key: '', matchType: 'EQUAL', matchValue: '' })"
           >
-            <PlusOutlined style="margin-right: 4px" />参数
-          </span>
+            <template #icon><PlusOutlined /></template>
+            参数
+          </a-button>
         </div>
       </a-form-item>
 
@@ -178,12 +187,15 @@
           </a-row>
         </div>
         <div style="margin-top: 8px">
-          <span
-            class="add-param-btn"
+          <a-button
+            type="dashed"
+            block
+            class="add-rule-button"
             @click="formState.queries.push({ key: '', matchType: 'EQUAL', matchValue: '' })"
           >
-            <PlusOutlined style="margin-right: 4px" />参数
-          </span>
+            <template #icon><PlusOutlined /></template>
+            参数
+          </a-button>
         </div>
       </a-form-item>
 
@@ -569,11 +581,4 @@ const handleSubmit = async () => {
   border-bottom: none;
 }
 
-.add-param-btn {
-  color: #1890ff;
-  cursor: pointer;
-  font-size: 13px;
-  display: inline-flex;
-  align-items: center;
-}
 </style>

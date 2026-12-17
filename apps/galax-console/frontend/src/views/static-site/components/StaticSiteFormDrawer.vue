@@ -104,9 +104,15 @@
           </a-row>
         </div>
         <div style="margin-top: 8px">
-          <span class="add-rule-btn" @click="formState.cacheRules.push({ prefix: '', value: '' })">
-            <PlusOutlined style="margin-right: 4px" />添加缓存规则
-          </span>
+          <a-button
+            type="dashed"
+            block
+            class="add-rule-button"
+            @click="formState.cacheRules.push({ prefix: '', value: '' })"
+          >
+            <template #icon><PlusOutlined /></template>
+            添加缓存规则
+          </a-button>
         </div>
       </a-form-item>
 
@@ -146,9 +152,15 @@
           </a-row>
         </div>
         <div style="margin-top: 8px">
-          <span class="add-rule-btn" @click="formState.headerRows.push({ name: '', value: '' })">
-            <PlusOutlined style="margin-right: 4px" />添加响应头
-          </span>
+          <a-button
+            type="dashed"
+            block
+            class="add-rule-button"
+            @click="formState.headerRows.push({ name: '', value: '' })"
+          >
+            <template #icon><PlusOutlined /></template>
+            添加响应头
+          </a-button>
         </div>
       </a-form-item>
     </a-form>
@@ -260,11 +272,4 @@ const handleSubmit = () => {
   border-bottom: none;
 }
 
-.add-rule-btn {
-  color: #1890ff;
-  cursor: pointer;
-  font-size: 13px;
-  display: inline-flex;
-  align-items: center;
-}
 </style>

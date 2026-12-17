@@ -98,9 +98,15 @@
     </div>
 
     <div style="margin-top: 8px">
-      <span class="add-param-btn" @click="addOperation">
-        <PlusOutlined style="margin-right: 4px" />添加转换规则
-      </span>
+      <a-button
+            type="dashed"
+            block
+            class="add-rule-button"
+            @click="addOperation"
+          >
+            <template #icon><PlusOutlined /></template>
+            添加转换规则
+          </a-button>
     </div>
   </div>
 </template>
@@ -273,16 +279,5 @@ const removeOperation = (idx: number) => {
   margin-bottom: 8px;
 }
 
-.add-param-btn {
-  color: #1890ff;
-  cursor: pointer;
-  font-size: 14px;
-  display: inline-flex;
-  align-items: center;
-  user-select: none;
-}
 
-.add-param-btn:hover {
-  color: #40a9ff;
-}
 </style>
