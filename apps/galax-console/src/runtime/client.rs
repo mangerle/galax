@@ -238,19 +238,22 @@ impl NodeRuntimeClient {
         })
     }
 
-    /// 向多个节点并发拉取同一运行态接口；集群模式下单节点瞬时失败记录告警并使用其余节点结果。
-    pub(crate) async fn fetch_many<T: DeserializeOwned + Send + 'static>(
+    /// 以有界并发向节点集合查询同一运行态接口，并保证每个目标节点都产出一条结果。
+    ///
+    /// 任务 panic/取消等 `JoinError` 通过任务 ID 映射回对应节点，避免静默丢失节点状态。
+    async fn fetch_many_outcomes<T: DeserializeOwned + Send + 'static>(
         &self,
         nodes: &[NodeRecord],
         path: &str,
         query: &[(String, String)],
-    ) -> anyhow::Result<Vec<T>> {
-        let mut set = tokio::task::JoinSet::new();
-        let mut remaining = nodes.iter();
+    ) -> Vec<(String, anyhow::Result<T>)> {
         let mut results = Vec::with_capacity(nodes.len());
-        let mut errors = Vec::new();
+        let mut tasks = tokio::task::JoinSet::new();
+        let mut task_nodes: HashMap<tokio::task::Id, String> =
+            HashMap::with_capacity(MAX_CONCURRENT_NODE_QUERIES);
+        let mut remaining = nodes.iter();
         loop {
-            while set.len() < MAX_CONCURRENT_NODE_QUERIES {
+            while tasks.len() < MAX_CONCURRENT_NODE_QUERIES {
                 let Some(node) = remaining.next() else {
                     break;
                 };
@@ -258,27 +261,56 @@ impl NodeRuntimeClient {
                 let node = node.clone();
                 let path = path.to_string();
                 let query = query.to_vec();
-                set.spawn(async move {
+                let task_node_id = node.node_id.clone();
+                let mapped_node_id = node.node_id.clone();
+                let handle = tasks.spawn(async move {
                     let query_refs: Vec<(&str, &str)> = query
                         .iter()
                         .map(|(key, value)| (key.as_str(), value.as_str()))
                         .collect();
                     let result = view.request_node_json::<T>(&node, &path, &query_refs).await;
-                    (node.node_id, result)
+                    (task_node_id, result)
                 });
+                task_nodes.insert(handle.id(), mapped_node_id);
             }
-            let Some(joined) = set.join_next().await else {
+            let Some(joined) = tasks.join_next_with_id().await else {
                 break;
             };
             match joined {
-                Ok((_, Ok(value))) => results.push(value),
-                Ok((node_id, Err(error))) => {
-                    log::warn!("查询节点 [{}] 运行态失败: {}", node_id, error);
-                    errors.push(format!("{node_id}: {error}"));
+                Ok((task_id, (node_id, result))) => {
+                    task_nodes.remove(&task_id);
+                    results.push((node_id, result));
                 }
                 Err(error) => {
-                    log::warn!("节点运行态查询任务异常退出: {}", error);
-                    errors.push(format!("join: {error}"));
+                    let node_id = task_nodes
+                        .remove(&error.id())
+                        .unwrap_or_else(|| "<unknown>".to_string());
+                    results.push((
+                        node_id,
+                        Err(anyhow::anyhow!("节点运行态查询任务异常退出: {error}")),
+                    ));
+                }
+            }
+        }
+        results
+    }
+
+    /// 向多个节点并发拉取同一运行态接口；集群模式下单节点瞬时失败记录告警并使用其余节点结果。
+    pub(crate) async fn fetch_many<T: DeserializeOwned + Send + 'static>(
+        &self,
+        nodes: &[NodeRecord],
+        path: &str,
+        query: &[(String, String)],
+    ) -> anyhow::Result<Vec<T>> {
+        let outcomes = self.fetch_many_outcomes::<T>(nodes, path, query).await;
+        let mut results = Vec::with_capacity(outcomes.len());
+        let mut errors = Vec::new();
+        for (node_id, outcome) in outcomes {
+            match outcome {
+                Ok(value) => results.push(value),
+                Err(error) => {
+                    log::warn!("查询节点 [{}] 运行态失败: {}", node_id, error);
+                    errors.push(format!("{node_id}: {error}"));
                 }
             }
         }
@@ -313,36 +345,26 @@ impl NodeRuntimeClient {
         selector: &NodeSelector,
     ) -> anyhow::Result<Vec<NodeConfigApplyStatus>> {
         let nodes = self.resolve_nodes(selector).await?;
-        let capacity = nodes.len();
-        let mut set = tokio::task::JoinSet::new();
-        for node in nodes {
-            let view = self.clone();
-            set.spawn(async move {
-                match view
-                    .request_node_json::<ConfigApplyStatus>(&node, paths::CONFIG_APPLY_STATUS, &[])
-                    .await
-                {
-                    Ok(status) => NodeConfigApplyStatus {
-                        node_id: node.node_id,
-                        status: Some(status),
-                        error: None,
-                    },
-                    Err(error) => {
-                        log::warn!("查询节点 [{}] 配置生效状态失败: {}", node.node_id, error);
-                        NodeConfigApplyStatus {
-                            node_id: node.node_id,
-                            status: None,
-                            error: Some(error.to_string()),
-                        }
-                    }
+        let outcomes = self
+            .fetch_many_outcomes::<ConfigApplyStatus>(&nodes, paths::CONFIG_APPLY_STATUS, &[])
+            .await;
+        let mut results = Vec::with_capacity(outcomes.len());
+        for (node_id, outcome) in outcomes {
+            match outcome {
+                Ok(status) => results.push(NodeConfigApplyStatus {
+                    node_id,
+                    status: Some(status),
+                    error: None,
+                }),
+                Err(error) => {
+                    // 状态查询按 4 秒周期轮询，节点级失败以 debug 记录，避免瞬时故障刷屏告警。
+                    log::debug!("查询节点 [{}] 配置生效状态失败: {}", node_id, error);
+                    results.push(NodeConfigApplyStatus {
+                        node_id,
+                        status: None,
+                        error: Some(error.to_string()),
+                    });
                 }
-            });
-        }
-        let mut results = Vec::with_capacity(capacity);
-        while let Some(joined) = set.join_next().await {
-            match joined {
-                Ok(item) => results.push(item),
-                Err(error) => log::warn!("节点配置生效状态查询任务异常退出: {}", error),
             }
         }
         results.sort_by(|left, right| left.node_id.cmp(&right.node_id));
@@ -771,5 +793,144 @@ mod tests {
             1,
             "短时内节点列表查询应复用缓存"
         );
+    }
+
+    fn minimal_status_json() -> serde_json::Value {
+        serde_json::json!({
+            "state": "applied",
+            "lifecycle": "ready",
+            "activeGeneration": 1,
+            "activeRevision": 0,
+            "activeRoutesCount": 0,
+            "failureCount": 0
+        })
+    }
+
+    async fn register_node(store: &MemoryAdminStore, node_id: &str, port: u16) {
+        store
+            .upsert_node_heartbeat(
+                NodeRegistration {
+                    node_id: node_id.to_string(),
+                    api_url: format!("http://127.0.0.1:{port}"),
+                    version: "1.0.0".to_string(),
+                    started_at: 1,
+                    metadata: String::new(),
+                },
+                now_secs_i64(),
+            )
+            .await
+            .expect("写入节点心跳应成功");
+    }
+
+    #[tokio::test]
+    pub(crate) async fn config_apply_status_preserves_per_node_errors() {
+        let ok_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("测试节点端口应绑定成功");
+        let ok_addr = ok_listener.local_addr().expect("应能读取监听地址");
+        let ok_server = tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                paths::CONFIG_APPLY_STATUS,
+                get(|| async { axum::Json(minimal_status_json()) }),
+            );
+            let _ = axum::serve(ok_listener, app).await;
+        });
+
+        let bad_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("失败节点端口应绑定成功");
+        let bad_addr = bad_listener.local_addr().expect("应能读取监听地址");
+        let bad_server = tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                paths::CONFIG_APPLY_STATUS,
+                get(|| async {
+                    (
+                        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                        axum::Json(serde_json::json!({"error": "node broken"})),
+                    )
+                }),
+            );
+            let _ = axum::serve(bad_listener, app).await;
+        });
+
+        let admin_store = Arc::new(MemoryAdminStore::new());
+        register_node(&admin_store, "node-a", ok_addr.port()).await;
+        register_node(&admin_store, "node-b", bad_addr.port()).await;
+        let view =
+            NodeRuntimeClient::new(admin_store, String::new().into()).expect("构造远程视图应成功");
+
+        let statuses = view
+            .config_apply_status(&NodeSelector::Cluster)
+            .await
+            .expect("集群状态查询应成功");
+        assert_eq!(statuses.len(), 2, "每个目标节点都必须产出一条状态结果");
+        assert_eq!(statuses[0].node_id, "node-a");
+        assert!(statuses[0].status.is_some());
+        assert!(statuses[0].error.is_none());
+        assert_eq!(statuses[1].node_id, "node-b");
+        assert!(statuses[1].status.is_none());
+        assert!(
+            statuses[1]
+                .error
+                .as_deref()
+                .is_some_and(|message| message.contains("node broken")),
+            "失败节点应保留可读错误原因"
+        );
+
+        ok_server.abort();
+        bad_server.abort();
+    }
+
+    #[tokio::test]
+    pub(crate) async fn config_apply_status_bounds_cluster_fanout() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let route_active = active.clone();
+        let route_peak = peak.clone();
+        let app = axum::Router::new().route(
+            paths::CONFIG_APPLY_STATUS,
+            get(move || {
+                let active = route_active.clone();
+                let peak = route_peak.clone();
+                async move {
+                    let current = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(current, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    axum::Json(minimal_status_json())
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("测试节点端口应绑定成功");
+        let addr = listener.local_addr().expect("应能读取监听地址");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let admin_store = Arc::new(MemoryAdminStore::new());
+        for index in 0..24 {
+            register_node(&admin_store, &format!("node-{index:02}"), addr.port()).await;
+        }
+        let view =
+            NodeRuntimeClient::new(admin_store, String::new().into()).expect("构造远程视图应成功");
+        let statuses = view
+            .config_apply_status(&NodeSelector::Cluster)
+            .await
+            .expect("集群状态查询应成功");
+        assert_eq!(statuses.len(), 24);
+        assert!(statuses.iter().all(|node| node.status.is_some()));
+        assert!(
+            peak.load(Ordering::SeqCst) <= MAX_CONCURRENT_NODE_QUERIES,
+            "集群扇出并发不得超过上限 {}，实际 {}",
+            MAX_CONCURRENT_NODE_QUERIES,
+            peak.load(Ordering::SeqCst)
+        );
+
+        server.abort();
     }
 }
