@@ -208,7 +208,7 @@ fn count_not_found_warns(site_id: &str) -> usize {
 }
 
 #[tokio::test]
-async fn missing_custom_not_found_warns_once_at_compile_and_stays_silent_per_request() {
+async fn missing_custom_not_found_warns_once_at_runtime_and_stays_silent_per_request() {
     let dir = TempDir::new().expect("创建临时目录失败");
     write_file(dir.path(), "index.html", b"home");
     log_records().lock().expect("清理日志捕获记录失败").clear();
@@ -219,10 +219,10 @@ async fn missing_custom_not_found_warns_once_at_compile_and_stays_silent_per_req
     config.routes[0].uri = "static://log-storm-site".to_string();
     let gateway = gateway_for(config);
 
-    let warns_after_compile = count_not_found_warns("log-storm-site");
     assert_eq!(
-        warns_after_compile, 1,
-        "不可用的自定义 404 文件仅在代际编译期告警一次"
+        count_not_found_warns("log-storm-site"),
+        0,
+        "站点编译阶段不再额外探测自定义 404 文件系统可用性"
     );
 
     for _ in 0..8 {
@@ -232,7 +232,7 @@ async fn missing_custom_not_found_warns_once_at_compile_and_stays_silent_per_req
     }
     assert_eq!(
         count_not_found_warns("log-storm-site"),
-        warns_after_compile,
-        "重复 404 请求不得在运行期重复输出自定义 404 不可用告警"
+        1,
+        "不可用的自定义 404 文件仅在运行期首次打开失败时告警一次，重复请求保持静默"
     );
 }

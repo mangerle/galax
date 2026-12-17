@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use galax_model::PrecompressedEncoding;
 use http::header::{HeaderName, HeaderValue};
@@ -118,6 +119,8 @@ pub(crate) struct StaticSiteRuntime {
     verify_open_fd_path: bool,
     #[cfg(target_os = "linux")]
     root_dir: Option<std::fs::File>,
+    /// 自定义 404 文件运行期首次打开失败告警标记，避免配置探测重复 IO 与日志风暴。
+    not_found_warned: AtomicBool,
 }
 
 impl StaticSiteRuntime {
@@ -136,6 +139,7 @@ impl StaticSiteRuntime {
             verify_open_fd_path: init.verify_open_fd_path,
             #[cfg(target_os = "linux")]
             root_dir: init.root_dir,
+            not_found_warned: AtomicBool::new(false),
         }
     }
 
@@ -193,6 +197,19 @@ impl StaticSiteRuntime {
     /// 按声明顺序返回首个前缀命中的 Cache-Control 响应头值。
     pub(crate) fn cache_control_for(&self, relative_path: &str) -> Option<&HeaderValue> {
         self.cache_control.match_path(relative_path)
+    }
+
+    /// 自定义 404 文件运行期首次打开失败时输出一次告警（原子交换保证每代际仅一条日志）。
+    pub(crate) fn warn_not_found_unavailable_once(&self) {
+        if !self.not_found_warned.swap(true, Ordering::Relaxed)
+            && let Some(relative) = self.not_found()
+        {
+            log::warn!(
+                "静态站点 [{}] 配置的 not_found 文件 [{}] 不存在、不是普通文件或越出站点根目录，404 时将回退标准 JSON 响应",
+                self.id(),
+                relative
+            );
+        }
     }
 }
 

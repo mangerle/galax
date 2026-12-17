@@ -3,21 +3,42 @@
     <PageHeader title="静态站点">
       <template #extra>
         <a-button type="primary" @click="showCreateDrawer">新增静态站点</a-button>
-        <RefreshButton :loading="loading" @click="fetchSites" />
       </template>
     </PageHeader>
+
+    <FilterBar
+      :refresh-loading="loading"
+      @search="handleSearch"
+      @reset="handleReset"
+      @refresh="fetchSites"
+    >
+      <a-form layout="vertical" @submit.prevent="handleSearch">
+        <a-row :gutter="[16, 12]">
+          <a-col :xs="24" :sm="12" :lg="8">
+            <a-form-item label="关键字">
+              <a-input
+                v-model:value="keyword"
+                placeholder="站点 ID / 根目录 / 首页文件"
+                allow-clear
+                @pressEnter="handleSearch"
+              />
+            </a-form-item>
+          </a-col>
+        </a-row>
+      </a-form>
+    </FilterBar>
 
     <LoadFailure v-if="loadError" :message="loadError" @retry="fetchSites" />
     <a-table
       v-else
       :loading="loading"
-      :dataSource="dataSource"
+      :dataSource="filteredDataSource"
       :columns="columns"
       rowKey="id"
       size="middle"
       :scroll="{ x: 960 }"
       bordered
-      :pagination="false"
+      :pagination="tablePagination"
     >
       <template #bodyCell="{ column, record }">
         <template v-if="column.key === 'root'">
@@ -69,7 +90,7 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, ref } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import { message } from 'ant-design-vue';
 import { staticSiteApi } from '../../api/console';
 import { useConfigStatusStore } from '../../stores/configStatus';
@@ -77,7 +98,7 @@ import { getErrorMessage } from '../../utils/request';
 import type { StaticSiteConfig } from '../../types/console';
 import StaticSiteFormDrawer from './components/StaticSiteFormDrawer.vue';
 import PageHeader from '../../components/PageHeader.vue';
-import RefreshButton from '../../components/RefreshButton.vue';
+import FilterBar from '../../components/FilterBar.vue';
 import LoadFailure from '../../components/LoadFailure.vue';
 
 const configStatusStore = useConfigStatusStore();
@@ -85,6 +106,8 @@ const loading = ref(false);
 const loadError = ref('');
 const submitting = ref(false);
 const dataSource = ref<StaticSiteConfig[]>([]);
+const keyword = ref('');
+const appliedKeyword = ref('');
 const drawerVisible = ref(false);
 const drawerMode = ref<'add' | 'edit'>('add');
 const editingId = ref('');
@@ -99,6 +122,33 @@ const columns = [
   { title: '缓存规则', key: 'cacheRules', width: 100 },
   { title: '操作', key: 'action', width: 140, fixed: 'right' },
 ];
+
+const tablePagination = {
+  defaultPageSize: 20,
+  showSizeChanger: true,
+  pageSizeOptions: ['10', '20', '50', '100'],
+  hideOnSinglePage: true,
+};
+
+const filteredDataSource = computed(() => {
+  const query = appliedKeyword.value.trim().toLowerCase();
+  if (!query) return dataSource.value;
+  return dataSource.value.filter((site) => {
+    const id = (site.id ?? '').toLowerCase();
+    const root = (site.root ?? '').toLowerCase();
+    const index = (site.index ?? '').toLowerCase();
+    return id.includes(query) || root.includes(query) || index.includes(query);
+  });
+});
+
+const handleSearch = () => {
+  appliedKeyword.value = keyword.value;
+};
+
+const handleReset = () => {
+  keyword.value = '';
+  appliedKeyword.value = '';
+};
 
 const fetchSites = async () => {
   loading.value = true;

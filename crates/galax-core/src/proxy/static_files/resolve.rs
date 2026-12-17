@@ -424,24 +424,17 @@ pub(super) fn open_not_found_sync(
                 payload,
                 stat,
             }),
-            Err(error) => {
-                log::debug!(
-                    "静态站点 [{}] 预读自定义 404 文件 [{}] 失败，回退标准 404: {}",
-                    site.id(),
-                    candidate.display(),
-                    error
-                );
+            Err(_error) => {
+                site.warn_not_found_unavailable_once();
                 None
             }
         },
-        Ok(None) => None,
-        Err(error) => {
-            log::debug!(
-                "静态站点 [{}] 打开自定义 404 文件 [{}] 失败，回退标准 404: {}",
-                site.id(),
-                candidate.display(),
-                error
-            );
+        Ok(None) => {
+            site.warn_not_found_unavailable_once();
+            None
+        }
+        Err(_error) => {
+            site.warn_not_found_unavailable_once();
             None
         }
     }

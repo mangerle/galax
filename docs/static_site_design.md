@@ -62,7 +62,7 @@ routes:
 | `precompressed` | 预压缩编码列表 | 仅 `br` / `gzip`，不允许重复 |
 | `cache_control` | 前缀缓存规则 | 按**最终服务文件相对站点 root 的路径**前缀匹配（目录 index / SPA 回退按实际返回的 index 文件计算）；`value` 为合法响应头值；`prefix` 不得以 `/` 开头或包含点段；首个命中生效，空前缀兜底 |
 | `headers` | 附加响应头 | 头名/头值合法，禁止覆盖框架保留头（`Content-Length`、`Content-Type`、`ETag`、`Cache-Control`、`Vary` 等） |
-| `not_found` | 自定义 404 文件 | 相对路径规则同 `index`；编译期校验可用性并仅告警一次，不可用时回退标准 JSON 404 |
+| `not_found` | 自定义 404 文件 | 相对路径规则同 `index`；编译期不探测文件系统，运行期首次打开不可用时告警一次并回退标准 JSON 404 |
 
 跨实体校验：`validate_routes` 校验所有 `static://<id>` 引用的站点必须存在于
 `static_sites` 中；控制台删除仍被路由引用的站点会返回 `409 Conflict`。
@@ -166,8 +166,9 @@ request_filter
   前缀命中生效；`headers` 附加自定义头。
 - **自定义 404**：命中 `not_found` 文件时以 `404` 状态码返回该文件内容（不参与条件协商、
   Range 与预压缩协商），仅应用站点附加头 `headers`，不应用 `cache_control` 兜底缓存规则，
-  也不附带 `ETag`、`Last-Modified` 及 `Vary: Accept-Encoding`；文件不可用仅在编译期告警一次，
-  运行期静默回退标准 JSON 404，避免每请求告警日志风暴。
+  也不附带 `ETag`、`Last-Modified` 及 `Vary: Accept-Encoding`；编译期不做额外文件系统探测，
+  运行期首次打开不可用时以原子标记告警一次并回退标准 JSON 404，后续请求保持静默，避免重复 IO
+  与每请求告警日志风暴。
 - **受限打开与一致性元数据**：响应前以 `O_NOFOLLOW` 打开目标文件（Unix），Linux 且
   procfs 可用时复核 `/proc/self/fd/<fd>` 真实路径仍位于 root 内；遇到内部符号链接（`ELOOP`）
   时经 `canonicalize` + root 前缀校验再执行受限打开，统一普通文件、预压缩变体与自定义 404
@@ -270,7 +271,7 @@ request_filter
 | 全局 URI 守卫 | `normalize_and_guard_request_uri` 拦截编码斜杠/点段穿越，返回 `400` |
 | 站点路径解析 | percent-decode 后拒绝空字节、反斜杠、`.`、`..` 与点开头隐藏段，统一 `404` |
 | 不可访问语义收敛 | `NotFound` / `NotADirectory` / `PermissionDenied`、符号链接逃逸与打开后 fd 越界复核统一归为 `OpenedStaticFile::Unavailable` 并返回 `404`，避免通过 403/404 差异探测宿主机路径存在性（Nginx 权限错误默认 403，属有意差异） |
-| 文件系统沙箱 | 慢路径解析候选路径（文件、index、预压缩变体、SPA 回退）经 `tokio::fs::canonicalize` 后要求 `starts_with(root)`；快速路径与自定义 404 直接受限打开并依赖平台复核兜底，阻断符号链接逃逸 |
+| 文件系统沙箱 | 统一在单次阻塞任务内完成解析与打开：常规路径优先经 Linux root 目录句柄 `openat2` 相对受限打开；回退路径对候选路径（文件、index、预压缩变体、SPA 回退、自定义 404）经 `canonicalize` 校验 `starts_with(root)` 后执行受限打开，阻断符号链接逃逸 |
 | 受限打开防竞态 | Linux 优先使用 root 目录句柄 `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)` 原子约束路径不出站点 root；回退路径最终文件以 `O_NOFOLLOW` 打开（Unix），procfs 真实探针可用时复核已打开 fd 真实路径仍位于 root 内；Unix 无 fd 复核能力时校验规范化父目录位于 root 内并保留最终段 `O_NOFOLLOW`，非 Unix 平台先规范化完整目标并校验 `starts_with(root)` 后打开规范路径，阻断最终段符号链接越出站点 root |
 | root 编译期校验 | `std::fs::canonicalize(root)` 必须成功、为目录且非根目录 `/`；失败阻止代际发布 |
 | 响应头保护 | 模型与编译期双重校验，禁止 `headers` 覆盖框架控制的响应头 |
