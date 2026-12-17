@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
+use tokio::task::{Id, JoinError, JoinSet};
 
 use super::aggregate::{
     aggregate_metrics, merge_mcp_statuses, merge_mcp_tools, merge_service_names, merge_services,
@@ -56,6 +57,29 @@ pub(crate) struct NodeRuntimeClient {
     metrics_inflight: Arc<Mutex<HashMap<NodeSelector, Arc<tokio::sync::Mutex<()>>>>>,
     /// 按 `NodeSelector` 分组的配置状态刷新 Singleflight 锁。
     config_status_inflight: Arc<Mutex<HashMap<NodeSelector, Arc<tokio::sync::Mutex<()>>>>>,
+}
+
+/// 将 JoinSet 单条完成结果写回结果列表；任务 panic/取消等 JoinError 按任务 ID 映射回目标节点。
+fn record_join_outcome<T>(
+    joined: Result<(Id, (String, anyhow::Result<T>)), JoinError>,
+    task_nodes: &mut HashMap<Id, String>,
+    results: &mut Vec<(String, anyhow::Result<T>)>,
+) {
+    match joined {
+        Ok((task_id, (node_id, result))) => {
+            task_nodes.remove(&task_id);
+            results.push((node_id, result));
+        }
+        Err(error) => {
+            let node_id = task_nodes
+                .remove(&error.id())
+                .unwrap_or_else(|| "<unknown>".to_string());
+            results.push((
+                node_id,
+                Err(anyhow::anyhow!("节点运行态查询任务异常退出: {error}")),
+            ));
+        }
+    }
 }
 
 impl NodeRuntimeClient {
@@ -256,8 +280,8 @@ impl NodeRuntimeClient {
         query: &[(String, String)],
     ) -> Vec<(String, anyhow::Result<T>)> {
         let mut results = Vec::with_capacity(nodes.len());
-        let mut tasks = tokio::task::JoinSet::new();
-        let mut task_nodes: HashMap<tokio::task::Id, String> =
+        let mut tasks = JoinSet::new();
+        let mut task_nodes: HashMap<Id, String> =
             HashMap::with_capacity(MAX_CONCURRENT_NODE_QUERIES);
         let mut remaining = nodes.iter();
         loop {
@@ -284,21 +308,7 @@ impl NodeRuntimeClient {
             let Some(joined) = tasks.join_next_with_id().await else {
                 break;
             };
-            match joined {
-                Ok((task_id, (node_id, result))) => {
-                    task_nodes.remove(&task_id);
-                    results.push((node_id, result));
-                }
-                Err(error) => {
-                    let node_id = task_nodes
-                        .remove(&error.id())
-                        .unwrap_or_else(|| "<unknown>".to_string());
-                    results.push((
-                        node_id,
-                        Err(anyhow::anyhow!("节点运行态查询任务异常退出: {error}")),
-                    ));
-                }
-            }
+            record_join_outcome(joined, &mut task_nodes, &mut results);
         }
         results
     }
@@ -1050,5 +1060,36 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn join_error_maps_back_to_target_node_id() {
+        let mut tasks = JoinSet::new();
+        let handle = tasks.spawn(async {
+            std::future::pending::<(String, anyhow::Result<serde_json::Value>)>().await
+        });
+        let task_id = handle.id();
+        let mut task_nodes = HashMap::with_capacity(1);
+        task_nodes.insert(task_id, "node-cancelled".to_string());
+        tasks.abort_all();
+        let joined = tasks
+            .join_next_with_id()
+            .await
+            .expect("应取得被取消任务的结果");
+        assert!(
+            matches!(&joined, Err(error) if error.is_cancelled()),
+            "被取消任务必须产出 JoinError"
+        );
+
+        let mut results = Vec::with_capacity(1);
+        record_join_outcome::<serde_json::Value>(joined, &mut task_nodes, &mut results);
+        assert_eq!(results.len(), 1, "任务异常也必须产出对应节点结果");
+        assert_eq!(results[0].0, "node-cancelled");
+        let error = results[0]
+            .1
+            .as_ref()
+            .expect_err("JoinError 必须映射为节点级错误");
+        assert!(error.to_string().contains("节点运行态查询任务异常退出"));
+        assert!(task_nodes.is_empty(), "任务 ID 映射应及时清理");
     }
 }
