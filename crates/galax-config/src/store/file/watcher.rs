@@ -164,15 +164,22 @@ impl ConfigChangeSource for FileChangeSource {
                                     return;
                                 }
                             };
-                            if emitter_cloned.is_content_known(&content) {
+                            // 大配置只计算一次内容指纹，供去重、解析失败记录与广播三个阶段复用，
+                            // 避免每次文件变更扫描多份内容；指纹语义与 ChangeEmitter 内部一致。
+                            let fingerprint = ChangeEmitter::fingerprint(&content);
+                            if emitter_cloned.is_fingerprint_known(fingerprint) {
                                 return;
                             }
                             match FileConfigStore::parse_content(&content, &path_cloned) {
                                 Ok(new_config) => {
-                                    emitter_cloned.emit_content(&content, new_config, revision);
+                                    emitter_cloned.emit_parsed_content(
+                                        fingerprint,
+                                        new_config,
+                                        revision,
+                                    );
                                 }
                                 Err(error) => {
-                                    emitter_cloned.mark_content_seen(&content);
+                                    emitter_cloned.mark_fingerprint_seen(fingerprint);
                                     log::error!("动态配置热重载扫描失败: {:?}", error);
                                 }
                             }

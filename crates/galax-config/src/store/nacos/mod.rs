@@ -4,7 +4,7 @@ use std::time::Duration;
 use anyhow::Result;
 use async_trait::async_trait;
 use nacos_sdk::api::config::ConfigServiceBuilder;
-use nacos_sdk::api::props::ClientProps;
+use nacos_sdk::api::props::{CacheKind, ClientProps};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -23,8 +23,16 @@ use super::contracts::{
 };
 
 /// 构造 Nacos 配置中心客户端公共属性（`ClientProps`）并返回是否启用认证插件。
+///
+/// 关闭 SDK 磁盘缓存（`CacheKind::None`）：
+/// - 网关每次启动都会从 Nacos 拉取权威配置，默认不启用 `config_load_cache_at_start`，
+///   磁盘缓存不会参与启动恢复；
+/// - 该缓存只会在每次配置推送/写入时把整份配置内容额外序列化并写盘，大配置高频
+///   热更新场景会放大 CPU 与磁盘 IO；仅保留内存缓存即可满足监听与读取语义。
 fn build_nacos_client_props(spec: &galax_model::NacosClientSpec<'_>) -> (ClientProps, bool) {
-    let mut props = ClientProps::new().server_addr(spec.cleaned_server_addr());
+    let mut props = ClientProps::new()
+        .server_addr(spec.cleaned_server_addr())
+        .cache_kind(CacheKind::None);
     if let Some(ns) = spec.namespace {
         props = props.namespace(ns.to_string());
     }
