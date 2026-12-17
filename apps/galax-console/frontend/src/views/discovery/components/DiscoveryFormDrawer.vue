@@ -1,9 +1,8 @@
 <template>
-  <a-drawer
+  <AppDrawer
     :open="open"
     :title="mode === 'add' ? '新增服务来源' : '编辑服务来源'"
-    width="680"
-    class="custom-drawer"
+    :width="680"
     @close="emit('close')"
   >
     <a-form layout="vertical" class="discovery-form">
@@ -66,11 +65,12 @@
         </a-space>
       </div>
     </template>
-  </a-drawer>
+  </AppDrawer>
 </template>
 
 <script setup lang="ts">
 import { ref, watch } from 'vue';
+import AppDrawer from '../../../components/AppDrawer.vue';
 import { message } from 'ant-design-vue';
 import {
   CloudServerOutlined,

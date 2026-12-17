@@ -1,9 +1,8 @@
 <template>
   <!-- 编辑服务级配置抽屉表单 -->
-  <a-drawer
+  <AppDrawer
     title="编辑服务级配置"
-    placement="right"
-    width="480"
+    :width="480"
     :open="open"
     @close="emit('close')"
   >
@@ -79,12 +78,12 @@
           <a-input-number v-model:value="formState.healthCheck.timeout_ms" :min="500" :max="30000" style="width: 100%" />
         </a-form-item>
         <a-row :gutter="16">
-          <a-col :span="12">
+          <a-col :xs="24" :sm="12">
             <a-form-item label="连续成功次数">
               <a-input-number v-model:value="formState.healthCheck.consecutive_success" :min="1" :max="10" style="width: 100%" />
             </a-form-item>
           </a-col>
-          <a-col :span="12">
+          <a-col :xs="24" :sm="12">
             <a-form-item label="连续失败次数">
               <a-input-number v-model:value="formState.healthCheck.consecutive_failure" :min="1" :max="10" style="width: 100%" />
             </a-form-item>
@@ -110,11 +109,12 @@
         <a-button type="primary" :loading="submitting" @click="handleSubmit">确认</a-button>
       </a-space>
     </template>
-  </a-drawer>
+  </AppDrawer>
 </template>
 
 <script lang="ts" setup>
 import { reactive, ref, watch } from 'vue';
+import AppDrawer from '../../../components/AppDrawer.vue';
 import { message } from 'ant-design-vue';
 import { serviceApi } from '../../../api/console';
 import { getErrorMessage } from '../../../utils/request';

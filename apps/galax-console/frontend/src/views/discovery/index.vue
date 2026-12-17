@@ -12,6 +12,8 @@
       :dataSource="dataSource"
       :columns="columns"
       rowKey="id"
+      size="middle"
+      :scroll="{ x: 840 }"
       bordered
       :pagination="false"
     >
@@ -20,15 +22,8 @@
           <a-tag :color="typeColor(record.type)">{{ record.type }}</a-tag>
         </template>
         <template v-else-if="column.key === 'detail'">
-          <span v-if="record.type === 'Nacos'">{{ record.config.server_addr }}</span>
-          <span v-else-if="record.type === 'Dns'">
-            {{ record.config.domain }}:{{ record.config.port ?? '80/443' }}
-          </span>
-          <span v-else-if="record.type === 'Eureka'">
-            {{ ((record.config.service_urls as string[]) || []).join(', ') }}
-          </span>
-          <span v-else>
-            服务数: {{ Object.keys((record.config.services as Record<string, unknown>) || {}).length }}
+          <span class="cell-ellipsis" :title="sourceDetail(record)">
+            {{ sourceDetail(record) }}
           </span>
         </template>
         <template v-else-if="column.key === 'enabled'">
@@ -95,8 +90,24 @@ const columns = [
   { title: '详情', key: 'detail' },
   { title: '启用', key: 'enabled', width: 90 },
   { title: '运行状态', key: 'active', width: 100 },
-  { title: '操作', key: 'action', width: 140 },
+  { title: '操作', key: 'action', width: 140, fixed: 'right' },
 ];
+
+const sourceDetail = (record: DiscoverySourceSummary): string => {
+  const config = (record.config ?? {}) as Record<string, unknown>;
+  if (record.type === 'Nacos') {
+    return String(config.server_addr ?? '');
+  }
+  if (record.type === 'Dns') {
+    return `${String(config.domain ?? '')}:${String(config.port ?? '80/443')}`;
+  }
+  if (record.type === 'Eureka') {
+    const urls = (config.service_urls as string[]) || [];
+    return urls.join(', ');
+  }
+  const services = (config.services as Record<string, unknown>) || {};
+  return `服务数: ${Object.keys(services).length}`;
+};
 
 const typeColor = (type: string): string => {
   switch (type) {
@@ -183,3 +194,13 @@ onMounted(() => {
   fetchSources();
 });
 </script>
+
+<style scoped>
+.cell-ellipsis {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 420px;
+}
+</style>

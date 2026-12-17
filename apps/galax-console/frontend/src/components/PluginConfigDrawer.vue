@@ -1,8 +1,7 @@
 <template>
-  <a-drawer
+  <AppDrawer
     :title="drawerTitle"
-    placement="right"
-    width="640"
+    :width="640"
     :open="open"
     @close="emit('close')"
   >
@@ -73,7 +72,7 @@
         <a-button type="primary" :loading="submitting" @click="handleSubmit">保存配置</a-button>
       </a-space>
     </template>
-  </a-drawer>
+  </AppDrawer>
 </template>
 
 <script lang="ts" setup>
@@ -82,6 +81,7 @@ import { message } from 'ant-design-vue';
 import * as jsYaml from 'js-yaml';
 import type { PluginConfigPayload, PluginViewItem } from '../types/console';
 import { resolvePluginFormComponent } from '../views/plugin/registry';
+import AppDrawer from './AppDrawer.vue';
 
 const props = withDefaults(
   defineProps<{

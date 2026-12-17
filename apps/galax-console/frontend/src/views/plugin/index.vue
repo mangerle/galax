@@ -19,7 +19,14 @@
     <div class="plugin-list-scroll">
       <a-spin :spinning="loading" wrapper-class-name="plugin-spin">
         <a-row :gutter="[20, 20]">
-          <a-col v-for="plugin in filteredPluginList" :key="plugin.name" :span="6">
+          <a-col
+            v-for="plugin in filteredPluginList"
+            :key="plugin.name"
+            :xs="24"
+            :sm="12"
+            :lg="8"
+            :xl="6"
+          >
             <a-card
               hoverable
               class="plugin-card"

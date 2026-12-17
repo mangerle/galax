@@ -12,12 +12,16 @@
       :dataSource="dataSource"
       :columns="columns"
       rowKey="id"
+      size="middle"
+      :scroll="{ x: 960 }"
       bordered
       :pagination="false"
     >
       <template #bodyCell="{ column, record }">
         <template v-if="column.key === 'root'">
-          <span style="word-break: break-all">{{ record.root }}</span>
+          <a-tooltip :title="record.root">
+            <span class="cell-ellipsis">{{ record.root }}</span>
+          </a-tooltip>
         </template>
         <template v-else-if="column.key === 'spa'">
           <a-tag :color="record.spa_fallback ? 'green' : 'default'">
@@ -89,7 +93,7 @@ const columns = [
   { title: 'SPA 回退', key: 'spa', width: 100 },
   { title: '预压缩', key: 'precompressed', width: 130 },
   { title: '缓存规则', key: 'cacheRules', width: 100 },
-  { title: '操作', key: 'action', width: 140 },
+  { title: '操作', key: 'action', width: 140, fixed: 'right' },
 ];
 
 const fetchSites = async () => {
@@ -152,3 +156,13 @@ onMounted(() => {
   fetchSites();
 });
 </script>
+
+<style scoped>
+.cell-ellipsis {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 420px;
+}
+</style>

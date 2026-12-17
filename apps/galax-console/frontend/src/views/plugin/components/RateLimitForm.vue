@@ -9,12 +9,12 @@
 
     <div v-if="formState.algo_type === 'TokenBucket'" class="dynamic-form-row" style="margin-bottom: 24px">
       <a-row :gutter="16">
-        <a-col :span="12">
+        <a-col :xs="24" :sm="12">
           <a-form-item label="令牌桶容量">
             <a-input-number v-model:value="formState.capacity" :min="1" style="width: 100%" @change="syncFormToYaml" />
           </a-form-item>
         </a-col>
-        <a-col :span="12">
+        <a-col :xs="24" :sm="12">
           <a-form-item label="每秒补充速率">
             <a-input-number v-model:value="formState.refill_rate" :min="1" style="width: 100%" @change="syncFormToYaml" />
           </a-form-item>
@@ -24,12 +24,12 @@
 
     <div v-else class="dynamic-form-row" style="margin-bottom: 24px">
       <a-row :gutter="16">
-        <a-col :span="12">
+        <a-col :xs="24" :sm="12">
           <a-form-item label="时间窗口时长 (毫秒)">
             <a-input-number v-model:value="formState.window_ms" :min="1" style="width: 100%" @change="syncFormToYaml" />
           </a-form-item>
         </a-col>
-        <a-col :span="12">
+        <a-col :xs="24" :sm="12">
           <a-form-item label="窗口内最大请求数">
             <a-input-number v-model:value="formState.max_requests" :min="1" style="width: 100%" @change="syncFormToYaml" />
           </a-form-item>

@@ -8,22 +8,22 @@
 
     <div v-if="enabledModel" class="timeout-section">
       <a-row :gutter="12">
-        <a-col :span="12">
+        <a-col :xs="24" :sm="12">
           <a-form-item label="建连超时 (秒)" style="margin-bottom: 12px">
             <a-input-number v-model:value="modelValue.connect" :min="1" :max="3600" placeholder="如 5" style="width: 100%" />
           </a-form-item>
         </a-col>
-        <a-col :span="12">
+        <a-col :xs="24" :sm="12">
           <a-form-item label="读超时 (秒)" style="margin-bottom: 12px">
             <a-input-number v-model:value="modelValue.read" :min="1" :max="3600" placeholder="如 30" style="width: 100%" />
           </a-form-item>
         </a-col>
-        <a-col :span="12">
+        <a-col :xs="24" :sm="12">
           <a-form-item label="写超时 (秒)" style="margin-bottom: 12px">
             <a-input-number v-model:value="modelValue.write" :min="1" :max="3600" placeholder="如 30" style="width: 100%" />
           </a-form-item>
         </a-col>
-        <a-col :span="12">
+        <a-col :xs="24" :sm="12">
           <a-form-item label="空闲超时 (秒)" style="margin-bottom: 12px">
             <a-input-number v-model:value="modelValue.idle" :min="1" :max="86400" placeholder="如 60" style="width: 100%" />
           </a-form-item>
@@ -36,17 +36,17 @@
       </a-form-item>
 
       <a-row v-if="keepaliveModel" :gutter="12">
-        <a-col :span="8">
+        <a-col :xs="24" :sm="8">
           <a-form-item label="空闲探测 (秒)" style="margin-bottom: 0">
             <a-input-number v-model:value="modelValue.tcpKeepalive.idle" :min="1" :max="86400" placeholder="如 60" style="width: 100%" />
           </a-form-item>
         </a-col>
-        <a-col :span="8">
+        <a-col :xs="24" :sm="8">
           <a-form-item label="探测间隔 (秒)" style="margin-bottom: 0">
             <a-input-number v-model:value="modelValue.tcpKeepalive.interval" :min="1" :max="3600" placeholder="如 15" style="width: 100%" />
           </a-form-item>
         </a-col>
-        <a-col :span="8">
+        <a-col :xs="24" :sm="8">
           <a-form-item label="最大失败次数" style="margin-bottom: 0">
             <a-input-number v-model:value="modelValue.tcpKeepalive.count" :min="1" :max="100" placeholder="如 3" style="width: 100%" />
           </a-form-item>

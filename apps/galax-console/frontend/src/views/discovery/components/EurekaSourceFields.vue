@@ -25,7 +25,7 @@
       </a-button>
     </a-form-item>
     <a-row :gutter="16">
-      <a-col :span="8">
+      <a-col :xs="24" :sm="8">
         <a-form-item label="刷新周期 (秒)">
           <a-input-number
             v-model:value="modelValue.refresh_interval_secs"
@@ -36,12 +36,12 @@
           <span class="form-hint">默认 5 秒</span>
         </a-form-item>
       </a-col>
-      <a-col :span="8">
+      <a-col :xs="24" :sm="8">
         <a-form-item label="用户名">
           <a-input v-model:value="modelValue.username" placeholder="可选" autocomplete="off" />
         </a-form-item>
       </a-col>
-      <a-col :span="8">
+      <a-col :xs="24" :sm="8">
         <a-form-item label="密码">
           <a-input-password
             v-model:value="modelValue.password"

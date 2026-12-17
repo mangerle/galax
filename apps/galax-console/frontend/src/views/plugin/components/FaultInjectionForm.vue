@@ -11,7 +11,7 @@
 
       <div v-if="formState.enable_delay">
         <a-row :gutter="16">
-          <a-col :span="12">
+          <a-col :xs="24" :sm="12">
             <a-form-item label="触发概率 (%)">
               <a-input-number
                 v-model:value="formState.delay_percentage"
@@ -23,7 +23,7 @@
               />
             </a-form-item>
           </a-col>
-          <a-col :span="12">
+          <a-col :xs="24" :sm="12">
             <a-form-item label="延迟模式">
               <a-radio-group
                 v-model:value="formState.delay_mode"
@@ -48,7 +48,7 @@
           />
         </a-form-item>
         <a-row v-else :gutter="16">
-          <a-col :span="12">
+          <a-col :xs="24" :sm="12">
             <a-form-item label="最小延迟 (毫秒)">
               <a-input-number
                 v-model:value="formState.delay_min_ms"
@@ -59,7 +59,7 @@
               />
             </a-form-item>
           </a-col>
-          <a-col :span="12">
+          <a-col :xs="24" :sm="12">
             <a-form-item label="最大延迟 (毫秒)">
               <a-input-number
                 v-model:value="formState.delay_max_ms"
@@ -88,7 +88,7 @@
 
       <div v-if="formState.enable_abort">
         <a-row :gutter="16">
-          <a-col :span="12">
+          <a-col :xs="24" :sm="12">
             <a-form-item label="触发概率 (%)">
               <a-input-number
                 v-model:value="formState.abort_percentage"
@@ -100,7 +100,7 @@
               />
             </a-form-item>
           </a-col>
-          <a-col :span="12">
+          <a-col :xs="24" :sm="12">
             <a-form-item label="HTTP 状态码">
               <a-select
                 v-model:value="formState.abort_status"
@@ -142,7 +142,7 @@
 
       <div v-if="formState.enable_match_header">
         <a-row :gutter="16">
-          <a-col :span="12">
+          <a-col :xs="24" :sm="12">
             <a-form-item label="Header 键名 (Key)">
               <a-input
                 v-model:value="formState.match_header_name"
@@ -151,7 +151,7 @@
               />
             </a-form-item>
           </a-col>
-          <a-col :span="12">
+          <a-col :xs="24" :sm="12">
             <a-form-item label="Header 期望值 (Value, 可选)">
               <a-input
                 v-model:value="formState.match_header_value"

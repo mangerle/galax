@@ -1,10 +1,10 @@
 <template>
-  <a-drawer
+  <AppDrawer
     :title="mode === 'create' ? '添加 MCP 服务' : '编辑 MCP 服务'"
     :width="600"
     :open="visible"
+    :destroy-on-close="true"
     @close="onClose"
-    destroyOnClose
   >
     <template #extra>
       <a-space>
@@ -108,7 +108,7 @@
       </a-form-item>
 
       <a-row :gutter="16">
-        <a-col :span="12">
+        <a-col :xs="24" :sm="12">
           <a-form-item label="工具白名单 (include)" tooltip="仅暴露指定的 operationId，留空不限制">
             <a-select
               v-model:value="formState.include"
@@ -118,7 +118,7 @@
             />
           </a-form-item>
         </a-col>
-        <a-col :span="12">
+        <a-col :xs="24" :sm="12">
           <a-form-item label="工具黑名单 (exclude)" tooltip="排除指定的 operationId">
             <a-select
               v-model:value="formState.exclude"
@@ -137,11 +137,12 @@
         HTTP 路径规则：{{ formState.basePath || `/mcp-servers/${formState.name || '服务名'}` }}
       </div>
     </a-form>
-  </a-drawer>
+  </AppDrawer>
 </template>
 
 <script setup lang="ts">
 import { ref, watch, computed } from 'vue';
+import AppDrawer from '../../../components/AppDrawer.vue';
 import { serviceApi } from '../../../api/console';
 import { useUserStore } from '../../../stores/user';
 

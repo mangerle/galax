@@ -54,6 +54,8 @@
       :dataSource="filteredDataSource"
       :columns="columns"
       rowKey="id"
+      size="middle"
+      :scroll="{ x: 960 }"
       bordered
       :pagination="{ defaultPageSize: 20, showSizeChanger: true, pageSizeOptions: ['10', '20', '50', '100'], hideOnSinglePage: true }"
     >
@@ -82,7 +84,9 @@
 
         <!-- 规范来源 -->
         <template v-else-if="column.key === 'source'">
-          {{ formatSource(record.openapi?.source) }}
+          <span class="cell-ellipsis" :title="formatSource(record.openapi?.source)">
+            {{ formatSource(record.openapi?.source) }}
+          </span>
         </template>
 
         <!-- 操作 -->
@@ -145,7 +149,7 @@ const columns = [
   { title: '上游服务', dataIndex: 'upstream', key: 'upstream', width: '220px' },
   { title: '规范来源', key: 'source', ellipsis: true },
   { title: '启用', dataIndex: 'enabled', key: 'enabled', width: '100px', align: 'center' },
-  { title: '操作', key: 'action', width: '220px', align: 'center' }
+  { title: '操作', key: 'action', width: '220px', align: 'center', fixed: 'right' }
 ];
 
 // 抽屉侧边栏状态
@@ -287,3 +291,11 @@ onMounted(() => {
 });
 </script>
 
+<style scoped>
+.cell-ellipsis {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+</style>

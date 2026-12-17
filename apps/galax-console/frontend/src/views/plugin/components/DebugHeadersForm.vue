@@ -1,12 +1,12 @@
 <template>
   <div>
     <a-row :gutter="16">
-      <a-col :span="12">
+      <a-col :xs="24" :sm="12">
         <a-form-item label="触发请求头 (Trigger Header)" required tooltip="客户端发起请求时需携带的诊断触发头（默认 X-Debug）">
           <a-input v-model:value="formState.trigger_header" placeholder="X-Debug" @change="syncFormToYaml" />
         </a-form-item>
       </a-col>
-      <a-col :span="12">
+      <a-col :xs="24" :sm="12">
         <a-form-item label="触发匹配值 (Trigger Value)" tooltip="Header 必须满足的取值（例如 true 或自定义 Token，留空表示只要存在该 Header 即可触发）">
           <a-input v-model:value="formState.trigger_value" placeholder="true (留空匹配任意值)" @change="syncFormToYaml" />
         </a-form-item>

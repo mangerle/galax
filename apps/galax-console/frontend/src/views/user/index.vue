@@ -14,6 +14,8 @@
       :data-source="users"
       :loading="loading"
       row-key="username"
+      size="middle"
+      :scroll="{ x: 820 }"
       :pagination="{ defaultPageSize: 20, showSizeChanger: true, pageSizeOptions: ['10', '20', '50', '100'], hideOnSinglePage: true }"
     >
       <template #bodyCell="{ column, record }">
@@ -155,7 +157,7 @@ const columns = [
   { title: '角色', dataIndex: 'role', key: 'role' },
   { title: '创建时间', dataIndex: 'createdAt', key: 'createdAt' },
   { title: '最后修改', dataIndex: 'updatedAt', key: 'updatedAt' },
-  { title: '操作', key: 'action', width: 150 },
+  { title: '操作', key: 'action', width: 150, fixed: 'right' },
 ];
 
 const createForm = reactive({

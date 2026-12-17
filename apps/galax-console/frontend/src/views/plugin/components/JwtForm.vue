@@ -23,12 +23,12 @@
       <a-textarea v-model:value="formState.public_key" :rows="4" placeholder="-----BEGIN PUBLIC KEY-----&#10;...&#10;-----END PUBLIC KEY-----" style="font-family: monospace; font-size: 12px" @change="syncFormToYaml" />
     </a-form-item>
     <a-row :gutter="16">
-      <a-col :span="12">
+      <a-col :xs="24" :sm="12">
         <a-form-item label="Token 请求头名">
           <a-input v-model:value="formState.header_name" placeholder="例如: Authorization" @change="syncFormToYaml" />
         </a-form-item>
       </a-col>
-      <a-col :span="12">
+      <a-col :xs="24" :sm="12">
         <a-form-item label="Token 前缀">
           <a-input v-model:value="formState.token_prefix" placeholder="例如: Bearer " @change="syncFormToYaml" />
         </a-form-item>
@@ -41,12 +41,12 @@
       <a-input v-model:value="formState.query_name" placeholder="例如: token" @change="syncFormToYaml" />
     </a-form-item>
     <a-row :gutter="16">
-      <a-col :span="12">
+      <a-col :xs="24" :sm="12">
         <a-form-item label="签发者 (iss)" tooltip="配置则校验 iss 声明,留空不校验">
           <a-input v-model:value="formState.issuer" placeholder="可选" @change="syncFormToYaml" />
         </a-form-item>
       </a-col>
-      <a-col :span="12">
+      <a-col :xs="24" :sm="12">
         <a-form-item label="受众 (aud)" tooltip="配置则校验 aud 声明,留空不校验">
           <a-input v-model:value="formState.audience" placeholder="可选" @change="syncFormToYaml" />
         </a-form-item>
@@ -56,12 +56,12 @@
       <a-input-number v-model:value="formState.leeway_seconds" :min="0" style="width: 100%" @change="syncFormToYaml" />
     </a-form-item>
     <a-row :gutter="16">
-      <a-col :span="12">
+      <a-col :xs="24" :sm="12">
         <a-form-item label="强制要求 exp 过期声明" tooltip="默认开启；关闭后允许不含 exp claim 的长期内部令牌通过校验">
           <a-switch v-model:checked="formState.require_exp" @change="syncFormToYaml" />
         </a-form-item>
       </a-col>
-      <a-col :span="12">
+      <a-col :xs="24" :sm="12">
         <a-form-item label="验证通过后剥离凭证" tooltip="默认开启；转发上游前自动移除请求头或 Query 中的 JWT 令牌">
           <a-switch v-model:checked="formState.hide_credentials" @change="syncFormToYaml" />
         </a-form-item>

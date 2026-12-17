@@ -1,12 +1,12 @@
 <template>
   <div>
     <a-row :gutter="16">
-      <a-col :span="12">
+      <a-col :xs="24" :sm="12">
         <a-form-item label="实例元数据标签键 (meta_key)" required tooltip="上游物理实例 metadata 中对应的流量标签键名，默认为 lane">
           <a-input v-model:value="formState.meta_key" placeholder="默认: lane" @change="syncFormToYaml" />
         </a-form-item>
       </a-col>
-      <a-col :span="12">
+      <a-col :xs="24" :sm="12">
         <a-form-item label="默认流量标签 (default_tag)" tooltip="未命中任何染色规则时使用的默认标签，留空表示路由至基线无标签实例">
           <a-input v-model:value="formState.default_tag" placeholder="留空表示基线节点" @change="syncFormToYaml" />
         </a-form-item>
@@ -24,13 +24,13 @@
     </a-form-item>
 
     <a-row :gutter="16">
-      <a-col :span="12">
+      <a-col :xs="24" :sm="12">
         <a-form-item label="自动注入透传头 (inject_headers)">
           <a-switch v-model:checked="formState.inject_headers" @change="syncFormToYaml" />
           <span style="margin-left: 8px; color: rgba(0,0,0,0.45)">向转发请求注入染色头与 W3C Baggage</span>
         </a-form-item>
       </a-col>
-      <a-col :span="12">
+      <a-col :xs="24" :sm="12">
         <a-form-item label="无可用节点自动兜底 (auto_fallback)">
           <a-switch v-model:checked="formState.auto_fallback" @change="syncFormToYaml" />
           <span style="margin-left: 8px; color: rgba(0,0,0,0.45)">关闭时回退链全空将返回 503</span>
@@ -84,16 +84,16 @@
         </div>
 
         <a-row :gutter="12">
-          <a-col :span="8">
+          <a-col :xs="24" :sm="12">
             <a-input v-model:value="rule.name" placeholder="规则名称 (可选)" @change="syncFormToYaml" />
           </a-col>
-          <a-col :span="8">
+          <a-col :xs="24" :sm="12">
             <a-input v-model:value="rule.target_tag" placeholder="目标标签 (必填，如 canary)" @change="syncFormToYaml" />
           </a-col>
-          <a-col :span="4">
+          <a-col :xs="24" :sm="12">
             <a-input-number v-model:value="rule.order" placeholder="优先级" style="width: 100%" @change="syncFormToYaml" />
           </a-col>
-          <a-col :span="4">
+          <a-col :xs="24" :sm="12">
             <a-input-number
               v-model:value="rule.percentage"
               :min="0"

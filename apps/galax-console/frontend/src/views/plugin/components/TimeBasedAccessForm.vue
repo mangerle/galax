@@ -59,7 +59,7 @@
           />
         </a-form-item>
         <a-row :gutter="12">
-          <a-col :span="12">
+          <a-col :xs="24" :sm="12">
             <a-form-item label="每日开始时刻 (下拉选择)" style="margin-bottom: 0">
               <a-time-picker
                 v-model:value="rule.start_time"
@@ -71,7 +71,7 @@
               />
             </a-form-item>
           </a-col>
-          <a-col :span="12">
+          <a-col :xs="24" :sm="12">
             <a-form-item label="每日结束时刻 (下拉选择，支持跨午夜)" style="margin-bottom: 0">
               <a-time-picker
                 v-model:value="rule.end_time"
@@ -143,7 +143,7 @@
           />
         </a-form-item>
         <a-row :gutter="12">
-          <a-col :span="12">
+          <a-col :xs="24" :sm="12">
             <a-form-item label="当天开始时刻" style="margin-bottom: 0">
               <a-time-picker
                 v-model:value="rule.start_time"
@@ -155,7 +155,7 @@
               />
             </a-form-item>
           </a-col>
-          <a-col :span="12">
+          <a-col :xs="24" :sm="12">
             <a-form-item label="当天结束时刻" style="margin-bottom: 0">
               <a-time-picker
                 v-model:value="rule.end_time"
@@ -185,7 +185,7 @@
     </a-form-item>
 
     <a-row :gutter="16">
-      <a-col :span="8">
+      <a-col :xs="24" :sm="8">
         <a-form-item label="拒绝状态码" tooltip="被拦截时返回的 HTTP 状态码（默认 403 或 503）">
           <a-input-number
             v-model:value="formState.reject_status"
@@ -196,7 +196,7 @@
           />
         </a-form-item>
       </a-col>
-      <a-col :span="16">
+      <a-col :xs="24" :sm="16">
         <a-form-item label="拒绝提示消息" tooltip="拦截响应 JSON 中的错误说明">
           <a-input
             v-model:value="formState.reject_message"

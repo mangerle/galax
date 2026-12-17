@@ -1,8 +1,7 @@
 <template>
-  <a-drawer
+  <AppDrawer
     :title="`路由插件配置：${routeName}`"
-    placement="right"
-    width="700"
+    :width="700"
     :open="open"
     @close="emit('close')"
   >
@@ -19,7 +18,7 @@
       </a-radio-group>
 
       <a-row :gutter="[16, 16]">
-        <a-col v-for="plugin in filteredPlugins" :key="plugin.name" :span="12">
+        <a-col v-for="plugin in filteredPlugins" :key="plugin.name" :xs="24" :sm="12">
           <a-card hoverable size="small" style="height: 100%">
             <a-card-meta :title="plugin.title">
               <template #description>
@@ -40,12 +39,14 @@
         </a-col>
       </a-row>
     </a-spin>
-  </a-drawer>
+  </AppDrawer>
+
 </template>
 
 <script lang="ts" setup>
 import { computed, ref, watch } from 'vue';
 import type { PluginViewItem } from '../../../types/console';
+import AppDrawer from '../../../components/AppDrawer.vue';
 
 const props = defineProps<{
   open: boolean;

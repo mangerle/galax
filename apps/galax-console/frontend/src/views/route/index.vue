@@ -57,6 +57,8 @@
       :dataSource="filteredDataSource"
       :columns="columns"
       :pagination="tablePagination"
+      :scroll="{ x: 1320 }"
+      size="middle"
       row-key="name"
       v-model:expandedRowKeys="expandedRowKeys"
       bordered
@@ -69,6 +71,7 @@
             :dataSource="routePluginsMap[record.name] || []"
             :columns="pluginColumns"
             :pagination="false"
+            :scroll="{ x: 640 }"
             size="small"
             bordered
           >
@@ -93,7 +96,10 @@
           <a-tag color="orange">{{ record.order ?? 0 }}</a-tag>
         </template>
         <template v-else-if="column.key === 'domains'">
-          <span>{{ record.domains?.join(', ') || '-' }}</span>
+          <a-tooltip v-if="record.domains?.length" :title="record.domains.join(', ')">
+            <span class="cell-ellipsis">{{ record.domains.join(', ') }}</span>
+          </a-tooltip>
+          <span v-else>-</span>
         </template>
         <template v-else-if="column.key === 'paths'">
           <a-space v-if="record.paths?.length" size="small" wrap>
@@ -240,7 +246,7 @@ const columns = [
   { title: '方法', dataIndex: 'methods', key: 'methods', width: 120 },
   { title: 'Query参数', dataIndex: 'queries', key: 'queries', width: 180 },
   { title: '目标服务', dataIndex: 'services', key: 'services', width: 180 },
-  { title: '操作', key: 'action', width: 180 },
+  { title: '操作', key: 'action', width: 180, fixed: 'right' },
 ];
 
 const pluginColumns = [
@@ -490,3 +496,13 @@ onMounted(() => {
   fetchDomainList();
 });
 </script>
+
+<style scoped>
+.cell-ellipsis {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 180px;
+}
+</style>

@@ -10,12 +10,12 @@
       <a-input v-model:value="modelValue.group" placeholder="可选，默认 DEFAULT_GROUP" />
     </a-form-item>
     <a-row :gutter="16">
-      <a-col :span="12">
+      <a-col :xs="24" :sm="12">
         <a-form-item label="用户名">
           <a-input v-model:value="modelValue.username" placeholder="可选" autocomplete="off" />
         </a-form-item>
       </a-col>
-      <a-col :span="12">
+      <a-col :xs="24" :sm="12">
         <a-form-item label="密码">
           <a-input-password
             v-model:value="modelValue.password"

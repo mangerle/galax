@@ -1,8 +1,8 @@
 <template>
-  <a-drawer
+  <AppDrawer
     :open="open"
     :title="mode === 'add' ? '新增静态站点' : '编辑静态站点'"
-    width="740"
+    :width="740"
     @close="emit('close')"
   >
     <a-form layout="vertical">
@@ -30,12 +30,12 @@
       </a-form-item>
 
       <a-row :gutter="16">
-        <a-col :span="12">
+        <a-col :xs="24" :sm="12">
           <a-form-item label="默认首页文件 (index)" required>
             <a-input v-model:value="formState.index" placeholder="index.html" />
           </a-form-item>
         </a-col>
-        <a-col :span="12">
+        <a-col :xs="24" :sm="12">
           <a-form-item
             label="自定义 404 页面 (可选)"
             tooltip="相对于站点根目录的文件路径；留空时返回标准 JSON 404 响应"
@@ -158,13 +158,14 @@
         </a-button>
       </a-space>
     </template>
-  </a-drawer>
+  </AppDrawer>
 </template>
 
 <script setup lang="ts">
 import { ref, watch } from 'vue';
 import { message } from 'ant-design-vue';
 import { DeleteOutlined, PlusOutlined } from '@ant-design/icons-vue';
+import AppDrawer from '../../../components/AppDrawer.vue';
 import type { StaticSiteConfig } from '../../../types/console';
 import {
   PRECOMPRESSED_OPTIONS,
@@ -220,7 +221,12 @@ const handleSubmit = () => {
 .rule-table {
   border: 1px solid #f0f0f0;
   border-radius: 6px;
-  overflow: hidden;
+  overflow-x: auto;
+}
+
+.rule-header,
+.rule-row {
+  min-width: 560px;
 }
 
 .rule-header {

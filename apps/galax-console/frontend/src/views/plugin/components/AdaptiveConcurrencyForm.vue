@@ -37,7 +37,7 @@
     </a-form-item>
 
     <a-row :gutter="16">
-      <a-col :span="12">
+      <a-col :xs="24" :sm="12">
         <a-form-item label="最小 RTT 探测间隔 (秒)" tooltip="周期性重新探测基线最小 RTT 的时间间隔（默认 300 秒）">
           <a-input-number
             v-model:value="formState.min_rtt_probe_interval_secs"
@@ -47,7 +47,7 @@
           />
         </a-form-item>
       </a-col>
-      <a-col :span="12">
+      <a-col :xs="24" :sm="12">
         <a-form-item label="最小 RTT 探测持续时间 (秒)" tooltip="单次最小 RTT 探测期的持续时间（默认 2 秒）">
           <a-input-number
             v-model:value="formState.min_rtt_probe_duration_secs"

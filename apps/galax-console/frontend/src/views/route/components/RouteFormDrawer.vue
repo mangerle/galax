@@ -1,8 +1,7 @@
 <template>
-  <a-drawer
+  <AppDrawer
     :title="isEdit ? '编辑路由' : '创建路由'"
-    placement="right"
-    width="640"
+    :width="640"
     :open="open"
     @close="emit('close')"
   >
@@ -301,12 +300,14 @@
         <a-button type="primary" :loading="submitting" @click="handleSubmit">确认</a-button>
       </a-space>
     </template>
-  </a-drawer>
+  </AppDrawer>
+
 </template>
 
 <script lang="ts" setup>
 import { computed, reactive, ref, watch } from 'vue';
 import { DeleteOutlined, PlusOutlined } from '@ant-design/icons-vue';
+import AppDrawer from '../../../components/AppDrawer.vue';
 import UpstreamTimeoutForm, {
   createEmptyTimeoutForm,
   hydrateTimeoutForm,
@@ -521,10 +522,15 @@ const handleSubmit = async () => {
 
 <style scoped>
 .factor-table {
+  overflow-x: auto;
   border: 1px solid #f0f0f0;
   border-radius: 6px;
-  overflow: hidden;
   margin-bottom: 8px;
+}
+
+.factor-header,
+.factor-row {
+  min-width: 520px;
 }
 
 .factor-header {

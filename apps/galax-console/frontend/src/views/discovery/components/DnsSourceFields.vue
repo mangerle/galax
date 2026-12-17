@@ -13,7 +13,7 @@
       />
     </a-form-item>
     <a-row :gutter="16">
-      <a-col :span="8">
+      <a-col :xs="24" :sm="8">
         <a-form-item label="端口">
           <a-input-number
             v-model:value="modelValue.port"
@@ -24,7 +24,7 @@
           />
         </a-form-item>
       </a-col>
-      <a-col :span="8">
+      <a-col :xs="24" :sm="8">
         <a-form-item label="解析间隔 (秒)">
           <a-input-number
             v-model:value="modelValue.resolve_interval_secs"
@@ -35,7 +35,7 @@
           <span class="form-hint">0 = 仅解析一次, 默认 30</span>
         </a-form-item>
       </a-col>
-      <a-col :span="8">
+      <a-col :xs="24" :sm="8">
         <a-form-item label="IP 版本">
           <a-select v-model:value="modelValue.ip_version" style="width: 100%">
             <a-select-option value="ipv4">仅 IPv4</a-select-option>

@@ -1,12 +1,12 @@
 <template>
   <div>
     <a-row :gutter="16">
-      <a-col :span="12">
+      <a-col :xs="24" :sm="12">
         <a-form-item label="响应状态码">
           <a-input-number v-model:value="formState.status" :min="100" :max="599" style="width: 100%" @change="syncFormToYaml" />
         </a-form-item>
       </a-col>
-      <a-col :span="12">
+      <a-col :xs="24" :sm="12">
         <a-form-item label="Content-Type">
           <a-input v-model:value="formState.content_type" placeholder="例如: application/json" @change="syncFormToYaml" />
         </a-form-item>
@@ -56,12 +56,12 @@
     </a-form-item>
     <div v-else-if="formState.delay_mode === 'random'">
       <a-row :gutter="16">
-        <a-col :span="12">
+        <a-col :xs="24" :sm="12">
           <a-form-item label="最小延迟 (毫秒)">
             <a-input-number v-model:value="formState.delay_min_ms" :min="0" style="width: 100%" @change="syncFormToYaml" />
           </a-form-item>
         </a-col>
-        <a-col :span="12">
+        <a-col :xs="24" :sm="12">
           <a-form-item label="最大延迟 (毫秒)">
             <a-input-number v-model:value="formState.delay_max_ms" :min="0" style="width: 100%" @change="syncFormToYaml" />
           </a-form-item>

@@ -49,7 +49,7 @@
     </a-form-item>
 
     <a-row :gutter="16">
-      <a-col :span="12">
+      <a-col :xs="24" :sm="12">
         <a-form-item label="影子请求超时时间 (单位: 秒)">
           <a-input-number
             v-model:value="formState.timeout_secs"
@@ -60,7 +60,7 @@
           />
         </a-form-item>
       </a-col>
-      <a-col :span="12">
+      <a-col :xs="24" :sm="12">
         <a-form-item label="最大并发镜像任务数" tooltip="允许同时在途的镜像任务上限（默认 1024），超出时主动丢弃防止内存膨胀">
           <a-input-number
             v-model:value="formState.max_concurrent_mirrors"

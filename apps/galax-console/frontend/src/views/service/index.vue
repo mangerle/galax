@@ -42,6 +42,8 @@
       :columns="columns"
       :pagination="{ defaultPageSize: 20, showSizeChanger: true, pageSizeOptions: ['10', '20', '50', '100'], hideOnSinglePage: true }"
       rowKey="name"
+      :scroll="{ x: 1000 }"
+      size="middle"
       bordered
     >
       <!-- 展开子表格：服务实例详情 -->
@@ -54,6 +56,7 @@
             :dataSource="record.instances || []"
             :columns="instanceColumns"
             :pagination="false"
+            :scroll="{ x: 800 }"
             size="small"
             bordered
           >
@@ -167,6 +170,7 @@ const columns = [
     key: 'action',
     width: 150,
     align: 'center',
+    fixed: 'right',
   },
 ];
 

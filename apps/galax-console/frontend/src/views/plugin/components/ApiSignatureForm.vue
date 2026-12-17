@@ -4,12 +4,12 @@
       <a-input-number v-model:value="formState.clock_skew_seconds" :min="0" style="width: 100%" @change="syncFormToYaml" />
     </a-form-item>
     <a-row :gutter="16">
-      <a-col :span="12">
+      <a-col :xs="24" :sm="12">
         <a-form-item label="强制校验请求体摘要 (X-Body-Sha256)" tooltip="开启后 POST/PUT/PATCH/DELETE 等带请求体方法必须携带 X-Body-Sha256 头参与签名完整性保护">
           <a-switch v-model:checked="formState.require_body_sha256" @change="syncFormToYaml" />
         </a-form-item>
       </a-col>
-      <a-col :span="12">
+      <a-col :xs="24" :sm="12">
         <a-form-item label="请求体摘要缓冲上限 (字节)" tooltip="声明 X-Body-Sha256 时请求体的最大内存缓冲大小（默认 10MiB = 10485760）">
           <a-input-number v-model:value="formState.max_body_buffer_bytes" :min="1" style="width: 100%" @change="syncFormToYaml" />
         </a-form-item>

@@ -13,6 +13,8 @@
       :dataSource="dataSource"
       :columns="columns"
       rowKey="id"
+      size="middle"
+      :scroll="{ x: 900 }"
       :pagination="{ defaultPageSize: 20, showSizeChanger: true, pageSizeOptions: ['10', '20', '50', '100'], hideOnSinglePage: true }"
       bordered
     >
@@ -37,10 +39,9 @@
     </a-table>
 
     <!-- 创建/编辑证书 Drawer-->
-    <a-drawer
+    <AppDrawer
       :title="drawerState.isEdit ? '编辑证书' : '创建证书'"
-      placement="right"
-      width="560"
+      :width="560"
       :open="drawerState.visible"
       @close="closeDrawer"
     >
@@ -94,12 +95,13 @@
           <a-button type="primary" :loading="submitting" @click="handleDrawerSubmit">确认</a-button>
         </a-space>
       </template>
-    </a-drawer>
+    </AppDrawer>
   </div>
 </template>
 
 <script lang="ts" setup>
 import { onMounted, reactive, ref } from 'vue';
+import AppDrawer from '../../components/AppDrawer.vue';
 import { message } from 'ant-design-vue';
 import { certificateApi } from '../../api/console';
 import { getErrorMessage } from '../../utils/request';
@@ -118,7 +120,7 @@ const columns = [
   { title: '关联域名', dataIndex: 'domains', key: 'domains' },
   { title: '有效期开始', dataIndex: 'validityStart', key: 'validityStart', width: 180 },
   { title: '有效期结束', dataIndex: 'validityEnd', key: 'validityEnd', width: 180 },
-  { title: '操作', key: 'action', width: 120 }
+  { title: '操作', key: 'action', width: 120, fixed: 'right' }
 ];
 
 const drawerState = reactive({

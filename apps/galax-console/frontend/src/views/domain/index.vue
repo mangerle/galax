@@ -13,6 +13,8 @@
       :dataSource="dataSource"
       :columns="columns"
       rowKey="host"
+      size="middle"
+      :scroll="{ x: 820 }"
       :pagination="{ defaultPageSize: 20, showSizeChanger: true, pageSizeOptions: ['10', '20', '50', '100'], hideOnSinglePage: true }"
       bordered
     >
@@ -47,10 +49,9 @@
     </a-table>
 
     <!-- 创建/编辑域名抽屉-->
-    <a-drawer
+    <AppDrawer
       :title="drawerState.isEdit ? '编辑域名' : '创建域名'"
-      placement="right"
-      width="560"
+      :width="560"
       :open="drawerState.visible"
       @close="closeDrawer"
     >
@@ -109,12 +110,13 @@
           <a-button type="primary" :loading="submitting" @click="handleDrawerSubmit">确认</a-button>
         </a-space>
       </template>
-    </a-drawer>
+    </AppDrawer>
   </div>
 </template>
 
 <script lang="ts" setup>
 import { onMounted, reactive, ref } from 'vue';
+import AppDrawer from '../../components/AppDrawer.vue';
 import { message } from 'ant-design-vue';
 import { certificateApi, domainApi } from '../../api/console';
 import { getErrorMessage } from '../../utils/request';
@@ -144,7 +146,7 @@ const columns = [
   { title: '域名', dataIndex: 'host', key: 'host', width: 240 },
   { title: '协议', key: 'https_mode', width: 160 },
   { title: '证书绑定状态', key: 'certStatus' },
-  { title: '操作', key: 'action', width: 150 }
+  { title: '操作', key: 'action', width: 150, fixed: 'right' }
 ];
 
 const drawerState = reactive({
