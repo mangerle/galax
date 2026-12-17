@@ -20,7 +20,6 @@ use std::sync::Arc;
 use http::header::HeaderValue;
 use log::warn;
 use pingora::proxy::Session;
-use tokio::io::AsyncSeekExt;
 
 use super::path::rewrite_static_resolve_path;
 use super::proxy_err;
@@ -37,7 +36,7 @@ use response::{
     respond_internal_error, respond_local_json, respond_method_not_allowed, write_not_modified,
     write_range_not_satisfiable, write_redirect, write_static_header,
 };
-use stream::stream_file_body;
+use stream::{FileStream, stream_file_body};
 
 /// Range 与条件协商计算后的响应计划。
 struct NegotiatedRange {
@@ -323,12 +322,9 @@ async fn write_file_response(
             write_inlined_body(session, ctx, body, spec).await
         }
         FilePayload::Stream(file) => {
-            let mut async_file = tokio::fs::File::from_std(file);
-            if spec.start_offset > 0
-                && let Err(error) = async_file
-                    .seek(std::io::SeekFrom::Start(spec.start_offset))
-                    .await
-            {
+            let mut stream = FileStream::spawn(file, spec.start_offset, spec.content_length);
+            if let Err(error) = stream.wait_ready().await {
+                let _ = stream.reap().await;
                 warn!(
                     "静态站点 [{}] 定位文件 [{}] 偏移 {} 失败: {}",
                     spec.site_id,
@@ -338,8 +334,11 @@ async fn write_file_response(
                 );
                 return respond_internal_error(session, ctx).await;
             }
-            write_static_header(session, ctx, header, false).await?;
-            stream_with_error_log(session, ctx, async_file, spec).await
+            if let Err(error) = write_static_header(session, ctx, header, false).await {
+                let _ = stream.reap().await;
+                return Err(error);
+            }
+            stream_with_error_log(session, ctx, stream, spec).await
         }
     }
 }
@@ -430,10 +429,10 @@ async fn write_inlined_body(
 async fn stream_with_error_log(
     session: &mut Session,
     ctx: &mut ProxyCtx,
-    file: tokio::fs::File,
+    stream: FileStream,
     spec: FileWriteSpec<'_>,
 ) -> pingora::Result<()> {
-    if let Err(error) = stream_file_body(session, file, spec.content_length).await {
+    if let Err(error) = stream_file_body(session, stream).await {
         ctx.local_response_stream_failed = true;
         warn!(
             "静态站点 [{}] 流式写回文件 [{}] 失败: {}",
