@@ -176,6 +176,59 @@ async fn spawn_test_console() -> (TempDir, SocketAddr, tokio::task::JoinHandle<(
     (dir, addr, handle)
 }
 
+/// 初始化管理员并创建普通用户登录，返回 `(admin_token, user_token)`。
+async fn create_admin_and_user_tokens(base: &str, client: &reqwest::Client) -> (String, String) {
+    let init_resp = client
+        .post(format!("{base}/setup/init"))
+        .json(&serde_json::json!({
+            "username": "admin",
+            "password": "AdminPassword123"
+        }))
+        .send()
+        .await
+        .expect("setup/init 请求应成功");
+    assert_eq!(init_resp.status(), StatusCode::OK);
+    let init_json: serde_json::Value = init_resp.json().await.expect("初始化响应应为 JSON");
+    let admin_token = init_json["data"]["token"]
+        .as_str()
+        .expect("初始化应签发 token")
+        .to_string();
+
+    let create_user_resp = client
+        .post(format!("{base}/users"))
+        .bearer_auth(&admin_token)
+        .json(&serde_json::json!({
+            "username": "alice",
+            "password": "UserPassword123",
+            "role": "user"
+        }))
+        .send()
+        .await
+        .expect("创建普通用户请求应成功");
+    assert_eq!(create_user_resp.status(), StatusCode::CREATED);
+
+    let login_resp = client
+        .post(format!("{base}/session/login"))
+        .json(&serde_json::json!({
+            "username": "alice",
+            "password": "UserPassword123",
+            "remember": false
+        }))
+        .send()
+        .await
+        .expect("普通用户登录请求应成功");
+    assert_eq!(login_resp.status(), StatusCode::OK);
+    let login_json: serde_json::Value = login_resp.json().await.expect("登录响应应为 JSON");
+    let user_token = login_json["data"]["token"]
+        .as_str()
+        .expect("登录应签发 token")
+        .to_string();
+    (admin_token, user_token)
+}
+
+#[path = "tests/static_sites.rs"]
+mod static_sites;
+
 #[tokio::test]
 async fn console_router_enforces_auth_rbac_rest_and_security_headers() {
     let (_dir, addr, server_handle) = spawn_test_console().await;
@@ -206,53 +259,8 @@ async fn console_router_enforces_auth_rbac_rest_and_security_headers() {
     let body: serde_json::Value = status_resp.json().await.expect("JSON 解析应成功");
     assert_eq!(body["data"]["initialized"], false);
 
-    // 2. 首次初始化管理员并获取 admin JWT
-    let init_resp = client
-        .post(format!("{base}/setup/init"))
-        .json(&serde_json::json!({
-            "username": "admin",
-            "password": "AdminPassword123"
-        }))
-        .send()
-        .await
-        .expect("setup/init 请求应成功");
-    assert_eq!(init_resp.status(), StatusCode::OK);
-    let init_json: serde_json::Value = init_resp.json().await.expect("初始化响应应为 JSON");
-    let admin_token = init_json["data"]["token"]
-        .as_str()
-        .expect("初始化应签发 token")
-        .to_string();
-
-    // 3. 管理员创建普通用户并登录获取 user JWT
-    let create_user_resp = client
-        .post(format!("{base}/users"))
-        .bearer_auth(&admin_token)
-        .json(&serde_json::json!({
-            "username": "alice",
-            "password": "UserPassword123",
-            "role": "user"
-        }))
-        .send()
-        .await
-        .expect("创建普通用户请求应成功");
-    assert_eq!(create_user_resp.status(), StatusCode::CREATED);
-
-    let login_resp = client
-        .post(format!("{base}/session/login"))
-        .json(&serde_json::json!({
-            "username": "alice",
-            "password": "UserPassword123",
-            "remember": false
-        }))
-        .send()
-        .await
-        .expect("普通用户登录请求应成功");
-    assert_eq!(login_resp.status(), StatusCode::OK);
-    let login_json: serde_json::Value = login_resp.json().await.expect("登录响应应为 JSON");
-    let user_token = login_json["data"]["token"]
-        .as_str()
-        .expect("登录应签发 token")
-        .to_string();
+    // 2. 初始化管理员并创建普通用户登录获取双角色 token
+    let (admin_token, user_token) = create_admin_and_user_tokens(&base, &client).await;
 
     // 4. RBAC 边界：普通用户被拒绝访问 /users 与 /tls-certificates，但可安全访问轻量 /tls-certificates/names
     assert_eq!(
@@ -282,166 +290,6 @@ async fn console_router_enforces_auth_rbac_rest_and_security_headers() {
             .send()
             .await
             .expect("请求应完成")
-            .status(),
-        StatusCode::OK
-    );
-
-    // 4.1 静态站点完整 CRUD 仅 admin 可用（root 指向任意目录属敏感能力），
-    // 普通用户只能读取名称列表用于路由目标选择；跨实体引用校验与删除保护生效。
-    assert_eq!(
-        client
-            .get(format!("{base}/static-sites"))
-            .bearer_auth(&user_token)
-            .send()
-            .await
-            .expect("请求应完成")
-            .status(),
-        StatusCode::FORBIDDEN
-    );
-    let site_payload = serde_json::json!({
-        "id": "web",
-        "root": "./dist",
-        "spa_fallback": true
-    });
-    assert_eq!(
-        client
-            .post(format!("{base}/static-sites"))
-            .bearer_auth(&user_token)
-            .json(&site_payload)
-            .send()
-            .await
-            .expect("请求应完成")
-            .status(),
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        client
-            .post(format!("{base}/static-sites"))
-            .bearer_auth(&admin_token)
-            .json(&site_payload)
-            .send()
-            .await
-            .expect("创建静态站点请求应完成")
-            .status(),
-        StatusCode::CREATED
-    );
-    assert_eq!(
-        client
-            .post(format!("{base}/static-sites"))
-            .bearer_auth(&admin_token)
-            .json(&site_payload)
-            .send()
-            .await
-            .expect("重复创建静态站点请求应完成")
-            .status(),
-        StatusCode::CONFLICT
-    );
-    let names_resp = client
-        .get(format!("{base}/static-sites/names"))
-        .bearer_auth(&user_token)
-        .send()
-        .await
-        .expect("站点名称列表请求应完成");
-    assert_eq!(names_resp.status(), StatusCode::OK);
-    let names_json: serde_json::Value = names_resp.json().await.expect("名称列表应为 JSON");
-    assert_eq!(names_json["data"], serde_json::json!(["web"]));
-
-    assert_eq!(
-        client
-            .put(format!("{base}/static-sites/web"))
-            .bearer_auth(&admin_token)
-            .json(&serde_json::json!({
-                "id": "web",
-                "root": "./dist-v2"
-            }))
-            .send()
-            .await
-            .expect("更新静态站点请求应完成")
-            .status(),
-        StatusCode::OK
-    );
-    assert_eq!(
-        client
-            .put(format!("{base}/static-sites/web"))
-            .bearer_auth(&admin_token)
-            .json(&serde_json::json!({
-                "id": "renamed",
-                "root": "./dist-v2"
-            }))
-            .send()
-            .await
-            .expect("改名静态站点请求应完成")
-            .status(),
-        StatusCode::BAD_REQUEST
-    );
-    assert_eq!(
-        client
-            .post(format!("{base}/routes"))
-            .bearer_auth(&user_token)
-            .json(&serde_json::json!({
-                "id": "dangling-static",
-                "uri": "static://missing",
-                "predicates": { "path": ["/dangling/**"] }
-            }))
-            .send()
-            .await
-            .expect("悬空静态站点路由请求应完成")
-            .status(),
-        StatusCode::BAD_REQUEST
-    );
-    let static_route_payload = serde_json::json!({
-        "id": "front-web",
-        "uri": "static://web",
-        "predicates": { "path": ["/**"] }
-    });
-    assert_eq!(
-        client
-            .post(format!("{base}/routes"))
-            .bearer_auth(&user_token)
-            .json(&static_route_payload)
-            .send()
-            .await
-            .expect("静态路由创建请求应完成")
-            .status(),
-        StatusCode::CREATED
-    );
-    assert_eq!(
-        client
-            .delete(format!("{base}/static-sites/web"))
-            .bearer_auth(&user_token)
-            .send()
-            .await
-            .expect("普通用户删除静态站点请求应完成")
-            .status(),
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        client
-            .delete(format!("{base}/static-sites/web"))
-            .bearer_auth(&admin_token)
-            .send()
-            .await
-            .expect("被引用静态站点删除请求应完成")
-            .status(),
-        StatusCode::CONFLICT
-    );
-    assert_eq!(
-        client
-            .delete(format!("{base}/routes/front-web"))
-            .bearer_auth(&admin_token)
-            .send()
-            .await
-            .expect("解绑路由删除请求应完成")
-            .status(),
-        StatusCode::OK
-    );
-    assert_eq!(
-        client
-            .delete(format!("{base}/static-sites/web"))
-            .bearer_auth(&admin_token)
-            .send()
-            .await
-            .expect("解除引用后删除静态站点请求应完成")
             .status(),
         StatusCode::OK
     );
