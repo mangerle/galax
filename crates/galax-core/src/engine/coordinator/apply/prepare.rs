@@ -10,8 +10,8 @@ use galax_config::{ChangeMask, DiscoveryDiff};
 use galax_model::{RuntimeConfig, ServiceName};
 
 use super::super::super::{
-    CompiledGeneration, Gateway, GatewayGeneration, PrefetchedOpenapi, SelectiveRebuildParams,
-    try_rebuild_state_selective,
+    BuildError, CompiledGeneration, Gateway, GatewayGeneration, PrefetchedOpenapi,
+    SelectiveRebuildParams, try_rebuild_state_selective,
 };
 use super::super::plan::{RebuildPlan, local_revision_is_stale, should_prefetch_mcp};
 
@@ -230,7 +230,7 @@ impl Gateway {
     pub(super) async fn compile_selective_state(
         &self,
         prepared: &PreparedApply,
-    ) -> anyhow::Result<CompiledGeneration> {
+    ) -> Result<CompiledGeneration, BuildError> {
         let config = Arc::clone(&prepared.config);
         let discovered = Arc::clone(&prepared.discovered);
         let prev = Arc::clone(&prepared.prev);
@@ -239,7 +239,7 @@ impl Gateway {
         let default_paths = self.control.default_cert_paths();
         let instance_cache = prev.runtime().plugin_instance_cache.clone();
         let lb_registry = prev.runtime().lb_registry.clone();
-        tokio::task::spawn_blocking(move || {
+        match tokio::task::spawn_blocking(move || {
             let default_paths = default_paths
                 .as_ref()
                 .map(|(cert, key)| (cert.as_str(), key.as_str()));
@@ -260,6 +260,11 @@ impl Gateway {
             })
         })
         .await
-        .map_err(|error| anyhow::anyhow!("重建 state 任务 join 失败: {error}"))?
+        {
+            Ok(result) => result,
+            Err(error) => Err(BuildError::generic(anyhow::anyhow!(
+                "重建 state 任务 join 失败: {error}"
+            ))),
+        }
     }
 }

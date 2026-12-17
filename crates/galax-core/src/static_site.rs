@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use galax_common::ConfigApplyEntityFailure;
+use galax_common::{ConfigApplyEntityFailure, ConfigApplyEntityKind, ConfigApplyFailureCategory};
 use galax_model::{
     PrecompressedEncoding, RESERVED_STATIC_RESPONSE_HEADERS, RuntimeConfig, StaticSiteConfig,
     validate_static_site_entity,
@@ -75,17 +75,20 @@ pub(crate) enum StaticSiteCompileError {
 }
 
 impl StaticSiteCompileError {
-    /// 返回稳定的失败分类代码，供控制台/运维按类别展示与聚合。
-    pub(crate) fn category(&self) -> &'static str {
+    /// 返回强类型的失败分类，供发布状态契约跨层运输。
+    pub(crate) fn category(&self) -> ConfigApplyFailureCategory {
         match self {
-            Self::InvalidConfig { .. } => "static_site_config_invalid",
-            Self::RootNotFound { .. } => "static_site_root_not_found",
-            Self::RootCanonicalizeFailed { .. } => "static_site_root_invalid",
-            Self::RootMetadataFailed { .. } => "static_site_root_invalid",
-            Self::RootNotDirectory { .. } => "static_site_root_not_directory",
-            Self::RootIsFilesystemRoot { .. } => "static_site_root_forbidden",
+            Self::InvalidConfig { .. } => ConfigApplyFailureCategory::StaticSiteConfigInvalid,
+            Self::RootNotFound { .. } => ConfigApplyFailureCategory::StaticSiteRootNotFound,
+            Self::RootCanonicalizeFailed { .. } | Self::RootMetadataFailed { .. } => {
+                ConfigApplyFailureCategory::StaticSiteRootInvalid
+            }
+            Self::RootNotDirectory { .. } => ConfigApplyFailureCategory::StaticSiteRootNotDirectory,
+            Self::RootIsFilesystemRoot { .. } => {
+                ConfigApplyFailureCategory::StaticSiteRootForbidden
+            }
             Self::InvalidCacheControl { .. } | Self::InvalidHeaders { .. } => {
-                "static_site_config_invalid"
+                ConfigApplyFailureCategory::StaticSiteConfigInvalid
             }
         }
     }
@@ -121,7 +124,7 @@ impl StaticSiteCompileError {
     /// 转换为跨进程传输的实体级失败明细。
     pub(crate) fn entity_failure(&self) -> ConfigApplyEntityFailure {
         ConfigApplyEntityFailure {
-            entity_type: "static_site".to_string(),
+            entity_type: ConfigApplyEntityKind::StaticSite,
             entity_id: self.site_id().to_string(),
             reason: self.to_string(),
             detail: Some(self.root().to_string()),
@@ -323,7 +326,7 @@ fn compile_custom_headers(
 /// 阻止新代际发布并保留旧代际继续服务。
 pub(crate) fn compile_static_sites(
     config: &RuntimeConfig,
-) -> anyhow::Result<HashMap<String, Arc<StaticSiteRuntime>>> {
+) -> Result<HashMap<String, Arc<StaticSiteRuntime>>, StaticSiteBatchError> {
     let mut sites = HashMap::with_capacity(config.static_sites.len());
     let mut failures = Vec::new();
     for site in &config.static_sites {
@@ -340,10 +343,7 @@ pub(crate) fn compile_static_sites(
             .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join("; ");
-        return Err(anyhow::Error::new(StaticSiteBatchError {
-            summary,
-            failures,
-        }));
+        return Err(StaticSiteBatchError { summary, failures });
     }
     Ok(sites)
 }
@@ -351,7 +351,9 @@ pub(crate) fn compile_static_sites(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use galax_common::ConfigApplyEntityFailure;
+    use galax_common::{
+        ConfigApplyEntityFailure, ConfigApplyEntityKind, ConfigApplyFailureCategory,
+    };
     use galax_model::StaticCacheRule;
     use std::collections::BTreeMap;
 
@@ -365,15 +367,24 @@ mod tests {
         let error = StaticSiteRuntime::compile(&site)
             .err()
             .expect("不存在目录应编译失败");
-        assert_eq!(error.category(), "static_site_root_not_found");
+        assert_eq!(
+            error.category(),
+            ConfigApplyFailureCategory::StaticSiteRootNotFound
+        );
         assert_eq!(error.site_id(), "web");
-        assert_eq!(error.entity_failure().entity_type, "static_site");
+        assert_eq!(
+            error.entity_failure().entity_type,
+            ConfigApplyEntityKind::StaticSite
+        );
 
         site.root = "/".to_string();
         let error = StaticSiteRuntime::compile(&site)
             .err()
             .expect("文件系统根目录应拒绝");
-        assert_eq!(error.category(), "static_site_config_invalid");
+        assert_eq!(
+            error.category(),
+            ConfigApplyFailureCategory::StaticSiteConfigInvalid
+        );
     }
 
     #[test]
@@ -389,7 +400,10 @@ mod tests {
         let error = StaticSiteRuntime::compile(&site)
             .err()
             .expect("root 指向文件必须拒绝");
-        assert_eq!(error.category(), "static_site_root_not_directory");
+        assert_eq!(
+            error.category(),
+            ConfigApplyFailureCategory::StaticSiteRootNotDirectory
+        );
 
         let site = StaticSiteConfig {
             id: "web".to_string(),
@@ -400,7 +414,10 @@ mod tests {
         let error = StaticSiteRuntime::compile(&site)
             .err()
             .expect("覆盖保留头必须拒绝");
-        assert_eq!(error.category(), "static_site_config_invalid");
+        assert_eq!(
+            error.category(),
+            ConfigApplyFailureCategory::StaticSiteConfigInvalid
+        );
     }
 
     #[test]
@@ -421,11 +438,8 @@ mod tests {
             ..Default::default()
         };
         let error = compile_static_sites(&config).err().expect("编译应失败");
-        let batch = error
-            .downcast_ref::<StaticSiteBatchError>()
-            .expect("应保留结构化静态站点汇总错误");
-        assert_eq!(batch.failures.len(), 2);
-        let entities: Vec<ConfigApplyEntityFailure> = batch
+        assert_eq!(error.failures.len(), 2);
+        let entities: Vec<ConfigApplyEntityFailure> = error
             .failures
             .iter()
             .map(StaticSiteCompileError::entity_failure)

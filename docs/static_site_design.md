@@ -185,22 +185,31 @@ request_filter
 的错觉，系统新增结构化发布状态契约 `ConfigApplyStatus`（定义于 `galax-common`）：
 
 - 数据面节点内部接口：`GET /internal/runtime/config-status`（节点令牌鉴权）返回
-  `ConfigApplyStatus`：`state`（`starting/applied/pending/failed`）、生命周期、
-  `activeGeneration`、`activeRevision`、`desiredRevision`、生效路由数、生效站点摘要
-  （配置 root 与 canonicalize 后 root）、`lastSuccessRevision`/`lastSuccessGeneration`/
-  `lastSuccessAtMs`、累计失败次数、`pendingDimensions` 与 `lastFailure`（分类代码、
-  完整中文原因、尝试修订号、发生时间、实体级失败明细）。
+  `ConfigApplyStatus`：`state`（`starting/publishing/applied/pending/failed/draining` 显式
+  状态机）、`pendingReason`（`revision_pending`/`pending_dimensions`/`discovery_sync_failed`）、
+  生命周期、`activeGeneration`、`activeRevision`、`desiredRevision`、生效路由数、生效站点
+  摘要（配置 root 与 canonicalize 后 root）、`lastSuccessRevision`/`lastSuccessGeneration`/
+  `lastSuccessAtMs`（首次成功发布前为 `None`）、累计失败次数、`pendingDimensions` 与
+  `lastFailure`（共享枚举分类代码 `ConfigApplyFailureCategory`、实体类型
+  `ConfigApplyEntityKind`、完整中文原因、尝试修订号、发生时间、实体级失败明细）。
+- 编译构建边界以 `BuildError` 统一收敛结构化失败信息（`engine/build_error.rs`），由静态站点
+  批量编译、路由注册表编译分别产出实体明细；发布状态层不再认识具体编译器错误类型或解析
+  错误链，避免静默退化为通用错误。
+- 显式状态机转换：`Starting -> Publishing -> Applied / Pending / Failed`；代际提交成功
+  记录最近成功修订/代际，随后发现源同步失败落定为 `Pending` 并记录
+  `discovery_sync_failed` 原因与 `discovery_sync` 失败明细；晚到/冲突放弃的尝试回退到尝试
+  前状态，不会卡死在 `Publishing`。
 - 观测端口 `/health` 同步暴露 `config_state`、`active_generation`、
   `last_success_generation/revision`、`pending_dimensions` 与 `last_failure` 摘要，供运维
-  监控直接采集。
+  监控直接采集；失败分类与实体类型使用共享稳定代码。
 - 静态站点编译错误采用强类型 `StaticSiteCompileError` 并按代际收集全部失败站点
   （而非仅首个），失败分类包括 `static_site_root_not_found`、`static_site_root_invalid`、
   `static_site_root_not_directory`、`static_site_root_forbidden`、
   `static_site_config_invalid`；路由编译失败归类 `route_compile`，并发冲突归类
   `concurrency_exhausted`。
 - 发布失败时旧代际继续提供服务，状态为 `failed` 并保留 `activeGeneration` /
-  `lastSuccessGeneration`；修复配置并成功提交后状态回到 `applied`、清空 `lastFailure`
-  并推进成功代际。
+  `lastSuccessGeneration`；修复配置并成功提交且发现源同步完成收敛后状态回到 `applied`、
+  清空 `lastFailure` 并推进成功代际。
 - 控制台聚合接口 `GET /api/system/config-status`（已登录用户可用，`node_id` 支持
   `auto`/`cluster`/指定节点）拉取目标节点状态；前端布局顶部全局横幅轮询展示每个节点的
   生效状态、修订/代际、最后成功发布、待收敛维度与失败实体原因，使“保存成功”后能立即

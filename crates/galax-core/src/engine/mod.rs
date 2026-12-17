@@ -21,6 +21,7 @@ use crate::proxy::timeout::GlobalTimeouts;
 use crate::resources::GatewayResources;
 
 mod apply_status;
+mod build_error;
 mod builder;
 mod coordinator;
 mod generation;
@@ -29,6 +30,7 @@ mod lifecycle;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use build_error::BuildError;
 pub(crate) use builder::{
     CompiledGeneration, DynamicRoutesParams, FullBuildParams, PluginCacheGcPlan,
     PluginInstanceCache, PrefetchedOpenapi, SelectiveRebuildParams, build_dynamic_routes,
@@ -183,7 +185,6 @@ impl Gateway {
         };
 
         let control = Arc::new(ControlPlaneCoordinator::new(default_cert_paths));
-        control.record_apply_success(0, engine.state.load().generation_id());
 
         Ok(Self { engine, control })
     }

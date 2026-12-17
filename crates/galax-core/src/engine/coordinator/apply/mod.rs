@@ -19,8 +19,10 @@ use anyhow::Result;
 use galax_config::{ChangeMask, DiscoveryDiff};
 use galax_model::RuntimeConfig;
 
-use super::super::apply_status::{classify_apply_failure, concurrency_failure};
-use super::super::{CompiledGeneration, Gateway, PrefetchedOpenapi};
+use galax_common::ConfigApplyFailureCategory;
+
+use super::super::apply_status::discovery_sync_failure;
+use super::super::{BuildError, CompiledGeneration, Gateway, PrefetchedOpenapi};
 use super::{LockedCommitOutcome, MAX_OPTIMISTIC_ATTEMPTS};
 use commit::ApplyCommitResult;
 use prepare::{ApplyMode, ApplyRequest, PreparedApply};
@@ -32,7 +34,7 @@ enum ApplyOutcome {
     /// 事件被判定为晚到/重复/空维度或无需提交，未产生新代际。
     Ignored,
     /// 编译或提交失败，错误已记录日志并登记待重试脏维度。
-    Failed(anyhow::Error),
+    Failed(BuildError),
 }
 
 impl Gateway {
@@ -50,7 +52,7 @@ impl Gateway {
             .apply_config(ApplyRequest::full(config, local_revision))
             .await
         {
-            ApplyOutcome::Failed(error) => Err(error),
+            ApplyOutcome::Failed(error) => Err(anyhow::Error::new(error)),
             ApplyOutcome::Applied | ApplyOutcome::Ignored => Ok(()),
         }
     }
@@ -82,6 +84,7 @@ impl Gateway {
             else {
                 return ApplyOutcome::Ignored;
             };
+            self.control.begin_apply_attempt(prepared.local_revision);
             let compiled: CompiledGeneration = match self.compile_selective_state(&prepared).await {
                 Ok(compiled) => compiled,
                 Err(error) => {
@@ -94,7 +97,10 @@ impl Gateway {
                     self.finish_apply(&prepared, result).await;
                     return ApplyOutcome::Applied;
                 }
-                LockedCommitOutcome::Stale => return ApplyOutcome::Ignored,
+                LockedCommitOutcome::Stale => {
+                    self.control.abort_apply_attempt();
+                    return ApplyOutcome::Ignored;
+                }
                 LockedCommitOutcome::Conflict => {
                     if attempt + 1 < MAX_OPTIMISTIC_ATTEMPTS {
                         log::debug!(
@@ -114,18 +120,20 @@ impl Gateway {
         match mode {
             ApplyMode::Full => {
                 self.control.mark_pending_dirty(ChangeMask::FULL_RELOAD);
-                let error = anyhow::anyhow!(
-                    "全量配置编译连续 {} 次遇到并发状态变化",
-                    MAX_OPTIMISTIC_ATTEMPTS
+                let error = BuildError::from_message(
+                    ConfigApplyFailureCategory::ConcurrencyExhausted,
+                    format!(
+                        "全量配置编译连续 {} 次遇到并发状态变化",
+                        MAX_OPTIMISTIC_ATTEMPTS
+                    ),
                 );
-                self.control.record_apply_failure(concurrency_failure(
-                    attempted_revision,
-                    error.to_string(),
-                ));
+                self.control
+                    .record_apply_failure(error.to_config_failure(attempted_revision));
                 self.handle_rebuild_failure("动态配置", &error);
                 ApplyOutcome::Failed(error)
             }
             ApplyMode::Incremental => {
+                self.control.abort_apply_attempt();
                 log::warn!(
                     "增量配置连续 {} 次并发冲突仍未提交，已保留 pending_dirty_mask 交由兜底对账收敛",
                     MAX_OPTIMISTIC_ATTEMPTS
@@ -136,14 +144,14 @@ impl Gateway {
     }
 
     /// 记录一次应用编译失败：按模式登记待重试脏维度并输出统一失败日志/指标。
-    fn record_apply_failure(&self, prepared: &PreparedApply, error: &anyhow::Error) {
+    fn record_apply_failure(&self, prepared: &PreparedApply, error: &BuildError) {
         let (dirty_mask, context) = match prepared.mode {
             ApplyMode::Full => (ChangeMask::FULL_RELOAD, "动态配置"),
             ApplyMode::Incremental => (prepared.effective_mask, "动态配置(增量)"),
         };
         self.control.mark_pending_dirty(dirty_mask);
         self.control
-            .record_apply_failure(classify_apply_failure(error, prepared.local_revision));
+            .record_apply_failure(error.to_config_failure(prepared.local_revision));
         self.handle_rebuild_failure(context, error);
     }
 
@@ -159,6 +167,10 @@ impl Gateway {
                 true
             };
         self.control.finalize_discovery_dirty(discovery_ok);
+        let discovery_failure =
+            (!discovery_ok).then(|| discovery_sync_failure(prepared.local_revision));
+        self.control
+            .finalize_apply_attempt(discovery_failure, self.control.has_pending_dirty());
         self.mark_ready();
         self.engine
             .resources

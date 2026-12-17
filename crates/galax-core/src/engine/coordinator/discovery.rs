@@ -217,7 +217,8 @@ impl Gateway {
                 match compile_discovered_route_snapshots(prev, Arc::clone(&valid_services)).await {
                     Ok(snapshots) => snapshots,
                     Err(error) => {
-                        self.handle_rebuild_failure("服务发现路由", &error);
+                        let message = format!("{error:#}");
+                        self.handle_rebuild_failure("服务发现路由", &message);
                         return false;
                     }
                 };
@@ -247,7 +248,8 @@ impl Gateway {
             "服务发现动态路由编译连续 {} 次遇到并发状态变化",
             MAX_OPTIMISTIC_ATTEMPTS
         );
-        self.handle_rebuild_failure("服务发现路由", &error);
+        let message = format!("{error:#}");
+        self.handle_rebuild_failure("服务发现路由", &message);
         false
     }
 

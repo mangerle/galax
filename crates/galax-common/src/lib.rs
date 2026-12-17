@@ -17,8 +17,9 @@ mod system_info;
 
 pub use auth::constant_time_token_eq;
 pub use config_status::{
-    ActiveStaticSite, ConfigApplyEntityFailure, ConfigApplyFailure, ConfigApplyState,
-    ConfigApplyStatus, NodeConfigApplyStatus,
+    ActiveStaticSite, ConfigApplyEntityFailure, ConfigApplyEntityKind, ConfigApplyFailure,
+    ConfigApplyFailureCategory, ConfigApplyPendingReason, ConfigApplyState, ConfigApplyStatus,
+    NodeConfigApplyStatus,
 };
 pub use metrics::*;
 pub use net::{detect_local_ip_for_ip, detect_local_ip_for_url};

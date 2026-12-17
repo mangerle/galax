@@ -1,23 +1,25 @@
-//! 动态配置发布状态跟踪与失败原因结构化分类。
+//! 动态配置发布状态机与生效状态快照拼装。
 //!
 //! # 设计原理（Why）
-//! 配置应用失败时，旧代际继续服务，但控制面此前只保留累计失败计数与日志字符串，
-//! 管理端无法得知“保存成功但未生效”的具体原因。本模块把发布历史（最近成功代际/修订号、
-//! 最近失败实体明细）收口为并发安全的 [`ApplyStatusTracker`]，并基于强类型编译错误
-//! 生成结构化 [`ConfigApplyFailure`]；对外状态快照由 [`Gateway::config_apply_status`]
-//! 统一拼装当前代际元数据、生命周期与待收敛脏维度，避免各端自行解释日志文本。
-
-use std::time::{SystemTime, UNIX_EPOCH};
+//! 发布状态不是若干字段的临时推导结果，而是显式的状态机：
+//! `Starting -> Publishing -> Applied / Pending / Failed`。
+//! - 编译开始即进入 `Publishing`；失败进入 `Failed` 并记录结构化原因；
+//! - 代际提交成功先记录成功修订号/代际，收尾的发现源同步决定进入 `Applied` 还是
+//!   带 `DiscoverySyncFailed` 原因的 `Pending`；
+//! - 晚到/冲突放弃的尝试通过 `abort_attempt` 恢复尝试前状态，不会把节点卡死在 `Publishing`；
+//! - 首次成功发布前 `last_success_*` 保持 `None`，避免把初始代际伪装成一次成功发布。
+//!
+//! 编译失败由 [`BuildError`] 提供结构化分类与实体明细，本模块不依赖任何具体编译子系统错误类型。
 
 use galax_common::{
-    ActiveStaticSite, ConfigApplyEntityFailure, ConfigApplyFailure, ConfigApplyState,
-    ConfigApplyStatus,
+    ActiveStaticSite, ConfigApplyEntityKind, ConfigApplyFailure, ConfigApplyFailureCategory,
+    ConfigApplyPendingReason, ConfigApplyState, ConfigApplyStatus,
 };
 use galax_config::ChangeMask;
-use galax_router::RouteRegistryError;
+use parking_lot::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::{Gateway, LifecycleState};
-use crate::static_site::StaticSiteBatchError;
 
 /// 当前 Unix 时间（毫秒）。
 pub(crate) fn now_unix_ms() -> i64 {
@@ -28,112 +30,147 @@ pub(crate) fn now_unix_ms() -> i64 {
     i64::try_from(millis).unwrap_or(i64::MAX)
 }
 
-/// 控制面发布历史的不可变快照。
-#[derive(Debug, Clone, Default)]
+/// 控制面发布历史与状态机快照。
+#[derive(Debug, Clone)]
 pub(crate) struct ApplyStatusHistory {
-    /// 最近一次尝试应用的修订号（成功或失败均更新）。
+    pub(crate) state: ConfigApplyState,
+    pub(crate) pending_reason: Option<ConfigApplyPendingReason>,
     pub(crate) last_attempt_revision: Option<u64>,
-    /// 最近一次成功发布生效的修订号。
-    pub(crate) last_success_revision: u64,
-    /// 最近一次成功发布生效的代际编号。
-    pub(crate) last_success_generation: u64,
-    /// 最近一次成功发布时间（Unix 毫秒）。
-    pub(crate) last_success_at_ms: i64,
-    /// 最近一次发布失败详情；成功提交后清空。
+    pub(crate) last_success_revision: Option<u64>,
+    pub(crate) last_success_generation: Option<u64>,
+    pub(crate) last_success_at_ms: Option<i64>,
     pub(crate) last_failure: Option<ConfigApplyFailure>,
 }
 
-/// 控制面发布状态跟踪器（写频次低，读频次低，使用轻量同步锁保护一致性）。
+impl Default for ApplyStatusHistory {
+    fn default() -> Self {
+        Self {
+            state: ConfigApplyState::Starting,
+            pending_reason: None,
+            last_attempt_revision: None,
+            last_success_revision: None,
+            last_success_generation: None,
+            last_success_at_ms: None,
+            last_failure: None,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct ApplyStatusInner {
+    history: ApplyStatusHistory,
+    /// 进入 `Publishing` 前的状态快照，用于放弃本次尝试时精确回退。
+    state_before_attempt: Option<(ConfigApplyState, Option<ConfigApplyPendingReason>)>,
+}
+
+/// 控制面发布状态机（写频次低，读频次低，使用轻量同步锁保护一致性）。
 #[derive(Default)]
 pub(crate) struct ApplyStatusTracker {
-    history: parking_lot::Mutex<ApplyStatusHistory>,
+    inner: Mutex<ApplyStatusInner>,
 }
 
 impl ApplyStatusTracker {
-    /// 记录一次配置发布成功：推进最近成功修订/代际并清除上次失败原因。
-    pub(crate) fn record_success(&self, revision: u64, generation: u64) {
-        let mut history = self.history.lock();
+    /// 标记一次发布尝试开始：进入 `Publishing` 并保存回退状态。
+    pub(crate) fn begin_attempt(&self, revision: u64) {
+        let mut inner = self.inner.lock();
+        if inner.state_before_attempt.is_none() {
+            inner.state_before_attempt = Some((inner.history.state, inner.history.pending_reason));
+        }
+        inner.history.state = ConfigApplyState::Publishing;
+        inner.history.pending_reason = None;
+        inner.history.last_attempt_revision = Some(revision);
+    }
+
+    /// 放弃本次尝试（晚到/冲突重试耗尽未产生失败）：恢复尝试前状态，防止卡在 `Publishing`。
+    pub(crate) fn abort_attempt(&self) {
+        let mut inner = self.inner.lock();
+        if let Some((state, pending_reason)) = inner.state_before_attempt.take() {
+            inner.history.state = state;
+            inner.history.pending_reason = pending_reason;
+        }
+    }
+
+    /// 记录一次发布失败：进入 `Failed` 并保存结构化失败原因。
+    pub(crate) fn record_failure(&self, failure: ConfigApplyFailure) {
+        let mut inner = self.inner.lock();
+        inner.state_before_attempt = None;
+        inner.history.state = ConfigApplyState::Failed;
+        inner.history.pending_reason = None;
+        inner.history.last_attempt_revision = Some(failure.attempted_revision);
+        inner.history.last_failure = Some(failure);
+    }
+
+    /// 代际提交成功：推进最近成功修订号/代际/时间并清除旧失败；状态由收尾阶段落定。
+    pub(crate) fn record_commit_success(&self, revision: u64, generation: u64) {
+        let mut inner = self.inner.lock();
+        let history = &mut inner.history;
         history.last_attempt_revision = Some(revision);
-        history.last_success_revision = revision;
-        history.last_success_generation = generation;
-        history.last_success_at_ms = now_unix_ms();
+        history.last_success_revision = Some(revision);
+        history.last_success_generation = Some(generation);
+        history.last_success_at_ms = Some(now_unix_ms());
         history.last_failure = None;
     }
 
-    /// 记录一次配置发布失败：保留上一成功代际信息并写入最新结构化失败原因。
-    pub(crate) fn record_failure(&self, failure: ConfigApplyFailure) {
-        let mut history = self.history.lock();
-        history.last_attempt_revision = Some(failure.attempted_revision);
-        history.last_failure = Some(failure);
+    /// 提交后的收尾落定：根据发现源同步结果与待收敛脏维度决定 `Applied` 或带原因的 `Pending`。
+    pub(crate) fn finalize_attempt(
+        &self,
+        discovery_failure: Option<ConfigApplyFailure>,
+        has_pending_dirty: bool,
+    ) {
+        let mut inner = self.inner.lock();
+        inner.state_before_attempt = None;
+        let history = &mut inner.history;
+        if let Some(failure) = discovery_failure {
+            history.state = ConfigApplyState::Pending;
+            history.pending_reason = Some(ConfigApplyPendingReason::DiscoverySyncFailed);
+            history.last_failure = Some(failure);
+        } else if has_pending_dirty {
+            history.state = ConfigApplyState::Pending;
+            history.pending_reason = Some(ConfigApplyPendingReason::PendingDimensions);
+            history.last_failure = None;
+        } else {
+            history.state = ConfigApplyState::Applied;
+            history.pending_reason = None;
+            history.last_failure = None;
+        }
+    }
+
+    /// 仅推进修订号、不重建代际的配置前进：更新成功信息并落定为已生效。
+    pub(crate) fn record_revision_advanced(&self, revision: u64, generation: u64) {
+        let mut inner = self.inner.lock();
+        inner.state_before_attempt = None;
+        let history = &mut inner.history;
+        history.state = ConfigApplyState::Applied;
+        history.pending_reason = None;
+        history.last_attempt_revision = Some(revision);
+        history.last_success_revision = Some(revision);
+        history.last_success_generation = Some(generation);
+        history.last_success_at_ms = Some(now_unix_ms());
+        history.last_failure = None;
     }
 
     /// 返回发布历史快照。
     pub(crate) fn snapshot(&self) -> ApplyStatusHistory {
-        self.history.lock().clone()
+        self.inner.lock().history.clone()
     }
 }
 
-/// 构造并发冲突重试耗尽后的结构化失败记录。
-pub(crate) fn concurrency_failure(attempted_revision: u64, message: String) -> ConfigApplyFailure {
+/// 构造新代际提交后服务发现源同步失败的结构化失败记录。
+pub(crate) fn discovery_sync_failure(attempted_revision: u64) -> ConfigApplyFailure {
+    let message = format!(
+        "配置修订 {attempted_revision} 的新代际已提交，但服务发现源同步未全部成功，已登记 Discovery 维度等待定时对账重试"
+    );
     ConfigApplyFailure {
-        category: "concurrency_exhausted".to_string(),
+        category: ConfigApplyFailureCategory::DiscoverySync,
         message: message.clone(),
         attempted_revision,
         occurred_at_ms: now_unix_ms(),
-        entities: vec![ConfigApplyEntityFailure {
-            entity_type: "config".to_string(),
+        entities: vec![galax_common::ConfigApplyEntityFailure {
+            entity_type: ConfigApplyEntityKind::Config,
             entity_id: "global".to_string(),
             reason: message,
             detail: None,
         }],
-    }
-}
-
-/// 将编译错误链转换为结构化发布失败记录（提取静态站点与路由实体级原因）。
-pub(crate) fn classify_apply_failure(
-    error: &anyhow::Error,
-    attempted_revision: u64,
-) -> ConfigApplyFailure {
-    let message = format!("{error:#}");
-    let mut category: Option<String> = None;
-    let mut entities: Vec<ConfigApplyEntityFailure> = Vec::new();
-    for cause in error.chain() {
-        if let Some(batch) = cause.downcast_ref::<StaticSiteBatchError>() {
-            for failure in &batch.failures {
-                if category.is_none() {
-                    category = Some(failure.category().to_string());
-                }
-                entities.push(failure.entity_failure());
-            }
-        }
-        if let Some(RouteRegistryError::PayloadBuild { route_id, .. }) =
-            cause.downcast_ref::<RouteRegistryError>()
-        {
-            if category.is_none() {
-                category = Some("route_compile".to_string());
-            }
-            entities.push(ConfigApplyEntityFailure {
-                entity_type: "route".to_string(),
-                entity_id: route_id.clone(),
-                reason: cause.to_string(),
-                detail: None,
-            });
-        }
-    }
-    if entities.is_empty() {
-        entities.push(ConfigApplyEntityFailure {
-            entity_type: "config".to_string(),
-            entity_id: "global".to_string(),
-            reason: message.clone(),
-            detail: None,
-        });
-    }
-    ConfigApplyFailure {
-        category: category.unwrap_or_else(|| "config_compile".to_string()),
-        message,
-        attempted_revision,
-        occurred_at_ms: now_unix_ms(),
-        entities,
     }
 }
 
@@ -143,6 +180,70 @@ fn pending_dimension_labels(mask: ChangeMask) -> Vec<String> {
         return Vec::new();
     }
     mask.summary().split(", ").map(str::to_string).collect()
+}
+
+/// 发布状态快照的拼装上下文（避免长参数列表并清晰表达输入来源）。
+struct StatusViewInputs {
+    desired_revision: Option<u64>,
+    lifecycle: LifecycleState,
+    history: ApplyStatusHistory,
+    pending_mask: ChangeMask,
+    failure_count: u64,
+    active_generation: u64,
+    active_revision: u64,
+    active_routes_count: usize,
+    active_static_sites: Vec<ActiveStaticSite>,
+}
+
+impl StatusViewInputs {
+    fn into_status(self) -> ConfigApplyStatus {
+        let mut state = self.history.state;
+        let mut pending_reason = self.history.pending_reason;
+        match self.lifecycle {
+            LifecycleState::Failed => {
+                state = ConfigApplyState::Failed;
+                pending_reason = None;
+            }
+            LifecycleState::Draining if state != ConfigApplyState::Failed => {
+                state = ConfigApplyState::Draining;
+                pending_reason = None;
+            }
+            _ => {}
+        }
+        if matches!(state, ConfigApplyState::Applied | ConfigApplyState::Pending) {
+            if !self.pending_mask.is_empty() {
+                state = ConfigApplyState::Pending;
+                if pending_reason.is_none() {
+                    pending_reason = Some(ConfigApplyPendingReason::PendingDimensions);
+                }
+            } else if state == ConfigApplyState::Applied
+                && pending_reason.is_none()
+                && self
+                    .desired_revision
+                    .is_some_and(|desired| desired > self.active_revision)
+            {
+                state = ConfigApplyState::Pending;
+                pending_reason = Some(ConfigApplyPendingReason::RevisionPending);
+            }
+        }
+        ConfigApplyStatus {
+            state,
+            pending_reason,
+            lifecycle: self.lifecycle.as_str().to_string(),
+            active_generation: self.active_generation,
+            active_revision: self.active_revision,
+            desired_revision: self.desired_revision,
+            active_routes_count: self.active_routes_count,
+            active_static_sites: self.active_static_sites,
+            last_attempt_revision: self.history.last_attempt_revision,
+            last_success_revision: self.history.last_success_revision,
+            last_success_generation: self.history.last_success_generation,
+            last_success_at_ms: self.history.last_success_at_ms,
+            failure_count: self.failure_count,
+            pending_dimensions: pending_dimension_labels(self.pending_mask),
+            last_failure: self.history.last_failure,
+        }
+    }
 }
 
 impl Gateway {
@@ -155,18 +256,6 @@ impl Gateway {
         let lifecycle = self.engine.lifecycle.state();
         let pending_mask = self.control.pending_dirty_mask();
         let history = self.control.apply_status_snapshot();
-        let active_revision = generation.applied_local_revision();
-        let state = if history.last_failure.is_some() {
-            ConfigApplyState::Failed
-        } else if lifecycle == LifecycleState::Starting {
-            ConfigApplyState::Starting
-        } else if !pending_mask.is_empty()
-            || desired_revision.is_some_and(|desired| desired > active_revision)
-        {
-            ConfigApplyState::Pending
-        } else {
-            ConfigApplyState::Applied
-        };
         let mut active_static_sites: Vec<ActiveStaticSite> = generation
             .static_sites()
             .iter()
@@ -177,50 +266,54 @@ impl Gateway {
             })
             .collect();
         active_static_sites.sort_by(|left, right| left.id.cmp(&right.id));
-        ConfigApplyStatus {
-            state,
-            lifecycle: lifecycle.as_str().to_string(),
-            active_generation: generation.generation_id(),
-            active_revision,
+        StatusViewInputs {
             desired_revision,
+            lifecycle,
+            history,
+            pending_mask,
+            failure_count: self.control.rebuild_fail_count(),
+            active_generation: generation.generation_id(),
+            active_revision: generation.applied_local_revision(),
             active_routes_count: generation.route_registry().route_count()
                 + generation.dynamic_routes().len(),
             active_static_sites,
-            last_attempt_revision: history.last_attempt_revision,
-            last_success_revision: history.last_success_revision,
-            last_success_generation: history.last_success_generation,
-            last_success_at_ms: history.last_success_at_ms,
-            failure_count: self.control.rebuild_fail_count(),
-            pending_dimensions: pending_dimension_labels(pending_mask),
-            last_failure: history.last_failure,
         }
+        .into_status()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use galax_model::RuntimeConfig;
-    use galax_model::TimeoutConfig;
+    use crate::engine::BuildError;
+    use galax_model::{RuntimeConfig, StaticSiteConfig, TimeoutConfig};
+    use std::sync::Arc;
 
     #[test]
-    fn classify_extracts_static_site_entity_failures() {
+    fn build_error_extracts_static_site_entity_failures() {
         let config = RuntimeConfig {
-            static_sites: vec![galax_model::StaticSiteConfig {
+            static_sites: vec![StaticSiteConfig {
                 id: "web".to_string(),
                 root: "./missing-galax-static-classify".to_string(),
                 ..Default::default()
             }],
             ..Default::default()
         };
-        let error = crate::static_site::compile_static_sites(&config)
+        let batch = crate::static_site::compile_static_sites(&config)
             .err()
             .expect("缺失 root 应编译失败");
-        let failure = classify_apply_failure(&error, 7);
-        assert_eq!(failure.category, "static_site_root_not_found");
+        let build_error = BuildError::from_static_sites(batch);
+        let failure = build_error.to_config_failure(7);
+        assert_eq!(
+            failure.category,
+            ConfigApplyFailureCategory::StaticSiteRootNotFound
+        );
         assert_eq!(failure.attempted_revision, 7);
         assert_eq!(failure.entities.len(), 1);
-        assert_eq!(failure.entities[0].entity_type, "static_site");
+        assert_eq!(
+            failure.entities[0].entity_type,
+            ConfigApplyEntityKind::StaticSite
+        );
         assert_eq!(failure.entities[0].entity_id, "web");
         assert_eq!(
             failure.entities[0].detail.as_deref(),
@@ -229,53 +322,124 @@ mod tests {
         assert!(failure.message.contains("web"));
     }
 
+    #[test]
+    fn tracker_state_machine_covers_publish_and_discovery_phases() {
+        let tracker = ApplyStatusTracker::default();
+        let initial = tracker.snapshot();
+        assert_eq!(initial.state, ConfigApplyState::Starting);
+        assert!(initial.last_success_revision.is_none());
+        assert!(initial.last_success_generation.is_none());
+
+        tracker.begin_attempt(2);
+        assert_eq!(tracker.snapshot().state, ConfigApplyState::Publishing);
+
+        tracker.record_commit_success(2, 5);
+        let committed = tracker.snapshot();
+        assert_eq!(committed.state, ConfigApplyState::Publishing);
+        assert_eq!(committed.last_success_revision, Some(2));
+        assert_eq!(committed.last_success_generation, Some(5));
+
+        tracker.finalize_attempt(Some(discovery_sync_failure(2)), false);
+        let discovery_failed = tracker.snapshot();
+        assert_eq!(discovery_failed.state, ConfigApplyState::Pending);
+        assert_eq!(
+            discovery_failed.pending_reason,
+            Some(ConfigApplyPendingReason::DiscoverySyncFailed)
+        );
+        assert_eq!(
+            discovery_failed
+                .last_failure
+                .as_ref()
+                .map(|failure| failure.category),
+            Some(ConfigApplyFailureCategory::DiscoverySync)
+        );
+
+        tracker.begin_attempt(3);
+        tracker.finalize_attempt(None, false);
+        let final_state = tracker.snapshot();
+        assert_eq!(final_state.state, ConfigApplyState::Applied);
+        assert!(final_state.pending_reason.is_none());
+        assert!(final_state.last_failure.is_none());
+
+        tracker.begin_attempt(4);
+        tracker.abort_attempt();
+        let aborted = tracker.snapshot();
+        assert_eq!(aborted.state, ConfigApplyState::Applied);
+        assert_eq!(aborted.last_attempt_revision, Some(4));
+    }
+
     #[tokio::test]
-    async fn gateway_status_reports_failure_and_keeps_last_success_generation() {
+    async fn gateway_status_reports_failure_without_fake_last_success() {
         let gateway = Gateway::new(RuntimeConfig::default(), TimeoutConfig::default(), None)
             .expect("构造网关");
         let initial = gateway.config_apply_status(None);
         assert_eq!(initial.state, ConfigApplyState::Starting);
         assert_eq!(initial.active_generation, 1);
+        assert!(initial.last_success_revision.is_none());
+        assert!(initial.last_success_generation.is_none());
 
         let mut config = RuntimeConfig::default();
-        config.static_sites.push(galax_model::StaticSiteConfig {
+        config.static_sites.push(StaticSiteConfig {
             id: "web".to_string(),
             root: "./missing-galax-static-status".to_string(),
             ..Default::default()
         });
-        assert!(
-            gateway
-                .apply_dynamic(std::sync::Arc::new(config), 3)
-                .await
-                .is_err()
-        );
+        assert!(gateway.apply_dynamic(Arc::new(config), 3).await.is_err());
 
         let failed = gateway.config_apply_status(Some(3));
         assert_eq!(failed.state, ConfigApplyState::Failed);
-        assert!(failed.last_failure.is_some());
+        assert_eq!(
+            failed.last_failure.as_ref().map(|failure| failure.category),
+            Some(ConfigApplyFailureCategory::StaticSiteRootNotFound)
+        );
         assert_eq!(failed.last_attempt_revision, Some(3));
         assert_eq!(failed.active_generation, 1);
         assert_eq!(failed.active_revision, 0);
         assert_eq!(failed.failure_count, 1);
+        assert!(failed.last_success_revision.is_none());
         assert_eq!(failed.pending_dimensions, vec!["FullReload".to_string()]);
     }
 
     #[tokio::test]
-    async fn gateway_status_reports_applied_after_successful_publish() {
+    async fn gateway_status_reports_applied_and_detects_desired_revision_lag() {
         let gateway = Gateway::new(RuntimeConfig::default(), TimeoutConfig::default(), None)
             .expect("构造网关");
         gateway
-            .apply_dynamic(std::sync::Arc::new(RuntimeConfig::default()), 5)
+            .apply_dynamic(Arc::new(RuntimeConfig::default()), 5)
             .await
             .expect("合法默认配置应发布成功");
         let status = gateway.config_apply_status(Some(5));
         assert_eq!(status.state, ConfigApplyState::Applied);
         assert_eq!(status.lifecycle, "ready");
         assert_eq!(status.active_revision, 5);
-        assert_eq!(status.last_success_revision, 5);
-        assert_eq!(status.last_success_generation, status.active_generation);
-        assert!(status.last_success_at_ms > 0);
+        assert_eq!(status.last_success_revision, Some(5));
+        assert_eq!(
+            status.last_success_generation,
+            Some(status.active_generation)
+        );
+        assert!(status.last_success_at_ms.is_some_and(|ms| ms > 0));
         assert!(status.last_failure.is_none());
         assert!(status.pending_dimensions.is_empty());
+
+        let lagging = gateway.config_apply_status(Some(7));
+        assert_eq!(lagging.state, ConfigApplyState::Pending);
+        assert_eq!(
+            lagging.pending_reason,
+            Some(ConfigApplyPendingReason::RevisionPending)
+        );
+    }
+
+    #[tokio::test]
+    async fn gateway_status_tracks_lifecycle_draining_and_failure() {
+        let gateway = Gateway::new(RuntimeConfig::default(), TimeoutConfig::default(), None)
+            .expect("构造网关");
+        gateway
+            .apply_dynamic(Arc::new(RuntimeConfig::default()), 1)
+            .await
+            .expect("合法默认配置应发布成功");
+        gateway.engine.lifecycle.begin_drain();
+        let draining = gateway.config_apply_status(None);
+        assert_eq!(draining.state, ConfigApplyState::Draining);
+        assert_eq!(draining.lifecycle, "draining");
     }
 }

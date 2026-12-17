@@ -85,14 +85,41 @@ impl ControlPlaneCoordinator {
         self.apply_status.snapshot()
     }
 
-    /// 记录一次配置发布成功（推进最近成功修订号与代际编号）。
-    pub(crate) fn record_apply_success(&self, revision: u64, generation: u64) {
-        self.apply_status.record_success(revision, generation);
+    /// 标记一次发布尝试开始（进入 Publishing 状态）。
+    pub(crate) fn begin_apply_attempt(&self, revision: u64) {
+        self.apply_status.begin_attempt(revision);
+    }
+
+    /// 放弃本次发布尝试并恢复尝试前状态。
+    pub(crate) fn abort_apply_attempt(&self) {
+        self.apply_status.abort_attempt();
+    }
+
+    /// 记录代际提交成功（推进最近成功修订号与代际编号，状态待收尾落定）。
+    pub(crate) fn record_commit_success(&self, revision: u64, generation: u64) {
+        self.apply_status
+            .record_commit_success(revision, generation);
+    }
+
+    /// 收尾落定本次提交：根据发现源同步结果与待收敛脏维度进入 Applied 或 Pending。
+    pub(crate) fn finalize_apply_attempt(
+        &self,
+        discovery_failure: Option<ConfigApplyFailure>,
+        has_pending_dirty: bool,
+    ) {
+        self.apply_status
+            .finalize_attempt(discovery_failure, has_pending_dirty);
     }
 
     /// 记录一次配置发布失败（保存结构化失败原因，保留上一成功代际信息）。
     pub(crate) fn record_apply_failure(&self, failure: ConfigApplyFailure) {
         self.apply_status.record_failure(failure);
+    }
+
+    /// 仅推进修订号不重建代际时更新成功发布信息。
+    pub(crate) fn record_revision_advanced(&self, revision: u64, generation: u64) {
+        self.apply_status
+            .record_revision_advanced(revision, generation);
     }
 
     /// 返回默认证书路径副本，供阻塞编译任务持有。
@@ -223,11 +250,11 @@ impl ControlPlaneCoordinator {
 
 impl Gateway {
     /// 记录一次控制面构建失败并按统一口径输出错误日志与指标。
-    fn handle_rebuild_failure(&self, context: &str, err: &anyhow::Error) {
+    fn handle_rebuild_failure(&self, context: &str, err: &dyn std::fmt::Display) {
         let prev = self.control.record_rebuild_failure();
         self.engine.resources.metrics.config_rebuild_failures.inc();
         log::error!(
-            "应用{}失败:重建 RouteRegistry 失败,保留旧状态(累计失败 {} -> {}): {:?}",
+            "应用{}失败:重建 RouteRegistry 失败,保留旧状态(累计失败 {} -> {}): {}",
             context,
             prev,
             prev + 1,
@@ -250,7 +277,7 @@ impl Gateway {
         });
         let updated = self.engine.state.load();
         self.control
-            .record_apply_success(local_revision, updated.generation_id());
+            .record_revision_advanced(local_revision, updated.generation_id());
         self.engine
             .resources
             .metrics

@@ -234,9 +234,8 @@ mod tests {
             store.current_local_revision()
         );
         assert!(
-            config_status_json["lastSuccessGeneration"]
-                .as_u64()
-                .is_some()
+            config_status_json.get("lastSuccessGeneration").is_none(),
+            "首次成功发布前不得伪造最近成功代际"
         );
 
         let services = api

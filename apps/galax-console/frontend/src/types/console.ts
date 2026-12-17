@@ -152,11 +152,38 @@ export interface UserView {
 }
 
 /** 节点配置生效状态分类 */
-export type ConfigApplyState = 'starting' | 'applied' | 'pending' | 'failed';
+export type ConfigApplyState =
+  | 'starting'
+  | 'publishing'
+  | 'applied'
+  | 'pending'
+  | 'failed'
+  | 'draining';
+
+/** 处于 Pending 状态时的结构化原因 */
+export type ConfigApplyPendingReason =
+  | 'revision_pending'
+  | 'pending_dimensions'
+  | 'discovery_sync_failed';
+
+/** 配置发布失败分类代码（与后端共享稳定枚举） */
+export type ConfigApplyFailureCategory =
+  | 'static_site_config_invalid'
+  | 'static_site_root_not_found'
+  | 'static_site_root_invalid'
+  | 'static_site_root_not_directory'
+  | 'static_site_root_forbidden'
+  | 'route_compile'
+  | 'config_compile'
+  | 'discovery_sync'
+  | 'concurrency_exhausted';
+
+/** 失败归属实体类型 */
+export type ConfigApplyEntityKind = 'static_site' | 'route' | 'config';
 
 /** 配置发布失败的实体级明细 */
 export interface ConfigApplyEntityFailure {
-  entityType: string;
+  entityType: ConfigApplyEntityKind;
   entityId: string;
   reason: string;
   detail?: string | null;
@@ -164,7 +191,7 @@ export interface ConfigApplyEntityFailure {
 
 /** 配置发布失败详情 */
 export interface ConfigApplyFailure {
-  category: string;
+  category: ConfigApplyFailureCategory;
   message: string;
   attemptedRevision: number;
   occurredAtMs: number;
@@ -181,6 +208,7 @@ export interface ActiveStaticSite {
 /** 节点动态配置发布与生效状态 */
 export interface ConfigApplyStatus {
   state: ConfigApplyState;
+  pendingReason?: ConfigApplyPendingReason | null;
   lifecycle: string;
   activeGeneration: number;
   activeRevision: number;
@@ -188,9 +216,9 @@ export interface ConfigApplyStatus {
   activeRoutesCount: number;
   activeStaticSites: ActiveStaticSite[];
   lastAttemptRevision?: number | null;
-  lastSuccessRevision: number;
-  lastSuccessGeneration: number;
-  lastSuccessAtMs: number;
+  lastSuccessRevision?: number | null;
+  lastSuccessGeneration?: number | null;
+  lastSuccessAtMs?: number | null;
   failureCount: number;
   pendingDimensions: string[];
   lastFailure?: ConfigApplyFailure | null;

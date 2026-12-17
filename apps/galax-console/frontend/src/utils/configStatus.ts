@@ -1,6 +1,8 @@
 import type {
   ConfigApplyEntityFailure,
   ConfigApplyFailure,
+  ConfigApplyFailureCategory,
+  ConfigApplyPendingReason,
   ConfigApplyState,
   ConfigStatusReport,
   NodeConfigApplyStatus,
@@ -16,9 +18,29 @@ export interface ConfigStatusLine {
 
 const STATE_LABELS: Record<ConfigApplyState, string> = {
   starting: '启动中',
+  publishing: '发布中',
   applied: '已生效',
   pending: '同步中',
   failed: '发布失败（旧代际仍生效）',
+  draining: '停机中',
+};
+
+const PENDING_REASON_LABELS: Record<ConfigApplyPendingReason, string> = {
+  revision_pending: '目标修订号尚未生效',
+  pending_dimensions: '存在待重试变更维度',
+  discovery_sync_failed: '服务发现源同步失败',
+};
+
+const CATEGORY_LABELS: Record<ConfigApplyFailureCategory, string> = {
+  static_site_config_invalid: '静态站点配置非法',
+  static_site_root_not_found: '静态站点 root 不存在',
+  static_site_root_invalid: '静态站点 root 非法',
+  static_site_root_not_directory: '静态站点 root 不是目录',
+  static_site_root_forbidden: '静态站点 root 被禁止',
+  route_compile: '路由编译失败',
+  config_compile: '配置编译失败',
+  discovery_sync: '发现源同步失败',
+  concurrency_exhausted: '并发提交冲突耗尽',
 };
 
 const ENTITY_LABELS: Record<string, string> = {
@@ -42,7 +64,7 @@ export function stateLabel(state: ConfigApplyState | undefined): string {
   return state ? STATE_LABELS[state] || state : '未知';
 }
 
-export function formatConfigTime(ms: number): string {
+export function formatConfigTime(ms: number | null | undefined): string {
   if (!ms) return '-';
   return new Date(ms).toLocaleString('zh-CN', { hour12: false });
 }
@@ -54,7 +76,8 @@ function entityLabel(entity: ConfigApplyEntityFailure): string {
 }
 
 export function formatApplyFailure(failure: ConfigApplyFailure): string {
-  const base = `失败原因 [${failure.category}] ${failure.message}（尝试修订 ${failure.attemptedRevision}，时间 ${formatConfigTime(failure.occurredAtMs)}）`;
+  const category = CATEGORY_LABELS[failure.category] || failure.category;
+  const base = `失败原因 [${category}] ${failure.message}（尝试修订 ${failure.attemptedRevision}，时间 ${formatConfigTime(failure.occurredAtMs)}）`;
   if (!failure.entities?.length) return base;
   return `${base}；${failure.entities.map(entityLabel).join('；')}`;
 }
@@ -81,11 +104,18 @@ export function buildNodeStatusLines(
     if (status.desiredRevision != null) {
       parts.push(`目标修订 ${status.desiredRevision}`);
     }
-    parts.push(
-      `最后一次成功发布 修订 ${status.lastSuccessRevision}（代际 ${status.lastSuccessGeneration}，${formatConfigTime(status.lastSuccessAtMs)}）`
-    );
+    if (status.lastSuccessRevision != null && status.lastSuccessGeneration != null) {
+      parts.push(
+        `最后一次成功发布 修订 ${status.lastSuccessRevision}（代际 ${status.lastSuccessGeneration}，${formatConfigTime(status.lastSuccessAtMs)}）`
+      );
+    } else {
+      parts.push('尚未完成首次成功发布');
+    }
     parts.push(`生效路由 ${status.activeRoutesCount} 条`);
     parts.push(`生效静态站点 ${(status.activeStaticSites || []).length} 个`);
+    if (status.pendingReason) {
+      parts.push(`待收敛原因: ${PENDING_REASON_LABELS[status.pendingReason] || status.pendingReason}`);
+    }
     if (status.pendingDimensions?.length) {
       const dims = status.pendingDimensions.map((dim) => DIMENSION_LABELS[dim] || dim);
       parts.push(`待收敛维度: ${dims.join('、')}`);
@@ -113,7 +143,11 @@ export function configAlertLevel(
   }
   if (
     nodes.some(
-      (node) => node.status?.state === 'pending' || node.status?.state === 'starting'
+      (node) =>
+        node.status?.state === 'pending' ||
+        node.status?.state === 'starting' ||
+        node.status?.state === 'publishing' ||
+        node.status?.state === 'draining'
     )
   ) {
     return 'warning';
@@ -130,7 +164,13 @@ export function configSummaryMessage(
   if (nodes.length === 0) return '当前没有在线的网关节点可查询配置生效状态';
   const level = configAlertLevel(report, queryError);
   if (level === 'error') return '配置发布失败，网关已保留最后一次成功代际继续服务';
-  if (level === 'warning') return '配置正在同步收敛，请稍候';
+  if (level === 'warning') {
+    const publishing = nodes.some((node) => node.status?.state === 'publishing');
+    const draining = nodes.some((node) => node.status?.state === 'draining');
+    if (publishing) return '配置正在发布中，请稍候';
+    if (draining) return '网关节点正在优雅停机';
+    return '配置正在同步收敛，请稍候';
+  }
   return '所有目标节点的配置均已生效';
 }
 
@@ -143,6 +183,10 @@ export function configShortState(
   if (nodes.length === 0) return '无在线节点';
   const level = configAlertLevel(report, queryError);
   if (level === 'error') return '配置发布失败';
-  if (level === 'warning') return '配置同步中';
+  if (level === 'warning') {
+    if (nodes.some((node) => node.status?.state === 'publishing')) return '配置发布中';
+    if (nodes.some((node) => node.status?.state === 'draining')) return '节点停机中';
+    return '配置同步中';
+  }
   return '配置已生效';
 }

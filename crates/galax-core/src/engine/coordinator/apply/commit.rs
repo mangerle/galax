@@ -165,7 +165,7 @@ impl Gateway {
             .metrics
             .set_applied_local_revision(new_state.applied_local_revision());
         self.engine.state.store(new_state.clone());
-        self.control.record_apply_success(
+        self.control.record_commit_success(
             new_state.applied_local_revision(),
             new_state.generation_id(),
         );

@@ -1,11 +1,10 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use anyhow::Result;
-
 use galax_lb::LoadBalancerRegistry;
 use galax_model::{RuntimeConfig, ServiceName};
 
+use super::super::build_error::BuildError;
 use super::{
     DynamicRoutesParams, PluginCacheGcPlan, PluginCacheStaged, PluginInstanceCache,
     PolicySlotTable, PrefetchedOpenapi, RouteBuildContext, build_compiled_route_registry,
@@ -51,7 +50,9 @@ pub(crate) struct FullBuildParams<'a> {
     pub runtime: Arc<GatewayGenerationRuntime>,
 }
 
-pub(crate) fn try_build_state(params: FullBuildParams<'_>) -> Result<(InitialGeneration, usize)> {
+pub(crate) fn try_build_state(
+    params: FullBuildParams<'_>,
+) -> Result<(InitialGeneration, usize), BuildError> {
     let FullBuildParams {
         base_config,
         discovered,
@@ -65,16 +66,19 @@ pub(crate) fn try_build_state(params: FullBuildParams<'_>) -> Result<(InitialGen
     let base = base_config.as_ref();
     let mut policy_slots = PolicySlotTable::default();
     let mut staged_plugins = PluginCacheStaged::default();
-    let static_sites = Arc::new(compile_static_sites(base)?);
+    let static_sites = Arc::new(compile_static_sites(base).map_err(BuildError::from_static_sites)?);
     let mut build_ctx = RouteBuildContext {
         instance_cache,
         staged_plugins: &mut staged_plugins,
         policy_slots: Some(&mut policy_slots),
         static_sites: static_sites.as_ref(),
     };
-    let route_registry = build_compiled_route_registry(base, &mut build_ctx, None, false)?.registry;
+    let route_registry = build_compiled_route_registry(base, &mut build_ctx, None, false)
+        .map_err(BuildError::from_route_registry)?
+        .registry;
     let global_plugin_chain =
-        build_global_plugin_chain(&base.global_plugins, instance_cache, &mut staged_plugins)?;
+        build_global_plugin_chain(&base.global_plugins, instance_cache, &mut staged_plugins)
+            .map_err(BuildError::generic)?;
     let dynamic_routes = build_dynamic_routes(DynamicRoutesParams {
         route_registry: &route_registry,
         services: &base.services,
@@ -99,7 +103,8 @@ pub(crate) fn try_build_state(params: FullBuildParams<'_>) -> Result<(InitialGen
         &base.certificates,
         &base.domains,
         default_cert_paths,
-    )?;
+    )
+    .map_err(BuildError::generic)?;
 
     let routes = RouteSnapshot::new(
         route_registry,
@@ -161,7 +166,7 @@ pub(crate) struct SelectiveRebuildParams<'a> {
 /// 若路由超时槽位空洞超过压缩阈值且触发路由重建，则从空槽位表执行紧凑重排。
 pub(crate) fn try_rebuild_state_selective(
     params: SelectiveRebuildParams<'_>,
-) -> Result<CompiledGeneration> {
+) -> Result<CompiledGeneration, BuildError> {
     let SelectiveRebuildParams {
         base_config,
         discovered,
@@ -182,7 +187,7 @@ pub(crate) fn try_rebuild_state_selective(
     let compact_slots = need_route && prev_slots.should_compact();
     let static_sites_changed = prev.control_meta().static_sites != base.static_sites;
     let static_sites: Arc<HashMap<String, Arc<StaticSiteRuntime>>> = if static_sites_changed {
-        Arc::new(compile_static_sites(base)?)
+        Arc::new(compile_static_sites(base).map_err(BuildError::from_static_sites)?)
     } else {
         Arc::clone(prev.static_sites())
     };
@@ -210,7 +215,8 @@ pub(crate) fn try_rebuild_state_selective(
             &mut build_ctx,
             prev_for_route,
             global_plugins_unchanged && !compact_slots,
-        )?;
+        )
+        .map_err(BuildError::from_route_registry)?;
         (built.registry, built.plugin_gc)
     } else {
         (prev.route_registry().clone(), PluginCacheGcPlan::None)
@@ -218,7 +224,8 @@ pub(crate) fn try_rebuild_state_selective(
     let global_plugin_chain = if !need_route || global_plugins_unchanged {
         prev.global_plugin_chain().clone()
     } else {
-        build_global_plugin_chain(&base.global_plugins, instance_cache, &mut staged_plugins)?
+        build_global_plugin_chain(&base.global_plugins, instance_cache, &mut staged_plugins)
+            .map_err(BuildError::generic)?
     };
     let dynamic_routes = if need_route || need_lb {
         Arc::new(build_dynamic_routes(DynamicRoutesParams {
@@ -254,11 +261,11 @@ pub(crate) fn try_rebuild_state_selective(
         prev.route_timeout_policies().clone()
     };
     let tls_cert_manager = if need_tls {
-        Arc::new(prev.tls_cert_manager().rebuild_incremental(
-            &base.certificates,
-            &base.domains,
-            default_cert_paths,
-        )?)
+        Arc::new(
+            prev.tls_cert_manager()
+                .rebuild_incremental(&base.certificates, &base.domains, default_cert_paths)
+                .map_err(BuildError::generic)?,
+        )
     } else {
         prev.tls_cert_manager().clone()
     };
