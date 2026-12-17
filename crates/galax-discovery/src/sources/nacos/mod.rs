@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use nacos_sdk::api::props::ClientProps;
+use nacos_sdk::api::props::{CacheKind, ClientProps};
 use tokio::sync::watch;
 
 use crate::client::{DiscoveryClient, DiscoveryQuery, InstanceSnapshot};
@@ -15,6 +15,19 @@ mod mapping;
 use backend::{NacosBackend, NacosBackendParams};
 
 /// 构造 Nacos 客户端公共属性（`ClientProps`）并返回是否需要启用 HTTP 认证插件。
+///
+/// # 设计原理（Why）
+/// - 关闭 SDK 默认的 `naming_push_empty_protection`：SDK 会丢弃全部实例不健康/权重为 0
+///   或空列表的推送，导致最后一个实例下线时网关收不到空快照并继续使用陈旧实例。
+///   空列表与异常推送的语义改由 `NacosListener` 根据 `instances` 是否为 `Some` 判定：
+///   `Some([])` / 全部被过滤属于合法空快照，应清空 LB；`None` 属于异常推送，忽略即可。
+/// - 关闭 SDK 磁盘缓存（`CacheKind::None`）：网关默认不从磁盘缓存启动，磁盘缓存只会在
+///   每次实例推送时额外触发全量实例 JSON 序列化与文件写入，显著放大频繁上下线的 CPU
+///   与 IO 开销；改用内存缓存后不改变订阅语义。
+///
+/// # 权衡
+/// 进程重启后 SDK 无法从本地磁盘缓存恢复上次快照；网关当前未开启 `load_cache_at_start`，
+/// 重启后仍以 Nacos 实时拉取结果为准，因此该能力本来就不在运行契约内。
 pub fn build_nacos_client_props(
     server_addr: String,
     namespace: Option<String>,
@@ -28,7 +41,10 @@ pub fn build_nacos_client_props(
         username: username.as_deref(),
         password: password.as_deref(),
     };
-    let mut props = ClientProps::new().server_addr(spec.cleaned_server_addr());
+    let mut props = ClientProps::new()
+        .server_addr(spec.cleaned_server_addr())
+        .naming_push_empty_protection(false)
+        .cache_kind(CacheKind::None);
     if let Some(ns) = spec.namespace {
         props = props.namespace(ns.to_string());
     }

@@ -16,7 +16,26 @@ pub(crate) type SnapshotMap = HashMap<String, InstanceSnapshot>;
 /// 重复实例会直接进入负载均衡节点列表，并以相同 `instance_id` 争用健康检查、
 /// 异常点等以 ID 为键的运行时状态，因此在快照入口统一消除。保留首次出现的
 /// 实例，重复项记录告警，便于发现上游注册中心或静态配置的数据问题。
+///
+/// # 性能权衡
+/// 正常 Nacos/DNS/Eureka 推送中实例 ID 几乎全部唯一，先以借用的 `&str` 集合做一次
+/// 无分配唯一性检查：全唯一时直接把实例包装为 `Arc` 返回，省去每个实例的
+/// `instance_id` 字符串克隆；仅发现重复时才回退到完整去重路径并输出告警。
 pub(crate) fn to_snapshot(instances: Vec<ServiceInstance>) -> InstanceSnapshot {
+    let all_unique = {
+        let mut seen = HashSet::with_capacity(instances.len());
+        instances
+            .iter()
+            .all(|instance| seen.insert(instance.instance_id.as_str()))
+    };
+    if all_unique {
+        return instances
+            .into_iter()
+            .map(Arc::new)
+            .collect::<Vec<_>>()
+            .into();
+    }
+
     let mut seen = HashSet::with_capacity(instances.len());
     let mut unique = Vec::with_capacity(instances.len());
     for instance in instances {

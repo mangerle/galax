@@ -18,12 +18,24 @@ impl NamingEventListener for NacosListener {
             event.service_name
         );
 
-        let nacos_insts = event.instances.clone().unwrap_or_default();
+        // SDK 在服务端返回异常响应时可能携带 `instances = None`：这类推送不是权威空快照，
+        // 必须忽略而非清空已生效 LB 实例，避免瞬时网络/协议异常导致服务被误摘空。
+        // 合法空列表或全部实例被 enabled/healthy 过滤后，会继续落为空快照并正常广播。
+        let Some(nacos_insts) = event.instances.as_deref() else {
+            log::warn!(
+                "收到 Nacos 实例变更推送但实例列表缺失，已忽略本次异常推送: service={}",
+                self.service_name
+            );
+            return;
+        };
+
         let instances = to_snapshot(
             nacos_insts
-                .into_iter()
+                .iter()
                 .filter(|inst| inst.enabled && inst.healthy)
-                .filter_map(|inst| map_nacos_instance(inst, &self.service_name, &self.group_name))
+                .filter_map(|inst| {
+                    map_nacos_instance_ref(inst, &self.service_name, &self.group_name)
+                })
                 .collect(),
         );
 
@@ -46,33 +58,78 @@ pub(super) fn map_nacos_instance(
     service_name: &str,
     group_name: &str,
 ) -> Option<ServiceInstance> {
-    // try_from 拒绝负值与超范围值;filter 拒绝 0(未分配端口)
     let port = u16::try_from(inst.port).ok().filter(|&p| p != 0)?;
-    // 兜底 id 含 group:多命名空间/多 group 下同名服务的同 ip:port 实例
-    // 是不同实体,若按 ip#port#service 折叠,composite 合并会当成同一实例
-    // 互相覆盖(health_map/SWRR 状态/active_conns 迁移串扰)。
-    let instance_id = inst
-        .instance_id
-        .clone()
-        .unwrap_or_else(|| format!("{}#{}#{}#{}", group_name, inst.ip, port, service_name));
-
+    let weight = normalize_nacos_weight(inst.weight);
+    let nacos_sdk::api::naming::ServiceInstance {
+        instance_id,
+        ip,
+        metadata,
+        ..
+    } = inst;
+    let instance_id = resolve_instance_id(instance_id, group_name, &ip, port, service_name);
     Some(ServiceInstance {
         instance_id,
         service_name: service_name.to_string(),
-        ip: inst.ip,
+        ip,
         port,
-        metadata: inst.metadata,
-        // 权重比例:Nacos 权重为 f64 0..100(默认 1.0),网关权重为 u32(Static 默认 100)。
-        // ×100 使两源默认值对齐(Nacos 1.0 ↔ Static 100);round 消除截断误差。
-        // Nacos 权重为 0.0 时代表实例被隔离/停用(不分发流量)，保留 0 权重；
-        // 若权重为 NaN、负数或无穷大等非法数值，安全回退为基准权重 100。
-        weight: if inst.weight.is_finite() && inst.weight >= 0.0 {
-            (inst.weight * 100.0).round().clamp(0.0, 100000.0) as u32
-        } else {
-            100
-        },
+        metadata,
+        weight,
         sni_host: None,
     })
+}
+
+/// 借用映射 Nacos 推送事件中的实例，避免推送热路径先把整个事件实例表深拷贝一份再过滤。
+///
+/// 仅对通过 `enabled && healthy` 过滤的实例克隆字段；被过滤实例不产生任何分配。
+pub(super) fn map_nacos_instance_ref(
+    inst: &nacos_sdk::api::naming::ServiceInstance,
+    service_name: &str,
+    group_name: &str,
+) -> Option<ServiceInstance> {
+    let port = u16::try_from(inst.port).ok().filter(|&p| p != 0)?;
+    let instance_id = resolve_instance_id(
+        inst.instance_id.clone(),
+        group_name,
+        &inst.ip,
+        port,
+        service_name,
+    );
+    Some(ServiceInstance {
+        instance_id,
+        service_name: service_name.to_string(),
+        ip: inst.ip.clone(),
+        port,
+        metadata: inst.metadata.clone(),
+        weight: normalize_nacos_weight(inst.weight),
+        sni_host: None,
+    })
+}
+
+/// 解析实例 ID；缺省时生成含 group 的兜底 ID。
+///
+/// 多命名空间/多 group 下同名服务相同 ip:port 的实例属于不同实体，若按
+/// `ip#port#service` 折叠会被 composite 合并当成同一实例互相覆盖，导致
+/// 健康状态、权重状态与活跃连接计数串扰。
+fn resolve_instance_id(
+    instance_id: Option<String>,
+    group_name: &str,
+    ip: &str,
+    port: u16,
+    service_name: &str,
+) -> String {
+    instance_id.unwrap_or_else(|| format!("{}#{}#{}#{}", group_name, ip, port, service_name))
+}
+
+/// 归一化 Nacos 权重（f64 0..100，默认 1.0）为网关 u32 权重（默认对齐为 100）。
+///
+/// Nacos 权重为 0.0 代表实例被隔离/停用，保留 0 权重；NaN、负数或无穷大等非法值
+/// 安全回退为基准权重 100。
+fn normalize_nacos_weight(weight: f64) -> u32 {
+    if weight.is_finite() && weight >= 0.0 {
+        (weight * 100.0).round().clamp(0.0, 100000.0) as u32
+    } else {
+        100
+    }
 }
 
 #[cfg(test)]
@@ -187,5 +244,83 @@ mod tests {
             nacos_instance(8080, 1.0),
         ])));
         assert_eq!(rx.borrow().len(), 1, "重复实例应在快照入口被去重");
+    }
+
+    fn snapshot_of(instances: Vec<NacosInstance>) -> InstanceSnapshot {
+        to_snapshot(
+            instances
+                .into_iter()
+                .filter_map(|inst| map_nacos_instance(inst, "svc", "g"))
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn listener_clears_snapshot_when_push_has_empty_instance_list() {
+        let (tx, mut rx) = watch::channel(snapshot_of(vec![nacos_instance(8080, 1.0)]));
+        rx.borrow_and_update();
+        let listener = NacosListener {
+            service_name: "svc".to_string(),
+            group_name: "g".to_string(),
+            tx,
+        };
+
+        listener.event(Arc::new(event(Vec::new())));
+        assert!(
+            rx.has_changed().expect("接收端应保持连接"),
+            "空实例列表属于合法下线条数，必须唤醒接收端"
+        );
+        assert!(
+            rx.borrow_and_update().is_empty(),
+            "最后一个实例下线后快照必须清空，避免网关继续转发陈旧实例"
+        );
+    }
+
+    #[test]
+    fn listener_clears_snapshot_when_all_instances_are_filtered() {
+        let mut unhealthy = nacos_instance(8080, 1.0);
+        unhealthy.healthy = false;
+        let mut disabled = nacos_instance(8081, 1.0);
+        disabled.enabled = false;
+        let (tx, mut rx) = watch::channel(snapshot_of(vec![nacos_instance(8080, 1.0)]));
+        rx.borrow_and_update();
+        let listener = NacosListener {
+            service_name: "svc".to_string(),
+            group_name: "g".to_string(),
+            tx,
+        };
+
+        listener.event(Arc::new(event(vec![unhealthy, disabled])));
+        assert!(
+            rx.has_changed().expect("接收端应保持连接"),
+            "全部实例不健康或被禁用时必须广播空快照"
+        );
+        assert!(
+            rx.borrow_and_update().is_empty(),
+            "过滤后无可用实例时快照应为空"
+        );
+    }
+
+    #[test]
+    fn listener_ignores_push_without_instances_field() {
+        let (tx, mut rx) = watch::channel(snapshot_of(vec![nacos_instance(8080, 1.0)]));
+        rx.borrow_and_update();
+        let listener = NacosListener {
+            service_name: "svc".to_string(),
+            group_name: "g".to_string(),
+            tx,
+        };
+
+        listener.event(Arc::new(NamingChangeEvent {
+            service_name: "svc".to_string(),
+            group_name: "g".to_string(),
+            clusters: String::new(),
+            instances: None,
+        }));
+        assert!(
+            !rx.has_changed().expect("接收端应保持连接"),
+            "异常推送 instances=None 不得误清空已有快照"
+        );
+        assert_eq!(rx.borrow().len(), 1, "异常推送后旧快照应保持不变");
     }
 }
