@@ -16,7 +16,14 @@ pub(super) enum OpenedStaticFile {
 
 /// 底层受限打开的细粒度结果（区分 `ELOOP` 符号链接与真正不可用，避免对 `ENOENT` 重复 `canonicalize`）。
 pub(super) enum OpenAttempt {
+    /// 直接打开请求路径成功；`Requested path` 即实际路径。
     File(std::fs::File),
+    /// 不支持最终段 `O_NOFOLLOW` 的平台已将请求规范化为受控绝对路径后打开。
+    #[cfg(not(unix))]
+    ResolvedFile {
+        path: PathBuf,
+        file: std::fs::File,
+    },
     Symlink,
     Unavailable,
 }
@@ -34,8 +41,9 @@ pub(super) fn is_unavailable_io(kind: ErrorKind) -> bool {
     )
 }
 
-/// 无 fd 真实路径复核能力时的兜底沙箱校验：规范化父目录并要求位于 root 内，
+/// 无 fd 真实路径复核能力时的 Unix 兜底沙箱校验：规范化父目录并要求位于 root 内，
 /// 保留最终段 `O_NOFOLLOW` 拒绝符号链接，避免直接打开未规范化路径造成沙箱逃逸。
+#[cfg(unix)]
 fn resolve_sandboxed_parent_sync(
     site: &StaticSiteRuntime,
     path: &Path,
@@ -55,6 +63,39 @@ fn resolve_sandboxed_parent_sync(
         return Ok(None);
     };
     Ok(Some(canonical_parent.join(file_name)))
+}
+
+/// 不支持 `O_NOFOLLOW` 的平台的兜底沙箱打开：全路径 canonicalize 后校验 root 前缀，
+/// 直接打开规范路径而不是原始路径，避免最终段符号链接指向 root 外部被跟随读取。
+///
+/// # 设计原理（Why）
+/// 非 Unix 平台缺少 `O_NOFOLLOW` 与 fd 真实路径复核能力；先规范化完整目标并校验
+/// `starts_with(root)`，再打开规范化后的真实路径，可阻断“root 内符号链接指向 root 外”
+/// 的路径逃逸。相比父目录规范化后直接打开原路径，此方案不会把最终段符号链接交给内核跟随。
+#[cfg(not(unix))]
+fn open_canonical_sandboxed_sync(
+    site: &StaticSiteRuntime,
+    path: &Path,
+) -> std::io::Result<OpenAttempt> {
+    let canonical = match std::fs::canonicalize(path) {
+        Ok(canonical) => canonical,
+        Err(error) if is_unavailable_io(error.kind()) => return Ok(OpenAttempt::Unavailable),
+        Err(error) => return Err(error),
+    };
+    if !canonical.starts_with(&site.root) {
+        return Ok(OpenAttempt::Unavailable);
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    let file = match options.open(&canonical) {
+        Ok(file) => file,
+        Err(error) if is_unavailable_io(error.kind()) => return Ok(OpenAttempt::Unavailable),
+        Err(error) => return Err(error),
+    };
+    Ok(OpenAttempt::ResolvedFile {
+        path: canonical,
+        file,
+    })
 }
 
 /// 在栈缓冲区构造 `/proc/self/fd/<fd>` 并复核已打开文件真实路径是否落在 `site.root` 内。
@@ -93,6 +134,7 @@ fn verify_open_fd_in_sandbox(
 }
 
 /// 以 `O_NOFOLLOW` 同步受限打开指定路径并区分 `ELOOP` 与普通不可访问错误。
+#[cfg(unix)]
 pub(super) fn try_open_restricted_sync(
     site: &StaticSiteRuntime,
     path: &Path,
@@ -108,15 +150,11 @@ pub(super) fn try_open_restricted_sync(
     let target_path = fallback_path.as_deref().unwrap_or(path);
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
-    }
+    use std::os::unix::fs::OpenOptionsExt;
+    options.custom_flags(libc::O_NOFOLLOW);
     let file = match options.open(target_path) {
         Ok(file) => file,
         Err(error) if is_unavailable_io(error.kind()) => return Ok(OpenAttempt::Unavailable),
-        #[cfg(unix)]
         Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
             return Ok(OpenAttempt::Symlink);
         }
@@ -129,6 +167,15 @@ pub(super) fn try_open_restricted_sync(
     Ok(OpenAttempt::File(file))
 }
 
+/// 非 Unix 平台的受限打开：经完整路径规范化与 root 前缀校验后打开真实路径。
+#[cfg(not(unix))]
+pub(super) fn try_open_restricted_sync(
+    site: &StaticSiteRuntime,
+    path: &Path,
+) -> std::io::Result<OpenAttempt> {
+    open_canonical_sandboxed_sync(site, path)
+}
+
 /// 以 `O_NOFOLLOW` 同步受限打开指定路径（符号链接均收敛为 `Unavailable`）。
 pub(super) fn open_static_file_sync(
     site: &StaticSiteRuntime,
@@ -136,6 +183,8 @@ pub(super) fn open_static_file_sync(
 ) -> std::io::Result<OpenedStaticFile> {
     match try_open_restricted_sync(site, path)? {
         OpenAttempt::File(file) => Ok(OpenedStaticFile::File(file)),
+        #[cfg(not(unix))]
+        OpenAttempt::ResolvedFile { file, .. } => Ok(OpenedStaticFile::File(file)),
         OpenAttempt::Symlink | OpenAttempt::Unavailable => Ok(OpenedStaticFile::Unavailable),
     }
 }

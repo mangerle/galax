@@ -182,26 +182,20 @@ fn open_regular_in_sandbox_sync(
     site: &StaticSiteRuntime,
     candidate: &Path,
 ) -> std::io::Result<Option<(PathBuf, std::fs::File, FileStat)>> {
-    let resolved_path = match try_open_restricted_sync(site, candidate)? {
-        OpenAttempt::File(file) => {
-            let metadata = file.metadata()?;
-            if metadata.is_file() {
-                return Ok(Some((
-                    candidate.to_path_buf(),
-                    file,
-                    FileStat::from_metadata(&metadata),
-                )));
-            }
-            return Ok(None);
+    let (resolved_path, file) = match try_open_restricted_sync(site, candidate)? {
+        OpenAttempt::File(file) => (candidate.to_path_buf(), file),
+        #[cfg(not(unix))]
+        OpenAttempt::ResolvedFile { path, file } => (path, file),
+        OpenAttempt::Symlink => {
+            let Some(path) = resolve_file_sync(&site.root, candidate)? else {
+                return Ok(None);
+            };
+            let OpenedStaticFile::File(file) = open_static_file_sync(site, &path)? else {
+                return Ok(None);
+            };
+            (path, file)
         }
-        OpenAttempt::Symlink => match resolve_file_sync(&site.root, candidate)? {
-            Some(path) => path,
-            None => return Ok(None),
-        },
         OpenAttempt::Unavailable => return Ok(None),
-    };
-    let OpenedStaticFile::File(file) = open_static_file_sync(site, &resolved_path)? else {
-        return Ok(None);
     };
     let metadata = file.metadata()?;
     if !metadata.is_file() {

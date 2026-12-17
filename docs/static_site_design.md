@@ -261,7 +261,7 @@ request_filter
 | 站点路径解析 | percent-decode 后拒绝空字节、反斜杠、`.`、`..` 与点开头隐藏段，统一 `404` |
 | 不可访问语义收敛 | `NotFound` / `NotADirectory` / `PermissionDenied`、符号链接逃逸与打开后 fd 越界复核统一归为 `OpenedStaticFile::Unavailable` 并返回 `404`，避免通过 403/404 差异探测宿主机路径存在性（Nginx 权限错误默认 403，属有意差异） |
 | 文件系统沙箱 | 慢路径解析候选路径（文件、index、预压缩变体、SPA 回退）经 `tokio::fs::canonicalize` 后要求 `starts_with(root)`；快速路径与自定义 404 直接受限打开并依赖平台复核兜底，阻断符号链接逃逸 |
-| 受限打开防竞态 | 最终文件以 `O_NOFOLLOW` 打开（Unix），Linux procfs 可用时复核已打开 fd 真实路径仍位于 root 内；无 fd 复核能力的平台在打开前校验规范化父目录位于 root 内并拼接原文件名；路径解析与打开之间被替换为符号链接时返回 `404` |
+| 受限打开防竞态 | 最终文件以 `O_NOFOLLOW` 打开（Unix），Linux procfs 可用时复核已打开 fd 真实路径仍位于 root 内；Unix 无 fd 复核能力时校验规范化父目录位于 root 内并保留最终段 `O_NOFOLLOW`，非 Unix 平台先规范化完整目标并校验 `starts_with(root)` 后打开规范路径，阻断最终段符号链接越出站点 root |
 | root 编译期校验 | `std::fs::canonicalize(root)` 必须成功、为目录且非根目录 `/`；失败阻止代际发布 |
 | 响应头保护 | 模型与编译期双重校验，禁止 `headers` 覆盖框架控制的响应头 |
 | 管理端权限 | 静态站点完整 CRUD 仅 admin 角色可访问（root 指向任意本地目录属敏感能力）；普通用户仅可读取 `/api/static-sites/names` 用于路由目标选择 |
