@@ -18,7 +18,7 @@ use galax_model::PrecompressedEncoding;
 use super::super::static_http::{NegotiationHints, spa_fallback_allowed_with_hints};
 use super::open::{
     OpenAttempt, OpenedStaticFile, is_unavailable_io, open_static_file_sync,
-    try_open_restricted_sync,
+    supports_direct_open_fast_path, try_open_restricted_sync,
 };
 use super::stream::STATIC_CHUNK_SIZE;
 use crate::static_site::StaticSiteRuntime;
@@ -295,7 +295,7 @@ fn locate_base_target_sync(
     let relative = decoded.trim_start_matches('/');
     // 带尾斜杠的请求只可能指向目录，跳过目录快速打开尝试并按目录路径解析。
     if !ends_with_slash
-        && site.verify_open_fd_path()
+        && supports_direct_open_fast_path(site)
         && !hints.has_accepted_encodings()
         && let OpenAttempt::File(file) = try_open_restricted_sync(site, &candidate)?
     {
@@ -338,7 +338,8 @@ fn locate_directory_index_sync(
     request_relative: &str,
 ) -> std::io::Result<LocatedBase> {
     let index_candidate = directory.join(site.index());
-    let Some(index_path) = resolve_file_sync(site.root(), &index_candidate)? else {
+    let Some((index_path, file, stat)) = open_regular_in_sandbox_sync(site, &index_candidate)?
+    else {
         return Ok(LocatedBase::NotFound);
     };
     if !ends_with_slash {
@@ -350,7 +351,7 @@ fn locate_directory_index_sync(
             request_relative,
             site.index(),
         )),
-        preopened: None,
+        preopened: Some((file, stat)),
     })
 }
 
@@ -362,11 +363,13 @@ fn locate_spa_fallback_sync(
 ) -> std::io::Result<LocatedBase> {
     if site.spa_fallback() && spa_fallback_allowed_with_hints(decoded, hints) {
         let index_candidate = site.root().join(site.index());
-        if let Some(index_path) = resolve_file_sync(site.root(), &index_candidate)? {
+        if let Some((index_path, file, stat)) =
+            open_regular_in_sandbox_sync(site, &index_candidate)?
+        {
             return Ok(LocatedBase::Found {
                 path: index_path,
                 relative_path: SiteRelativePath::from_owned(site.index().to_string()),
-                preopened: None,
+                preopened: Some((file, stat)),
             });
         }
     }

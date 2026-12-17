@@ -4,6 +4,8 @@
 use std::ffi::OsStr;
 #[cfg(target_os = "linux")]
 use std::sync::OnceLock;
+#[cfg(target_os = "linux")]
+use std::sync::atomic::{AtomicU8, Ordering};
 
 /// 判断当前 Linux 环境是否支持基于 `/proc/self/fd/<fd>` 的已打开文件真实路径复核。
 ///
@@ -83,4 +85,31 @@ mod tests {
             Some("/proc/self/fd/0")
         );
     }
+}
+
+#[cfg(target_os = "linux")]
+const OPENAT2_STATE_UNKNOWN: u8 = 0;
+#[cfg(target_os = "linux")]
+const OPENAT2_STATE_SUPPORTED: u8 = 1;
+#[cfg(target_os = "linux")]
+const OPENAT2_STATE_UNSUPPORTED: u8 = 2;
+#[cfg(target_os = "linux")]
+static OPENAT2_STATE: AtomicU8 = AtomicU8::new(OPENAT2_STATE_UNKNOWN);
+
+/// 判断当前内核是否已知不支持 `openat2`（用于避免每次请求重复触发 ENOSYS）。
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_openat2_known_unsupported() -> bool {
+    OPENAT2_STATE.load(Ordering::Relaxed) == OPENAT2_STATE_UNSUPPORTED
+}
+
+/// 缓存 `openat2` 可用结果（成功返回或已确认内核支持但路径级拒绝）。
+#[cfg(target_os = "linux")]
+pub(crate) fn mark_linux_openat2_supported() {
+    OPENAT2_STATE.store(OPENAT2_STATE_SUPPORTED, Ordering::Relaxed);
+}
+
+/// 缓存当前内核不支持 `openat2`，后续请求走 canonicalize/`O_NOFOLLOW` 兼容路径。
+#[cfg(target_os = "linux")]
+pub(crate) fn mark_linux_openat2_unsupported() {
+    OPENAT2_STATE.store(OPENAT2_STATE_UNSUPPORTED, Ordering::Relaxed);
 }

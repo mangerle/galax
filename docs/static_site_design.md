@@ -189,6 +189,11 @@ request_filter
   与 `/proc/self/fd` 路径使用栈上编码缓冲。
 - **路径内部映射零污染**：`alias` / `strip_prefix` / `strip_index` 在静态执行器内部通过
   `Cow<'_, str>` 零拷贝计算，不再修改 `Session` 请求 URI，也消除了 `ProxyCtx` 上的双份路径拷贝。
+- **Linux root 目录句柄与 `openat2` 沙箱打开**：站点编译期打开 root 目录句柄，Linux 下优先以
+  `openat2(..., RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)` 单次系统调用完成受限打开，替代逐文件
+  `/proc/self/fd` `readlink` 复核与全路径解析；内核不支持或绝对符号链接等内核级回退场景继续走
+  兼容路径。目录默认文档与 SPA 回退直接复用受限打开结果作为预打开句柄，避免先 `canonicalize +
+  metadata` 再二次打开文件。
 
 ### 3.5 日志、发布状态与可观测性
 
@@ -261,7 +266,7 @@ request_filter
 | 站点路径解析 | percent-decode 后拒绝空字节、反斜杠、`.`、`..` 与点开头隐藏段，统一 `404` |
 | 不可访问语义收敛 | `NotFound` / `NotADirectory` / `PermissionDenied`、符号链接逃逸与打开后 fd 越界复核统一归为 `OpenedStaticFile::Unavailable` 并返回 `404`，避免通过 403/404 差异探测宿主机路径存在性（Nginx 权限错误默认 403，属有意差异） |
 | 文件系统沙箱 | 慢路径解析候选路径（文件、index、预压缩变体、SPA 回退）经 `tokio::fs::canonicalize` 后要求 `starts_with(root)`；快速路径与自定义 404 直接受限打开并依赖平台复核兜底，阻断符号链接逃逸 |
-| 受限打开防竞态 | 最终文件以 `O_NOFOLLOW` 打开（Unix），Linux procfs 可用时复核已打开 fd 真实路径仍位于 root 内；Unix 无 fd 复核能力时校验规范化父目录位于 root 内并保留最终段 `O_NOFOLLOW`，非 Unix 平台先规范化完整目标并校验 `starts_with(root)` 后打开规范路径，阻断最终段符号链接越出站点 root |
+| 受限打开防竞态 | Linux 优先使用 root 目录句柄 `openat2(RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)` 原子约束路径不出站点 root；回退路径最终文件以 `O_NOFOLLOW` 打开（Unix），procfs 真实探针可用时复核已打开 fd 真实路径仍位于 root 内；Unix 无 fd 复核能力时校验规范化父目录位于 root 内并保留最终段 `O_NOFOLLOW`，非 Unix 平台先规范化完整目标并校验 `starts_with(root)` 后打开规范路径，阻断最终段符号链接越出站点 root |
 | root 编译期校验 | `std::fs::canonicalize(root)` 必须成功、为目录且非根目录 `/`；失败阻止代际发布 |
 | 响应头保护 | 模型与编译期双重校验，禁止 `headers` 覆盖框架控制的响应头 |
 | 管理端权限 | 静态站点完整 CRUD 仅 admin 角色可访问（root 指向任意本地目录属敏感能力）；普通用户仅可读取 `/api/static-sites/names` 用于路由目标选择 |

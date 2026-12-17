@@ -37,6 +37,8 @@ impl StaticSiteRuntime {
         }
         let root = resolve_site_root(site)?;
         warn_if_not_found_unavailable(&site.id, &root, site.not_found.as_deref());
+        #[cfg(target_os = "linux")]
+        let root_dir = std::fs::File::open(&root).ok();
         Ok(Self::from_compiled(StaticSiteRuntimeInit {
             id: Arc::from(site.id.as_str()),
             configured_root: site.root.clone(),
@@ -48,6 +50,8 @@ impl StaticSiteRuntime {
             headers: compiled_rules.headers,
             not_found: site.not_found.clone(),
             verify_open_fd_path: crate::fs_capabilities::linux_fd_path_verification_supported(),
+            #[cfg(target_os = "linux")]
+            root_dir,
         }))
     }
 }

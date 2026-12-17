@@ -18,6 +18,9 @@ pub(super) struct StaticSiteRuntimeInit {
     pub(super) headers: Vec<(HeaderName, HeaderValue)>,
     pub(super) not_found: Option<String>,
     pub(super) verify_open_fd_path: bool,
+    /// Linux 下打开的站点 root 目录句柄，供 `openat2(RESOLVE_BENEATH)` 相对打开复用。
+    #[cfg(target_os = "linux")]
+    pub(super) root_dir: Option<std::fs::File>,
 }
 
 /// 静态资源站点不可变运行期视图（随路由代际快照发布）。
@@ -35,6 +38,8 @@ pub(crate) struct StaticSiteRuntime {
     headers: Vec<(HeaderName, HeaderValue)>,
     not_found: Option<String>,
     verify_open_fd_path: bool,
+    #[cfg(target_os = "linux")]
+    root_dir: Option<std::fs::File>,
 }
 
 impl StaticSiteRuntime {
@@ -51,6 +56,8 @@ impl StaticSiteRuntime {
             headers: init.headers,
             not_found: init.not_found,
             verify_open_fd_path: init.verify_open_fd_path,
+            #[cfg(target_os = "linux")]
+            root_dir: init.root_dir,
         }
     }
 
@@ -97,6 +104,12 @@ impl StaticSiteRuntime {
     /// 是否启用 Linux `/proc/self/fd` 打开后真实路径复核。
     pub(crate) fn verify_open_fd_path(&self) -> bool {
         self.verify_open_fd_path
+    }
+
+    /// Linux 下已打开的 root 目录句柄（用于 `openat2` 相对沙箱打开）。
+    #[cfg(target_os = "linux")]
+    pub(crate) fn linux_root_dir(&self) -> Option<&std::fs::File> {
+        self.root_dir.as_ref()
     }
 
     /// 按声明顺序返回首个前缀命中的 Cache-Control 响应头值。
