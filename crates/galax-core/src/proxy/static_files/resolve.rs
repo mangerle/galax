@@ -40,7 +40,7 @@ pub(super) enum TargetDecision {
 async fn resolve_fs(root: &Path, candidate: &Path) -> std::io::Result<Option<ResolvedFs>> {
     let canonical = match tokio::fs::canonicalize(candidate).await {
         Ok(path) => path,
-        Err(error) if is_missing_io(error.kind()) => return Ok(None),
+        Err(error) if is_unavailable_io(error.kind()) => return Ok(None),
         Err(error) => return Err(error),
     };
     if !canonical.starts_with(root) {
@@ -60,13 +60,18 @@ async fn resolve_fs(root: &Path, candidate: &Path) -> std::io::Result<Option<Res
                 kind,
             }))
         }
-        Err(error) if is_missing_io(error.kind()) => Ok(None),
+        Err(error) if is_unavailable_io(error.kind()) => Ok(None),
         Err(error) => Err(error),
     }
 }
 
-/// 判断 IO 错误是否应语义化为资源不存在（统一返回 404，避免泄漏路径存在性）。
-pub(super) fn is_missing_io(kind: ErrorKind) -> bool {
+/// 判断 IO 错误是否统一语义化为“资源不可访问”（对外 404）。
+///
+/// # 设计原理（Why）
+/// `NotFound` / `NotADirectory` 与 `PermissionDenied` 统一按 404 处理，避免未授权访问者
+/// 通过 403 与 404 的差异探测宿主机路径是否存在（Nginx 默认对权限错误返回 403，此处为
+/// 有意的安全加固策略，已在语义矩阵登记）。
+pub(super) fn is_unavailable_io(kind: ErrorKind) -> bool {
     matches!(
         kind,
         ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::PermissionDenied

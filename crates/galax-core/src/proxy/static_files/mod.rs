@@ -26,7 +26,7 @@ use super::proxy_err;
 use super::static_http::{self, FileValidators, RangeDecision, RequestNegotiation};
 use crate::ProxyCtx;
 use crate::static_site::StaticSiteRuntime;
-use open::open_static_file;
+use open::{OpenedStaticFile, open_static_file};
 use path::{ParsedRequestPath, PathParseOutcome, build_redirect_location, parse_request_path};
 use resolve::{TargetDecision, resolve_target, select_representation};
 use response::{
@@ -232,8 +232,8 @@ async fn open_file_for_response(
     let site = spec.site;
     let serve_path = &spec.representation.serve_path;
     let file = match open_static_file(site, serve_path).await {
-        Ok(Some(file)) => file,
-        Ok(None) => {
+        Ok(OpenedStaticFile::File(file)) => file,
+        Ok(OpenedStaticFile::Unavailable) => {
             respond_file_not_found(session, ctx).await?;
             return Ok(None);
         }

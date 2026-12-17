@@ -192,7 +192,12 @@ pub(crate) fn semantic_matrix() -> Vec<MatrixCase> {
             headers: &[("Range", "bytes=2-5")],
             expectation: MatrixExpectation::Parity {
                 status: 206,
-                headers: &["content-range", "content-length", "content-type"],
+                headers: &[
+                    "accept-ranges",
+                    "content-range",
+                    "content-length",
+                    "content-type",
+                ],
                 compare_body: true,
             },
         },
@@ -270,6 +275,7 @@ pub(crate) fn semantic_matrix() -> Vec<MatrixCase> {
             expectation: MatrixExpectation::Parity {
                 status: 206,
                 headers: &[
+                    "accept-ranges",
                     "content-encoding",
                     "vary",
                     "content-range",

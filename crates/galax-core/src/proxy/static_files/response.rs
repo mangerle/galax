@@ -32,7 +32,8 @@ pub(super) fn build_file_header(
         &content_length.to_string(),
         "写入 Content-Length 响应头失败",
     )?;
-    if context.options.range {
+    // 与 Nginx 行为对齐：完整 200 响应声明支持 Range，206 响应由 Content-Range 表达区间。
+    if context.options.range && status != 206 {
         insert_owned_header(
             &mut header,
             header::ACCEPT_RANGES,

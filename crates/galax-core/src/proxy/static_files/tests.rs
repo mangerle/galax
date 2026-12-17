@@ -4,7 +4,7 @@ use super::*;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use super::open::open_static_file;
+use super::open::{OpenedStaticFile, open_static_file};
 use super::stream::STATIC_CHUNK_SIZE;
 
 use galax_config::{ChangeMask, DiscoveryDiff};
@@ -802,6 +802,60 @@ async fn symlink_escape_is_rejected_for_files_and_precompressed_variants() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn permission_denied_is_uniform_404_without_path_leak() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().expect("创建临时目录失败");
+    write_file(dir.path(), "index.html", b"home");
+    let secret = dir.path().join("secret.txt");
+    write_file(dir.path(), "secret.txt", b"TOP-SECRET");
+    let mut permissions = std::fs::metadata(&secret)
+        .expect("读取测试文件元数据应成功")
+        .permissions();
+    permissions.set_mode(0o000);
+    std::fs::set_permissions(&secret, permissions).expect("设置测试文件权限应成功");
+
+    let gateway = gateway_for(runtime_config(static_site_config(dir.path())));
+    let (response, _) = send_request(&gateway, "GET", "/secret.txt", &[]).await;
+
+    let mut restore = std::fs::metadata(&secret)
+        .expect("读取测试文件元数据应成功")
+        .permissions();
+    restore.set_mode(0o644);
+    std::fs::set_permissions(&secret, restore).expect("恢复测试文件权限应成功");
+
+    assert_eq!(
+        response.status, 404,
+        "权限拒绝按统一不可访问语义返回 404，避免与缺失状态产生存在性差异"
+    );
+    assert_eq!(response.header("content-type"), Some("application/json"));
+    assert!(
+        !response.body.windows(10).any(|w| w == b"TOP-SECRET"),
+        "错误响应不得泄漏文件内容"
+    );
+}
+
+#[tokio::test]
+async fn accept_ranges_only_declared_on_full_200_response() {
+    let dir = TempDir::new().expect("创建临时目录失败");
+    write_file(dir.path(), "data.txt", b"0123456789");
+    let gateway = gateway_for(runtime_config(static_site_config(dir.path())));
+
+    let (full, _) = send_request(&gateway, "GET", "/data.txt", &[]).await;
+    assert_eq!(full.status, 200);
+    assert_eq!(full.header("accept-ranges"), Some("bytes"));
+
+    let (partial, _) = send_request(&gateway, "GET", "/data.txt", &[("Range", "bytes=0-3")]).await;
+    assert_eq!(partial.status, 206);
+    assert_eq!(
+        partial.header("accept-ranges"),
+        None,
+        "206 响应由 Content-Range 表达区间，不再重复声明 Accept-Ranges（与 Nginx 对齐）"
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn restricted_open_rejects_symlink_final_component() {
     let dir = TempDir::new().expect("创建临时目录失败");
     write_file(dir.path(), "ok.txt", b"ok");
@@ -813,13 +867,16 @@ async fn restricted_open_rejects_symlink_final_component() {
     let opened = open_static_file(&runtime, &dir.path().join("ok.txt"))
         .await
         .expect("打开普通文件不应返回 IO 错误");
-    assert!(opened.is_some(), "普通文件应成功打开");
+    assert!(
+        matches!(opened, OpenedStaticFile::File(_)),
+        "普通文件应成功打开"
+    );
 
     let rejected = open_static_file(&runtime, &dir.path().join("link.txt"))
         .await
-        .expect("符号链接拒绝应语义化为资源不存在");
+        .expect("符号链接拒绝应语义化为资源不可访问");
     assert!(
-        rejected.is_none(),
+        matches!(rejected, OpenedStaticFile::Unavailable),
         "O_NOFOLLOW 必须拒绝最终路径段符号链接，即使链接目标位于 root 内"
     );
 }

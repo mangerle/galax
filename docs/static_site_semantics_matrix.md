@@ -70,7 +70,7 @@ cargo test -p galax --test static_site_conformance -- --nocapture
 | `hidden_dotfile_denied` | `/alias/.env` | 配置 `location ~ /\.` 后 `404` | `404`（默认即拒绝） | 一致；Galax 无需额外配置，点开头路径段一律拒绝 |
 | `method_post_not_allowed` | `POST /alias/index.html` | `405` | `405` | 状态一致；响应头差异见下 |
 | `head_file` | `HEAD /alias/index.html` | `200` 无响应体，带 Content-Length | 相同 | 一致 |
-| `range_single` | `Range: bytes=2-5` | `206 Content-Range: bytes 2-5/10` 字节 `2345` | 相同 | 一致 |
+| `range_single` | `Range: bytes=2-5` | `206 Content-Range: bytes 2-5/10` 字节 `2345`，不重复声明 `Accept-Ranges` | 相同 | 一致（完整 200 响应才输出 `Accept-Ranges: bytes`） |
 | `range_suffix` | `Range: bytes=-3` | `206` 末尾 3 字节 | 相同 | 一致 |
 | `range_unsatisfiable` | `Range: bytes=100-` | `416 Content-Range: bytes */10` | 相同 | 一致；错误体格式不同 |
 | `range_invalid_interval` | `Range: bytes=5-1` | `416` | `416` | 一致（Galax 按 Nginx 行为将非法区间端点判为不可满足） |
@@ -96,7 +96,8 @@ cargo test -p galax --test static_site_conformance -- --nocapture
 | `If-Range` | 匹配当前 ETag → `206` 部分内容；不匹配（`"stale"`）→ 忽略 Range 返回 `200` 完整内容 |
 | 预压缩变体 ETag | Nginx ETag 对应 `.gz` 文件元数据；Galax ETag 追加 `-gzip` 后缀以区分同一资源的不同编码表示，两端各自 `If-None-Match` 闭环均工作 |
 | HEAD | 与 GET 同状态/Content-Length/Content-Type，响应体为空 |
-| 发布失败可见性 | 控制面写入非法站点 root 后：旧代际路由继续返回 `200`，`/health` 报告 `config_state=failed`、`last_failure.category=static_site_root_not_found`、实体 `broken`、`active_generation` 与 `last_success_generation` 保持上一成功值；修复配置后自动收敛为 `applied` 并推进代际 |
+| 发布失败可见性 | 控制面写入非法站点 root 后：旧代际路由继续返回 `200`，`/health` 报告 `config_state=failed`、`last_failure.category=static_site_root_not_found` 与脱敏摘要（不含实体 root 路径），`active_generation` 与上一成功代际保持；修复配置后自动收敛为 `applied` 并推进代际 |
+| 权限拒绝策略（PermissionDenied） | Galax 统一语义化为 `404`（不区分缺失与权限拒绝），避免路径存在性探测；Nginx 默认对权限错误返回 `403`，属有意的安全加固差异，由单元测试 `permission_denied_is_uniform_404_without_path_leak` 锁定 |
 
 ## 3. 不参与 Nginx 直接差分的 Galax 扩展
 

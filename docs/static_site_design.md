@@ -150,7 +150,8 @@ request_filter
   同时输出 `Last-Modified`。`If-None-Match` 弱比较优先于 `If-Modified-Since`，命中返回
   `304`（带校验头、无响应体）。
 - **Range**：支持单区间 `bytes=start-end` / `start-` / `-suffix`，返回 `206` 与
-  `Content-Range`；越界或零长度返回 `416` 与 `Content-Range: bytes */<len>`；
+  `Content-Range`（`206` 不重复声明 `Accept-Ranges`，完整 `200` 输出 `Accept-Ranges: bytes`，
+  与 Nginx 对齐）；越界、端点倒置或零长度返回 `416` 与 `Content-Range: bytes */<len>`；
   `If-Range` 不匹配或合法多区间请求忽略 Range 返回完整 `200`。
 - **预压缩**：按 `precompressed` 声明顺序与 `Accept-Encoding`（含 q 值与 `*` 通配、
   显式 `q=0` 优先）选择首个存在且位于 root 内的 `.br` / `.gz` 变体，附加
@@ -235,6 +236,7 @@ request_filter
 | :--- | :--- |
 | 全局 URI 守卫 | `normalize_and_guard_request_uri` 拦截编码斜杠/点段穿越，返回 `400` |
 | 站点路径解析 | percent-decode 后拒绝空字节、反斜杠、`.`、`..` 与点开头隐藏段，统一 `404` |
+| 不可访问语义收敛 | `NotFound` / `NotADirectory` / `PermissionDenied`、符号链接逃逸与打开后 fd 越界复核统一归为 `OpenedStaticFile::Unavailable` 并返回 `404`，避免通过 403/404 差异探测宿主机路径存在性（Nginx 权限错误默认 403，属有意差异） |
 | 文件系统沙箱 | 所有候选路径（文件、index、预压缩变体、404 文件）经 `tokio::fs::canonicalize` 后要求 `starts_with(root)`，阻断符号链接逃逸 |
 | 受限打开防竞态 | 最终文件以 `O_NOFOLLOW` 打开（Unix），Linux procfs 可用时复核已打开 fd 真实路径仍位于 root 内；路径解析与打开之间被替换为符号链接时返回 `404` |
 | root 编译期校验 | `std::fs::canonicalize(root)` 必须成功、为目录且非根目录 `/`；失败阻止代际发布 |
