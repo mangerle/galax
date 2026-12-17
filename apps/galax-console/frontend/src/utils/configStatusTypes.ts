@@ -86,7 +86,6 @@ export interface NodeConfigApplyStatus {
 
 /** 控制台节点配置生效状态报告 */
 export interface ConfigStatusReport {
-  configRevision: number;
   nodes: NodeConfigApplyStatus[];
 }
 

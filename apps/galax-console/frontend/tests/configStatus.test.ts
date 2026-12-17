@@ -33,7 +33,7 @@ function status(overrides: Partial<ConfigApplyStatus> = {}): ConfigApplyStatus {
 }
 
 function report(nodes: ConfigStatusReport['nodes']): ConfigStatusReport {
-  return { configRevision: 2, nodes };
+  return { nodes };
 }
 
 describe('configStatus 状态展示纯函数测试', () => {

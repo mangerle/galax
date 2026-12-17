@@ -16,9 +16,7 @@ use galax_common::{ConfigApplyFailure, ConfigApplyStatus, NodeConfigApplyStatus}
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConfigStatusReport {
-    /// 控制台配置仓库当前修订号（仅供参考，节点最终以自身期望/生效修订为准）。
-    pub config_revision: u64,
-    /// 目标节点生效状态列表。
+    /// 目标节点生效状态列表（节点自身期望/生效修订号见各节点状态）。
     pub nodes: Vec<NodeConfigApplyStatus>,
 }
 
@@ -39,11 +37,7 @@ pub async fn config_status_handler(
         .await
         .map_err(|error| ApiError::internal("查询节点配置生效状态失败", error))?;
     let nodes = project_nodes_for_role(nodes, current.role == UserRole::Admin);
-    let config_revision = state.config_view.current_local_revision();
-    ok_json(ConfigStatusReport {
-        config_revision,
-        nodes,
-    })
+    ok_json(ConfigStatusReport { nodes })
 }
 
 /// 按角色投影节点状态：非管理员移除静态站点根目录、实体级失败明细与内部错误详情。
