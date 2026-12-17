@@ -1,0 +1,5 @@
+# 压测运行产物与构建缓存
+results/
+__pycache__/
+*.pyc
+upstream/target/
