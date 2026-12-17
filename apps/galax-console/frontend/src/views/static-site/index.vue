@@ -1,14 +1,11 @@
 <template>
   <div>
-    <h3 style="margin-bottom: 24px; font-weight: bold">静态站点</h3>
-    <div style="margin-bottom: 16px">
-      <a-space>
+    <PageHeader title="静态站点">
+      <template #extra>
         <a-button type="primary" @click="showCreateDrawer">新增静态站点</a-button>
-        <a-button @click="fetchSites">
-          <template #icon><RedoOutlined /></template>
-        </a-button>
-      </a-space>
-    </div>
+        <RefreshButton :loading="loading" @click="fetchSites" />
+      </template>
+    </PageHeader>
 
     <a-table
       :loading="loading"
@@ -68,12 +65,13 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue';
 import { message } from 'ant-design-vue';
-import { RedoOutlined } from '@ant-design/icons-vue';
 import { staticSiteApi } from '../../api/console';
 import { useConfigStatusStore } from '../../stores/configStatus';
 import { getErrorMessage } from '../../utils/request';
 import type { StaticSiteConfig } from '../../types/console';
 import StaticSiteFormDrawer from './components/StaticSiteFormDrawer.vue';
+import PageHeader from '../../components/PageHeader.vue';
+import RefreshButton from '../../components/RefreshButton.vue';
 
 const configStatusStore = useConfigStatusStore();
 const loading = ref(false);

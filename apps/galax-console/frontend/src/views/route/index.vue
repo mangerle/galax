@@ -1,52 +1,55 @@
 <template>
   <div>
-    <h3 style="margin-bottom: 24px; font-weight: bold">路由配置</h3>
+    <PageHeader title="路由配置">
+      <template #extra>
+        <a-button type="primary" @click="showCreateDrawer">创建路由</a-button>
+      </template>
+    </PageHeader>
 
-    <!-- 头部搜索过滤栏 -->
-    <div class="search-form-container">
-      <a-form :model="filterState" layout="inline" style="flex: 1">
-        <a-form-item label="路由名称">
-          <a-select
-            v-model:value="filterState.names"
-            mode="multiple"
-            placeholder="请选择路由"
-            allow-clear
-            style="width: 200px"
-            :options="nameOptions"
-          />
-        </a-form-item>
-        <a-form-item label="关联域名">
-          <a-select
-            v-model:value="filterState.domains"
-            mode="multiple"
-            placeholder="请选择域名"
-            allow-clear
-            style="width: 200px"
-            :options="domainOptions"
-          />
-        </a-form-item>
-        <a-form-item label="目标服务">
-          <a-select
-            v-model:value="filterState.services"
-            mode="multiple"
-            placeholder="请选择服务"
-            allow-clear
-            style="width: 200px"
-            :options="serviceOptions"
-          />
-        </a-form-item>
+    <FilterBar
+      :refresh-loading="loading"
+      @search="handleSearch"
+      @reset="handleReset"
+      @refresh="fetchRoutes"
+    >
+      <a-form :model="filterState" layout="vertical">
+        <a-row :gutter="[16, 12]">
+          <a-col :xs="24" :sm="12" :lg="8">
+            <a-form-item label="路由名称">
+              <a-select
+                v-model:value="filterState.names"
+                mode="multiple"
+                placeholder="请选择路由"
+                allow-clear
+                :options="nameOptions"
+              />
+            </a-form-item>
+          </a-col>
+          <a-col :xs="24" :sm="12" :lg="8">
+            <a-form-item label="关联域名">
+              <a-select
+                v-model:value="filterState.domains"
+                mode="multiple"
+                placeholder="请选择域名"
+                allow-clear
+                :options="domainOptions"
+              />
+            </a-form-item>
+          </a-col>
+          <a-col :xs="24" :sm="12" :lg="8">
+            <a-form-item label="目标服务">
+              <a-select
+                v-model:value="filterState.services"
+                mode="multiple"
+                placeholder="请选择服务"
+                allow-clear
+                :options="serviceOptions"
+              />
+            </a-form-item>
+          </a-col>
+        </a-row>
       </a-form>
-      <div class="search-actions">
-        <a-space>
-          <a-button type="primary" @click="handleSearch">筛选</a-button>
-          <a-button @click="handleReset">重置</a-button>
-          <a-button type="primary" @click="showCreateDrawer">创建路由</a-button>
-          <a-button @click="fetchRoutes">
-            <template #icon><RedoOutlined /></template>
-          </a-button>
-        </a-space>
-      </div>
-    </div>
+    </FilterBar>
 
     <!-- 路由展示表格 -->
     <a-table
@@ -187,7 +190,6 @@
 <script lang="ts" setup>
 import { onMounted, reactive, ref } from 'vue';
 import { message } from 'ant-design-vue';
-import { RedoOutlined } from '@ant-design/icons-vue';
 import { domainApi, routeApi, serviceApi, staticSiteApi } from '../../api/console';
 import { useConfigStatusStore } from '../../stores/configStatus';
 import { getErrorMessage } from '../../utils/request';
@@ -198,6 +200,8 @@ import type {
   ServiceNameItem,
 } from '../../types/console';
 import PluginConfigDrawer from '../../components/PluginConfigDrawer.vue';
+import PageHeader from '../../components/PageHeader.vue';
+import FilterBar from '../../components/FilterBar.vue';
 import RouteFormDrawer from './components/RouteFormDrawer.vue';
 import RoutePluginDrawer from './components/RoutePluginDrawer.vue';
 
@@ -486,24 +490,3 @@ onMounted(() => {
   fetchDomainList();
 });
 </script>
-
-<style scoped>
-.search-form-container {
-  background: #fafafa;
-  padding: 16px 24px;
-  border-radius: 8px;
-  margin-bottom: 24px;
-  border: 1px solid #f0f0f0;
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 16px;
-}
-
-.search-actions {
-  display: flex;
-  align-items: center;
-  flex-shrink: 0;
-}
-</style>

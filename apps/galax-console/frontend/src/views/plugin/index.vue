@@ -1,28 +1,19 @@
 <template>
   <div class="plugin-page-container">
-    <!-- 固定头部：标题与分类过滤栏 -->
-    <div class="plugin-header">
-      <h3 style="margin-bottom: 24px; font-weight: bold">插件配置</h3>
-      <a-form class="search-form">
-        <a-row gutter="24" style="align-items: center">
-          <a-col :span="12">
-            <a-radio-group v-model:value="activeCategory" button-style="solid">
-              <a-radio-button value="all">全部</a-radio-button>
-              <a-radio-button value="auth">认证授权</a-radio-button>
-              <a-radio-button value="security">安全防护</a-radio-button>
-              <a-radio-button value="traffic">流量控制</a-radio-button>
-            </a-radio-group>
-          </a-col>
-          <a-col :span="12" style="text-align: right">
-            <a-space>
-              <a-button @click="fetchPlugins">
-                <template #icon><RedoOutlined /></template>
-              </a-button>
-            </a-space>
-          </a-col>
-        </a-row>
-      </a-form>
-    </div>
+    <PageHeader title="插件配置" />
+    <FilterBar
+      :show-search="false"
+      :show-reset="false"
+      :refresh-loading="loading"
+      @refresh="fetchPlugins"
+    >
+      <a-radio-group v-model:value="activeCategory" button-style="solid">
+        <a-radio-button value="all">全部</a-radio-button>
+        <a-radio-button value="auth">认证授权</a-radio-button>
+        <a-radio-button value="security">安全防护</a-radio-button>
+        <a-radio-button value="traffic">流量控制</a-radio-button>
+      </a-radio-group>
+    </FilterBar>
 
     <!-- 插件卡片展示区 -->
     <div class="plugin-list-scroll">
@@ -82,11 +73,12 @@
 <script lang="ts" setup>
 import { computed, onMounted, ref } from 'vue';
 import { message } from 'ant-design-vue';
-import { RedoOutlined } from '@ant-design/icons-vue';
 import { pluginApi } from '../../api/console';
 import { getErrorMessage } from '../../utils/request';
 import type { PluginConfigPayload, PluginViewItem } from '../../types/console';
 import PluginConfigDrawer from '../../components/PluginConfigDrawer.vue';
+import PageHeader from '../../components/PageHeader.vue';
+import FilterBar from '../../components/FilterBar.vue';
 import { resolvePluginIcon, resolvePluginTone } from './pluginVisuals';
 
 const loading = ref(false);
@@ -156,16 +148,12 @@ onMounted(() => {
   overflow: hidden;
 }
 
-.plugin-header {
-  flex: 0 0 auto;
-}
-
 .plugin-list-scroll {
   flex: 1;
   overflow-y: auto;
   overflow-x: hidden;
   padding: 4px 8px 12px 2px;
-  margin: -4px -8px 0 -2px;
+  margin: 0 -8px 0 -2px;
   scrollbar-width: thin;
   scrollbar-color: rgba(0, 0, 0, 0.25) rgba(0, 0, 0, 0.03);
 }
@@ -195,14 +183,6 @@ onMounted(() => {
 
 :deep(.plugin-spin .ant-spin-container) {
   min-height: 100%;
-}
-
-.search-form {
-  background: #fafafa;
-  padding: 16px;
-  border-radius: 8px;
-  margin-bottom: 24px;
-  border: 1px solid #f0f0f0;
 }
 
 .plugin-card {

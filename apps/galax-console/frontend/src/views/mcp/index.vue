@@ -1,47 +1,52 @@
 <template>
   <div>
-    <h3 style="margin-bottom: 24px; font-weight: bold">MCP 管理</h3>
-    <!-- 头部搜索表单 -->
-    <a-form :model="filterState" class="search-form">
-      <a-row :gutter="16" align="middle">
-        <a-col :span="5">
-          <a-input
-            v-model:value="filterState.name"
-            placeholder="服务 ID（例: petstore）"
-            allow-clear
-          />
-        </a-col>
-        <a-col :span="5">
-          <a-input
-            v-model:value="filterState.upstream"
-            placeholder="上游服务"
-            allow-clear
-          />
-        </a-col>
-        <a-col :span="4">
-          <a-select
-            v-model:value="filterState.enabled"
-            placeholder="是否启用"
-            allow-clear
-            style="width: 100%;"
-          >
-            <a-select-option :value="true">启用</a-select-option>
-            <a-select-option :value="false">禁用</a-select-option>
-          </a-select>
-        </a-col>
-        <a-col :span="10" style="text-align: right">
-          <a-space>
-            <a-button @click="handleReset">重置</a-button>
-            <a-button type="primary" @click="showAddDrawer">
-              添加 MCP 服务
-            </a-button>
-            <a-button @click="fetchMcpServices">
-              <template #icon><RedoOutlined /></template>
-            </a-button>
-          </a-space>
-        </a-col>
-      </a-row>
-    </a-form>
+    <PageHeader title="MCP 管理">
+      <template #extra>
+        <a-button type="primary" @click="showAddDrawer">添加 MCP 服务</a-button>
+      </template>
+    </PageHeader>
+
+    <FilterBar
+      :show-search="false"
+      :refresh-loading="loading"
+      @reset="handleReset"
+      @refresh="fetchMcpServices"
+    >
+      <a-form :model="filterState" layout="vertical">
+        <a-row :gutter="[16, 12]">
+          <a-col :xs="24" :sm="12" :lg="8">
+            <a-form-item label="服务 ID">
+              <a-input
+                v-model:value="filterState.name"
+                placeholder="服务 ID（例：petstore）"
+                allow-clear
+              />
+            </a-form-item>
+          </a-col>
+          <a-col :xs="24" :sm="12" :lg="8">
+            <a-form-item label="上游服务">
+              <a-input
+                v-model:value="filterState.upstream"
+                placeholder="上游服务"
+                allow-clear
+              />
+            </a-form-item>
+          </a-col>
+          <a-col :xs="24" :sm="12" :lg="8">
+            <a-form-item label="是否启用">
+              <a-select
+                v-model:value="filterState.enabled"
+                placeholder="全部状态"
+                allow-clear
+              >
+                <a-select-option :value="true">启用</a-select-option>
+                <a-select-option :value="false">禁用</a-select-option>
+              </a-select>
+            </a-form-item>
+          </a-col>
+        </a-row>
+      </a-form>
+    </FilterBar>
 
     <!-- 列表数据表格 -->
     <a-table
@@ -114,11 +119,12 @@
 import { ref, onMounted, computed } from 'vue';
 import { useRouter } from 'vue-router';
 import { message } from 'ant-design-vue';
-import { RedoOutlined } from '@ant-design/icons-vue';
 import { mcpApi } from '../../api/console';
 import { getErrorMessage } from '../../utils/request';
 import type { McpServiceSummary } from '../../types/console';
 import McpFormDrawer from './components/McpFormDrawer.vue';
+import PageHeader from '../../components/PageHeader.vue';
+import FilterBar from '../../components/FilterBar.vue';
 
 const router = useRouter();
 const loading = ref(false);
@@ -281,12 +287,3 @@ onMounted(() => {
 });
 </script>
 
-<style scoped>
-.search-form {
-  background: #fafafa;
-  border: 1px solid #f0f0f0;
-  border-radius: 4px;
-  padding: 12px 16px;
-  margin-bottom: 24px;
-}
-</style>

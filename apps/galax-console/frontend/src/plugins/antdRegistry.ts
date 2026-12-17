@@ -55,6 +55,7 @@ export const ANTD_COMPONENT_KEYS = [
   'Tag',
   'Textarea',
   'TimePicker',
+  'Tooltip',
   'TypographyText',
 ] as const;
 

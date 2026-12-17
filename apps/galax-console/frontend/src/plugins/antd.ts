@@ -34,6 +34,7 @@ import {
   Tabs,
   Tag,
   TimePicker,
+  Tooltip,
   Typography,
 } from 'ant-design-vue';
 import { ANTD_COMPONENT_KEYS, type AntdComponentKey } from './antdRegistry';
@@ -94,6 +95,7 @@ export const antdComponents: Record<AntdComponentKey, Component> = {
   Tag,
   Textarea: Input.TextArea,
   TimePicker,
+  Tooltip,
   TypographyText: Typography.Text,
 };
 

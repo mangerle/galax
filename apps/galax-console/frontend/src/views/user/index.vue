@@ -1,12 +1,13 @@
 <template>
   <div>
-    <div class="page-header">
-      <h2 class="page-title">用户管理</h2>
-      <a-button type="primary" @click="showCreateModal">
-        <template #icon><PlusOutlined /></template>
-        新增用户
-      </a-button>
-    </div>
+    <PageHeader title="用户管理">
+      <template #extra>
+        <a-button type="primary" @click="showCreateModal">
+          <template #icon><PlusOutlined /></template>
+          新增用户
+        </a-button>
+      </template>
+    </PageHeader>
 
     <a-table
       :columns="columns"
@@ -90,6 +91,7 @@ import { userApi } from '../../api/console';
 import { getErrorMessage } from '../../utils/request';
 import type { UserView } from '../../types/console';
 import { useUserStore } from '../../stores/user';
+import PageHeader from '../../components/PageHeader.vue';
 
 const userStore = useUserStore();
 const currentUsername = computed(() => userStore.currentUser.username);

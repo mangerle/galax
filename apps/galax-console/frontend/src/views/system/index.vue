@@ -1,6 +1,10 @@
 <template>
   <div>
-    <h3 style="margin-bottom: 24px; font-weight: bold">系统设置</h3>
+    <PageHeader title="系统设置">
+      <template #extra>
+        <RefreshButton :loading="loading" @click="fetchInfo" />
+      </template>
+    </PageHeader>
 
     <a-spin :spinning="loading">
       <a-descriptions title="网关基本信息" bordered :column="2">
@@ -89,6 +93,8 @@ import { message } from 'ant-design-vue';
 import { systemApi } from '../../api/console';
 import { getErrorMessage } from '../../utils/request';
 import type { SystemInfo } from '../../types/console';
+import PageHeader from '../../components/PageHeader.vue';
+import RefreshButton from '../../components/RefreshButton.vue';
 
 const loading = ref(false);
 const info = ref<SystemInfo | null>(null);

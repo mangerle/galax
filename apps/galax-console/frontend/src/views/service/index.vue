@@ -1,37 +1,39 @@
 <template>
   <div>
-    <h3 style="margin-bottom: 24px; font-weight: bold">服务列表</h3>
+    <PageHeader title="服务列表" />
 
-    <!-- 头部搜索表单 -->
-    <a-form :model="filterState" class="search-form">
-      <a-row :gutter="24">
-        <a-col :span="8">
-          <a-form-item label="服务名称">
-            <a-input v-model:value="filterState.name" placeholder="请输入服务名称" allow-clear @pressEnter="handleSearch" />
-          </a-form-item>
-        </a-col>
-        <a-col :span="8">
-          <a-form-item label="服务发现类型">
-            <a-select
-              v-model:value="filterState.type"
-              placeholder="请选择服务发现类型"
-              allow-clear
-              :options="typeOptions"
-              @change="handleSearch"
-            />
-          </a-form-item>
-        </a-col>
-        <a-col :span="8" style="text-align: right">
-          <a-space>
-            <a-button type="primary" @click="handleSearch">查询</a-button>
-            <a-button @click="handleReset">重置</a-button>
-            <a-button @click="fetchServices">
-              <template #icon><RedoOutlined /></template>
-            </a-button>
-          </a-space>
-        </a-col>
-      </a-row>
-    </a-form>
+    <FilterBar
+      :refresh-loading="loading"
+      @search="handleSearch"
+      @reset="handleReset"
+      @refresh="fetchServices"
+    >
+      <a-form :model="filterState" layout="vertical">
+        <a-row :gutter="[16, 12]">
+          <a-col :xs="24" :sm="12" :lg="8">
+            <a-form-item label="服务名称">
+              <a-input
+                v-model:value="filterState.name"
+                placeholder="请输入服务名称"
+                allow-clear
+                @pressEnter="handleSearch"
+              />
+            </a-form-item>
+          </a-col>
+          <a-col :xs="24" :sm="12" :lg="8">
+            <a-form-item label="服务发现类型">
+              <a-select
+                v-model:value="filterState.type"
+                placeholder="请选择服务发现类型"
+                allow-clear
+                :options="typeOptions"
+                @change="handleSearch"
+              />
+            </a-form-item>
+          </a-col>
+        </a-row>
+      </a-form>
+    </FilterBar>
 
     <!-- 服务数据表格 (参考路由列表的原生前置折叠展开列布局) -->
     <a-table
@@ -107,11 +109,12 @@
 <script lang="ts" setup>
 import { onMounted, reactive, ref } from 'vue';
 import { message } from 'ant-design-vue';
-import { RedoOutlined } from '@ant-design/icons-vue';
 import { serviceApi } from '../../api/console';
 import { getErrorMessage } from '../../utils/request';
 import type { ServiceSummary } from '../../types/console';
 import ServiceConfigDrawer from './components/ServiceConfigDrawer.vue';
+import PageHeader from '../../components/PageHeader.vue';
+import FilterBar from '../../components/FilterBar.vue';
 
 const loading = ref(false);
 const rawDataSource = ref<ServiceSummary[]>([]);
@@ -250,12 +253,3 @@ onMounted(() => {
 });
 </script>
 
-<style scoped>
-.search-form {
-  background: #fafafa;
-  padding: 16px 24px 0 24px;
-  border-radius: 8px;
-  margin-bottom: 24px;
-  border: 1px solid #f0f0f0;
-}
-</style>

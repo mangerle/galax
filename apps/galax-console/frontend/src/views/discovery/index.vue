@@ -1,14 +1,11 @@
 <template>
   <div>
-    <h3 style="margin-bottom: 24px; font-weight: bold">服务来源</h3>
-    <div style="margin-bottom: 16px">
-      <a-space>
+    <PageHeader title="服务来源">
+      <template #extra>
         <a-button type="primary" @click="showAddDrawer">新增服务来源</a-button>
-        <a-button @click="fetchSources">
-          <template #icon><RedoOutlined /></template>
-        </a-button>
-      </a-space>
-    </div>
+        <RefreshButton :loading="loading" @click="fetchSources" />
+      </template>
+    </PageHeader>
 
     <a-table
       :loading="loading"
@@ -76,11 +73,12 @@
 <script setup lang="ts">
 import { onMounted, reactive, ref } from 'vue';
 import { message } from 'ant-design-vue';
-import { RedoOutlined } from '@ant-design/icons-vue';
 import { discoveryApi } from '../../api/console';
 import { getErrorMessage } from '../../utils/request';
 import type { DiscoverySourceSummary } from '../../types/console';
 import DiscoveryFormDrawer from './components/DiscoveryFormDrawer.vue';
+import PageHeader from '../../components/PageHeader.vue';
+import RefreshButton from '../../components/RefreshButton.vue';
 
 const loading = ref(false);
 const submitting = ref(false);

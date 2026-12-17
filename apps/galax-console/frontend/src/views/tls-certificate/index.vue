@@ -1,19 +1,11 @@
 <template>
   <div>
-    <h3 style="margin-bottom: 24px; font-weight: bold">证书管理</h3>
-    <!-- 头部操作栏 -->
-    <a-form class="search-form">
-      <a-row gutter="24">
-        <a-col :span="24" style="text-align: right">
-          <a-space>
-            <a-button type="primary" @click="showCreateDrawer">创建证书</a-button>
-            <a-button @click="fetchCerts">
-              <template #icon><RedoOutlined /></template>
-            </a-button>
-          </a-space>
-        </a-col>
-      </a-row>
-    </a-form>
+    <PageHeader title="证书管理">
+      <template #extra>
+        <a-button type="primary" @click="showCreateDrawer">创建证书</a-button>
+        <RefreshButton :loading="loading" @click="fetchCerts" />
+      </template>
+    </PageHeader>
 
     <!-- 证书列表展示 -->
     <a-table
@@ -109,10 +101,11 @@
 <script lang="ts" setup>
 import { onMounted, reactive, ref } from 'vue';
 import { message } from 'ant-design-vue';
-import { RedoOutlined } from '@ant-design/icons-vue';
 import { certificateApi } from '../../api/console';
 import { getErrorMessage } from '../../utils/request';
 import type { CertificateSummary } from '../../types/console';
+import PageHeader from '../../components/PageHeader.vue';
+import RefreshButton from '../../components/RefreshButton.vue';
 
 type CertificateRow = Omit<CertificateSummary, 'domains'> & { domains: string };
 
@@ -238,13 +231,3 @@ onMounted(() => {
   fetchCerts();
 });
 </script>
-
-<style scoped>
-.search-form {
-  background: #fafafa;
-  padding: 16px;
-  border-radius: 8px;
-  margin-bottom: 24px;
-  border: 1px solid #f0f0f0;
-}
-</style>
