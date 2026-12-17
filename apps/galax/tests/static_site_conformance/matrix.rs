@@ -1,5 +1,11 @@
 //! 可执行语义矩阵用例定义（与 docs/static_site_semantics_matrix.md 用例 ID 一一对应）。
 
+/// 由动态场景执行器覆盖并在文档矩阵中登记的用例 ID。
+pub(crate) const DYNAMIC_CASE_IDS: [&str; 2] = [
+    "method_allow_header_divergence",
+    "symlink_escape_divergence",
+];
+
 pub(crate) enum MatrixExpectation {
     /// 两端行为必须一致，断言状态码、指定响应头与可选响应体完全一致。
     Parity {

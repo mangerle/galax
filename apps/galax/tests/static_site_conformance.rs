@@ -25,6 +25,41 @@ mod support;
 use scenarios::{run_async_semantics, run_matrix, run_publish_status_scenario};
 use support::{find_nginx, spawn_services};
 
+/// 校验 `docs/static_site_semantics_matrix.md` 与可执行语义矩阵用例 ID 保持一一对应。
+#[test]
+fn semantic_matrix_doc_matches_executable_matrix_ids() {
+    let doc = include_str!("../../../docs/static_site_semantics_matrix.md");
+    let matrix_section = doc
+        .split("## 2. 与真实 Nginx 的差分用例矩阵")
+        .nth(1)
+        .and_then(|rest| rest.split("### 其他由端到端测试锁定的行为").next())
+        .expect("语义矩阵文档应包含第 2 节用例表");
+    let doc_ids: std::collections::HashSet<&str> = matrix_section
+        .lines()
+        .filter_map(|line| {
+            let line = line.trim();
+            let rest = line.strip_prefix("| `")?;
+            rest.split_once('`').map(|(id, _)| id)
+        })
+        .collect();
+    let case_ids: std::collections::HashSet<&str> = matrix::semantic_matrix()
+        .iter()
+        .map(|case| case.id)
+        .chain(matrix::DYNAMIC_CASE_IDS)
+        .collect();
+
+    let missing_in_doc: Vec<&str> = case_ids.difference(&doc_ids).copied().collect();
+    let stale_in_doc: Vec<&str> = doc_ids.difference(&case_ids).copied().collect();
+    assert!(
+        missing_in_doc.is_empty(),
+        "语义矩阵文档缺少可执行用例条目: {missing_in_doc:?}"
+    );
+    assert!(
+        stale_in_doc.is_empty(),
+        "语义矩阵文档存在已不存在的用例条目: {stale_in_doc:?}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn static_site_semantics_matrix_matches_real_nginx_and_apply_status() {
     let Some(nginx_bin) = find_nginx() else {
