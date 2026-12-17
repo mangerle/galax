@@ -17,6 +17,10 @@
     "tests/**/*.ts",
     "src/utils/routeCodec.ts",
     "src/composables/usePluginYamlForm.ts",
-    "src/plugins/antdRegistry.ts"
+    "src/plugins/antdRegistry.ts",
+    "src/utils/configStatusTypes.ts",
+    "src/utils/configStatus.ts",
+    "src/utils/staticSiteTypes.ts",
+    "src/views/static-site/components/staticSiteForm.ts"
   ]
 }

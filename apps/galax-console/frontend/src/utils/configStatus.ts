@@ -6,7 +6,7 @@ import type {
   ConfigApplyState,
   ConfigStatusReport,
   NodeConfigApplyStatus,
-} from '../types/console';
+} from './configStatusTypes.ts';
 
 export type ConfigAlertLevel = 'error' | 'warning' | 'success';
 

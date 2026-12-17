@@ -165,37 +165,16 @@
 import { ref, watch } from 'vue';
 import { message } from 'ant-design-vue';
 import { DeleteOutlined, PlusOutlined } from '@ant-design/icons-vue';
-import type {
-  PrecompressedEncoding,
-  StaticCacheRule,
-  StaticSiteConfig,
-} from '../../../types/console';
+import type { StaticSiteConfig } from '../../../types/console';
+import {
+  PRECOMPRESSED_OPTIONS,
+  buildStaticSitePayload,
+  createEmptyStaticSiteForm,
+  hydrateStaticSiteForm,
+  type StaticSiteFormState,
+} from './staticSiteForm';
 
-interface CacheRuleRow {
-  prefix: string;
-  value: string;
-}
-
-interface HeaderRow {
-  name: string;
-  value: string;
-}
-
-interface StaticSiteFormState {
-  id: string;
-  root: string;
-  index: string;
-  spaFallback: boolean;
-  precompressed: PrecompressedEncoding[];
-  cacheRules: CacheRuleRow[];
-  headerRows: HeaderRow[];
-  notFound: string;
-}
-
-const precompressedOptions: Array<{ label: string; value: PrecompressedEncoding }> = [
-  { label: 'br (Brotli，对应 .br 文件)', value: 'br' },
-  { label: 'gzip (对应 .gz 文件)', value: 'gzip' },
-];
+const precompressedOptions = PRECOMPRESSED_OPTIONS;
 
 const props = withDefaults(
   defineProps<{
@@ -212,165 +191,28 @@ const emit = defineEmits<{
   (e: 'submit', payload: StaticSiteConfig): void;
 }>();
 
-function createEmptyForm(): StaticSiteFormState {
-  return {
-    id: '',
-    root: '',
-    index: 'index.html',
-    spaFallback: false,
-    precompressed: [],
-    cacheRules: [{ prefix: '', value: '' }],
-    headerRows: [{ name: '', value: '' }],
-    notFound: '',
-  };
-}
-
-function hydrateForm(record: StaticSiteConfig): StaticSiteFormState {
-  const cacheRules = (record.cache_control ?? []).map((rule) => ({
-    prefix: rule.prefix ?? '',
-    value: rule.value ?? '',
-  }));
-  const headerEntries = Object.entries(record.headers ?? {});
-  return {
-    id: record.id ?? '',
-    root: record.root ?? '',
-    index: record.index || 'index.html',
-    spaFallback: record.spa_fallback === true,
-    precompressed: [...(record.precompressed ?? [])],
-    cacheRules: cacheRules.length ? cacheRules : [{ prefix: '', value: '' }],
-    headerRows: headerEntries.length
-      ? headerEntries.map(([name, value]) => ({ name, value }))
-      : [{ name: '', value: '' }],
-    notFound: record.not_found ?? '',
-  };
-}
-
-function validateRelativePath(label: string, value: string): string | null {
-  const trimmed = value.trim();
-  if (!trimmed) return `${label}不能为空`;
-  if (trimmed.startsWith('/') || trimmed.includes('\\')) {
-    return `${label}必须是相对站点根目录的路径，且不得包含反斜杠`;
-  }
-  const segments = trimmed.split('/');
-  if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) {
-    return `${label}不得包含空路径段、. 或 ..`;
-  }
-  return null;
-}
-
-function buildCacheRules(
-  rows: CacheRuleRow[]
-): { rules: StaticCacheRule[] } | { error: string } {
-  const rules: StaticCacheRule[] = [];
-  for (let index = 0; index < rows.length; index += 1) {
-    const prefix = rows[index].prefix.trim();
-    const value = rows[index].value.trim();
-    if (!prefix && !value) continue;
-    if (!value) {
-      return { error: `第 ${index + 1} 条缓存规则的 Cache-Control 值不能为空` };
-    }
-    const badPrefix =
-      prefix.startsWith('/') ||
-      prefix.includes('\\') ||
-      prefix.split('/').some((segment) => segment === '.' || segment === '..');
-    if (badPrefix) {
-      return {
-        error: `第 ${index + 1} 条缓存规则的路径前缀必须以相对路径书写，不得以 / 开头或包含点段`,
-      };
-    }
-    rules.push({ prefix, value });
-  }
-  return { rules };
-}
-
-function buildHeaders(rows: HeaderRow[]): { headers: Record<string, string> } | { error: string } {
-  const headers: Record<string, string> = {};
-  for (let index = 0; index < rows.length; index += 1) {
-    const name = rows[index].name.trim();
-    const value = rows[index].value.trim();
-    if (!name && !value) continue;
-    if (!name) {
-      return { error: `第 ${index + 1} 条响应头的名称不能为空` };
-    }
-    headers[name] = value;
-  }
-  return { headers };
-}
-
-function buildPayload(state: StaticSiteFormState): StaticSiteConfig | null {
-  const id = state.id.trim();
-  if (!id) {
-    message.warning('请输入站点 ID');
-    return null;
-  }
-  if (!/^[A-Za-z0-9_.-]+$/.test(id)) {
-    message.warning('站点 ID 仅支持字母、数字、下划线、中划线和点');
-    return null;
-  }
-  const root = state.root.trim();
-  if (!root) {
-    message.warning('请输入站点根目录');
-    return null;
-  }
-  if (root === '/') {
-    message.warning('站点根目录不能是文件系统根目录 /');
-    return null;
-  }
-  const indexError = validateRelativePath('默认首页文件', state.index);
-  if (indexError) {
-    message.warning(indexError);
-    return null;
-  }
-  const notFound = state.notFound.trim();
-  if (notFound) {
-    const notFoundError = validateRelativePath('自定义 404 页面', notFound);
-    if (notFoundError) {
-      message.warning(notFoundError);
-      return null;
-    }
-  }
-  const cacheResult = buildCacheRules(state.cacheRules);
-  if ('error' in cacheResult) {
-    message.warning(cacheResult.error);
-    return null;
-  }
-  const headerResult = buildHeaders(state.headerRows);
-  if ('error' in headerResult) {
-    message.warning(headerResult.error);
-    return null;
-  }
-  const payload: StaticSiteConfig = {
-    id,
-    root,
-    index: state.index.trim(),
-    spa_fallback: state.spaFallback,
-    precompressed: Array.from(new Set(state.precompressed)),
-    cache_control: cacheResult.rules,
-    headers: headerResult.headers,
-  };
-  if (notFound) payload.not_found = notFound;
-  return payload;
-}
-
-const formState = ref<StaticSiteFormState>(createEmptyForm());
+const formState = ref<StaticSiteFormState>(createEmptyStaticSiteForm());
 
 watch(
   () => [props.open, props.mode, props.record] as const,
   ([isOpen, mode, record]) => {
     if (!isOpen) return;
     if (mode === 'add' || !record) {
-      formState.value = createEmptyForm();
+      formState.value = createEmptyStaticSiteForm();
       return;
     }
-    formState.value = hydrateForm(record);
+    formState.value = hydrateStaticSiteForm(record);
   },
   { immediate: true }
 );
 
 const handleSubmit = () => {
-  const payload = buildPayload(formState.value);
-  if (!payload) return;
-  emit('submit', payload);
+  const result = buildStaticSitePayload(formState.value);
+  if (!result.ok) {
+    message.warning(result.warning);
+    return;
+  }
+  emit('submit', result.payload);
 };
 </script>
 
