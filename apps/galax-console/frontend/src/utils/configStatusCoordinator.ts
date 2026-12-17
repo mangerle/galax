@@ -34,7 +34,8 @@ export function createConfigStatusCoordinator(
     const requestGeneration = generation;
     const request = (async () => {
       try {
-        const next = await load();
+        // 通过微任务调用加载器，确保同步抛错也发生在 inflight 赋值之后，避免完成后锁死后续刷新。
+        const next = await Promise.resolve().then(load);
         if (requestGeneration !== generation) {
           return;
         }

@@ -113,6 +113,31 @@ describe('configStatusCoordinator 单飞与重置代际守卫测试', () => {
     assert.equal(state.loaded, false);
   });
 
+  it('加载器同步抛错后后续刷新仍可恢复且不锁死单飞状态', async () => {
+    let calls = 0;
+    const { state, sink, currentReport } = createSink();
+    const coordinator = createConfigStatusCoordinator(
+      () => {
+        calls += 1;
+        if (calls === 1) {
+          throw new Error('同步配置异常');
+        }
+        return Promise.resolve(reportFor('node-recovered'));
+      },
+      (error) => (error instanceof Error ? error.message : '未知错误'),
+      sink
+    );
+
+    await coordinator.refresh();
+    assert.equal(state.queryError, '同步配置异常');
+    assert.equal(state.loaded, true);
+
+    await coordinator.refresh();
+    assert.equal(calls, 2, '同步异常后必须允许下一次刷新真正调用加载器');
+    assert.equal(state.queryError, '');
+    assert.equal(currentReport()?.nodes[0].nodeId, 'node-recovered');
+  });
+
   it('同一代际内重复刷新复用同一个在途请求', async () => {
     const pending = deferred<ConfigStatusReport>();
     let calls = 0;
@@ -129,6 +154,7 @@ describe('configStatusCoordinator 单飞与重置代际守卫测试', () => {
     const first = coordinator.refresh();
     const second = coordinator.refresh();
     assert.equal(first, second);
+    await Promise.resolve();
     assert.equal(calls, 1);
 
     pending.resolve(reportFor('node-1'));
