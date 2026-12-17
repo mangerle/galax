@@ -9,7 +9,9 @@
       </template>
     </PageHeader>
 
+    <LoadFailure v-if="loadError" :message="loadError" @retry="fetchUsers" />
     <a-table
+      v-else
       :columns="columns"
       :data-source="users"
       :loading="loading"
@@ -94,11 +96,13 @@ import { getErrorMessage } from '../../utils/request';
 import type { UserView } from '../../types/console';
 import { useUserStore } from '../../stores/user';
 import PageHeader from '../../components/PageHeader.vue';
+import LoadFailure from '../../components/LoadFailure.vue';
 
 const userStore = useUserStore();
 const currentUsername = computed(() => userStore.currentUser.username);
 
 const loading = ref(false);
+const loadError = ref('');
 const submitting = ref(false);
 const users = ref<UserView[]>([]);
 const createVisible = ref(false);
@@ -181,10 +185,11 @@ const formatTime = (ts: number) => {
 
 const fetchUsers = async () => {
   loading.value = true;
+  loadError.value = '';
   try {
     users.value = (await userApi.list()) || [];
   } catch (error) {
-    message.error(getErrorMessage(error, '加载用户列表失败'));
+    loadError.value = getErrorMessage(error, '加载用户列表失败');
   } finally {
     loading.value = false;
   }

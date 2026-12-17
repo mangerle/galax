@@ -15,8 +15,9 @@
       </a-radio-group>
     </FilterBar>
 
+    <LoadFailure v-if="loadError" :message="loadError" @retry="fetchPlugins" />
     <!-- 插件卡片展示区 -->
-    <div class="plugin-list-scroll">
+    <div v-else class="plugin-list-scroll">
       <a-spin :spinning="loading" wrapper-class-name="plugin-spin">
         <a-row :gutter="[20, 20]">
           <a-col
@@ -86,9 +87,11 @@ import type { PluginConfigPayload, PluginViewItem } from '../../types/console';
 import PluginConfigDrawer from '../../components/PluginConfigDrawer.vue';
 import PageHeader from '../../components/PageHeader.vue';
 import FilterBar from '../../components/FilterBar.vue';
+import LoadFailure from '../../components/LoadFailure.vue';
 import { resolvePluginIcon, resolvePluginTone } from './pluginVisuals';
 
 const loading = ref(false);
+const loadError = ref('');
 const submitting = ref(false);
 const activeCategory = ref('all');
 const rawPluginList = ref<PluginViewItem[]>([]);
@@ -104,10 +107,11 @@ const filteredPluginList = computed(() => {
 
 const fetchPlugins = async () => {
   loading.value = true;
+  loadError.value = '';
   try {
     rawPluginList.value = (await pluginApi.listGlobal()) || [];
   } catch (error) {
-    message.error(getErrorMessage(error, '加载插件列表失败'));
+    loadError.value = getErrorMessage(error, '加载插件列表失败');
   } finally {
     loading.value = false;
   }

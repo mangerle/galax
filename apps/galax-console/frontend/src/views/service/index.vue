@@ -35,8 +35,10 @@
       </a-form>
     </FilterBar>
 
+    <LoadFailure v-if="loadError" :message="loadError" @retry="fetchServices" />
     <!-- 服务数据表格 (参考路由列表的原生前置折叠展开列布局) -->
     <a-table
+      v-else
       :loading="loading"
       :dataSource="filteredDataSource"
       :columns="columns"
@@ -111,15 +113,16 @@
 
 <script lang="ts" setup>
 import { onMounted, reactive, ref } from 'vue';
-import { message } from 'ant-design-vue';
 import { serviceApi } from '../../api/console';
 import { getErrorMessage } from '../../utils/request';
 import type { ServiceSummary } from '../../types/console';
 import ServiceConfigDrawer from './components/ServiceConfigDrawer.vue';
 import PageHeader from '../../components/PageHeader.vue';
 import FilterBar from '../../components/FilterBar.vue';
+import LoadFailure from '../../components/LoadFailure.vue';
 
 const loading = ref(false);
+const loadError = ref('');
 const rawDataSource = ref<ServiceSummary[]>([]);
 const filteredDataSource = ref<ServiceSummary[]>([]);
 
@@ -216,11 +219,12 @@ const editingService = ref<ServiceSummary | null>(null);
 
 const fetchServices = async () => {
   loading.value = true;
+  loadError.value = '';
   try {
     rawDataSource.value = (await serviceApi.list()) || [];
     handleSearch();
   } catch (error) {
-    message.error(getErrorMessage(error, '加载服务列表失败'));
+    loadError.value = getErrorMessage(error, '加载服务列表失败');
   } finally {
     loading.value = false;
   }

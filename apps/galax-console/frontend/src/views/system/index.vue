@@ -6,7 +6,8 @@
       </template>
     </PageHeader>
 
-    <a-spin :spinning="loading">
+    <LoadFailure v-if="loadError" :message="loadError" @retry="fetchInfo" />
+    <a-spin v-else :spinning="loading">
       <a-descriptions title="网关基本信息" bordered :column="2">
         <a-descriptions-item label="系统版本">
           {{ info?.version ?? '-' }}
@@ -89,14 +90,15 @@
 
 <script lang="ts" setup>
 import { computed, onMounted, onUnmounted, ref } from 'vue';
-import { message } from 'ant-design-vue';
 import { systemApi } from '../../api/console';
 import { getErrorMessage } from '../../utils/request';
 import type { SystemInfo } from '../../types/console';
 import PageHeader from '../../components/PageHeader.vue';
 import RefreshButton from '../../components/RefreshButton.vue';
+import LoadFailure from '../../components/LoadFailure.vue';
 
 const loading = ref(false);
+const loadError = ref('');
 const info = ref<SystemInfo | null>(null);
 // 运行时长时钟,每秒刷新一次,基于后端返回的启动时间戳计算
 const now = ref(Date.now());
@@ -121,10 +123,11 @@ function formatTime(ms: number): string {
 
 async function fetchInfo() {
   loading.value = true;
+  loadError.value = '';
   try {
     info.value = await systemApi.getInfo();
   } catch (error) {
-    message.error(getErrorMessage(error, '加载系统信息失败'));
+    loadError.value = getErrorMessage(error, '加载系统信息失败');
   } finally {
     loading.value = false;
   }

@@ -7,8 +7,10 @@
       </template>
     </PageHeader>
 
+    <LoadFailure v-if="loadError" :message="loadError" @retry="fetchCerts" />
     <!-- 证书列表展示 -->
     <a-table
+      v-else
       :loading="loading"
       :dataSource="dataSource"
       :columns="columns"
@@ -108,10 +110,12 @@ import { getErrorMessage } from '../../utils/request';
 import type { CertificateSummary } from '../../types/console';
 import PageHeader from '../../components/PageHeader.vue';
 import RefreshButton from '../../components/RefreshButton.vue';
+import LoadFailure from '../../components/LoadFailure.vue';
 
 type CertificateRow = Omit<CertificateSummary, 'domains'> & { domains: string };
 
 const loading = ref(false);
+const loadError = ref('');
 const submitting = ref(false);
 const dataSource = ref<CertificateRow[]>([]);
 
@@ -150,6 +154,7 @@ const validateKey = (_: any, value: any): Promise<void> => {
 
 const fetchCerts = async () => {
   loading.value = true;
+  loadError.value = '';
   try {
     const res = (await certificateApi.list()) || [];
     dataSource.value = res.map((c) => ({
@@ -159,7 +164,7 @@ const fetchCerts = async () => {
       validityEnd: c.validityEnd || ''
     }));
   } catch (error) {
-    message.error(getErrorMessage(error, '加载证书列表失败'));
+    loadError.value = getErrorMessage(error, '加载证书列表失败');
   } finally {
     loading.value = false;
   }

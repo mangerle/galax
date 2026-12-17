@@ -51,8 +51,10 @@
       </a-form>
     </FilterBar>
 
+    <LoadFailure v-if="loadError" :message="loadError" @retry="fetchRoutes" />
     <!-- 路由展示表格 -->
     <a-table
+      v-else
       :loading="loading"
       :dataSource="filteredDataSource"
       :columns="columns"
@@ -208,11 +210,13 @@ import type {
 import PluginConfigDrawer from '../../components/PluginConfigDrawer.vue';
 import PageHeader from '../../components/PageHeader.vue';
 import FilterBar from '../../components/FilterBar.vue';
+import LoadFailure from '../../components/LoadFailure.vue';
 import RouteFormDrawer from './components/RouteFormDrawer.vue';
 import RoutePluginDrawer from './components/RoutePluginDrawer.vue';
 
 const configStatusStore = useConfigStatusStore();
 const loading = ref(false);
+const loadError = ref('');
 const routeSubmitting = ref(false);
 const rawDataSource = ref<RouteView[]>([]);
 const filteredDataSource = ref<RouteView[]>([]);
@@ -328,6 +332,7 @@ const fetchRoutePlugins = async (routeName: string) => {
 
 const fetchRoutes = async () => {
   loading.value = true;
+  loadError.value = '';
   routePluginsMap.value = {};
   try {
     const [routesRes] = await Promise.all([routeApi.list(), fetchServices(), fetchStaticSiteNames()]);
@@ -359,7 +364,7 @@ const fetchRoutes = async () => {
       fetchRoutePlugins(name);
     });
   } catch (error) {
-    message.error(getErrorMessage(error, '加载路由列表失败'));
+    loadError.value = getErrorMessage(error, '加载路由列表失败');
   } finally {
     loading.value = false;
   }

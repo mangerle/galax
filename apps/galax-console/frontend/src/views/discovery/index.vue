@@ -7,7 +7,9 @@
       </template>
     </PageHeader>
 
+    <LoadFailure v-if="loadError" :message="loadError" @retry="fetchSources" />
     <a-table
+      v-else
       :loading="loading"
       :dataSource="dataSource"
       :columns="columns"
@@ -74,8 +76,10 @@ import type { DiscoverySourceSummary } from '../../types/console';
 import DiscoveryFormDrawer from './components/DiscoveryFormDrawer.vue';
 import PageHeader from '../../components/PageHeader.vue';
 import RefreshButton from '../../components/RefreshButton.vue';
+import LoadFailure from '../../components/LoadFailure.vue';
 
 const loading = ref(false);
+const loadError = ref('');
 const submitting = ref(false);
 const dataSource = ref<DiscoverySourceSummary[]>([]);
 const togglingMap = reactive<Record<string, boolean>>({});
@@ -124,10 +128,11 @@ const typeColor = (type: string): string => {
 
 const fetchSources = async () => {
   loading.value = true;
+  loadError.value = '';
   try {
     dataSource.value = (await discoveryApi.list()) || [];
   } catch (error) {
-    message.error(getErrorMessage(error, '加载服务来源失败'));
+    loadError.value = getErrorMessage(error, '加载服务来源失败');
   } finally {
     loading.value = false;
   }

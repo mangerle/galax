@@ -7,7 +7,9 @@
       </template>
     </PageHeader>
 
+    <LoadFailure v-if="loadError" :message="loadError" @retry="fetchSites" />
     <a-table
+      v-else
       :loading="loading"
       :dataSource="dataSource"
       :columns="columns"
@@ -76,9 +78,11 @@ import type { StaticSiteConfig } from '../../types/console';
 import StaticSiteFormDrawer from './components/StaticSiteFormDrawer.vue';
 import PageHeader from '../../components/PageHeader.vue';
 import RefreshButton from '../../components/RefreshButton.vue';
+import LoadFailure from '../../components/LoadFailure.vue';
 
 const configStatusStore = useConfigStatusStore();
 const loading = ref(false);
+const loadError = ref('');
 const submitting = ref(false);
 const dataSource = ref<StaticSiteConfig[]>([]);
 const drawerVisible = ref(false);
@@ -98,10 +102,11 @@ const columns = [
 
 const fetchSites = async () => {
   loading.value = true;
+  loadError.value = '';
   try {
     dataSource.value = (await staticSiteApi.list()) || [];
   } catch (error) {
-    message.error(getErrorMessage(error, '加载静态站点失败'));
+    loadError.value = getErrorMessage(error, '加载静态站点失败');
   } finally {
     loading.value = false;
   }

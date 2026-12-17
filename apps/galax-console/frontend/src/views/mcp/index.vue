@@ -48,8 +48,10 @@
       </a-form>
     </FilterBar>
 
+    <LoadFailure v-if="loadError" :message="loadError" @retry="fetchMcpServices" />
     <!-- 列表数据表格 -->
     <a-table
+      v-else
       :loading="loading"
       :dataSource="filteredDataSource"
       :columns="columns"
@@ -129,9 +131,11 @@ import type { McpServiceSummary } from '../../types/console';
 import McpFormDrawer from './components/McpFormDrawer.vue';
 import PageHeader from '../../components/PageHeader.vue';
 import FilterBar from '../../components/FilterBar.vue';
+import LoadFailure from '../../components/LoadFailure.vue';
 
 const router = useRouter();
 const loading = ref(false);
+const loadError = ref('');
 const submitting = ref(false);
 const togglingIds = ref<Set<string>>(new Set());
 const dataSource = ref<McpServiceSummary[]>([]);
@@ -181,10 +185,11 @@ const formatSource = (source: any) => {
 // 获取 MCP 服务列表
 const fetchMcpServices = async () => {
   loading.value = true;
+  loadError.value = '';
   try {
     dataSource.value = (await mcpApi.list()) || [];
   } catch (e) {
-    message.error(getErrorMessage(e, '加载 MCP 服务列表失败'));
+    loadError.value = getErrorMessage(e, '加载 MCP 服务列表失败');
   } finally {
     loading.value = false;
   }

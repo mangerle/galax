@@ -7,8 +7,10 @@
       </template>
     </PageHeader>
 
+    <LoadFailure v-if="loadError" :message="loadError" @retry="fetchDomains" />
     <!-- 域名展示列表 -->
     <a-table
+      v-else
       :loading="loading"
       :dataSource="dataSource"
       :columns="columns"
@@ -123,8 +125,10 @@ import { getErrorMessage } from '../../utils/request';
 import type { DomainConfig } from '../../types/console';
 import PageHeader from '../../components/PageHeader.vue';
 import RefreshButton from '../../components/RefreshButton.vue';
+import LoadFailure from '../../components/LoadFailure.vue';
 
 const loading = ref(false);
+const loadError = ref('');
 const submitting = ref(false);
 const dataSource = ref<DomainConfig[]>([]);
 const certificateOptions = ref<{ label: string; value: string }[]>([]);
@@ -165,6 +169,7 @@ const formState = reactive({
 
 const fetchDomains = async () => {
   loading.value = true;
+  loadError.value = '';
   try {
     dataSource.value = (await domainApi.list()) || [];
 
@@ -179,7 +184,7 @@ const fetchDomains = async () => {
       certificateOptions.value = [];
     }
   } catch (error) {
-    message.error(getErrorMessage(error, '加载域名列表失败'));
+    loadError.value = getErrorMessage(error, '加载域名列表失败');
   } finally {
     loading.value = false;
   }
