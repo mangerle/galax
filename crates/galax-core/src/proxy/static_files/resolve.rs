@@ -187,7 +187,7 @@ fn open_regular_in_sandbox_sync(
         #[cfg(not(unix))]
         OpenAttempt::ResolvedFile { path, file } => (path, file),
         OpenAttempt::Symlink => {
-            let Some(path) = resolve_file_sync(&site.root, candidate)? else {
+            let Some(path) = resolve_file_sync(site.root(), candidate)? else {
                 return Ok(None);
             };
             let OpenedStaticFile::File(file) = open_static_file_sync(site, &path)? else {
@@ -233,7 +233,7 @@ fn prepare_file_payload(
 
 /// 根据已安全校验的解码路径构造候选磁盘路径。
 fn build_candidate_path(site: &StaticSiteRuntime, decoded: &str) -> PathBuf {
-    let mut candidate = site.root.clone();
+    let mut candidate = site.root().to_path_buf();
     for segment in decoded.split('/') {
         if !segment.is_empty() {
             candidate.push(segment);
@@ -256,7 +256,7 @@ fn locate_base_target_sync(
     let relative = decoded.trim_start_matches('/');
     // 带尾斜杠的请求只可能指向目录，跳过目录快速打开尝试并按目录路径解析。
     if !ends_with_slash
-        && site.verify_open_fd_path
+        && site.verify_open_fd_path()
         && !hints.has_accepted_encodings()
         && let OpenAttempt::File(file) = try_open_restricted_sync(site, &candidate)?
     {
@@ -270,7 +270,7 @@ fn locate_base_target_sync(
         }
     }
 
-    match resolve_fs_sync(&site.root, &candidate)? {
+    match resolve_fs_sync(site.root(), &candidate)? {
         Some(resolved) if resolved.kind == FsEntryKind::File => {
             if ends_with_slash {
                 // 普通文件后追加尾斜杠不是合法目录请求（与 Nginx ENOTDIR -> 404 语义对齐）。
@@ -298,8 +298,8 @@ fn locate_directory_index_sync(
     ends_with_slash: bool,
     request_relative: &str,
 ) -> std::io::Result<LocatedBase> {
-    let index_candidate = directory.join(&site.index);
-    let Some(index_path) = resolve_file_sync(&site.root, &index_candidate)? else {
+    let index_candidate = directory.join(site.index());
+    let Some(index_path) = resolve_file_sync(site.root(), &index_candidate)? else {
         return Ok(LocatedBase::NotFound);
     };
     if !ends_with_slash {
@@ -307,7 +307,7 @@ fn locate_directory_index_sync(
     }
     Ok(LocatedBase::Found {
         path: index_path,
-        relative_path: join_site_relative(request_relative, &site.index),
+        relative_path: join_site_relative(request_relative, site.index()),
         preopened: None,
     })
 }
@@ -318,12 +318,12 @@ fn locate_spa_fallback_sync(
     decoded: &str,
     hints: &NegotiationHints,
 ) -> std::io::Result<LocatedBase> {
-    if site.spa_fallback && spa_fallback_allowed_with_hints(decoded, hints) {
-        let index_candidate = site.root.join(&site.index);
-        if let Some(index_path) = resolve_file_sync(&site.root, &index_candidate)? {
+    if site.spa_fallback() && spa_fallback_allowed_with_hints(decoded, hints) {
+        let index_candidate = site.root().join(site.index());
+        if let Some(index_path) = resolve_file_sync(site.root(), &index_candidate)? {
             return Ok(LocatedBase::Found {
                 path: index_path,
-                relative_path: site.index.clone(),
+                relative_path: site.index().to_string(),
                 preopened: None,
             });
         }
@@ -376,8 +376,8 @@ pub(super) fn open_not_found_sync(
     site: &StaticSiteRuntime,
     skip_preload: bool,
 ) -> Option<NotFoundFile> {
-    let relative = site.not_found.as_deref()?;
-    let candidate = site.root.join(relative);
+    let relative = site.not_found()?;
+    let candidate = site.root().join(relative);
     match open_regular_in_sandbox_sync(site, &candidate) {
         Ok(Some((path, file, stat))) => match prepare_file_payload(file, stat, skip_preload) {
             Ok((payload, stat)) => Some(NotFoundFile {
@@ -388,7 +388,7 @@ pub(super) fn open_not_found_sync(
             Err(error) => {
                 log::debug!(
                     "静态站点 [{}] 预读自定义 404 文件 [{}] 失败，回退标准 404: {}",
-                    site.id,
+                    site.id(),
                     candidate.display(),
                     error
                 );
@@ -399,7 +399,7 @@ pub(super) fn open_not_found_sync(
         Err(error) => {
             log::debug!(
                 "静态站点 [{}] 打开自定义 404 文件 [{}] 失败，回退标准 404: {}",
-                site.id,
+                site.id(),
                 candidate.display(),
                 error
             );

@@ -1045,7 +1045,7 @@ fn hints_with_accept_encoding(site: &StaticSiteRuntime, value: &str) -> Negotiat
             HeaderValue::from_str(value).expect("构造 Accept-Encoding 测试头失败"),
         );
     }
-    NegotiationHints::from_headers(&headers, &site.precompressed, site.spa_fallback)
+    NegotiationHints::from_headers(&headers, site.precompressed(), site.spa_fallback())
 }
 
 #[test]

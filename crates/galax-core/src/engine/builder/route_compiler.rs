@@ -235,7 +235,7 @@ impl RouteCompileState<'_> {
                     )
                 })?;
                 Some(CompiledStaticTarget {
-                    site_id: Arc::clone(&site.id),
+                    site_id: Arc::from(site.id()),
                     alias_segments: static_alias_segments_for_route(route),
                 })
             }

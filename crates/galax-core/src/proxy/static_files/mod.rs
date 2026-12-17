@@ -76,8 +76,8 @@ pub(crate) async fn handle_static_request(
     };
     let hints = NegotiationHints::from_headers_for_method(
         &session.req_header().headers,
-        &site.precompressed,
-        site.spa_fallback,
+        site.precompressed(),
+        site.spa_fallback(),
         is_head,
     );
 
@@ -111,7 +111,7 @@ async fn respond_missing_target(
     site: &Arc<StaticSiteRuntime>,
     is_head: bool,
 ) -> pingora::Result<()> {
-    if site.not_found.is_none() {
+    if site.not_found().is_none() {
         return respond_file_not_found(session, ctx).await;
     }
     let site_cloned = Arc::clone(site);
@@ -153,14 +153,18 @@ async fn serve_parsed_request(
         Ok(Err(error)) => {
             warn!(
                 "静态站点 [{}] 解析并打开请求路径 [{}] 失败: {}",
-                site.id, raw_path, error
+                site.id(),
+                raw_path,
+                error
             );
             respond_internal_error(session, ctx).await
         }
         Err(join_error) => {
             warn!(
                 "静态站点 [{}] 阻塞文件解析任务异常 [{}]: {}",
-                site.id, raw_path, join_error
+                site.id(),
+                raw_path,
+                join_error
             );
             respond_internal_error(session, ctx).await
         }
@@ -181,7 +185,9 @@ async fn respond_directory_redirect(
         Err(error) => {
             warn!(
                 "静态站点 [{}] 重定向 Location [{}] 非法: {}",
-                site.id, location, error
+                site.id(),
+                location,
+                error
             );
             respond_local_json(
                 session,
@@ -214,7 +220,7 @@ async fn respond_not_found_outcome(
     write_static_header(session, ctx, header, false).await?;
     match not_found.payload {
         FilePayload::Inlined(bytes) => {
-            write_inlined_body(session, ctx, bytes, &site.id, &not_found.path).await
+            write_inlined_body(session, ctx, bytes, site.id(), &not_found.path).await
         }
         FilePayload::Stream(file) => {
             let async_file = tokio::fs::File::from_std(file);
@@ -223,7 +229,7 @@ async fn respond_not_found_outcome(
                 ctx,
                 async_file,
                 content_length,
-                &site.id,
+                site.id(),
                 &not_found.path,
             )
             .await
@@ -275,7 +281,7 @@ async fn serve_opened_file(
         FilePayload::Inlined(bytes) => {
             let header = build_file_header(&header_spec)?;
             write_static_header(session, ctx, header, false).await?;
-            write_inlined_body(session, ctx, bytes, &site.id, &serve_path).await
+            write_inlined_body(session, ctx, bytes, site.id(), &serve_path).await
         }
         FilePayload::Stream(file) => {
             let mut async_file = tokio::fs::File::from_std(file);
@@ -286,7 +292,7 @@ async fn serve_opened_file(
             {
                 warn!(
                     "静态站点 [{}] 定位文件 [{}] 偏移 {} 失败: {}",
-                    site.id,
+                    site.id(),
                     serve_path.display(),
                     negotiated.start_offset,
                     error
@@ -300,7 +306,7 @@ async fn serve_opened_file(
                 ctx,
                 async_file,
                 negotiated.content_length,
-                &site.id,
+                site.id(),
                 &serve_path,
             )
             .await

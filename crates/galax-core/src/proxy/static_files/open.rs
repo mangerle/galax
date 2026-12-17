@@ -56,7 +56,7 @@ fn resolve_sandboxed_parent_sync(
         Err(error) if is_unavailable_io(error.kind()) => return Ok(None),
         Err(error) => return Err(error),
     };
-    if !canonical_parent.starts_with(&site.root) {
+    if !canonical_parent.starts_with(site.root()) {
         return Ok(None);
     }
     let Some(file_name) = path.file_name() else {
@@ -82,7 +82,7 @@ fn open_canonical_sandboxed_sync(
         Err(error) if is_unavailable_io(error.kind()) => return Ok(OpenAttempt::Unavailable),
         Err(error) => return Err(error),
     };
-    if !canonical.starts_with(&site.root) {
+    if !canonical.starts_with(site.root()) {
         return Ok(OpenAttempt::Unavailable);
     }
     let mut options = std::fs::OpenOptions::new();
@@ -98,7 +98,7 @@ fn open_canonical_sandboxed_sync(
     })
 }
 
-/// 在栈缓冲区构造 `/proc/self/fd/<fd>` 并复核已打开文件真实路径是否落在 `site.root` 内。
+/// 在栈缓冲区构造 `/proc/self/fd/<fd>` 并复核已打开文件真实路径是否落在 `site.root()` 内。
 #[cfg(target_os = "linux")]
 fn verify_open_fd_in_sandbox(
     site: &StaticSiteRuntime,
@@ -113,7 +113,7 @@ fn verify_open_fd_in_sandbox(
     let mut buf = [0u8; 32];
     let fd_path = crate::fs_capabilities::proc_fd_link_path(&mut buf, fd);
     match std::fs::read_link(fd_path) {
-        Ok(actual) => Ok(actual.starts_with(&site.root)),
+        Ok(actual) => Ok(actual.starts_with(site.root())),
         Err(error) if is_unavailable_io(error.kind()) => Ok(false),
         Err(error) => Err(error),
     }
@@ -125,7 +125,7 @@ pub(super) fn try_open_restricted_sync(
     site: &StaticSiteRuntime,
     path: &Path,
 ) -> std::io::Result<OpenAttempt> {
-    let fallback_path = if site.verify_open_fd_path {
+    let fallback_path = if site.verify_open_fd_path() {
         None
     } else {
         match resolve_sandboxed_parent_sync(site, path)? {
@@ -147,7 +147,7 @@ pub(super) fn try_open_restricted_sync(
         Err(error) => return Err(error),
     };
     #[cfg(target_os = "linux")]
-    if site.verify_open_fd_path && !verify_open_fd_in_sandbox(site, &file)? {
+    if site.verify_open_fd_path() && !verify_open_fd_in_sandbox(site, &file)? {
         return Ok(OpenAttempt::Unavailable);
     }
     Ok(OpenAttempt::File(file))

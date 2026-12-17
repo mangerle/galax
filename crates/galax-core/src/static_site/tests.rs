@@ -126,8 +126,8 @@ fn compile_canonicalizes_root_and_precompiles_rules() {
         ..Default::default()
     };
     let runtime = StaticSiteRuntime::compile(&site).expect("合法站点应编译成功");
-    assert!(runtime.root.is_absolute());
-    assert_eq!(runtime.configured_root, site.root);
+    assert!(runtime.root().is_absolute());
+    assert_eq!(runtime.configured_root(), site.root);
     assert_eq!(
         runtime
             .cache_control_for("assets/app.js")
@@ -140,5 +140,5 @@ fn compile_canonicalizes_root_and_precompiles_rules() {
             .and_then(|v| v.to_str().ok()),
         Some("no-cache")
     );
-    assert_eq!(runtime.headers.len(), 1);
+    assert_eq!(runtime.headers().len(), 1);
 }

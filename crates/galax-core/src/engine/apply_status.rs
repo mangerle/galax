@@ -261,8 +261,8 @@ impl Gateway {
             .iter()
             .map(|(id, runtime)| ActiveStaticSite {
                 id: id.clone(),
-                configured_root: runtime.configured_root.clone(),
-                resolved_root: runtime.root.to_string_lossy().into_owned(),
+                configured_root: runtime.configured_root().to_string(),
+                resolved_root: runtime.root().to_string_lossy().into_owned(),
             })
             .collect();
         active_static_sites.sort_by(|left, right| left.id.cmp(&right.id));
