@@ -91,8 +91,14 @@ fn validate_root(root: &str, site_id: &str) -> ConfigValidationResult<()> {
     Ok(())
 }
 
-/// 校验缓存规则：Cache-Control 必须为合法响应头值，前缀不得为绝对路径或含点段逃逸。
-fn validate_cache_rules(site: &StaticSiteConfig) -> ConfigValidationResult<()> {
+/// 校验并编译缓存规则为 `(前缀, HeaderValue)` 列表（单一事实源，避免模型与运行期重复解析）。
+///
+/// # Errors
+/// 当 `value` 为空或非合法 HTTP 头值，或 `prefix` 以 `/` 开头或包含 `.` / `..` / `\` / `\0` 时返回校验错误。
+pub fn compile_static_cache_rules(
+    site: &StaticSiteConfig,
+) -> ConfigValidationResult<Vec<(String, HeaderValue)>> {
+    let mut compiled = Vec::with_capacity(site.cache_control.len());
     for (index, rule) in site.cache_control.iter().enumerate() {
         if rule.value.trim().is_empty() {
             return Err(validation_err(format!(
@@ -101,7 +107,7 @@ fn validate_cache_rules(site: &StaticSiteConfig) -> ConfigValidationResult<()> {
                 index + 1
             )));
         }
-        HeaderValue::from_str(&rule.value).map_err(|error| {
+        let value = HeaderValue::from_str(&rule.value).map_err(|error| {
             validation_err(format!(
                 "静态站点 [{}] 的第 {} 条 cache_control 规则 value [{}] 不是合法响应头值: {error}",
                 site.id,
@@ -124,8 +130,9 @@ fn validate_cache_rules(site: &StaticSiteConfig) -> ConfigValidationResult<()> {
                 rule.prefix
             )));
         }
+        compiled.push((rule.prefix.clone(), value));
     }
-    Ok(())
+    Ok(compiled)
 }
 
 /// 校验预压缩配置：不允许重复编码。
@@ -143,8 +150,14 @@ fn validate_precompressed(site: &StaticSiteConfig) -> ConfigValidationResult<()>
     Ok(())
 }
 
-/// 校验附加响应头：头名与头值必须合法，且不得覆盖框架控制的保留头。
-fn validate_custom_headers(site: &StaticSiteConfig) -> ConfigValidationResult<()> {
+/// 校验并编译附加响应头为 `(HeaderName, HeaderValue)` 列表（禁止覆盖框架保留头）。
+///
+/// # Errors
+/// 当头名非法、头值非法或试图覆盖 [`RESERVED_STATIC_RESPONSE_HEADERS`] 时返回校验错误。
+pub fn compile_static_headers(
+    site: &StaticSiteConfig,
+) -> ConfigValidationResult<Vec<(HeaderName, HeaderValue)>> {
+    let mut compiled = Vec::with_capacity(site.headers.len());
     for (name, value) in &site.headers {
         let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
             validation_err(format!(
@@ -158,14 +171,48 @@ fn validate_custom_headers(site: &StaticSiteConfig) -> ConfigValidationResult<()
                 site.id, header_name
             )));
         }
-        HeaderValue::from_str(value).map_err(|error| {
+        let header_value = HeaderValue::from_str(value).map_err(|error| {
             validation_err(format!(
                 "静态站点 [{}] 的 headers 头 [{}] 的值 [{}] 非法: {error}",
                 site.id, name, value
             ))
         })?;
+        compiled.push((header_name, header_value));
     }
-    Ok(())
+    Ok(compiled)
+}
+
+/// 预编译后的静态站点 HTTP 规则（供运行期直接复用，避免二次解析）。
+pub type CompiledStaticRules = (Vec<(String, HeaderValue)>, Vec<(HeaderName, HeaderValue)>);
+
+/// 校验除 `root == "/"` 外的静态站点非目录实体字段并返回编译后的缓存与响应头规则。
+///
+/// # Errors
+/// 当站点 ID、index、not_found、预压缩、缓存规则或附加响应头任一项非法时返回校验错误。
+pub fn compile_static_site_rules(
+    site: &StaticSiteConfig,
+) -> ConfigValidationResult<CompiledStaticRules> {
+    validate_site_id(&site.id)?;
+    if site.root.trim().is_empty() {
+        return Err(validation_err(format!(
+            "静态站点 [{}] 的 root 不能为空",
+            site.id
+        )));
+    }
+    if site.root.contains('\0') {
+        return Err(validation_err(format!(
+            "静态站点 [{}] 的 root 不能包含空字节",
+            site.id
+        )));
+    }
+    validate_relative_file_path("index", &site.id, &site.index)?;
+    if let Some(not_found) = &site.not_found {
+        validate_relative_file_path("not_found", &site.id, not_found)?;
+    }
+    validate_precompressed(site)?;
+    let cache_control = compile_static_cache_rules(site)?;
+    let headers = compile_static_headers(site)?;
+    Ok((cache_control, headers))
 }
 
 /// 静态站点实体级校验（不依赖其他实体，可供控制台创建/更新预检复用）。
@@ -174,16 +221,8 @@ fn validate_custom_headers(site: &StaticSiteConfig) -> ConfigValidationResult<()
 /// 当站点 ID、root、index、not_found、预压缩、缓存规则或附加响应头任一项非法时
 /// 返回 [`crate::config::ConfigValidationError`]。
 pub fn validate_static_site_entity(site: &StaticSiteConfig) -> ConfigValidationResult<()> {
-    validate_site_id(&site.id)?;
     validate_root(&site.root, &site.id)?;
-    validate_relative_file_path("index", &site.id, &site.index)?;
-    if let Some(not_found) = &site.not_found {
-        validate_relative_file_path("not_found", &site.id, not_found)?;
-    }
-    validate_precompressed(site)?;
-    validate_cache_rules(site)?;
-    validate_custom_headers(site)?;
-    Ok(())
+    compile_static_site_rules(site).map(|_| ())
 }
 
 /// 跨实体：逐站点实体校验 + id 唯一性，返回站点 ID 集合供路由引用完整性校验。

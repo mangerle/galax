@@ -68,6 +68,23 @@ impl GatewayPlugin for HeaderPlugin {
         phases
     }
 
+    fn supports_local_response_filter(&self) -> bool {
+        !self.response_rules.is_empty()
+            && !self.response_rules.iter().any(|rule| {
+                matches!(
+                    rule.name.as_str(),
+                    "content-length"
+                        | "transfer-encoding"
+                        | "content-encoding"
+                        | "content-range"
+                        | "content-type"
+                        | "etag"
+                        | "last-modified"
+                        | "vary"
+                )
+            })
+    }
+
     fn request_filter<'a>(
         &'a self,
         session: &'a mut Session,

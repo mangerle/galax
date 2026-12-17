@@ -121,25 +121,28 @@ pub(crate) fn strip_alias_mount_prefix(path: &str, segments: usize) -> Option<Co
     Some(Cow::Borrowed(&path[index..]))
 }
 
-/// 按“静态 alias 挂载前缀裁剪 -> 路由显式 `strip_prefix`/`strip_index`”顺序改写请求路径。
+/// 按“静态 alias 挂载前缀裁剪 -> 路由显式 `strip_prefix`/`strip_index`”顺序计算静态解析路径。
 ///
-/// 无任何改写发生时返回 `None`，避免热路径无谓分配；该顺序与路由模型校验及文档中的
-/// 前缀裁剪规则保持唯一事实源，防止 `root`/`alias` 语义在不同模块出现分叉。
-pub(crate) fn rewrite_route_uri_path(
-    raw_path: &str,
+/// 在 `Static` 执行器内部零拷贝消费（常见场景仅返回 `Cow::Borrowed`），不再就地改写
+/// `Session` 请求 URI，确保前置插件与访问日志始终观测到客户端原始请求路径。
+pub(crate) fn rewrite_static_resolve_path<'a>(
+    raw_path: &'a str,
     static_alias_segments: Option<usize>,
     strip_prefix: Option<usize>,
     strip_index: Option<usize>,
-) -> Option<String> {
-    let alias_stage =
-        static_alias_segments.and_then(|segments| strip_alias_mount_prefix(raw_path, segments));
-    let strip_stage = match alias_stage.as_ref() {
-        Some(alias_path) => {
-            rewrite_path(alias_path.as_ref(), strip_prefix, strip_index).map(Cow::into_owned)
+) -> Cow<'a, str> {
+    let after_alias = static_alias_segments
+        .and_then(|segments| strip_alias_mount_prefix(raw_path, segments))
+        .unwrap_or(Cow::Borrowed(raw_path));
+    match after_alias {
+        Cow::Borrowed(path) => {
+            rewrite_path(path, strip_prefix, strip_index).unwrap_or(Cow::Borrowed(path))
         }
-        None => rewrite_path(raw_path, strip_prefix, strip_index).map(Cow::into_owned),
-    };
-    strip_stage.or_else(|| alias_stage.map(Cow::into_owned))
+        Cow::Owned(path) => match rewrite_path(&path, strip_prefix, strip_index) {
+            Some(rewritten) => Cow::Owned(rewritten.into_owned()),
+            None => Cow::Owned(path),
+        },
+    }
 }
 
 /// 替换 URI 路径部分（保留原有 Query 与可选 Scheme/Authority），避免 `uri.clone()` 与额外 `String` 分配。
@@ -227,19 +230,22 @@ mod tests {
     }
 
     #[test]
-    fn test_rewrite_route_uri_path_orders_alias_before_strip() {
+    fn test_rewrite_static_resolve_path_orders_alias_before_strip() {
+        let rewritten = rewrite_static_resolve_path("/test/a/b", Some(1), Some(1), None);
+        assert_eq!(rewritten.as_ref(), "/b");
+        assert!(matches!(rewritten, Cow::Borrowed("/b")));
+
         assert_eq!(
-            rewrite_route_uri_path("/test/a/b", Some(1), Some(1), None).as_deref(),
-            Some("/b")
+            rewrite_static_resolve_path("/test", Some(1), None, None).as_ref(),
+            "/"
         );
         assert_eq!(
-            rewrite_route_uri_path("/test", Some(1), None, None).as_deref(),
-            Some("/")
+            rewrite_static_resolve_path("/test/a.js", None, None, None).as_ref(),
+            "/test/a.js"
         );
-        assert_eq!(rewrite_route_uri_path("/test/a.js", None, None, None), None);
         assert_eq!(
-            rewrite_route_uri_path("/test/a.js", Some(0), None, None),
-            None
+            rewrite_static_resolve_path("/test/a.js", Some(0), None, None).as_ref(),
+            "/test/a.js"
         );
     }
 

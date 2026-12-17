@@ -31,7 +31,16 @@ fn compile_rejects_missing_and_invalid_roots_with_structured_cause() {
         .expect("文件系统根目录应拒绝");
     assert_eq!(
         error.category(),
-        ConfigApplyFailureCategory::StaticSiteConfigInvalid
+        ConfigApplyFailureCategory::StaticSiteRootForbidden
+    );
+
+    site.root = "/.".to_string();
+    let error = StaticSiteRuntime::compile(&site)
+        .err()
+        .expect("规范化后指向文件系统根目录应拒绝");
+    assert_eq!(
+        error.category(),
+        ConfigApplyFailureCategory::StaticSiteRootForbidden
     );
 }
 

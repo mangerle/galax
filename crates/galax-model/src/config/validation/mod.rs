@@ -20,7 +20,8 @@ pub use mcp::{
 pub use route::validate_route_entity;
 pub use service::{validate_service_entity, validate_services};
 pub use static_site::{
-    RESERVED_STATIC_RESPONSE_HEADERS, validate_static_site_entity, validate_static_sites,
+    CompiledStaticRules, RESERVED_STATIC_RESPONSE_HEADERS, compile_static_site_rules,
+    validate_static_site_entity, validate_static_sites,
 };
 
 /// 领域配置校验统一结果类型。

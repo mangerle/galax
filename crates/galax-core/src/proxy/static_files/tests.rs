@@ -5,13 +5,14 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
-use super::open::{OpenedStaticFile, open_static_file};
+use super::open::{OpenedStaticFile, open_static_file_sync};
+use super::resolve::{Representation, TargetDecision, resolve_and_open_sync};
 use super::stream::STATIC_CHUNK_SIZE;
 
 use galax_config::{ChangeMask, DiscoveryDiff};
 use galax_model::{
-    PluginDefinition, Predicates, RouteDefinition, RuntimeConfig, StaticCacheRule, StaticMountMode,
-    StaticSiteConfig, TimeoutConfig,
+    PluginDefinition, PrecompressedEncoding, Predicates, RouteDefinition, RuntimeConfig,
+    StaticCacheRule, StaticMountMode, StaticSiteConfig, TimeoutConfig,
 };
 use galax_plugin::{OutcomeInfo, UpstreamInfo};
 use http::{HeaderMap, HeaderValue};
@@ -866,16 +867,14 @@ async fn restricted_open_rejects_symlink_final_component() {
     let runtime =
         StaticSiteRuntime::compile(&static_site_config(dir.path())).expect("合法站点应编译成功");
 
-    let opened = open_static_file(&runtime, &dir.path().join("ok.txt"))
-        .await
+    let opened = open_static_file_sync(&runtime, &dir.path().join("ok.txt"))
         .expect("打开普通文件不应返回 IO 错误");
     assert!(
         matches!(opened, OpenedStaticFile::File(_)),
         "普通文件应成功打开"
     );
 
-    let rejected = open_static_file(&runtime, &dir.path().join("link.txt"))
-        .await
+    let rejected = open_static_file_sync(&runtime, &dir.path().join("link.txt"))
         .expect("符号链接拒绝应语义化为资源不可访问");
     assert!(
         matches!(rejected, OpenedStaticFile::Unavailable),
@@ -902,9 +901,13 @@ async fn streams_large_files_in_chunks_without_truncation() {
 }
 
 #[tokio::test]
-async fn request_plugins_still_run_while_response_plugins_are_skipped() {
+async fn request_and_safe_header_plugins_run_while_body_plugins_are_skipped() {
     let dir = TempDir::new().expect("创建临时目录失败");
-    write_file(dir.path(), "index.html", b"static");
+    write_file(
+        dir.path(),
+        "index.html",
+        b"static-payload-without-compression",
+    );
     let mut config = runtime_config(static_site_config(dir.path()));
     config.routes[0].plugins = vec![
         PluginDefinition {
@@ -921,26 +924,42 @@ async fn request_plugins_still_run_while_response_plugins_are_skipped() {
                 "rules": [{ "action": "add", "target": "response", "name": "X-Response-Plugin", "value": "1" }]
             })),
         },
+        PluginDefinition {
+            name: "Compression".to_string(),
+            order: 2,
+            args: Some(serde_json::json!({
+                "algorithms": ["Gzip"],
+                "min_size": 1
+            })),
+        },
     ];
     let gateway = gateway_for(config);
 
     let (unauthorized, _) = send_request(&gateway, "GET", "/index.html", &[]).await;
     assert_eq!(unauthorized.status, 401, "前置鉴权插件必须在静态响应前生效");
-    assert_ne!(unauthorized.body, b"static");
+    assert_ne!(unauthorized.body, b"static-payload-without-compression");
 
     let (authorized, _) = send_request(
         &gateway,
         "GET",
         "/index.html",
-        &[("Authorization", "Basic YWxpY2U6c2VjcmV0")],
+        &[
+            ("Authorization", "Basic YWxpY2U6c2VjcmV0"),
+            ("Accept-Encoding", "gzip"),
+        ],
     )
     .await;
     assert_eq!(authorized.status, 200);
-    assert_eq!(authorized.body, b"static");
+    assert_eq!(authorized.body, b"static-payload-without-compression");
     assert_eq!(
         authorized.header("x-response-plugin"),
+        Some("1"),
+        "纯安全响应头插件应作用于静态响应"
+    );
+    assert_eq!(
+        authorized.header("content-encoding"),
         None,
-        "静态响应不经过响应类插件"
+        "动态压缩等响应体类插件必须跳过静态响应，保持 Content-Length 与流式一致性"
     );
 }
 
@@ -956,6 +975,7 @@ async fn static_site_hot_update_and_failed_publish_keep_old_generation() {
     assert_eq!(v1.status, 200);
     assert_eq!(v1.body, b"v1");
 
+    let registry_before = Arc::clone(gateway.proxy_engine().state.load_full().route_registry());
     let config_v2 = runtime_config(static_site_config(dir_v2.path()));
     gateway
         .apply_config_events(
@@ -965,6 +985,11 @@ async fn static_site_hot_update_and_failed_publish_keep_old_generation() {
             0,
         )
         .await;
+    let registry_after = Arc::clone(gateway.proxy_engine().state.load_full().route_registry());
+    assert!(
+        Arc::ptr_eq(&registry_before, &registry_after),
+        "仅静态站点配置变更时必须复用现有路由注册表，避免全量重建路由树"
+    );
     let (v2, _) = send_request(&gateway, "GET", "/", &[]).await;
     assert_eq!(v2.status, 200);
     assert_eq!(v2.body, b"v2", "站点配置变更后必须切换到新 root");
@@ -1012,14 +1037,7 @@ async fn static_site_hot_update_and_failed_publish_keep_old_generation() {
     assert_eq!(after_route_change.body, b"v2");
 }
 
-fn parsed_path(target: &str) -> ParsedRequestPath {
-    match parse_request_path(target, target.to_string(), None) {
-        PathParseOutcome::Valid(parsed) => parsed,
-        PathParseOutcome::NotFound => panic!("测试路径应合法: {target}"),
-    }
-}
-
-fn negotiation_with_accept_encoding(value: &str) -> RequestNegotiation {
+fn hints_with_accept_encoding(site: &StaticSiteRuntime, value: &str) -> NegotiationHints {
     let mut headers = HeaderMap::new();
     if !value.is_empty() {
         headers.insert(
@@ -1027,61 +1045,50 @@ fn negotiation_with_accept_encoding(value: &str) -> RequestNegotiation {
             HeaderValue::from_str(value).expect("构造 Accept-Encoding 测试头失败"),
         );
     }
-    RequestNegotiation::from_headers(&headers)
+    NegotiationHints::from_headers(&headers, &site.precompressed, site.spa_fallback)
 }
 
-#[tokio::test]
-async fn fast_path_prepares_regular_file_and_precompressed_variant_with_lightweight_stat() {
+#[test]
+fn fast_path_prepares_regular_file_and_precompressed_variant_with_lightweight_stat() {
     let dir = TempDir::new().expect("创建临时目录失败");
     write_file(dir.path(), "app.js", b"raw-js");
     write_file(dir.path(), "app.js.br", b"compressed-br");
     let mut site = static_site_config(dir.path());
     site.precompressed = vec![PrecompressedEncoding::Br];
     let runtime = StaticSiteRuntime::compile(&site).expect("合法站点应编译成功");
-    if !runtime.verify_open_fd_path {
-        return;
-    }
 
-    let parsed = parsed_path("/app.js");
-    let with_br = negotiation_with_accept_encoding("br");
-    match resolve_target(&runtime, &parsed, &with_br)
-        .await
-        .expect("快速路径解析不应失败")
+    let with_br = hints_with_accept_encoding(&runtime, "br");
+    match resolve_and_open_sync(&runtime, "/app.js", false, &with_br).expect("统一解析不应失败")
     {
-        TargetDecision::PreparedFile {
-            file,
-            relative_path,
-        } => {
-            assert_eq!(relative_path, "app.js");
+        TargetDecision::File(opened) => {
+            assert_eq!(opened.relative_path, "app.js");
             assert_eq!(
-                file.representation.encoding(),
+                opened.representation.encoding(),
                 Some(PrecompressedEncoding::Br)
             );
             assert_eq!(
-                file.representation.base_path().file_name(),
+                opened.representation.base_path().file_name(),
                 Some(std::ffi::OsStr::new("app.js"))
             );
-            assert_eq!(file.stat.len(), b"compressed-br".len() as u64);
+            assert_eq!(opened.stat.len(), b"compressed-br".len() as u64);
         }
-        _ => panic!("普通文件应命中融合受限打开快速路径"),
+        _ => panic!("普通文件应命中统一解析与预压缩受限打开路径"),
     }
 
-    let identity = negotiation_with_accept_encoding("");
-    match resolve_target(&runtime, &parsed, &identity)
-        .await
-        .expect("快速路径解析不应失败")
+    let identity = hints_with_accept_encoding(&runtime, "");
+    match resolve_and_open_sync(&runtime, "/app.js", false, &identity).expect("统一解析不应失败")
     {
-        TargetDecision::PreparedFile { file, .. } => {
-            assert_eq!(file.representation.encoding(), None);
-            assert_eq!(file.stat.len(), b"raw-js".len() as u64);
+        TargetDecision::File(opened) => {
+            assert_eq!(opened.representation.encoding(), None);
+            assert_eq!(opened.stat.len(), b"raw-js".len() as u64);
         }
-        _ => panic!("未协商预压缩编码时应命中基础文件快速路径"),
+        _ => panic!("未协商预压缩编码时应命中基础文件"),
     }
 }
 
 #[cfg(unix)]
-#[tokio::test]
-async fn fast_path_falls_back_for_internal_symlink_and_directory_targets() {
+#[test]
+fn unified_resolve_handles_internal_symlink_and_directory_targets() {
     let dir = TempDir::new().expect("创建临时目录失败");
     write_file(dir.path(), "ok.txt", b"ok");
     write_file(dir.path(), "index.html", b"home");
@@ -1089,34 +1096,209 @@ async fn fast_path_falls_back_for_internal_symlink_and_directory_targets() {
         .expect("创建内部符号链接失败");
     let runtime =
         StaticSiteRuntime::compile(&static_site_config(dir.path())).expect("合法站点应编译成功");
-    if !runtime.verify_open_fd_path {
-        return;
-    }
-    let negotiation = negotiation_with_accept_encoding("");
+    let hints = hints_with_accept_encoding(&runtime, "");
 
-    let parsed_link = parsed_path("/link.txt");
-    match resolve_target(&runtime, &parsed_link, &negotiation)
-        .await
-        .expect("符号链接回退解析不应失败")
+    match resolve_and_open_sync(&runtime, "/link.txt", false, &hints).expect("符号链接解析不应失败")
     {
-        TargetDecision::File {
-            file,
-            relative_path,
-        } => {
-            assert!(file.path.ends_with("ok.txt"));
-            assert_eq!(relative_path, "link.txt");
+        TargetDecision::File(opened) => {
+            assert!(matches!(
+                opened.representation,
+                Representation::Identity { ref path } if path.ends_with("ok.txt")
+            ));
+            assert_eq!(opened.relative_path, "link.txt");
         }
-        _ => panic!("内部符号链接必须回退慢路径并解析为 root 内真实文件"),
+        _ => panic!("内部符号链接必须解析为 root 内真实文件"),
     }
 
-    let parsed_dir = parsed_path("/");
-    match resolve_target(&runtime, &parsed_dir, &negotiation)
-        .await
-        .expect("目录回退解析不应失败")
-    {
-        TargetDecision::File { relative_path, .. } => assert_eq!(relative_path, "index.html"),
-        _ => panic!("目录目标必须回退慢路径并解析默认文档"),
+    match resolve_and_open_sync(&runtime, "/", true, &hints).expect("目录解析不应失败") {
+        TargetDecision::File(opened) => assert_eq!(opened.relative_path, "index.html"),
+        _ => panic!("目录目标必须解析为默认文档"),
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn internal_symlink_precompressed_and_custom_not_found_stay_consistent() {
+    let dir = TempDir::new().expect("创建临时目录失败");
+    write_file(dir.path(), "app.js", b"raw");
+    write_file(dir.path(), "shared/app.br", b"symlinked-br");
+    write_file(dir.path(), "shared/404.html", b"<h1>custom-404</h1>");
+    std::os::unix::fs::symlink(
+        dir.path().join("shared/app.br"),
+        dir.path().join("app.js.br"),
+    )
+    .expect("创建内部预压缩符号链接失败");
+    std::os::unix::fs::symlink(
+        dir.path().join("shared/404.html"),
+        dir.path().join("404.html"),
+    )
+    .expect("创建内部 404 符号链接失败");
+
+    let mut site = static_site_config(dir.path());
+    site.precompressed = vec![PrecompressedEncoding::Br];
+    site.not_found = Some("404.html".to_string());
+    site.cache_control = vec![StaticCacheRule {
+        prefix: String::new(),
+        value: "public, max-age=3600".to_string(),
+    }];
+    let gateway = gateway_for(runtime_config(site));
+
+    let (compressed, _) =
+        send_request(&gateway, "GET", "/app.js", &[("Accept-Encoding", "br")]).await;
+    assert_eq!(compressed.status, 200);
+    assert_eq!(compressed.header("content-encoding"), Some("br"));
+    assert_eq!(
+        compressed.header("cache-control"),
+        Some("public, max-age=3600")
+    );
+    assert_eq!(compressed.body, b"symlinked-br");
+
+    let (missing, _) = send_request(&gateway, "GET", "/absent", &[]).await;
+    assert_eq!(missing.status, 404);
+    assert_eq!(missing.body, b"<h1>custom-404</h1>");
+    assert_eq!(
+        missing.header("vary"),
+        None,
+        "未做预压缩协商的自定义 404 不应附带误导性 Vary: Accept-Encoding"
+    );
+    assert_eq!(
+        missing.header("cache-control"),
+        None,
+        "自定义 404 不得被兜底 cache_control 规则强缓存"
+    );
+    assert_eq!(missing.header("etag"), None);
+    assert_eq!(missing.header("last-modified"), None);
+}
+
+#[tokio::test]
+async fn stream_write_failure_marks_local_response_stream_failed() {
+    let dir = TempDir::new().expect("创建临时目录失败");
+    let large_payload = vec![b'a'; STATIC_CHUNK_SIZE * 4];
+    write_file(dir.path(), "large.bin", &large_payload);
+    let gateway = gateway_for(runtime_config(static_site_config(dir.path())));
+    let (client, server) = tokio::io::duplex(1024);
+    let stream: pingora::protocols::Stream = Box::new(server);
+    let mut session = Session::new_h1(stream);
+    let req = b"GET /large.bin HTTP/1.1\r\nHost: test.local\r\nConnection: close\r\n\r\n";
+    let (mut client_read, mut client_write) = tokio::io::split(client);
+    client_write.write_all(req).await.unwrap();
+    session.read_request().await.unwrap();
+    drop(client_write);
+
+    let reader_task = tokio::spawn(async move {
+        let mut head_buf = Vec::with_capacity(512);
+        let mut chunk = [0u8; 256];
+        loop {
+            let n = client_read.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            head_buf.extend_from_slice(&chunk[..n]);
+            if find_header_end(&head_buf).is_some() {
+                break;
+            }
+        }
+        drop(client_read);
+    });
+
+    let mut ctx = ProxyCtx::default();
+    let result = gateway
+        .proxy_engine()
+        .handle_request_filter(&mut session, &mut ctx)
+        .await;
+    reader_task.await.unwrap();
+    assert!(result.is_err(), "响应头写出后下游断开应返回写回错误");
+    assert!(ctx.local_response_written);
+    assert!(
+        ctx.local_response_stream_failed,
+        "响应头已写出后响应体失败必须标记 local_response_stream_failed 供日志与指标感知"
+    );
+}
+
+#[tokio::test]
+async fn cors_plugin_decorates_static_responses_and_alias_preserves_session_uri() {
+    let dir = TempDir::new().expect("创建临时目录失败");
+    write_file(dir.path(), "assets/app.js", b"console.log(1);");
+    let mut site = static_site_config(dir.path());
+    site.precompressed = vec![PrecompressedEncoding::Br];
+    let mut route = static_route_with(vec!["/test/**"], Some(StaticMountMode::Alias), None);
+    route.plugins = vec![PluginDefinition {
+        name: "Cors".to_string(),
+        order: 0,
+        args: Some(serde_json::json!({
+            "allow_origins": ["https://app.example.com"],
+            "allow_methods": ["GET", "HEAD", "OPTIONS"],
+            "allow_headers": ["Content-Type"],
+            "allow_credentials": true
+        })),
+    }];
+    let gateway = gateway_for(runtime_config_with_route(site, route));
+
+    let (preflight, _) = send_request(
+        &gateway,
+        "OPTIONS",
+        "/test/assets/app.js",
+        &[
+            ("Origin", "https://app.example.com"),
+            ("Access-Control-Request-Method", "GET"),
+        ],
+    )
+    .await;
+    assert_eq!(preflight.status, 204);
+    assert_eq!(
+        preflight.header("access-control-allow-origin"),
+        Some("https://app.example.com")
+    );
+
+    let (mut client, server) = tokio::io::duplex(4 * 1024 * 1024);
+    let stream: pingora::protocols::Stream = Box::new(server);
+    let mut session = Session::new_h1(stream);
+    let req = "GET /test/assets/app.js HTTP/1.1\r\nHost: test.local\r\nOrigin: https://app.example.com\r\nConnection: close\r\n\r\n";
+    client.write_all(req.as_bytes()).await.unwrap();
+    session.read_request().await.unwrap();
+    let mut ctx = ProxyCtx::default();
+    let handled = gateway
+        .proxy_engine()
+        .handle_request_filter(&mut session, &mut ctx)
+        .await
+        .unwrap();
+    assert!(handled);
+    assert_eq!(
+        session.req_header().uri.path(),
+        "/test/assets/app.js",
+        "alias 挂载路径裁剪不得污染 Session 请求 URI，保证访问日志记录真实客户端路径"
+    );
+    let ok_resp = read_response(&mut client, "GET").await;
+    assert_eq!(ok_resp.status, 200);
+    assert_eq!(
+        ok_resp.header("access-control-allow-origin"),
+        Some("https://app.example.com")
+    );
+    assert_eq!(
+        ok_resp.header("access-control-allow-credentials"),
+        Some("true")
+    );
+    assert!(
+        ok_resp
+            .headers
+            .iter()
+            .filter(|(k, _)| k == "vary")
+            .any(|(_, v)| v.contains("Origin")),
+        "CORS 必须追加 Vary: Origin 而不覆盖静态 Vary"
+    );
+
+    let (not_found, _) = send_request(
+        &gateway,
+        "GET",
+        "/test/missing.js",
+        &[("Origin", "https://app.example.com")],
+    )
+    .await;
+    assert_eq!(not_found.status, 404);
+    assert_eq!(
+        not_found.header("access-control-allow-origin"),
+        Some("https://app.example.com")
+    );
 }
 
 #[cfg(unix)]

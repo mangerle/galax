@@ -145,9 +145,39 @@ pub(crate) fn run_response_filters(
     pipeline: &CompiledPluginPipeline,
     ctx: &mut PluginCtx,
 ) -> pingora::Result<()> {
-    for (slot, plugin) in pipeline.phase_plugins(PluginPhase::ResponseFilter) {
+    run_response_filter_slots(
+        session,
+        upstream_response,
+        pipeline.phase_plugins(PluginPhase::ResponseFilter),
+        ctx,
+    )
+}
+
+/// 仅执行声明支持本地响应的 `response_filter` 插件（如 CORS、RequestId、DebugHeaders）。
+pub(crate) fn run_local_response_filters(
+    session: &mut Session,
+    local_response: &mut ResponseHeader,
+    pipeline: &CompiledPluginPipeline,
+    ctx: &mut PluginCtx,
+) -> pingora::Result<()> {
+    run_response_filter_slots(
+        session,
+        local_response,
+        pipeline.local_response_plugins(),
+        ctx,
+    )
+}
+
+/// 按给定槽位迭代器驱动 `response_filter` 钩子并统一处理 Fail-Closed / Fail-Open 策略。
+fn run_response_filter_slots<'a>(
+    session: &mut Session,
+    response_header: &mut ResponseHeader,
+    plugins: impl Iterator<Item = (usize, &'a std::sync::Arc<dyn galax_plugin::GatewayPlugin>)>,
+    ctx: &mut PluginCtx,
+) -> pingora::Result<()> {
+    for (slot, plugin) in plugins {
         ctx.set_active_slot(slot);
-        if let Err(plugin_error) = plugin.response_filter(session, upstream_response, ctx) {
+        if let Err(plugin_error) = plugin.response_filter(session, response_header, ctx) {
             if plugin
                 .error_policy(PluginPhase::ResponseFilter)
                 .should_abort()

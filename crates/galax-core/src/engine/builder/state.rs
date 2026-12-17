@@ -208,8 +208,8 @@ pub(crate) fn try_rebuild_state_selective(
             policy_slots: Some(&mut policy_slots),
             static_sites: static_sites.as_ref(),
         };
-        let prev_for_route =
-            (!compact_slots && !static_sites_changed).then_some(prev.route_registry());
+        // 静态站点已与 CompiledRoute 解耦（仅存 site_id），站点变更无需作废全量路由增量复用缓存
+        let prev_for_route = (!compact_slots).then_some(prev.route_registry());
         let built = build_compiled_route_registry(
             base,
             &mut build_ctx,

@@ -1,15 +1,12 @@
-//! 静态站点代际编译与配置校验：将配置编译为不可变运行期视图并汇总失败站点。
+//! 静态站点代际编译与配置校验：复用 `galax-model` 单一校验源生成不可变运行期视图。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use galax_model::{
-    RESERVED_STATIC_RESPONSE_HEADERS, RuntimeConfig, StaticSiteConfig, validate_static_site_entity,
-};
-use http::{HeaderName, HeaderValue};
+use galax_model::{RuntimeConfig, StaticSiteConfig, compile_static_site_rules};
 
-use super::error::{StaticSiteBatchError, StaticSiteCompileError};
+use super::error::{StaticSiteBatchError, StaticSiteCompileError, StaticSiteCompileErrorKind};
 use super::runtime::StaticSiteRuntime;
 
 impl StaticSiteRuntime {
@@ -19,28 +16,26 @@ impl StaticSiteRuntime {
     /// 当站点实体校验失败、root 无法 canonicalize、root 不是目录或为文件系统根目录、
     /// 预压缩/缓存/响应头配置无法编译为合法 HTTP 头值时返回带站点上下文的结构化错误。
     pub(crate) fn compile(site: &StaticSiteConfig) -> Result<Self, StaticSiteCompileError> {
-        validate_static_site_entity(site).map_err(|error| {
-            StaticSiteCompileError::InvalidConfig {
-                site_id: site.id.clone(),
-                root: site.root.clone(),
-                reason: error.message().to_string(),
-            }
+        let (cache_control, headers) = compile_static_site_rules(site).map_err(|error| {
+            StaticSiteCompileError::new(
+                &site.id,
+                &site.root,
+                StaticSiteCompileErrorKind::InvalidConfig {
+                    reason: error.message().to_string(),
+                },
+            )
         })?;
+        // 无论是 "/" 还是 "/."，在运行期均统一归类为 StaticSiteRootForbidden。
+        if site.root.trim() == "/" {
+            return Err(StaticSiteCompileError::new(
+                &site.id,
+                &site.root,
+                StaticSiteCompileErrorKind::RootIsFilesystemRoot {
+                    resolved_root: "/".to_string(),
+                },
+            ));
+        }
         let root = resolve_site_root(site)?;
-        let cache_control = compile_cache_rules(site).map_err(|reason| {
-            StaticSiteCompileError::InvalidCacheControl {
-                site_id: site.id.clone(),
-                root: site.root.clone(),
-                reason,
-            }
-        })?;
-        let headers = compile_custom_headers(site).map_err(|reason| {
-            StaticSiteCompileError::InvalidHeaders {
-                site_id: site.id.clone(),
-                root: site.root.clone(),
-                reason,
-            }
-        })?;
         warn_if_not_found_unavailable(&site.id, &root, site.not_found.as_deref());
         Ok(Self {
             id: Arc::from(site.id.as_str()),
@@ -59,42 +54,31 @@ impl StaticSiteRuntime {
 
 /// 校验并规范化站点 root：必须存在、为目录且不能是文件系统根目录。
 fn resolve_site_root(site: &StaticSiteConfig) -> Result<PathBuf, StaticSiteCompileError> {
-    let site_id = site.id.as_str();
-    let declared_root = site.root.as_str();
+    let make_err = |kind| StaticSiteCompileError::new(&site.id, &site.root, kind);
     let root = match std::fs::canonicalize(site.root.trim()) {
         Ok(root) => root,
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => {
-            return Err(StaticSiteCompileError::RootNotFound {
-                site_id: site_id.to_string(),
-                root: declared_root.to_string(),
+            return Err(make_err(StaticSiteCompileErrorKind::RootNotFound {
                 source,
-            });
+            }));
         }
         Err(source) => {
-            return Err(StaticSiteCompileError::RootCanonicalizeFailed {
-                site_id: site_id.to_string(),
-                root: declared_root.to_string(),
-                source,
-            });
+            return Err(make_err(
+                StaticSiteCompileErrorKind::RootCanonicalizeFailed { source },
+            ));
         }
     };
-    let metadata =
-        std::fs::metadata(&root).map_err(|source| StaticSiteCompileError::RootMetadataFailed {
-            site_id: site_id.to_string(),
-            root: declared_root.to_string(),
-            source,
-        })?;
+    let metadata = std::fs::metadata(&root)
+        .map_err(|source| make_err(StaticSiteCompileErrorKind::RootMetadataFailed { source }))?;
     if !metadata.is_dir() {
-        return Err(StaticSiteCompileError::RootNotDirectory {
-            site_id: site_id.to_string(),
-            root: root.display().to_string(),
-        });
+        return Err(make_err(StaticSiteCompileErrorKind::RootNotDirectory {
+            resolved_root: root.display().to_string(),
+        }));
     }
     if root.parent().is_none() {
-        return Err(StaticSiteCompileError::RootIsFilesystemRoot {
-            site_id: site_id.to_string(),
-            root: root.display().to_string(),
-        });
+        return Err(make_err(StaticSiteCompileErrorKind::RootIsFilesystemRoot {
+            resolved_root: root.display().to_string(),
+        }));
     }
     Ok(root)
 }
@@ -132,40 +116,6 @@ fn warn_if_not_found_unavailable(site_id: &str, root: &std::path::Path, not_foun
             relative
         );
     }
-}
-
-/// 预编译 Cache-Control 规则列表。
-fn compile_cache_rules(site: &StaticSiteConfig) -> Result<Vec<(String, HeaderValue)>, String> {
-    let mut compiled = Vec::with_capacity(site.cache_control.len());
-    for (index, rule) in site.cache_control.iter().enumerate() {
-        let value = HeaderValue::from_str(&rule.value).map_err(|error| {
-            format!(
-                "第 {} 条 cache_control 规则值 [{}] 非法: {error}",
-                index + 1,
-                rule.value
-            )
-        })?;
-        compiled.push((rule.prefix.clone(), value));
-    }
-    Ok(compiled)
-}
-
-/// 预编译附加响应头，并再次防护保留头覆盖（避免绕过模型校验直接构造配置）。
-fn compile_custom_headers(
-    site: &StaticSiteConfig,
-) -> Result<Vec<(HeaderName, HeaderValue)>, String> {
-    let mut compiled = Vec::with_capacity(site.headers.len());
-    for (name, value) in &site.headers {
-        let header_name = HeaderName::from_bytes(name.as_bytes())
-            .map_err(|error| format!("headers 头名 [{name}] 非法: {error}"))?;
-        if RESERVED_STATIC_RESPONSE_HEADERS.contains(&header_name.as_str()) {
-            return Err(format!("headers 不得覆盖框架保留头 [{}]", header_name));
-        }
-        let header_value = HeaderValue::from_str(value)
-            .map_err(|error| format!("headers 头 [{}] 的值非法: {error}", header_name))?;
-        compiled.push((header_name, header_value));
-    }
-    Ok(compiled)
 }
 
 /// 编译当前配置中的全部静态站点，返回 `site_id -> 运行期视图` 映射。

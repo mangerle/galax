@@ -106,8 +106,9 @@ routes:
 ### 3.1 `RouteExecutor::Static`
 
 路由编译阶段根据 `UpstreamTarget::Static { site_id }` 将执行器固化为
-`RouteExecutor::Static`，并把编译后的 `Arc<StaticSiteRuntime>` 直接挂到
-`CompiledRoute.static_site` 上，请求热路径无需查表或加载配置。
+`RouteExecutor::Static`，并在 `CompiledRoute.static_target` 中仅绑定轻量的
+`site_id` 与 `alias_segments`，运行期从同代际 `GatewayGeneration::static_sites`
+解析 `Arc<StaticSiteRuntime>`，彻底解除路由树对站点运行态的强绑定。
 
 请求在路由匹配与前置 `request_filter` 插件链执行后，由
 `RouteExecutor::post_request_filter` 分派到 `handle_static_request`：
@@ -116,24 +117,28 @@ routes:
 request_filter
   ├─ URI 规范化与编码穿越拦截（全局）
   ├─ 路由匹配（记录命中的路由路径模式）
-  ├─ 路径挂载改写（alias 裁剪匹配前缀 -> strip_prefix -> strip_index；保留原始客户端路径）
-  ├─ 前置插件链（Jwt / BasicAuth / RateLimit / IPRestriction ...）
+  ├─ 前置插件链（Jwt / BasicAuth / RateLimit / IPRestriction / Cors 预检 ...）
+  │    └─ 不篡改 Session URI，保持访问日志与插件读取真实客户端请求路径
   └─ RouteExecutor::Static
-       ├─ 路径解析与安全校验 -> 目标解析（普通文件 / 目录 index / 301 / SPA 回退 / 404）
-       ├─ 预压缩变体选择（按声明顺序 + Accept-Encoding）
-       └─ 条件协商 / Range -> 写响应头 -> 64KiB 分块流式写回
+       ├─ 路径内部映射（alias 裁剪匹配前缀 -> strip_prefix -> strip_index，零拷贝）
+       ├─ 单次阻塞线程池同步解析与受限打开（文件/目录/SPA/内部符号链接/预压缩/404）
+       └─ 条件协商 / Range -> 本地响应头插件装饰(Cors/RequestId/DebugHeaders) -> 64KiB 分块流式写回
 ```
 
-### 3.2 第一版边界：不经过响应类插件
+### 3.2 插件边界：纯本地响应头插件支持与响应体插件隔离
 
 `post_request_filter` 返回 `true` 后，Pingora 不再执行 `response_filter` /
-`response_body_filter`，因此 `Compression`、`CORS`、`Header`、`ResponseCache` 等
-响应阶段插件**不会**作用于静态响应：
+`response_body_filter`，因此 `Compression`、`ResponseTransform`、`ResponseCache`、
+`CircuitBreaker` 等响应体/缓存/熔断类插件**不会**作用于静态响应；同时，通过
+`GatewayPlugin::supports_local_response_filter` 显式放行纯响应头装饰插件
+（`Cors`、`RequestId`、`DebugHeaders` 以及不触碰帧/保留头的 `Header` 响应规则），
+在静态响应头与本地 JSON 错误响应写出前执行：
 
 - 缓存头由站点 `cache_control` 规则负责，压缩由构建产物预压缩 `.br` / `.gz` 负责。
-- 避免 `ResponseCache` 缓存磁盘文件造成内存放大，以及响应改写插件破坏 `Content-Length`
+- 避免 `ResponseCache` 缓存磁盘文件造成内存放大，以及响应改写/覆盖帧头破坏 `Content-Length`
   与流式写回一致性。
-- 前置请求插件（鉴权、限流、IP 限制、WAF 等）照常生效，短路响应仍走原有链路。
+- `Cors` 预检请求（`OPTIONS`）及常规静态响应（`200`/`206`/`304`/`404` 等）均可获得完整
+  CORS 响应头与 `Vary: Origin`，且与静态预压缩 `Vary: Accept-Encoding` 互不覆盖。
 
 ### 3.3 HTTP 语义
 
@@ -159,31 +164,31 @@ request_filter
 - **缓存与附加头**：`cache_control` 按**实际返回文件相对站点 root 的路径**（目录 index
   与 SPA 回退使用真实 index 路径，如 `index.html`；预压缩变体仍按基础资源路径）首个
   前缀命中生效；`headers` 附加自定义头。
-- **自定义 404**：命中 `not_found` 文件时以 `404` 状态码返回该文件内容（不参与条件协商
-  与 Range），仍应用站点附加头与缓存规则；文件不可用仅在编译期告警一次，运行期静默
-  回退标准 JSON 404，避免每请求告警日志风暴。
+- **自定义 404**：命中 `not_found` 文件时以 `404` 状态码返回该文件内容（不参与条件协商、
+  Range 与预压缩协商），仅应用站点附加头 `headers`，不应用 `cache_control` 兜底缓存规则，
+  也不附带 `ETag`、`Last-Modified` 及 `Vary: Accept-Encoding`；文件不可用仅在编译期告警一次，
+  运行期静默回退标准 JSON 404，避免每请求告警日志风暴。
 - **受限打开与一致性元数据**：响应前以 `O_NOFOLLOW` 打开目标文件（Unix），Linux 且
-  procfs 可用时复核 `/proc/self/fd/<fd>` 真实路径仍位于 root 内；Content-Length、ETag、
-  Last-Modified 与 Range 计算全部基于**已打开文件描述符的 metadata**，消除解析与
-  打开之间的竞态导致头体不一致。打开失败或非普通文件统一按 `404` 处理。
+  procfs 可用时复核 `/proc/self/fd/<fd>` 真实路径仍位于 root 内；遇到内部符号链接（`ELOOP`）
+  时经 `canonicalize` + root 前缀校验再执行受限打开，统一普通文件、预压缩变体与自定义 404
+  的内部符号链接语义。Content-Length、ETag、Last-Modified 与 Range 计算全部基于**已打开文件
+  描述符的 metadata**，消除解析与打开之间的竞态导致头体不一致。
 - **流式大文件**：响应体按 `64 KiB` 分块读取，直接 `Bytes::from(Vec<u8>)` 移交块所有权
   避免额外 memcpy，再 `write_response_body` 写回，绝不整文件读入内存；`HEAD` 与零长
   响应直接写头 `eos`。
 
 ### 3.4 性能路径设计
 
-- **解析与受限打开融合**：普通文件与预压缩变体在支持 fd 真实路径复核的平台直接执行
-  `open_static_file` 并以 fd metadata 完成普通文件确认与编码选择，省去慢路径的
-  `canonicalize + metadata + 二次 open`。目录、符号链接、缺失/权限拒绝目标回退同一
-  慢路径处理目录默认文档、重定向与 SPA 回退，保证语义不分叉。
-- **表示类型去重复分配**：`Representation` 以 `Identity` / `Encoded` 枚举建模，普通文件
-  只保存一份 `PathBuf`；响应校验元数据收敛为轻量 `FileStat`，避免在结构与枚举间搬运
-  完整 `std::fs::Metadata`；站点相对路径在快速路径命中后才生成一次。
-- **请求解析零冗余**：`ParsedRequestPath` 仅保留原始路径、查询串、解码路径与尾斜杠标记，
-  不再预分配分段 `Vec`；`Method` 以引用比较而非克隆，候选路径按已校验段逐个拼接。
-- **自定义 404 直接受限打开**：`not_found` 文件直接走受限打开与 `O_NOFOLLOW` / fd 沙箱
-  复核，不再预先 `canonicalize + metadata`；缺失、非普通文件或越界时静默回退标准 JSON
-  404，编译期仅告警一次。
+- **单次阻塞池批处理与小文件直读**：将路径映射解析、目录/SPA 回退、预压缩变体选择、
+  自定义 404 打开、`fstat` 提取以及常规 GET 小文件（`<= 64 KiB`）读盘全部合并到
+  **单次 `tokio::task::spawn_blocking`** 同步执行，常见小文件请求全程仅跨线程调度 1 次；
+  启用预压缩且携带匹配 `Accept-Encoding` 时跳过提前打开基础文件 fd，避免命中变体后浪费基础 fd。
+- **请求协商零堆分配**：`NegotiationHints` 直接借用 `&HeaderMap` 在栈上完成
+  `Accept-Encoding` / `Accept` 解析与 `Range` / 条件请求判定，不再每请求克隆 6 类头为
+  `String`/`Vec<String>`；常用 MIME 类型使用 `HeaderValue::from_static`，`Content-Length`
+  与 `/proc/self/fd` 路径使用栈上编码缓冲。
+- **路径内部映射零污染**：`alias` / `strip_prefix` / `strip_index` 在静态执行器内部通过
+  `Cow<'_, str>` 零拷贝计算，不再修改 `Session` 请求 URI，也消除了 `ProxyCtx` 上的双份路径拷贝。
 
 ### 3.5 日志、发布状态与可观测性
 
@@ -191,8 +196,9 @@ request_filter
 记录最终状态码，并设置 `ProxyCtx::local_response_written`：
 
 - `handle_logging` 正常计入请求数、状态码与耗时指标，访问日志目标服务解析为站点 ID。
-- 响应头写出后若流式读文件失败，Pingora 的 `fail_to_proxy` 通过
-  `local_response_written` 识别已写出响应头，返回不可复用错误而不二次写出错误响应。
+- 静态响应头已写出后若写回响应体或流式读文件失败，`ProxyCtx::local_response_stream_failed`
+  触发告警日志、`static_stream_error` 错误指标计数，并在访问日志中以 `stream_error=true`
+  显式标记，Pingora 的 `fail_to_proxy` 同步关闭下游连接防止半截流复用串流。
 
 #### 配置发布生效状态（Control Plane -> Data Plane 可观测闭环）
 
@@ -266,8 +272,8 @@ request_filter
   `RebuildPlan::from_mask` 将其纳入 `need_route`。
 - `ControlConfigSnapshot` 保存站点定义，选择性重建时若站点定义未变化则跨代际复用同一
   `Arc<HashMap<String, Arc<StaticSiteRuntime>>>`，避免无谓重编译。
-- 站点定义变化时强制全量重建路由（禁用增量路由复用），确保旧 `CompiledRoute` 不再
-  持有旧站点运行态引用。
+- 站点定义变化时仅重新编译 `static_sites` 映射并校验 `prev` 中引用的 `site_id` 仍有效，
+  无需全量重建或作废未变更的路由树缓存，实现万级路由与静态站点独立热更新。
 - 站点 `compile_static_sites` 任一站点 root 校验失败 → 本次重建失败并记录
   `rebuild_fail_count`，`ArcSwap` 代际维持上一个成功版本继续服务（Fail-Closed）。
 - 磁盘文件内容变化不进入配置快照，读取时即时生效；切换发布目录通过更新 `root` 并保存
@@ -305,8 +311,9 @@ request_filter
 
 ## 7. 局限与后续演进
 
-- 静态响应不经过响应类插件（Compression / CORS / Header / ResponseCache 等），第一版
-  由站点配置承担缓存头与预压缩职责；如需统一安全头，可在站点 `headers` 中配置。
+- 静态响应仅对声明 `supports_local_response_filter` 的纯响应头插件（`Cors`、`RequestId`、
+  `DebugHeaders` 及不触碰帧/保留头的 `Header` 响应规则）放行；`Compression` / `ResponseTransform` /
+  `ResponseCache` / `CircuitBreaker` 仍跳过，静态站点自身负责缓存头与预压缩。
 - Range 仅支持单区间；多区间请求按 RFC 允许忽略并返回完整 `200`（Nginx 返回 multipart
   `206`，差异已在语义矩阵中显式登记）。
 - SPA 回退仅覆盖无扩展名或 `Accept` 显式接受 HTML（`text/html` /

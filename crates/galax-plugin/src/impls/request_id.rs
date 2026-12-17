@@ -63,6 +63,10 @@ impl GatewayPlugin for RequestIdPlugin {
         PluginPhases::REQUEST_FILTER | PluginPhases::RESPONSE_FILTER
     }
 
+    fn supports_local_response_filter(&self) -> bool {
+        true
+    }
+
     fn request_filter<'a>(
         &'a self,
         session: &'a mut Session,

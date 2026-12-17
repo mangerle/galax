@@ -1,45 +1,48 @@
-//! 静态资源响应头构造与 304/416/301/错误 JSON 写回。
+//! 静态资源响应头构造、本地响应头插件装饰与 304/416/301/错误 JSON 写回。
 
+use std::path::Path;
+
+use bytes::Bytes;
 use http::header::{self, HeaderName, HeaderValue};
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
 
-use super::{FileContext, FileOptions, FileSpec, Representation, serve_file};
+use super::resolve::{NotFoundFile, Representation};
 use crate::ProxyCtx;
-use crate::error::{GatewayErrorResponse, respond_short_circuit};
-use crate::proxy::static_http::{self, RequestNegotiation};
+use crate::error::GatewayErrorResponse;
+use crate::proxy::plugin_runner::run_local_response_filters;
+use crate::proxy::static_http::{self, FileValidators};
 use crate::static_site::StaticSiteRuntime;
 
+/// 构造文件响应头所需的只读上下文（收敛多参列表）。
+pub(super) struct FileResponseHeader<'a> {
+    pub(super) site: &'a StaticSiteRuntime,
+    pub(super) representation: &'a Representation,
+    pub(super) relative_path: &'a str,
+    pub(super) validators: &'a FileValidators,
+    pub(super) status: u16,
+    pub(super) content_length: u64,
+    pub(super) range_header: Option<&'a str>,
+}
+
 /// 构造文件响应头（Content-Type/Content-Length/校验头/缓存头/编码头）。
-pub(super) fn build_file_header(
-    context: &FileContext<'_>,
-    status: u16,
-    content_length: u64,
-    range_header: Option<&str>,
-) -> pingora::Result<ResponseHeader> {
-    let mut header = build_header(status)?;
-    let content_type = static_http::content_type_for(context.representation.base_path());
-    insert_str_header(
+pub(super) fn build_file_header(spec: &FileResponseHeader<'_>) -> pingora::Result<ResponseHeader> {
+    let mut header = build_header(spec.status)?;
+    insert_owned_header(
         &mut header,
         header::CONTENT_TYPE,
-        &content_type,
-        "写入 Content-Type 响应头失败",
+        static_http::content_type_header(spec.representation.base_path()),
     )?;
-    insert_str_header(
-        &mut header,
-        header::CONTENT_LENGTH,
-        &content_length.to_string(),
-        "写入 Content-Length 响应头失败",
-    )?;
+    insert_u64_header(&mut header, header::CONTENT_LENGTH, spec.content_length)?;
     // 与 Nginx 行为对齐：完整 200 响应声明支持 Range，206 响应由 Content-Range 表达区间。
-    if context.options.range && status != 206 {
+    if spec.status != 206 {
         insert_owned_header(
             &mut header,
             header::ACCEPT_RANGES,
             HeaderValue::from_static("bytes"),
         )?;
     }
-    if let Some(range_header) = range_header {
+    if let Some(range_header) = spec.range_header {
         insert_str_header(
             &mut header,
             header::CONTENT_RANGE,
@@ -47,29 +50,48 @@ pub(super) fn build_file_header(
             "写入 Content-Range 响应头失败",
         )?;
     }
-    if let Some(encoding) = context.representation.encoding() {
+    if let Some(encoding) = spec.representation.encoding() {
         insert_owned_header(
             &mut header,
             header::CONTENT_ENCODING,
             HeaderValue::from_static(encoding.http_token()),
         )?;
     }
-    append_validator_headers(&mut header, context)?;
+    append_validator_headers(&mut header, spec.site, spec.relative_path, spec.validators)?;
     Ok(header)
 }
 
-/// 追加 ETag/Last-Modified/Cache-Control、站点附加头与 Vary 协商头。
+/// 构造自定义 404 静态页面响应头：保留内容类型、长度与站点附加安全头，
+/// 不应用 `cache_control` 兜底缓存规则，也不附带条件校验头及未参与协商的 `Vary: Accept-Encoding`。
+pub(super) fn build_not_found_file_header(
+    site: &StaticSiteRuntime,
+    not_found: &NotFoundFile,
+) -> pingora::Result<ResponseHeader> {
+    let mut header = build_header(404)?;
+    insert_owned_header(
+        &mut header,
+        header::CONTENT_TYPE,
+        static_http::content_type_header(Path::new(&not_found.path)),
+    )?;
+    insert_u64_header(&mut header, header::CONTENT_LENGTH, not_found.stat.len())?;
+    append_custom_headers(&mut header, site)?;
+    Ok(header)
+}
+
+/// 追加 ETag/Last-Modified/Vary 与站点策略头（Cache-Control 与自定义 headers）。
 fn append_validator_headers(
     header: &mut ResponseHeader,
-    context: &FileContext<'_>,
+    site: &StaticSiteRuntime,
+    relative_path: &str,
+    validators: &FileValidators,
 ) -> pingora::Result<()> {
     insert_str_header(
         header,
         header::ETAG,
-        &context.validators.etag,
+        &validators.etag,
         "写入 ETag 响应头失败",
     )?;
-    if let Some(last_modified) = context.validators.last_modified.as_deref() {
+    if let Some(last_modified) = validators.last_modified.as_deref() {
         insert_str_header(
             header,
             header::LAST_MODIFIED,
@@ -77,16 +99,8 @@ fn append_validator_headers(
             "写入 Last-Modified 响应头失败",
         )?;
     }
-    if let Some(cache_control) = context
-        .site
-        .cache_control_for(context.options.relative_path)
-    {
-        insert_owned_header(header, header::CACHE_CONTROL, cache_control.clone())?;
-    }
-    for (name, value) in &context.site.headers {
-        insert_owned_header(header, name.clone(), value.clone())?;
-    }
-    if !context.site.precompressed.is_empty() {
+    append_site_policy_headers(header, site, relative_path)?;
+    if !site.precompressed.is_empty() {
         insert_owned_header(
             header,
             header::VARY,
@@ -96,22 +110,45 @@ fn append_validator_headers(
     Ok(())
 }
 
+/// 写入站点级缓存规则与自定义附加响应头。
+fn append_site_policy_headers(
+    header: &mut ResponseHeader,
+    site: &StaticSiteRuntime,
+    relative_path: &str,
+) -> pingora::Result<()> {
+    if let Some(cache_control) = site.cache_control_for(relative_path) {
+        insert_owned_header(header, header::CACHE_CONTROL, cache_control.clone())?;
+    }
+    append_custom_headers(header, site)
+}
+
+/// 仅写入站点配置的附加响应头（用于自定义 404 页面，避免被兜底缓存规则强缓存）。
+fn append_custom_headers(
+    header: &mut ResponseHeader,
+    site: &StaticSiteRuntime,
+) -> pingora::Result<()> {
+    for (name, value) in &site.headers {
+        insert_owned_header(header, name.clone(), value.clone())?;
+    }
+    Ok(())
+}
+
 /// 写回 304 Not Modified（仅带缓存校验相关响应头，无响应体）。
 pub(super) async fn write_not_modified(
     session: &mut Session,
     ctx: &mut ProxyCtx,
-    context: &FileContext<'_>,
+    spec: &FileResponseHeader<'_>,
 ) -> pingora::Result<()> {
     let mut header = build_header(304)?;
-    append_validator_headers(&mut header, context)?;
-    write_static_header(session, ctx, header, true, 304).await
+    append_validator_headers(&mut header, spec.site, spec.relative_path, spec.validators)?;
+    write_static_header(session, ctx, header, true).await
 }
 
 /// 写回 416 Range Not Satisfiable 并携带 `Content-Range: bytes */<len>`。
 pub(super) async fn write_range_not_satisfiable(
     session: &mut Session,
     ctx: &mut ProxyCtx,
-    context: &FileContext<'_>,
+    spec: &FileResponseHeader<'_>,
     total_len: u64,
 ) -> pingora::Result<()> {
     let mut header = build_header(416)?;
@@ -122,21 +159,20 @@ pub(super) async fn write_range_not_satisfiable(
         &content_range,
         "写入 Content-Range 响应头失败",
     )?;
-    insert_str_header(
+    insert_owned_header(
         &mut header,
         header::CONTENT_LENGTH,
-        "0",
-        "写入 Content-Length 响应头失败",
+        HeaderValue::from_static("0"),
     )?;
-    if let Some(encoding) = context.representation.encoding() {
+    if let Some(encoding) = spec.representation.encoding() {
         insert_owned_header(
             &mut header,
             header::CONTENT_ENCODING,
             HeaderValue::from_static(encoding.http_token()),
         )?;
     }
-    append_validator_headers(&mut header, context)?;
-    write_static_header(session, ctx, header, true, 416).await
+    append_validator_headers(&mut header, spec.site, spec.relative_path, spec.validators)?;
+    write_static_header(session, ctx, header, true).await
 }
 
 /// 写回目录尾斜杠重定向响应。
@@ -147,42 +183,20 @@ pub(super) async fn write_redirect(
 ) -> pingora::Result<()> {
     let mut header = build_header(301)?;
     insert_owned_header(&mut header, header::LOCATION, location)?;
-    write_static_header(session, ctx, header, true, 301).await
+    write_static_header(session, ctx, header, true).await
 }
 
-/// 写回 404：优先返回站点配置的自定义 404 静态页，缺省返回标准 JSON 错误。
-pub(super) async fn respond_not_found(
+/// 写回标准 404 JSON 响应。
+pub(super) async fn respond_file_not_found(
     session: &mut Session,
     ctx: &mut ProxyCtx,
-    site: &StaticSiteRuntime,
-    negotiation: &RequestNegotiation,
 ) -> pingora::Result<()> {
-    if let Some(not_found) = site.not_found.as_deref() {
-        // 直接交给受限打开流程处理：沙箱复核、存在性与元数据均以已打开 fd 为准，
-        // 避免 404 冷路径额外执行一次 canonicalize + metadata。
-        let candidate = site.root.join(not_found);
-        let representation = Representation::identity(candidate);
-        let spec = FileSpec {
-            site,
-            representation: &representation,
-            options: FileOptions {
-                status: 404,
-                relative_path: not_found,
-                conditional: false,
-                range: false,
-            },
-            negotiation,
-            preopened: None,
-        };
-        return serve_file(session, ctx, spec).await;
-    }
-    respond_error_json(
+    respond_local_json(
         session,
         ctx,
         404,
-        Vec::new(),
-        "Not Found",
-        "请求的静态资源不存在",
+        &[],
+        ("Not Found", "请求的静态资源不存在"),
     )
     .await
 }
@@ -192,14 +206,13 @@ pub(super) async fn respond_method_not_allowed(
     session: &mut Session,
     ctx: &mut ProxyCtx,
 ) -> pingora::Result<()> {
-    let headers = vec![(header::ALLOW, HeaderValue::from_static("GET, HEAD"))];
-    respond_error_json(
+    let headers = [(header::ALLOW, HeaderValue::from_static("GET, HEAD"))];
+    respond_local_json(
         session,
         ctx,
         405,
-        headers,
-        "Method Not Allowed",
-        "静态资源路由仅支持 GET 与 HEAD 方法",
+        &headers,
+        ("Method Not Allowed", "静态资源路由仅支持 GET 与 HEAD 方法"),
     )
     .await
 }
@@ -209,48 +222,88 @@ pub(super) async fn respond_internal_error(
     session: &mut Session,
     ctx: &mut ProxyCtx,
 ) -> pingora::Result<()> {
-    respond_error_json(
+    respond_local_json(
         session,
         ctx,
         500,
-        Vec::new(),
-        "Internal Server Error",
-        "读取静态资源文件失败",
+        &[],
+        ("Internal Server Error", "读取静态资源文件失败"),
     )
     .await
 }
 
-/// 写回统一 JSON 错误响应并同步状态码记账。
-pub(super) async fn respond_error_json(
+/// 写回统一 JSON 错误响应并经过本地响应头插件（如 CORS / RequestId）装饰。
+pub(super) async fn respond_local_json(
     session: &mut Session,
     ctx: &mut ProxyCtx,
     status: u16,
-    extra_headers: Vec<(HeaderName, HeaderValue)>,
-    error: &str,
-    message: &str,
+    extra_headers: &[(HeaderName, HeaderValue)],
+    error_detail: (&str, &str),
 ) -> pingora::Result<()> {
-    let body = GatewayErrorResponse::new_json(None, error, message);
-    ctx.plugin.set_upstream_status(status);
-    let headers = (!extra_headers.is_empty()).then_some(extra_headers.as_slice());
-    respond_short_circuit(session, status, body, headers).await?;
-    ctx.local_response_written = true;
+    let body = Bytes::from(GatewayErrorResponse::new_json(
+        None,
+        error_detail.0,
+        error_detail.1,
+    ));
+    let mut header = build_header(status)?;
+    for (name, value) in extra_headers {
+        insert_owned_header(&mut header, name.clone(), value.clone())?;
+    }
+    insert_owned_header(
+        &mut header,
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    )?;
+    insert_u64_header(&mut header, header::CONTENT_LENGTH, body.len() as u64)?;
+    write_static_header(session, ctx, header, false).await?;
+    session.write_response_body(Some(body), true).await?;
     Ok(())
 }
 
-/// 写出静态响应头并同步状态码与本地响应标记。
+/// 执行本地响应头插件装饰、写出静态响应头并同步状态码与本地响应标记。
 pub(super) async fn write_static_header(
     session: &mut Session,
     ctx: &mut ProxyCtx,
-    header: ResponseHeader,
+    mut header: ResponseHeader,
     end_of_stream: bool,
-    status: u16,
 ) -> pingora::Result<()> {
+    let status = header.status.as_u16();
+    if let Some(ref matched) = ctx.matched_entry {
+        run_local_response_filters(
+            session,
+            &mut header,
+            &matched.payload.plugins,
+            &mut ctx.plugin,
+        )?;
+    }
     session
         .write_response_header(Box::new(header), end_of_stream)
         .await?;
     ctx.plugin.set_upstream_status(status);
     ctx.local_response_written = true;
     Ok(())
+}
+
+/// 将 u64 整数栈上编码为 `HeaderValue` 写入响应头，零堆分配。
+fn insert_u64_header(
+    header: &mut ResponseHeader,
+    name: HeaderName,
+    value: u64,
+) -> pingora::Result<()> {
+    let mut buf = [0u8; 20];
+    let mut n = value;
+    let mut idx = buf.len();
+    loop {
+        idx -= 1;
+        buf[idx] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    let header_value = HeaderValue::from_bytes(&buf[idx..])
+        .map_err(|error| internal_header_error("构造数字响应头值失败", error))?;
+    insert_owned_header(header, name, header_value)
 }
 
 /// 构造基础响应头并转换 Pingora 错误。

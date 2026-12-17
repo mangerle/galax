@@ -48,6 +48,9 @@ impl ProxyEngine {
             let status = ctx.plugin.upstream_status().unwrap_or(502);
             metric_cache.record_request(&ctx.metrics, route, method, status);
         }
+        if ctx.local_response_stream_failed {
+            metric_cache.record_upstream_error(&ctx.metrics, route, "static_stream_error");
+        }
 
         // 长连接(WS/SSE GET)不记 REQUEST_DURATION:连接时长语义不符,
         // 最坏 30 分钟全部落进上限 10s 直方图的 +Inf 桶,扭曲请求耗时统计。
@@ -159,6 +162,24 @@ impl ProxyEngine {
                 grpc_status = ?grpc_status,
                 grpc_message = ?grpc_message,
                 "请求已短路拦截"
+            );
+        } else if ctx.local_response_stream_failed {
+            tracing::warn!(
+                target: "access",
+                request_id = %req_id,
+                client_ip = %client_ip,
+                method = %method,
+                uri = %uri,
+                route_id = %route_id,
+                target_service = %target_service,
+                target_peer = %target_peer,
+                upstream_uri = %upstream_uri,
+                status = final_status,
+                upstream_status = ?upstream_status,
+                latency_ms = latency_ms,
+                upstream_latency_ms = ?upstream_latency_ms,
+                stream_error = true,
+                "静态响应流式传输异常中断"
             );
         } else {
             tracing::info!(

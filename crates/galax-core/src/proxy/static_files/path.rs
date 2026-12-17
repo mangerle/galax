@@ -4,24 +4,14 @@ use galax_model::url_util::percent_decode_preserving_plus;
 
 /// 解析并校验后的请求路径信息。
 pub(super) struct ParsedRequestPath {
-    /// 客户端可见原始请求路径（路由内部改写前，用于尾斜杠重定向 Location 与日志）
+    /// 客户端可见原始请求路径（用于目录尾斜杠 301 Location 与日志，避免泄漏内部裁剪）。
     pub(super) raw_path: String,
     /// 原始查询串（重定向时保留）。
     pub(super) query: Option<String>,
-    /// percent-decode 后的路径（用于 SPA 回退判定、候选路径构造与缓存规则相对路径推导）。
+    /// percent-decode 后的内部解析路径（用于目标查找与缓存规则相对路径推导）。
     pub(super) decoded: String,
     /// 请求路径是否以 `/` 结尾（目录 index 判定）。
     pub(super) ends_with_slash: bool,
-}
-
-impl ParsedRequestPath {
-    /// 返回去除前导斜杠后的相对路径（用于 Cache-Control 前缀匹配与目标相对路径）。
-    pub(super) fn relative_path(&self) -> String {
-        self.decoded
-            .strip_prefix('/')
-            .unwrap_or(&self.decoded)
-            .to_string()
-    }
 }
 
 /// 路径解析结果。
@@ -32,8 +22,8 @@ pub(super) enum PathParseOutcome {
 
 /// 解析内部解析路径并执行安全校验：拒绝空字节、反斜杠、点段与隐藏路径段。
 ///
-/// `resolve_path` 为经路由改写/alias 裁剪后用于查找文件的路径；`client_path` 为客户端
-/// 原始可见路径，用于生成目录尾斜杠 301 Location，避免 alias 挂载时把内部路径泄漏给浏览器。
+/// `resolve_path` 为经 `alias` / `strip_prefix` / `strip_index` 映射后用于查找文件的路径；
+/// `client_path` 为客户端原始可见路径，用于生成目录尾斜杠 301 Location。
 pub(super) fn parse_request_path(
     resolve_path: &str,
     client_path: String,
@@ -62,7 +52,8 @@ pub(super) fn parse_request_path(
 
 /// 构造目录重定向地址：补齐尾斜杠并保留查询串。
 pub(super) fn build_redirect_location(raw_path: &str, query: Option<&str>) -> String {
-    let mut location = String::with_capacity(raw_path.len() + 1);
+    let extra = usize::from(!raw_path.ends_with('/')) + query.map_or(0, |q| q.len() + 1);
+    let mut location = String::with_capacity(raw_path.len() + extra);
     location.push_str(raw_path);
     if !location.ends_with('/') {
         location.push('/');

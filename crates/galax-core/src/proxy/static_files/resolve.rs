@@ -1,17 +1,123 @@
-//! 站点 root 沙箱内的目标解析：普通文件、目录默认文档、SPA 回退与预压缩变体选择。
+//! 站点 root 沙箱内的统一同步目标解析、受限打开与小文件直读。
+//!
+//! # 设计原理（Why）
+//! 将路径解析、目录/SPA 回退、预压缩变体选择、自定义 404 打开、`fstat` 提取与
+//! 小文件（`<= 64 KiB`）直读全部合并到单次 `spawn_blocking` 中，使常见小文件请求
+//! 仅跨阻塞线程池调度 1 次即完成全部磁盘 IO；同时统一普通文件、内部符号链接变体与
+//! 自定义 404 的沙箱判定逻辑，彻底消除快慢路径语义分叉。
 
-use std::io::ErrorKind;
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
+use bytes::Bytes;
 use galax_model::PrecompressedEncoding;
 
-use super::super::static_http::{self, RequestNegotiation};
-use super::open::{OpenedStaticFile, open_static_file};
-use super::path::ParsedRequestPath;
-use super::{FileStat, Representation};
+use super::super::static_http::{NegotiationHints, spa_fallback_allowed_with_hints};
+use super::open::{
+    OpenAttempt, OpenedStaticFile, is_unavailable_io, open_static_file_sync,
+    try_open_restricted_sync,
+};
+use super::stream::STATIC_CHUNK_SIZE;
 use crate::static_site::StaticSiteRuntime;
 
-/// 解析阶段文件系统条目类型（完整元数据在受限打开后从文件描述符读取）。
+/// 最终响应的文件表示：以枚举约束“有编码必为预压缩变体”，普通文件仅保存一份路径。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Representation {
+    /// 直接服务基础文件（无预压缩编码）。
+    Identity { path: PathBuf },
+    /// 服务预压缩变体：基础路径用于 MIME 推导，变体路径用于日志定位。
+    Encoded {
+        base_path: PathBuf,
+        variant_path: PathBuf,
+        encoding: PrecompressedEncoding,
+    },
+}
+
+impl Representation {
+    /// 返回用于 MIME 类型推导的基础路径。
+    pub(super) fn base_path(&self) -> &Path {
+        match self {
+            Self::Identity { path } => path,
+            Self::Encoded { base_path, .. } => base_path,
+        }
+    }
+
+    /// 返回实际读取文件的磁盘路径。
+    pub(super) fn serve_path(&self) -> &Path {
+        match self {
+            Self::Identity { path } => path,
+            Self::Encoded { variant_path, .. } => variant_path,
+        }
+    }
+
+    /// 返回命中的预压缩编码（直接服务基础文件时为 `None`）。
+    pub(super) fn encoding(&self) -> Option<PrecompressedEncoding> {
+        match self {
+            Self::Identity { .. } => None,
+            Self::Encoded { encoding, .. } => Some(*encoding),
+        }
+    }
+}
+
+/// 文件响应校验所需的轻量元数据（仅修改时间与长度，避免在枚举/结构体中搬运完整 Metadata）。
+#[derive(Debug, Clone, Copy)]
+pub(super) struct FileStat {
+    modified: Option<SystemTime>,
+    len: u64,
+}
+
+impl FileStat {
+    /// 从文件系统元数据提取响应校验所需字段。
+    pub(super) fn from_metadata(metadata: &std::fs::Metadata) -> Self {
+        Self {
+            modified: metadata.modified().ok(),
+            len: metadata.len(),
+        }
+    }
+
+    /// 返回文件修改时间（不可用时为 `None`）。
+    pub(super) fn modified(self) -> Option<SystemTime> {
+        self.modified
+    }
+
+    /// 返回文件字节长度。
+    pub(super) fn len(self) -> u64 {
+        self.len
+    }
+}
+
+/// 已打开文件的响应体载荷：小文件单次阻塞直读内联，大文件或按需读取保留句柄流式写出。
+pub(super) enum FilePayload {
+    /// 已在阻塞阶段完整读入且长度 `<= STATIC_CHUNK_SIZE` 的零拷贝字节块。
+    Inlined(Bytes),
+    /// 待分块流式读取的普通文件句柄。
+    Stream(std::fs::File),
+}
+
+/// 已通过受限打开并确认为普通文件的句柄/直读载荷与元数据。
+pub(super) struct OpenedFile {
+    pub(super) representation: Representation,
+    pub(super) payload: FilePayload,
+    pub(super) stat: FileStat,
+    /// 实际服务文件相对站点 root 的路径（目录 index / SPA 按实际 index 文件计算，用于缓存规则）。
+    pub(super) relative_path: String,
+}
+
+/// 已通过受限打开的自定义 404 页面句柄/直读载荷。
+pub(super) struct NotFoundFile {
+    pub(super) path: PathBuf,
+    pub(super) payload: FilePayload,
+    pub(super) stat: FileStat,
+}
+
+/// 路径解析与打开决策。
+pub(super) enum TargetDecision {
+    File(OpenedFile),
+    RedirectTrailingSlash,
+    NotFound(Option<NotFoundFile>),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FsEntryKind {
     File,
@@ -19,39 +125,24 @@ enum FsEntryKind {
     Other,
 }
 
-/// 已确认落在站点 root 内的文件系统条目。
-pub(super) struct ResolvedFs {
-    pub(super) path: PathBuf,
+struct ResolvedFs {
+    path: PathBuf,
     kind: FsEntryKind,
 }
 
-/// 快速路径已受限打开并解析完成的目标文件（含预压缩变体选择结果）。
-pub(super) struct PreparedFile {
-    pub(super) representation: Representation,
-    pub(super) file: tokio::fs::File,
-    pub(super) stat: FileStat,
-}
-
-/// 路径解析决策。
-pub(super) enum TargetDecision {
-    /// 快速路径：已通过受限打开与 fd 沙箱复核得到文件句柄与元数据，无需再次解析/打开。
-    PreparedFile {
-        file: PreparedFile,
+enum LocatedBase {
+    Found {
+        path: PathBuf,
         relative_path: String,
-    },
-    /// 慢路径：命中普通文件或目录默认文档；`relative_path` 为相对站点 root 的实际资源路径，
-    /// 用于 Cache-Control 前缀规则匹配（目录 index 与 SPA 回退均按真实返回的 index 文件计算）。
-    File {
-        file: ResolvedFs,
-        relative_path: String,
+        preopened: Option<(std::fs::File, FileStat)>,
     },
     RedirectTrailingSlash,
     NotFound,
 }
 
 /// 在 root 沙箱内解析目标：canonicalize 后校验路径前缀，阻止符号链接逃逸。
-async fn resolve_fs(root: &Path, candidate: &Path) -> std::io::Result<Option<ResolvedFs>> {
-    let canonical = match tokio::fs::canonicalize(candidate).await {
+fn resolve_fs_sync(root: &Path, candidate: &Path) -> std::io::Result<Option<ResolvedFs>> {
+    let canonical = match std::fs::canonicalize(candidate) {
         Ok(path) => path,
         Err(error) if is_unavailable_io(error.kind()) => return Ok(None),
         Err(error) => return Err(error),
@@ -59,7 +150,7 @@ async fn resolve_fs(root: &Path, candidate: &Path) -> std::io::Result<Option<Res
     if !canonical.starts_with(root) {
         return Ok(None);
     }
-    match tokio::fs::metadata(&canonical).await {
+    match std::fs::metadata(&canonical) {
         Ok(metadata) => {
             let kind = if metadata.is_file() {
                 FsEntryKind::File
@@ -78,30 +169,75 @@ async fn resolve_fs(root: &Path, candidate: &Path) -> std::io::Result<Option<Res
     }
 }
 
-/// 判断 IO 错误是否统一语义化为“资源不可访问”（对外 404）。
-///
-/// # 设计原理（Why）
-/// `NotFound` / `NotADirectory` 与 `PermissionDenied` 统一按 404 处理，避免未授权访问者
-/// 通过 403 与 404 的差异探测宿主机路径是否存在（Nginx 默认对权限错误返回 403，此处为
-/// 有意的安全加固策略，已在语义矩阵登记）。
-pub(super) fn is_unavailable_io(kind: ErrorKind) -> bool {
-    matches!(
-        kind,
-        ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::PermissionDenied
-    )
-}
-
 /// 在 root 沙箱内解析普通文件（目录或不存在返回 `None`）。
-pub(super) async fn resolve_file(
-    root: &Path,
-    candidate: &Path,
-) -> std::io::Result<Option<ResolvedFs>> {
-    Ok(resolve_fs(root, candidate)
-        .await?
-        .filter(|resolved| resolved.kind == FsEntryKind::File))
+fn resolve_file_sync(root: &Path, candidate: &Path) -> std::io::Result<Option<PathBuf>> {
+    Ok(resolve_fs_sync(root, candidate)?
+        .filter(|resolved| resolved.kind == FsEntryKind::File)
+        .map(|resolved| resolved.path))
 }
 
-/// 根据已安全校验的解码路径构造候选磁盘路径（逐段构造避免预分配字符串分段集合）。
+/// 统一打开普通文件：先尝试 `O_NOFOLLOW` 快速受限打开；仅当遇到内部符号链接（`ELOOP`）时
+/// 经 `canonicalize` + root 前缀校验再受限打开目标，消除对不存在文件的多余 `canonicalize`。
+fn open_regular_in_sandbox_sync(
+    site: &StaticSiteRuntime,
+    candidate: &Path,
+) -> std::io::Result<Option<(PathBuf, std::fs::File, FileStat)>> {
+    let resolved_path = match try_open_restricted_sync(site, candidate)? {
+        OpenAttempt::File(file) => {
+            let metadata = file.metadata()?;
+            if metadata.is_file() {
+                return Ok(Some((
+                    candidate.to_path_buf(),
+                    file,
+                    FileStat::from_metadata(&metadata),
+                )));
+            }
+            return Ok(None);
+        }
+        OpenAttempt::Symlink => match resolve_file_sync(&site.root, candidate)? {
+            Some(path) => path,
+            None => return Ok(None),
+        },
+        OpenAttempt::Unavailable => return Ok(None),
+    };
+    let OpenedStaticFile::File(file) = open_static_file_sync(site, &resolved_path)? else {
+        return Ok(None);
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    Ok(Some((
+        resolved_path,
+        file,
+        FileStat::from_metadata(&metadata),
+    )))
+}
+
+/// 对小文件（`0 < len <= STATIC_CHUNK_SIZE`）在阻塞阶段直接读入内存，消除异步侧额外读取调度；
+/// 使用 `take` 上限保护防止并发写入导致读入无界内容。
+fn prepare_file_payload(
+    mut file: std::fs::File,
+    mut stat: FileStat,
+    skip_preload: bool,
+) -> std::io::Result<(FilePayload, FileStat)> {
+    let len = stat.len();
+    if skip_preload || len == 0 || len > STATIC_CHUNK_SIZE as u64 {
+        return Ok((FilePayload::Stream(file), stat));
+    }
+    let limit = STATIC_CHUNK_SIZE as u64 + 1;
+    let mut buf = Vec::with_capacity(len as usize);
+    (&mut file).take(limit).read_to_end(&mut buf)?;
+    if buf.len() > STATIC_CHUNK_SIZE {
+        file.seek(SeekFrom::Start(0))?;
+        let refreshed = FileStat::from_metadata(&file.metadata()?);
+        return Ok((FilePayload::Stream(file), refreshed));
+    }
+    stat.len = buf.len() as u64;
+    Ok((FilePayload::Inlined(Bytes::from(buf)), stat))
+}
+
+/// 根据已安全校验的解码路径构造候选磁盘路径。
 fn build_candidate_path(site: &StaticSiteRuntime, decoded: &str) -> PathBuf {
     let mut candidate = site.root.clone();
     for segment in decoded.split('/') {
@@ -112,106 +248,84 @@ fn build_candidate_path(site: &StaticSiteRuntime, decoded: &str) -> PathBuf {
     candidate
 }
 
-/// 快速路径：在支持 fd 真实路径复核的平台上，直接对候选路径执行受限打开并以 fd 元数据
-/// 完成普通文件命中与预压缩表示选择，消除慢路径的 canonicalize + metadata + 二次 open。
+/// 定位基础普通文件或判定目录重定向 / 404（含目录默认文档与 SPA 回退）。
 ///
-/// 目录、符号链接、缺失/权限拒绝或非 Linux 平台返回 `None` 回退慢路径，保持既有语义不变。
-async fn try_prepare_file(
+/// 当站点开启预压缩且客户端携带匹配编码时跳过预先打开基础 fd，避免命中 `.br`/`.gz` 后
+/// 白白触发基础文件的 `open` + `/proc/self/fd` `readlink` + `close`。
+fn locate_base_target_sync(
     site: &StaticSiteRuntime,
-    candidate: &Path,
-    negotiation: &RequestNegotiation,
-) -> std::io::Result<Option<PreparedFile>> {
-    if !site.verify_open_fd_path {
-        return Ok(None);
-    }
-    let base_file = match open_static_file(site, candidate).await? {
-        OpenedStaticFile::File(file) => file,
-        OpenedStaticFile::Unavailable => return Ok(None),
-    };
-    let base_metadata = base_file.metadata().await?;
-    if !base_metadata.is_file() {
-        return Ok(None);
-    }
-    if !site.precompressed.is_empty() {
-        for encoding in &site.precompressed {
-            if !negotiation.accepts_encoding(encoding.http_token()) {
-                continue;
-            }
-            let mut path_os = candidate.as_os_str().to_os_string();
-            path_os.push(encoding.extension());
-            let variant_path = PathBuf::from(path_os);
-            match open_static_file(site, &variant_path).await? {
-                OpenedStaticFile::File(variant_file) => {
-                    let variant_metadata = variant_file.metadata().await?;
-                    if !variant_metadata.is_file() {
-                        continue;
-                    }
-                    return Ok(Some(PreparedFile {
-                        representation: Representation::encoded(
-                            candidate.to_path_buf(),
-                            variant_path,
-                            *encoding,
-                        ),
-                        file: variant_file,
-                        stat: FileStat::from_metadata(&variant_metadata),
-                    }));
-                }
-                OpenedStaticFile::Unavailable => continue,
-            }
+    decoded: &str,
+    ends_with_slash: bool,
+    hints: &NegotiationHints,
+) -> std::io::Result<LocatedBase> {
+    let candidate = build_candidate_path(site, decoded);
+    let relative = decoded.trim_start_matches('/');
+    if site.verify_open_fd_path
+        && !hints.has_accepted_encodings()
+        && let OpenAttempt::File(file) = try_open_restricted_sync(site, &candidate)?
+    {
+        let metadata = file.metadata()?;
+        if metadata.is_file() {
+            return Ok(LocatedBase::Found {
+                path: candidate,
+                relative_path: relative.to_string(),
+                preopened: Some((file, FileStat::from_metadata(&metadata))),
+            });
         }
     }
-    Ok(Some(PreparedFile {
-        representation: Representation::identity(candidate.to_path_buf()),
-        file: base_file,
-        stat: FileStat::from_metadata(&base_metadata),
-    }))
-}
 
-/// 解析请求目标：优先融合打开快速路径，否则回退 canonicalize 慢路径处理目录/SPA/符号链接。
-pub(super) async fn resolve_target(
-    site: &StaticSiteRuntime,
-    parsed: &ParsedRequestPath,
-    negotiation: &RequestNegotiation,
-) -> std::io::Result<TargetDecision> {
-    let candidate = build_candidate_path(site, &parsed.decoded);
-    if let Some(file) = try_prepare_file(site, &candidate, negotiation).await? {
-        return Ok(TargetDecision::PreparedFile {
-            file,
-            relative_path: parsed.relative_path(),
-        });
-    }
-    let relative_path = parsed.relative_path();
-    match resolve_fs(&site.root, &candidate).await? {
-        Some(resolved) if resolved.kind == FsEntryKind::File => Ok(TargetDecision::File {
-            file: resolved,
-            relative_path,
+    match resolve_fs_sync(&site.root, &candidate)? {
+        Some(resolved) if resolved.kind == FsEntryKind::File => Ok(LocatedBase::Found {
+            path: resolved.path,
+            relative_path: relative.to_string(),
+            preopened: None,
         }),
         Some(resolved) if resolved.kind == FsEntryKind::Directory => {
-            resolve_directory(site, resolved, parsed.ends_with_slash, &relative_path).await
+            locate_directory_index_sync(site, &resolved.path, ends_with_slash, relative)
         }
-        Some(_) => Ok(TargetDecision::NotFound),
-        None => resolve_miss(site, parsed, negotiation).await,
+        Some(_) => Ok(LocatedBase::NotFound),
+        None => locate_spa_fallback_sync(site, decoded, hints),
     }
 }
 
-/// 目录请求：存在 index 时缺尾斜杠返回 301，带尾斜杠返回 index，否则 404。
-async fn resolve_directory(
+/// 解析目录请求：存在 index 时缺尾斜杠返回 301，带尾斜杠返回 index，否则 404。
+fn locate_directory_index_sync(
     site: &StaticSiteRuntime,
-    directory: ResolvedFs,
+    directory: &Path,
     ends_with_slash: bool,
     request_relative: &str,
-) -> std::io::Result<TargetDecision> {
-    let index_candidate = directory.path.join(&site.index);
-    let Some(index) = resolve_file(&site.root, &index_candidate).await? else {
-        return Ok(TargetDecision::NotFound);
+) -> std::io::Result<LocatedBase> {
+    let index_candidate = directory.join(&site.index);
+    let Some(index_path) = resolve_file_sync(&site.root, &index_candidate)? else {
+        return Ok(LocatedBase::NotFound);
     };
     if !ends_with_slash {
-        return Ok(TargetDecision::RedirectTrailingSlash);
+        return Ok(LocatedBase::RedirectTrailingSlash);
     }
-    Ok(TargetDecision::File {
-        file: index,
+    Ok(LocatedBase::Found {
+        path: index_path,
         relative_path: join_site_relative(request_relative, &site.index),
+        preopened: None,
     })
+}
+
+/// 解析未命中时的 SPA index 回退。
+fn locate_spa_fallback_sync(
+    site: &StaticSiteRuntime,
+    decoded: &str,
+    hints: &NegotiationHints,
+) -> std::io::Result<LocatedBase> {
+    if site.spa_fallback && spa_fallback_allowed_with_hints(decoded, hints) {
+        let index_candidate = site.root.join(&site.index);
+        if let Some(index_path) = resolve_file_sync(&site.root, &index_candidate)? {
+            return Ok(LocatedBase::Found {
+                path: index_path,
+                relative_path: site.index.clone(),
+                preopened: None,
+            });
+        }
+    }
+    Ok(LocatedBase::NotFound)
 }
 
 /// 拼接目录请求路径与默认文档相对路径，得到实际返回文件的站点相对路径。
@@ -227,50 +341,116 @@ fn join_site_relative(request_relative: &str, index: &str) -> String {
     relative
 }
 
-/// 文件未命中：按 SPA 回退判定返回根 index 或 404。
-async fn resolve_miss(
-    site: &StaticSiteRuntime,
-    parsed: &ParsedRequestPath,
-    negotiation: &RequestNegotiation,
-) -> std::io::Result<TargetDecision> {
-    if site.spa_fallback && static_http::spa_fallback_allowed(&parsed.decoded, negotiation) {
-        let index_candidate = site.root.join(&site.index);
-        if let Some(index) = resolve_file(&site.root, &index_candidate).await? {
-            return Ok(TargetDecision::File {
-                file: index,
-                relative_path: site.index.clone(),
-            });
-        }
-    }
-    Ok(TargetDecision::NotFound)
-}
-
-/// 选择最终返回的表示：按配置顺序匹配客户端可接受且存在的预压缩变体。
-pub(super) async fn select_representation(
-    site: &StaticSiteRuntime,
-    base: ResolvedFs,
-    negotiation: &RequestNegotiation,
-) -> std::io::Result<Representation> {
-    if !site.precompressed.is_empty() {
-        for encoding in &site.precompressed {
-            if !negotiation.accepts_encoding(encoding.http_token()) {
-                continue;
-            }
-            if let Some(variant) = resolve_precompressed(site, &base.path, *encoding).await? {
-                return Ok(Representation::encoded(base.path, variant.path, *encoding));
-            }
-        }
-    }
-    Ok(Representation::identity(base.path))
-}
-
-/// 解析 `<base_path>.<ext>` 预压缩变体，并确保其仍位于 root 沙箱内。
-async fn resolve_precompressed(
+/// 尝试打开预压缩变体；无论基础文件经何路径命中，均走同一预压缩逻辑。
+fn try_open_precompressed_sync(
     site: &StaticSiteRuntime,
     base_path: &Path,
-    encoding: PrecompressedEncoding,
-) -> std::io::Result<Option<ResolvedFs>> {
-    let mut os = base_path.as_os_str().to_os_string();
-    os.push(encoding.extension());
-    resolve_file(&site.root, &PathBuf::from(os)).await
+    hints: &NegotiationHints,
+) -> std::io::Result<Option<(Representation, std::fs::File, FileStat)>> {
+    for encoding in hints.accepted_encodings() {
+        let mut os = base_path.as_os_str().to_os_string();
+        os.push(encoding.extension());
+        let variant_candidate = PathBuf::from(os);
+        if let Some((variant_path, file, stat)) =
+            open_regular_in_sandbox_sync(site, &variant_candidate)?
+        {
+            return Ok(Some((
+                Representation::Encoded {
+                    base_path: base_path.to_path_buf(),
+                    variant_path,
+                    encoding,
+                },
+                file,
+                stat,
+            )));
+        }
+    }
+    Ok(None)
+}
+
+/// 同步尝试打开自定义 404 文件（允许站点内部符号链接并做沙箱校验，与编译期校验语义一致）。
+pub(super) fn open_not_found_sync(
+    site: &StaticSiteRuntime,
+    skip_preload: bool,
+) -> Option<NotFoundFile> {
+    let relative = site.not_found.as_deref()?;
+    let candidate = site.root.join(relative);
+    match open_regular_in_sandbox_sync(site, &candidate) {
+        Ok(Some((path, file, stat))) => match prepare_file_payload(file, stat, skip_preload) {
+            Ok((payload, stat)) => Some(NotFoundFile {
+                path,
+                payload,
+                stat,
+            }),
+            Err(error) => {
+                log::debug!(
+                    "静态站点 [{}] 预读自定义 404 文件 [{}] 失败，回退标准 404: {}",
+                    site.id,
+                    candidate.display(),
+                    error
+                );
+                None
+            }
+        },
+        Ok(None) => None,
+        Err(error) => {
+            log::debug!(
+                "静态站点 [{}] 打开自定义 404 文件 [{}] 失败，回退标准 404: {}",
+                site.id,
+                candidate.display(),
+                error
+            );
+            None
+        }
+    }
+}
+
+/// 统一同步解析静态请求目标、受限打开句柄并在条件允许时完成小文件直读（单次 `spawn_blocking`）。
+pub(super) fn resolve_and_open_sync(
+    site: &StaticSiteRuntime,
+    decoded: &str,
+    ends_with_slash: bool,
+    hints: &NegotiationHints,
+) -> std::io::Result<TargetDecision> {
+    match locate_base_target_sync(site, decoded, ends_with_slash, hints)? {
+        LocatedBase::RedirectTrailingSlash => Ok(TargetDecision::RedirectTrailingSlash),
+        LocatedBase::NotFound => Ok(TargetDecision::NotFound(open_not_found_sync(
+            site,
+            hints.skip_body_preload,
+        ))),
+        LocatedBase::Found {
+            path,
+            relative_path,
+            preopened,
+        } => {
+            let (representation, file, stat) =
+                if let Some((rep, file, stat)) = try_open_precompressed_sync(site, &path, hints)? {
+                    (rep, file, stat)
+                } else if let Some((file, stat)) = preopened {
+                    (Representation::Identity { path }, file, stat)
+                } else if let Some((resolved_path, file, stat)) =
+                    open_regular_in_sandbox_sync(site, &path)?
+                {
+                    (
+                        Representation::Identity {
+                            path: resolved_path,
+                        },
+                        file,
+                        stat,
+                    )
+                } else {
+                    return Ok(TargetDecision::NotFound(open_not_found_sync(
+                        site,
+                        hints.skip_body_preload,
+                    )));
+                };
+            let (payload, stat) = prepare_file_payload(file, stat, hints.skip_body_preload)?;
+            Ok(TargetDecision::File(OpenedFile {
+                representation,
+                payload,
+                stat,
+                relative_path,
+            }))
+        }
+    }
 }

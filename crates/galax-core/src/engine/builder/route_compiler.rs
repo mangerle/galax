@@ -228,14 +228,14 @@ impl RouteCompileState<'_> {
         };
         let static_target = match &route.target {
             UpstreamTarget::Static { site_id } => {
-                let site = self.static_sites.get(site_id).cloned().ok_or_else(|| {
+                let site = self.static_sites.get(site_id).ok_or_else(|| {
                     std::io::Error::new(
                         std::io::ErrorKind::NotFound,
                         format!("路由 [{}] 引用的静态站点 [{}] 不存在", route.id, site_id),
                     )
                 })?;
                 Some(CompiledStaticTarget {
-                    site,
+                    site_id: Arc::clone(&site.id),
                     alias_segments: static_alias_segments_for_route(route),
                 })
             }
@@ -344,6 +344,7 @@ fn collect_incremental_route_diff(
     base: &RuntimeConfig,
     mcp_route: Option<&RouteDefinition>,
     prev_reg: &RouteRegistry<CompiledRoute>,
+    static_sites: &HashMap<String, Arc<StaticSiteRuntime>>,
 ) -> (Vec<RouteDefinition>, Vec<String>) {
     let total = base.routes.len() + usize::from(mcp_route.is_some());
     let mut new_ids = HashSet::with_capacity(total);
@@ -352,7 +353,13 @@ fn collect_incremental_route_diff(
         new_ids.insert(def.id.as_str());
         let unchanged = prev_reg.entries().get(def.id.as_str()).is_some_and(|old| {
             let r = &old.route;
-            r.uri.as_ref() == def.uri
+            let static_ref_valid = old
+                .payload
+                .static_target
+                .as_ref()
+                .is_none_or(|target| static_sites.contains_key(target.site_id.as_ref()));
+            static_ref_valid
+                && r.uri.as_ref() == def.uri
                 && r.order == def.order
                 && r.predicates == def.predicates
                 && r.plugins == def.plugins
@@ -393,8 +400,12 @@ pub(crate) fn build_compiled_route_registry(
     let mcp_route = build_mcp_catchall_route(base);
 
     if global_plugins_unchanged && let Some(prev_reg) = prev {
-        let (upserts, removals) =
-            collect_incremental_route_diff(base, mcp_route.as_ref(), prev_reg);
+        let (upserts, removals) = collect_incremental_route_diff(
+            base,
+            mcp_route.as_ref(),
+            prev_reg,
+            build_ctx.static_sites,
+        );
         if upserts.is_empty() && removals.is_empty() {
             return Ok(CompiledRouteRegistry {
                 registry: Arc::clone(prev_reg),

@@ -279,6 +279,17 @@ pub trait GatewayPlugin: Send + Sync {
         false
     }
 
+    /// 声明插件的 `response_filter` 是否可安全作用于本地静态资源响应（如 CORS、RequestId、DebugHeaders）。
+    ///
+    /// # 设计原理（Why）
+    /// 本地静态响应由数据面直接写出并流式传输，不经过网络上游与 `response_body_filter`：
+    /// 仅修改辅助响应头且不改变响应体/帧长度的插件可安全参与本地响应头装饰；
+    /// 压缩、缓存、响应体改写与上游熔断类插件必须跳过，防止破坏 `Content-Length`
+    /// 与流式写回一致性。
+    fn supports_local_response_filter(&self) -> bool {
+        false
+    }
+
     /// 返回插件在指定阶段的错误策略；默认由阶段安全边界决定。
     fn error_policy(&self, phase: PluginPhase) -> PluginErrorPolicy {
         phase.default_error_policy()
@@ -521,6 +532,7 @@ pub struct PluginPipelineLayout {
     upstream_peer_filters: Arc<[u32]>,
     request_body_filters: Arc<[u32]>,
     response_filters: Arc<[u32]>,
+    local_response_filters: Arc<[u32]>,
     response_body_filters: Arc<[u32]>,
     on_proxy_error_filters: Arc<[u32]>,
     logging_filters: Arc<[u32]>,
@@ -549,6 +561,17 @@ impl PluginPipelineLayout {
                 .collect::<Vec<_>>()
                 .into()
         };
+        let local_response_filters: Arc<[u32]> = plugins
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, p)| {
+                p.phases().contains(PluginPhases::RESPONSE_FILTER)
+                    && p.supports_local_response_filter()
+            })
+            .map(|(slot, _)| slot as u32)
+            .collect::<Vec<_>>()
+            .into();
         let needs_original_path = plugins.iter().any(|p| p.needs_original_path());
         let plugin_names_header: Arc<str> = plugins
             .iter()
@@ -562,6 +585,7 @@ impl PluginPipelineLayout {
             upstream_peer_filters: forward_by(PluginPhases::UPSTREAM_PEER_FILTER),
             request_body_filters: forward_by(PluginPhases::REQUEST_BODY_FILTER),
             response_filters: reverse_by(PluginPhases::RESPONSE_FILTER),
+            local_response_filters,
             response_body_filters: reverse_by(PluginPhases::RESPONSE_BODY_FILTER),
             on_proxy_error_filters: reverse_by(PluginPhases::ON_PROXY_ERROR),
             logging_filters: reverse_by(PluginPhases::LOGGING),
@@ -633,6 +657,20 @@ impl CompiledPluginPipeline {
     ) -> impl Iterator<Item = (usize, &Arc<dyn GatewayPlugin>)> + '_ {
         self.layout
             .slots_for(phase)
+            .iter()
+            .filter_map(move |&slot| {
+                let slot = slot as usize;
+                self.plugins.get(slot).map(|plugin| (slot, plugin))
+            })
+    }
+
+    /// 返回可安全作用于本地静态资源响应的 `response_filter` 插件迭代器（按响应退栈降序）。
+    #[inline]
+    pub fn local_response_plugins(
+        &self,
+    ) -> impl Iterator<Item = (usize, &Arc<dyn GatewayPlugin>)> + '_ {
+        self.layout
+            .local_response_filters
             .iter()
             .filter_map(move |&slot| {
                 let slot = slot as usize;

@@ -1,32 +1,49 @@
-//! 静态文件受限打开：最终段禁止符号链接并在 Linux 上复核已打开 fd 真实路径位于 root 内。
+//! 静态文件同步受限打开：最终段禁止符号链接并在 Linux 上栈缓冲复核 fd 真实路径。
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use super::resolve::is_unavailable_io;
 use crate::static_site::StaticSiteRuntime;
 
-/// 受限打开静态文件：最终路径段禁止跟随符号链接，并在 Linux 上复核已打开 fd 的真实路径
-/// 仍位于站点 root 沙箱内，缩小 canonicalize 校验与 `open` 之间的 TOCTOU 窗口。
-///
-/// 打开结果显式区分“已打开”与“按不可访问语义化为 404”：权限拒绝、符号链接拒绝、
-/// fd 越界复核失败等均归入 `Unavailable`，不泄漏路径存在性。
+/// 受限打开静态文件结果：最终路径段禁止跟随符号链接（`O_NOFOLLOW`），并在 Linux 上
+/// 复核已打开 fd 的真实路径仍位于站点 root 沙箱内，缩小路径校验与打开之间的 TOCTOU 窗口。
 pub(super) enum OpenedStaticFile {
-    /// 已成功打开且通过沙箱复核的普通文件句柄。
-    File(tokio::fs::File),
-    /// 资源不可访问（缺失/权限拒绝/符号链接逃逸/fd 复核失败），对外统一 404。
+    /// 已成功打开且通过沙箱复核的文件句柄（尚未保证为普通文件，需结合 fd 元数据判定）。
+    File(std::fs::File),
+    /// 资源不可访问（缺失/权限拒绝/符号链接拒绝/fd 越界复核失败），对外统一 404。
     Unavailable,
 }
 
+/// 底层受限打开的细粒度结果（区分 `ELOOP` 符号链接与真正不可用，避免对 `ENOENT` 重复 `canonicalize`）。
+pub(super) enum OpenAttempt {
+    File(std::fs::File),
+    Symlink,
+    Unavailable,
+}
+
+/// 判断 IO 错误是否统一语义化为“资源不可访问”（对外 404）。
+///
+/// # 设计原理（Why）
+/// `NotFound` / `NotADirectory` 与 `PermissionDenied` 统一按 404 处理，避免未授权访问者
+/// 通过 403 与 404 的差异探测宿主机路径是否存在（与语义矩阵登记的安全加固策略一致）。
+#[inline]
+pub(super) fn is_unavailable_io(kind: ErrorKind) -> bool {
+    matches!(
+        kind,
+        ErrorKind::NotFound | ErrorKind::NotADirectory | ErrorKind::PermissionDenied
+    )
+}
+
 /// 无 fd 真实路径复核能力时的兜底沙箱校验：规范化父目录并要求位于 root 内，
-/// 同时保留最终段 `O_NOFOLLOW` 拒绝符号链接，避免直接打开未规范化路径造成沙箱逃逸。
-async fn resolve_sandboxed_parent(
+/// 保留最终段 `O_NOFOLLOW` 拒绝符号链接，避免直接打开未规范化路径造成沙箱逃逸。
+fn resolve_sandboxed_parent_sync(
     site: &StaticSiteRuntime,
     path: &Path,
 ) -> std::io::Result<Option<PathBuf>> {
     let Some(parent) = path.parent() else {
         return Ok(None);
     };
-    let canonical_parent = match tokio::fs::canonicalize(parent).await {
+    let canonical_parent = match std::fs::canonicalize(parent) {
         Ok(canonical) => canonical,
         Err(error) if is_unavailable_io(error.kind()) => return Ok(None),
         Err(error) => return Err(error),
@@ -40,46 +57,85 @@ async fn resolve_sandboxed_parent(
     Ok(Some(canonical_parent.join(file_name)))
 }
 
-pub(super) async fn open_static_file(
+/// 在栈缓冲区构造 `/proc/self/fd/<fd>` 并复核已打开文件真实路径是否落在 `site.root` 内。
+#[cfg(target_os = "linux")]
+fn verify_open_fd_in_sandbox(
+    site: &StaticSiteRuntime,
+    file: &std::fs::File,
+) -> std::io::Result<bool> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::AsRawFd;
+
+    let mut fd = file.as_raw_fd();
+    if fd < 0 {
+        return Ok(false);
+    }
+    let mut buf = [0u8; 32];
+    const PREFIX: &[u8] = b"/proc/self/fd/";
+    let mut idx = buf.len();
+    loop {
+        idx -= 1;
+        buf[idx] = b'0' + (fd % 10) as u8;
+        fd /= 10;
+        if fd == 0 {
+            break;
+        }
+    }
+    let start = idx - PREFIX.len();
+    buf[start..idx].copy_from_slice(PREFIX);
+    let fd_path = Path::new(OsStr::from_bytes(&buf[start..]));
+    match std::fs::read_link(fd_path) {
+        Ok(actual) => Ok(actual.starts_with(&site.root)),
+        Err(error) if is_unavailable_io(error.kind()) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// 以 `O_NOFOLLOW` 同步受限打开指定路径并区分 `ELOOP` 与普通不可访问错误。
+pub(super) fn try_open_restricted_sync(
     site: &StaticSiteRuntime,
     path: &Path,
-) -> std::io::Result<OpenedStaticFile> {
+) -> std::io::Result<OpenAttempt> {
     let fallback_path = if site.verify_open_fd_path {
         None
     } else {
-        match resolve_sandboxed_parent(site, path).await? {
+        match resolve_sandboxed_parent_sync(site, path)? {
             Some(sandboxed) => Some(sandboxed),
-            None => return Ok(OpenedStaticFile::Unavailable),
+            None => return Ok(OpenAttempt::Unavailable),
         }
     };
     let target_path = fallback_path.as_deref().unwrap_or(path);
-    let mut options = tokio::fs::OpenOptions::new();
+    let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
+        use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW);
     }
-    let file = match options.open(target_path).await {
+    let file = match options.open(target_path) {
         Ok(file) => file,
-        Err(error) if is_unavailable_io(error.kind()) => return Ok(OpenedStaticFile::Unavailable),
+        Err(error) if is_unavailable_io(error.kind()) => return Ok(OpenAttempt::Unavailable),
         #[cfg(unix)]
         Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
-            return Ok(OpenedStaticFile::Unavailable);
+            return Ok(OpenAttempt::Symlink);
         }
         Err(error) => return Err(error),
     };
     #[cfg(target_os = "linux")]
-    if site.verify_open_fd_path {
-        use std::os::unix::io::AsRawFd;
-        let fd_link = format!("/proc/self/fd/{}", file.as_raw_fd());
-        match tokio::fs::read_link(&fd_link).await {
-            Ok(actual) if actual.starts_with(&site.root) => {}
-            Ok(_) => return Ok(OpenedStaticFile::Unavailable),
-            Err(error) if is_unavailable_io(error.kind()) => {
-                return Ok(OpenedStaticFile::Unavailable);
-            }
-            Err(error) => return Err(error),
-        }
+    if site.verify_open_fd_path && !verify_open_fd_in_sandbox(site, &file)? {
+        return Ok(OpenAttempt::Unavailable);
     }
-    Ok(OpenedStaticFile::File(file))
+    Ok(OpenAttempt::File(file))
+}
+
+/// 以 `O_NOFOLLOW` 同步受限打开指定路径（符号链接均收敛为 `Unavailable`）。
+pub(super) fn open_static_file_sync(
+    site: &StaticSiteRuntime,
+    path: &Path,
+) -> std::io::Result<OpenedStaticFile> {
+    match try_open_restricted_sync(site, path)? {
+        OpenAttempt::File(file) => Ok(OpenedStaticFile::File(file)),
+        OpenAttempt::Symlink | OpenAttempt::Unavailable => Ok(OpenedStaticFile::Unavailable),
+    }
 }

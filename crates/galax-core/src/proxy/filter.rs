@@ -15,10 +15,10 @@ use galax_model::url_util::{contains_encoded_path_traversal, is_clean_path, norm
 use galax_plugin::headers::{X_FORWARDED_FOR, X_REQUEST_ID, X_TRACE_ID};
 use galax_router::{Route, RouteEntry};
 
-use super::path::{rebuild_uri_with_path, rewrite_route_uri_path};
+use super::path::{rebuild_uri_with_path, rewrite_path};
 use super::plugin_runner::{RequestPluginOutcome, run_request_filters};
 use crate::ProxyCtx;
-use crate::engine::{CompiledRoute, LifecycleState, ProxyEngine};
+use crate::engine::{CompiledRoute, LifecycleState, ProxyEngine, RouteExecutor};
 
 /// 读取请求头供路由谓词匹配，并对 HTTP/2 缺失 `Host` 头时回退读取 `:authority` 伪头主机名。
 fn lookup_route_header<'a>(
@@ -130,20 +130,15 @@ impl ProxyEngine {
             route.id, route.uri
         );
 
-        let static_alias_segments = entry
-            .payload
-            .static_target
-            .as_ref()
-            .and_then(|target| target.alias_segments);
-        if static_alias_segments.is_some()
-            || route.strip_prefix.is_some()
-            || route.strip_index.is_some()
+        // 静态路由的 alias 裁剪与 strip_prefix/strip_index 仅影响磁盘文件路径映射，
+        // 留在静态执行器内部零拷贝处理，不篡改 Session URI，保证插件与访问日志读取真实客户端路径。
+        if !matches!(entry.payload.executor, RouteExecutor::Static)
+            && (route.strip_prefix.is_some() || route.strip_index.is_some())
         {
             Self::apply_route_path_rewrite(
                 session,
                 ctx,
                 route,
-                static_alias_segments,
                 entry.payload.plugins.needs_original_path(),
             )?;
         }
@@ -253,40 +248,27 @@ impl ProxyEngine {
         Some(entry)
     }
 
-    /// 应用静态 alias 挂载前缀裁剪与路由内置 `strip_prefix` / `strip_index` 路径改写。
+    /// 应用路由内置 `strip_prefix` / `strip_index` 路径改写（仅用于网络上游/MCP 路由）。
     ///
-    /// # 路径映射规则（与 [`StaticMountMode`](galax_model::StaticMountMode) 对齐）
-    /// 1. `alias` 语义先裁剪路径谓词匹配到的挂载前缀（例如 `/test/**` 裁剪 1 段：
-    ///    `/test` 与 `/test/` → `/`，`/test/a.js` → `/a.js`）；
-    /// 2. 再按路由显式配置的 `strip_prefix` / `strip_index` 继续改写；
-    /// 3. `root` 语义跳过第一步，仅执行显式改写。
-    ///
-    /// 发生任意改写时按需保留原始路径供插件读取，并写回请求 URI。
+    /// 发生改写时按需保留原始路径供插件读取，并写回请求 URI。
     fn apply_route_path_rewrite(
         session: &mut Session,
         ctx: &mut ProxyCtx,
         route: &Route,
-        static_alias_segments: Option<usize>,
         needs_original_path: bool,
     ) -> pingora::Result<()> {
         let raw_path = session.req_header().uri.path();
         if needs_original_path {
             ctx.plugin.set_original_path(raw_path.to_string());
         }
-        let Some(new_path) = rewrite_route_uri_path(
-            raw_path,
-            static_alias_segments,
-            route.strip_prefix,
-            route.strip_index,
-        ) else {
+        let Some(new_path) = rewrite_path(raw_path, route.strip_prefix, route.strip_index) else {
             return Ok(());
         };
         let new_uri =
-            rebuild_uri_with_path(&session.req_header().uri, new_path.as_str()).map_err(|e| {
+            rebuild_uri_with_path(&session.req_header().uri, new_path.as_ref()).map_err(|e| {
                 error!("重组内置改写后的 URI 失败: {:?}", e);
                 pingora::Error::new_str("UriParseError")
             })?;
-        ctx.set_original_request_path(raw_path.to_string());
         session.req_header_mut().set_uri(new_uri);
         debug!(
             "路由 [{}] 内置改写请求 URI 路径成功，当前路径为: {}",

@@ -49,12 +49,14 @@ pub struct CompiledLbBinding {
 
 /// 静态资源路由在编译期固化的执行目标。
 ///
-/// 将站点运行视图与 `alias` 挂载前缀裁剪段数收敛为同一可选结构，使
-/// “静态执行器必有站点、仅 alias 语义存在裁剪段数”成为编译期不变式。
+/// 仅持有轻量的站点 ID 与 `alias` 挂载前缀裁剪段数，运行期从同代际
+/// [`GatewayGeneration::static_sites`] 中查询 [`StaticSiteRuntime`]：
+/// 既保持同一代际视图一致，又解除路由树对站点运行态的强绑定，使静态站点配置
+/// 热更新时可直接复用现有路由注册表而无需全量重建万级路由树。
 #[derive(Clone)]
 pub struct CompiledStaticTarget {
-    /// 静态站点运行期视图（已 canonicalize 与预编译响应头/缓存规则）。
-    pub(crate) site: Arc<StaticSiteRuntime>,
+    /// 静态站点唯一标识（复用站点运行视图的 `Arc<str>` 零拷贝切片）。
+    pub(crate) site_id: Arc<str>,
     /// `alias` 语义下裁剪路径前缀段数；`root` 语义为 `None`。
     pub(crate) alias_segments: Option<usize>,
 }

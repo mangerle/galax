@@ -2,99 +2,146 @@
 //!
 //! # 设计原理（Why）
 //! 将 HTTP 协议语义从文件 IO 与响应写回流程中剥离为无状态纯函数，便于独立单测覆盖
-//! 边界输入（畸形 Range、带 q 值的 Accept-Encoding、弱/强 ETag 比较），并保持
-//! 静态资源执行器主流程聚焦于路径安全与生命周期编排。
+//! 边界输入（畸形 Range、带 q 值的 Accept-Encoding、弱/强 ETag 比较）。
+//! 热路径直接针对 `&HeaderMap` 借用执行零堆分配扫描，避免每请求提前克隆请求头。
 
+use std::fmt::Write as _;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use http::header::{ACCEPT, ACCEPT_ENCODING, HeaderMap};
+use galax_model::PrecompressedEncoding;
+use http::HeaderValue;
+use http::header::{
+    ACCEPT, ACCEPT_ENCODING, HeaderMap, IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, RANGE,
+};
 
-/// 请求头中的协商与条件校验字段快照。
-///
-/// 在进入异步响应写回前从请求头一次性提取为拥有型数据，避免后续可变借用 `Session` 时
-/// 仍需持有请求头引用。
-pub(crate) struct RequestNegotiation {
-    pub(crate) if_none_match: Option<String>,
-    pub(crate) if_modified_since: Option<String>,
-    pub(crate) if_range: Option<String>,
-    pub(crate) range: Option<String>,
-    pub(crate) accept_encoding: Vec<String>,
-    pub(crate) accept: Vec<String>,
+/// 最多支持的预压缩编码数量（Br / Gzip）。
+pub(crate) const MAX_PRECOMPRESSED_ENCODINGS: usize = 2;
+
+/// 栈上预筛选后的请求协商提示（用于传入阻塞文件解析线程，零堆分配）。
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct NegotiationHints {
+    /// 按站点声明顺序筛选出的客户端可接受预压缩编码，有效长度由 `encoding_len` 控制。
+    encodings: [Option<PrecompressedEncoding>; MAX_PRECOMPRESSED_ENCODINGS],
+    encoding_len: usize,
+    /// 客户端 `Accept` 是否显式接受 HTML（用于带扩展名路径的 SPA 回退判定）。
+    pub(crate) accepts_html: bool,
+    /// 是否跳过小文件体预读（HEAD、条件请求或 Range 请求时为 `true`，避免多余读盘）。
+    pub(crate) skip_body_preload: bool,
 }
 
-impl RequestNegotiation {
-    /// 从请求头快照提取协商所需字段。
-    pub(crate) fn from_headers(headers: &HeaderMap) -> Self {
-        let single = |name: http::HeaderName| {
-            headers
-                .get(name)
-                .and_then(|value| value.to_str().ok())
-                .map(str::to_string)
-        };
-        let all = |name: http::HeaderName| {
-            headers
-                .get_all(name)
-                .iter()
-                .filter_map(|value| value.to_str().ok().map(str::to_string))
-                .collect::<Vec<_>>()
-        };
-        Self {
-            if_none_match: single(http::header::IF_NONE_MATCH),
-            if_modified_since: single(http::header::IF_MODIFIED_SINCE),
-            if_range: single(http::header::IF_RANGE),
-            range: single(http::header::RANGE),
-            accept_encoding: all(ACCEPT_ENCODING),
-            accept: all(ACCEPT),
-        }
+impl NegotiationHints {
+    /// 从请求头快照提取预压缩编码列表、HTML 接受标志与预读判定（零堆分配）。
+    pub(crate) fn from_headers_for_method(
+        headers: &HeaderMap,
+        configured_encodings: &[PrecompressedEncoding],
+        spa_fallback: bool,
+        is_head: bool,
+    ) -> Self {
+        let mut hints = Self::from_headers(headers, configured_encodings, spa_fallback);
+        hints.skip_body_preload = is_head
+            || headers.contains_key(IF_NONE_MATCH)
+            || headers.contains_key(IF_MODIFIED_SINCE)
+            || headers.contains_key(RANGE);
+        hints
     }
 
-    /// 判断客户端是否接受指定内容编码（考虑 q 值，显式 `q=0` 优先于通配符）。
-    pub(crate) fn accepts_encoding(&self, token: &str) -> bool {
-        let token_lower = token.to_ascii_lowercase();
-        let mut explicit: Option<f32> = None;
-        let mut wildcard: Option<f32> = None;
-        for header in &self.accept_encoding {
-            for item in header.split(',') {
-                let (name, q) = parse_weighted_token(item);
-                if name.is_empty() {
-                    continue;
-                }
-                if name.eq_ignore_ascii_case(&token_lower) {
-                    explicit = Some(q);
-                } else if name == "*" {
-                    wildcard = Some(q);
+    /// 从请求头快照提取预压缩编码列表与 HTML 接受标志（零堆分配）。
+    pub(crate) fn from_headers(
+        headers: &HeaderMap,
+        configured_encodings: &[PrecompressedEncoding],
+        spa_fallback: bool,
+    ) -> Self {
+        let mut hints = Self::default();
+        if !configured_encodings.is_empty() && headers.contains_key(ACCEPT_ENCODING) {
+            for &encoding in configured_encodings {
+                if hints.encoding_len < MAX_PRECOMPRESSED_ENCODINGS
+                    && accepts_encoding_headers(headers, encoding.http_token())
+                {
+                    hints.encodings[hints.encoding_len] = Some(encoding);
+                    hints.encoding_len += 1;
                 }
             }
         }
-        explicit.or(wildcard).is_some_and(|q| q > 0.0)
+        if spa_fallback && headers.contains_key(ACCEPT) {
+            hints.accepts_html = accepts_html_headers(headers);
+        }
+        hints
     }
 
-    /// 判断客户端 `Accept` 是否**显式接受 HTML**（用于 SPA fallback 判定）。
-    ///
-    /// # 设计原理（Why）
-    /// 只认 `text/html` / `application/xhtml+xml`，不把 `*/*` 或 `text/*` 通配视为接受 HTML：
-    /// 浏览器加载缺失的 `.js` / `.css` 时通常发送 `Accept: */*` 或
-    /// `Accept: text/css,*/*;q=0.1`，若把通配符当作 HTML 接受会导致 SPA 站点把缺失资源
-    /// 错误回退为 `200 index.html`，污染脚本/样式缓存并掩盖部署缺文件。
-    pub(crate) fn accepts_html(&self) -> bool {
-        let mut quality: Option<f32> = None;
-        for header in &self.accept {
-            for item in header.split(',') {
-                let (name, q) = parse_weighted_token(item);
-                if matches!(name.as_str(), "text/html" | "application/xhtml+xml") {
-                    quality = Some(quality.map_or(q, |current| current.max(q)));
-                }
-            }
-        }
-        quality.is_some_and(|q| q > 0.0)
+    /// 是否存在任意客户端可接受的预压缩编码。
+    #[inline]
+    pub(crate) fn has_accepted_encodings(&self) -> bool {
+        self.encoding_len > 0
+    }
+
+    /// 返回按站点声明顺序排列且客户端可接受的预压缩编码切片。
+    #[inline]
+    pub(crate) fn accepted_encodings(&self) -> impl Iterator<Item = PrecompressedEncoding> + '_ {
+        self.encodings[..self.encoding_len]
+            .iter()
+            .flatten()
+            .copied()
     }
 }
 
-/// 解析 `token;q=0.8` 形式的单个条目，返回小写 token 与归一化权重（非法 q 视为 0）。
-fn parse_weighted_token(raw: &str) -> (String, f32) {
+/// 判断请求路径是否允许触发 SPA `index` 回退（仅无扩展名末段或显式接受 HTML）。
+#[inline]
+pub(crate) fn spa_fallback_allowed_with_hints(
+    decoded_path: &str,
+    hints: &NegotiationHints,
+) -> bool {
+    let last_segment = decoded_path.rsplit('/').next().unwrap_or("");
+    !last_segment.contains('.') || hints.accepts_html
+}
+
+/// 直接基于请求头判定客户端是否接受指定内容编码（考虑 q 值与显式 `q=0` 优先于 `*`）。
+pub(crate) fn accepts_encoding_headers(headers: &HeaderMap, token: &str) -> bool {
+    let mut explicit: Option<f32> = None;
+    let mut wildcard: Option<f32> = None;
+    for header in headers.get_all(ACCEPT_ENCODING) {
+        let Ok(header_str) = header.to_str() else {
+            continue;
+        };
+        for item in header_str.split(',') {
+            let (name, q) = parse_weighted_token(item);
+            if name.is_empty() {
+                continue;
+            }
+            if name.eq_ignore_ascii_case(token) {
+                explicit = Some(q);
+            } else if name == "*" {
+                wildcard = Some(q);
+            }
+        }
+    }
+    explicit.or(wildcard).is_some_and(|q| q > 0.0)
+}
+
+/// 判断客户端 `Accept` 是否**显式接受 HTML**（不将 `*/*` 或 `text/*` 视为接受 HTML）。
+pub(crate) fn accepts_html_headers(headers: &HeaderMap) -> bool {
+    let mut quality: Option<f32> = None;
+    for header in headers.get_all(ACCEPT) {
+        let Ok(header_str) = header.to_str() else {
+            continue;
+        };
+        for item in header_str.split(',') {
+            let (name, q) = parse_weighted_token(item);
+            if name.eq_ignore_ascii_case("text/html")
+                || name.eq_ignore_ascii_case("application/xhtml+xml")
+            {
+                quality = Some(quality.map_or(q, |current| current.max(q)));
+            }
+        }
+    }
+    quality.is_some_and(|q| q > 0.0)
+}
+
+/// 解析 `token;q=0.8` 形式的单个条目，借用返回 token 切片与归一化权重（零堆分配）。
+#[inline]
+fn parse_weighted_token(raw: &str) -> (&str, f32) {
     let mut parts = raw.split(';');
-    let name = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+    let name = parts.next().unwrap_or("").trim();
     let mut q = 1.0f32;
     for param in parts {
         let param = param.trim();
@@ -116,22 +163,31 @@ pub(crate) struct FileValidators {
 }
 
 impl FileValidators {
-    /// 基于文件修改时间、字节大小与编码变体后缀构造校验器。
+    /// 基于文件修改时间、字节大小与可选编码变体构造校验器。
     ///
-    /// ETag 采用与 nginx 相同的 `"mtime_hex-size_hex"` 低开销策略；预压缩变体追加
-    /// `-<encoding>` 后缀以区分同一资源的不同编码表示。
-    pub(crate) fn new(modified: Option<SystemTime>, size: u64, encoding_suffix: &str) -> Self {
+    /// ETag 采用与 Nginx 相同的 `"mtime_hex-size_hex"` 低开销策略；预压缩变体追加
+    /// `-<encoding>` 后缀以区分同一资源的不同编码表示（单次格式化，无多余后缀分配）。
+    pub(crate) fn new(
+        modified: Option<SystemTime>,
+        size: u64,
+        encoding: Option<PrecompressedEncoding>,
+    ) -> Self {
         let mtime_secs = modified.and_then(|time| {
             time.duration_since(UNIX_EPOCH)
                 .ok()
                 .map(|duration| duration.as_secs())
         });
-        let etag = format!(
-            "\"{:x}-{:x}{}\"",
-            mtime_secs.unwrap_or(0),
-            size,
-            encoding_suffix
-        );
+        let mut etag = String::with_capacity(44);
+        let _ = match encoding {
+            Some(enc) => write!(
+                etag,
+                "\"{:x}-{:x}-{}\"",
+                mtime_secs.unwrap_or(0),
+                size,
+                enc.http_token()
+            ),
+            None => write!(etag, "\"{:x}-{:x}\"", mtime_secs.unwrap_or(0), size),
+        };
         let last_modified = modified.map(httpdate::fmt_http_date);
         Self {
             etag,
@@ -141,7 +197,50 @@ impl FileValidators {
     }
 }
 
-/// 按扩展名推导响应 Content-Type，文本类资源补充 `charset=utf-8`。
+/// 按扩展名推导响应 `Content-Type` 的 [`HeaderValue`]，常见静态类型零堆分配直接返回静态值。
+pub(crate) fn content_type_header(path: &Path) -> HeaderValue {
+    if let Some(ext) = path.extension().and_then(|ext| ext.to_str())
+        && let Some(static_val) = common_static_content_type(ext)
+    {
+        return HeaderValue::from_static(static_val);
+    }
+    let fallback = content_type_for(path);
+    HeaderValue::from_str(&fallback)
+        .unwrap_or_else(|_| HeaderValue::from_static("application/octet-stream"))
+}
+
+/// 常见前端静态资源扩展名的零分配静态 `Content-Type` 查找表（含文本类 UTF-8 声明）。
+fn common_static_content_type(ext: &str) -> Option<&'static str> {
+    if ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm") {
+        Some("text/html; charset=utf-8")
+    } else if ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs") {
+        Some("text/javascript; charset=utf-8")
+    } else if ext.eq_ignore_ascii_case("css") {
+        Some("text/css; charset=utf-8")
+    } else if ext.eq_ignore_ascii_case("json") {
+        Some("application/json; charset=utf-8")
+    } else if ext.eq_ignore_ascii_case("svg") {
+        Some("image/svg+xml; charset=utf-8")
+    } else if ext.eq_ignore_ascii_case("txt") {
+        Some("text/plain; charset=utf-8")
+    } else if ext.eq_ignore_ascii_case("png") {
+        Some("image/png")
+    } else if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
+        Some("image/jpeg")
+    } else if ext.eq_ignore_ascii_case("webp") {
+        Some("image/webp")
+    } else if ext.eq_ignore_ascii_case("woff2") {
+        Some("font/woff2")
+    } else if ext.eq_ignore_ascii_case("wasm") {
+        Some("application/wasm")
+    } else if ext.eq_ignore_ascii_case("ico") {
+        Some("image/x-icon")
+    } else {
+        None
+    }
+}
+
+/// 按扩展名推导响应 Content-Type 字符串，文本类资源补充 `charset=utf-8`。
 pub(crate) fn content_type_for(path: &Path) -> String {
     let mime = mime_guess::from_path(path).first_or_octet_stream();
     let essence = mime.essence_str();
@@ -166,15 +265,12 @@ fn is_textual_mime(essence: &str) -> bool {
         )
 }
 
-/// 评估条件请求（If-None-Match 优先，其次 If-Modified-Since）是否可返回 304。
-pub(crate) fn is_not_modified(
-    negotiation: &RequestNegotiation,
-    validators: &FileValidators,
-) -> bool {
-    if let Some(header) = negotiation.if_none_match.as_deref() {
+/// 直接基于请求头评估条件请求（If-None-Match 优先，其次 If-Modified-Since）是否可返回 304。
+pub(crate) fn is_not_modified_headers(headers: &HeaderMap, validators: &FileValidators) -> bool {
+    if let Some(header) = headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
         return if_none_match_matches(header, &validators.etag);
     }
-    if let Some(header) = negotiation.if_modified_since.as_deref() {
+    if let Some(header) = headers.get(IF_MODIFIED_SINCE).and_then(|v| v.to_str().ok()) {
         return if_modified_since_not_modified(header, validators.mtime_secs);
     }
     false
@@ -217,6 +313,17 @@ pub(crate) enum RangeDecision {
     Partial { start: u64, end: u64 },
     /// Range 无法满足（返回 416）。
     Unsatisfiable,
+}
+
+/// 直接基于请求头评估 `Range` 与 `If-Range`，仅支持单区间字节范围。
+pub(crate) fn evaluate_range_headers(
+    headers: &HeaderMap,
+    validators: &FileValidators,
+    total_len: u64,
+) -> RangeDecision {
+    let range_header = headers.get(RANGE).and_then(|v| v.to_str().ok());
+    let if_range = headers.get(IF_RANGE).and_then(|v| v.to_str().ok());
+    evaluate_range(range_header, if_range, validators, total_len)
 }
 
 /// 评估 `Range` 与 `If-Range` 请求头，仅支持单区间字节范围。
@@ -311,20 +418,11 @@ fn parse_range_spec(spec: &str, len: u64) -> RangeDecision {
     RangeDecision::Partial { start, end }
 }
 
-/// 判断未命中的请求是否允许回退到 SPA index 文件。
-///
-/// 仅当路径末段不含扩展名，或客户端 `Accept` 明确接受 HTML 时回退，
-/// 避免缺失的 `.js` 等静态资源被错误返回 200 index.html。
-pub(crate) fn spa_fallback_allowed(decoded_path: &str, negotiation: &RequestNegotiation) -> bool {
-    let last_segment = decoded_path.rsplit('/').next().unwrap_or("");
-    !last_segment.contains('.') || negotiation.accepts_html()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn negotiation_with(accept_encoding: Option<&str>, accept: Option<&str>) -> RequestNegotiation {
+    fn headers_with(accept_encoding: Option<&str>, accept: Option<&str>) -> HeaderMap {
         let mut headers = HeaderMap::new();
         if let Some(value) = accept_encoding {
             headers.insert(ACCEPT_ENCODING, value.parse().unwrap());
@@ -332,47 +430,65 @@ mod tests {
         if let Some(value) = accept {
             headers.insert(ACCEPT, value.parse().unwrap());
         }
-        RequestNegotiation::from_headers(&headers)
+        headers
     }
 
     #[test]
     fn accepts_encoding_respects_q_and_wildcard() {
-        let n = negotiation_with(Some("gzip, br;q=0.8"), None);
-        assert!(n.accepts_encoding("gzip"));
-        assert!(n.accepts_encoding("br"));
-        assert!(!n.accepts_encoding("zstd"));
+        let h = headers_with(Some("gzip, br;q=0.8"), None);
+        assert!(accepts_encoding_headers(&h, "gzip"));
+        assert!(accepts_encoding_headers(&h, "br"));
+        assert!(!accepts_encoding_headers(&h, "zstd"));
 
-        let n = negotiation_with(Some("gzip;q=0, *;q=0.5"), None);
-        assert!(!n.accepts_encoding("gzip"), "显式 q=0 必须覆盖通配符");
-        assert!(n.accepts_encoding("br"));
+        let h = headers_with(Some("gzip;q=0, *;q=0.5"), None);
+        assert!(
+            !accepts_encoding_headers(&h, "gzip"),
+            "显式 q=0 必须覆盖通配符"
+        );
+        assert!(accepts_encoding_headers(&h, "br"));
 
-        let n = negotiation_with(None, None);
-        assert!(!n.accepts_encoding("gzip"));
-        assert!(!n.accepts_html());
+        let h = headers_with(None, None);
+        assert!(!accepts_encoding_headers(&h, "gzip"));
+        assert!(!accepts_html_headers(&h));
     }
 
     #[test]
     fn accepts_html_requires_explicit_html_media_type() {
-        assert!(negotiation_with(None, Some("text/html,application/xhtml+xml")).accepts_html());
-        assert!(negotiation_with(None, Some("application/xhtml+xml")).accepts_html());
-        assert!(negotiation_with(None, Some("text/html;q=0.8, */*;q=0.5")).accepts_html());
+        assert!(accepts_html_headers(&headers_with(
+            None,
+            Some("text/html,application/xhtml+xml")
+        )));
+        assert!(accepts_html_headers(&headers_with(
+            None,
+            Some("application/xhtml+xml")
+        )));
+        assert!(accepts_html_headers(&headers_with(
+            None,
+            Some("text/html;q=0.8, */*;q=0.5")
+        )));
         assert!(
-            !negotiation_with(None, Some("*/*")).accepts_html(),
+            !accepts_html_headers(&headers_with(None, Some("*/*"))),
             "脚本/图片等通用通配 Accept 不得触发 HTML 回退"
         );
         assert!(
-            !negotiation_with(None, Some("text/css,*/*;q=0.1")).accepts_html(),
+            !accepts_html_headers(&headers_with(None, Some("text/css,*/*;q=0.1"))),
             "浏览器加载 CSS 的 Accept 不得触发 HTML 回退"
         );
-        assert!(!negotiation_with(None, Some("text/*")).accepts_html());
-        assert!(!negotiation_with(None, Some("text/html;q=0")).accepts_html());
+        assert!(!accepts_html_headers(&headers_with(None, Some("text/*"))));
+        assert!(!accepts_html_headers(&headers_with(
+            None,
+            Some("text/html;q=0")
+        )));
     }
 
     #[test]
     fn etag_and_conditional_evaluation() {
         let modified = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
-        let validators = FileValidators::new(Some(modified), 1234, "");
+        let validators = FileValidators::new(Some(modified), 1234, None);
         assert_eq!(validators.etag, "\"6553f100-4d2\"");
+        let encoded_validators =
+            FileValidators::new(Some(modified), 1234, Some(PrecompressedEncoding::Gzip));
+        assert_eq!(encoded_validators.etag, "\"6553f100-4d2-gzip\"");
         assert!(if_none_match_matches(&validators.etag, &validators.etag));
         assert!(
             if_none_match_matches(&format!("W/{}", validators.etag), &validators.etag),
@@ -434,7 +550,7 @@ mod tests {
     #[test]
     fn if_range_mismatch_falls_back_to_full() {
         let modified = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
-        let validators = FileValidators::new(Some(modified), 100, "");
+        let validators = FileValidators::new(Some(modified), 100, None);
         assert_eq!(
             evaluate_range(Some("bytes=0-1"), Some("\"other\""), &validators, 100),
             RangeDecision::Full
@@ -448,20 +564,39 @@ mod tests {
     #[test]
     fn mime_charset_and_spa_predicate() {
         assert_eq!(
-            content_type_for(Path::new("a.html")),
+            content_type_header(Path::new("a.html"))
+                .to_str()
+                .expect("静态 MIME 头必合法"),
             "text/html; charset=utf-8"
         );
         assert_eq!(
-            content_type_for(Path::new("a.js")),
+            content_type_header(Path::new("a.js"))
+                .to_str()
+                .expect("静态 MIME 头必合法"),
             "text/javascript; charset=utf-8"
         );
-        assert_eq!(content_type_for(Path::new("a.png")), "image/png");
+        assert_eq!(
+            content_type_header(Path::new("a.png"))
+                .to_str()
+                .expect("静态 MIME 头必合法"),
+            "image/png"
+        );
 
-        let no_accept = negotiation_with(None, None);
-        assert!(spa_fallback_allowed("/", &no_accept));
-        assert!(spa_fallback_allowed("/users/profile", &no_accept));
-        assert!(!spa_fallback_allowed("/assets/app.js", &no_accept));
-        let html_accept = negotiation_with(None, Some("text/html"));
-        assert!(spa_fallback_allowed("/assets/unknown.js", &html_accept));
+        let no_accept = NegotiationHints::from_headers(&HeaderMap::new(), &[], true);
+        assert!(spa_fallback_allowed_with_hints("/", &no_accept));
+        assert!(spa_fallback_allowed_with_hints(
+            "/users/profile",
+            &no_accept
+        ));
+        assert!(!spa_fallback_allowed_with_hints(
+            "/assets/app.js",
+            &no_accept
+        ));
+        let html_accept =
+            NegotiationHints::from_headers(&headers_with(None, Some("text/html")), &[], true);
+        assert!(spa_fallback_allowed_with_hints(
+            "/assets/unknown.js",
+            &html_accept
+        ));
     }
 }
