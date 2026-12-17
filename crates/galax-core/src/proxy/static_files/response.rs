@@ -100,7 +100,7 @@ fn append_validator_headers(
         )?;
     }
     append_site_policy_headers(header, site, relative_path)?;
-    if !site.precompressed.is_empty() {
+    if !site.precompressed().is_empty() {
         insert_owned_header(
             header,
             header::VARY,
@@ -127,7 +127,7 @@ fn append_custom_headers(
     header: &mut ResponseHeader,
     site: &StaticSiteRuntime,
 ) -> pingora::Result<()> {
-    for (name, value) in &site.headers {
+    for (name, value) in site.headers() {
         insert_owned_header(header, name.clone(), value.clone())?;
     }
     Ok(())
