@@ -23,6 +23,12 @@ impl GatewayConfig {
         if self.background_threads == 0 {
             anyhow::bail!("background_threads 必须大于 0");
         }
+        if !(1..=3600).contains(&self.dynamic_route_poll_interval_secs) {
+            anyhow::bail!(
+                "dynamic_route_poll_interval_secs({}) 必须在 1..=3600 秒范围内",
+                self.dynamic_route_poll_interval_secs
+            );
+        }
         Ok(())
     }
 

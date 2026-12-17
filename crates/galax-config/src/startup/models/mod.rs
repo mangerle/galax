@@ -35,6 +35,13 @@ pub struct GatewayConfig {
     pub discovery: Vec<DiscoveryConfig>,
     #[serde(default)]
     pub dynamic_route: bool,
+    /// 动态兜底路由的服务列表兜底轮询间隔（秒），默认 1 秒，允许范围 1..=3600。
+    ///
+    /// Nacos SDK 未提供服务列表级推送订阅，服务级增删只能依赖兜底轮询发现。缩短间隔
+    /// 可把新服务兜底路由生效延迟从 30 秒级降到秒级，但会按比例增加 `get_services`
+    /// 调用频率；服务总数特别大（需要大量分页）时可调大该值。
+    #[serde(default = "GatewayConfig::default_dynamic_route_poll_interval_secs")]
+    pub dynamic_route_poll_interval_secs: u64,
     #[serde(default = "GatewayConfig::default_background_threads")]
     pub background_threads: usize,
     pub dynamic_config: DynamicConfigSpec,
@@ -53,6 +60,11 @@ pub struct GatewayConfig {
 
 impl GatewayConfig {
     pub(crate) fn default_background_threads() -> usize {
+        1
+    }
+
+    /// 动态兜底路由兜底轮询默认间隔（秒）。
+    pub(crate) const fn default_dynamic_route_poll_interval_secs() -> u64 {
         1
     }
 }

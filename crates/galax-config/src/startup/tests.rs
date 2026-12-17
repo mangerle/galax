@@ -12,6 +12,7 @@ fn cfg_with_port(port: u16) -> GatewayConfig {
         tls: TlsConfig::default(),
         discovery: vec![],
         dynamic_route: false,
+        dynamic_route_poll_interval_secs: 1,
         background_threads: 1,
         dynamic_config: DynamicConfigSpec::File {
             path: "x.yaml".to_string(),
@@ -531,6 +532,41 @@ console:
         .is_err(),
         "网关 console 段不应接受管理端服务端口等字段"
     );
+}
+
+#[test]
+fn test_dynamic_route_poll_interval_defaults_to_one_second() {
+    let yaml = r#"
+http:
+  enabled: true
+  port: 8000
+dynamic_route: true
+dynamic_config:
+  type: File
+  path: dynamic.yaml
+"#;
+    let cfg: GatewayConfig =
+        yaml_serde::from_str(yaml).expect("缺省 dynamic_route_poll_interval_secs 应使用默认值");
+    assert!(cfg.dynamic_route);
+    assert_eq!(cfg.dynamic_route_poll_interval_secs, 1);
+    assert!(cfg.validate().is_ok(), "默认轮询间隔应通过校验");
+}
+
+#[test]
+fn test_validate_rejects_invalid_dynamic_route_poll_interval() {
+    for interval in [0, 3601] {
+        let mut cfg = cfg_with_port(8000);
+        cfg.dynamic_route_poll_interval_secs = interval;
+        let err = cfg.validate().expect_err("非法动态路由轮询间隔应校验失败");
+        assert!(
+            format!("{err:?}").contains("dynamic_route_poll_interval_secs"),
+            "错误信息应提示 dynamic_route_poll_interval_secs，实际: {err:?}"
+        );
+    }
+
+    let mut cfg = cfg_with_port(8000);
+    cfg.dynamic_route_poll_interval_secs = 3600;
+    assert!(cfg.validate().is_ok(), "区间上界 3600 秒应通过校验");
 }
 
 #[test]

@@ -47,6 +47,8 @@ pub struct ControlPlaneConfig {
     pub dynamic_config: DynamicConfigSpec,
     pub startup_discovery: Vec<DiscoveryConfig>,
     pub dynamic_route: bool,
+    /// 动态兜底路由的服务列表兜底轮询间隔。
+    pub dynamic_route_poll_interval: std::time::Duration,
     pub background_threads: usize,
     pub update_log_level: LogLevelUpdater,
     /// 可选节点心跳上报任务（并入统一控制面 JoinSet，标记为 `Degraded`）。
@@ -179,7 +181,11 @@ impl ControlPlaneService {
             tasks.spawn(run_managed_task(
                 ControlTask::DynamicRoute,
                 TaskKind::Critical,
-                run_dynamic_route_loop(self.runtime.clone(), self.runtime.discovery_client()),
+                run_dynamic_route_loop(
+                    self.runtime.clone(),
+                    self.runtime.discovery_client(),
+                    self.config.dynamic_route_poll_interval,
+                ),
             ));
         } else {
             log::info!("dynamic_route 未开启，跳过兜底路由衍生协程");

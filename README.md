@@ -130,6 +130,7 @@ http:
   port: 8000
 
 dynamic_route: true
+dynamic_route_poll_interval_secs: 1
 
 pingora:
   threads: 4

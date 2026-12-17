@@ -236,6 +236,9 @@ pub fn assemble_server(
             dynamic_config: config.dynamic_config.clone(),
             startup_discovery: config.discovery.clone(),
             dynamic_route: config.dynamic_route,
+            dynamic_route_poll_interval: std::time::Duration::from_secs(
+                config.dynamic_route_poll_interval_secs,
+            ),
             background_threads: config.background_threads,
             update_log_level: std::sync::Arc::new(galax_common::logging::update_log_level),
             node_heartbeat_task,

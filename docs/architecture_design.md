@@ -32,7 +32,7 @@ graph TD
     end
 
     subgraph 后台异步同步机制
-        DynamicRoute[ControlPlaneService / run_dynamic_route_loop] -->|发现事件唤醒或 30s 兜底轮询| DiscoveryClient[CompositeDiscoveryClient]
+        DynamicRoute[ControlPlaneService / run_dynamic_route_loop] -->|发现事件唤醒或兜底轮询（默认 1s，可配置）| DiscoveryClient[CompositeDiscoveryClient]
         DiscoveryClient -->|获取服务与实例变动| NacosRegistry[Nacos / DNS / Eureka / Static 注册中心]
         DynamicRoute -->|有变动时重构| NewState[重构 GatewayGeneration 快照]
         NewState -->|ArcSwap 原子替换| Gateway
@@ -98,7 +98,7 @@ graph TD
 
 ### 4.1 动态路由自发现流程
 网关支持开启 `dynamic_route: true`，此时后台由 `ControlPlaneService` 驱动常驻任务 `run_dynamic_route_loop`。
-1. 通过发现事件唤醒，并配合 30 秒兜底轮询向 `DiscoveryClient` 查询最新的服务列表。
+1. 通过发现源增删事件立即唤醒，并配合 `dynamic_route_poll_interval_secs`（默认 1 秒，可配置 1..=3600）兜底轮询向 `DiscoveryClient` 查询最新的服务列表。实例级变更在订阅建立后由注册中心推送事件驱动；Nacos SDK 不提供服务列表级推送订阅，服务级增删由该兜底轮询感知。
 2. 将最新列表与内存中上一次的列表进行基准对比，若无变化则跳过，零资源消耗。
 3. 若发现服务增减，基于基础路由（`base_routes`）为每个新增的微服务动态扩充一条路由定义：
    - 路由 ID: `dynamic-{service}-route`

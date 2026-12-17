@@ -119,6 +119,8 @@ graph TD
 ### 2.3 协议后端
 - **`PullBackend`**：一次全量拉取 + 字段映射。DNS 只解析单服务域名；Eureka 负责 HTTP、多 URL 游标故障漂移、hashcode 与 JSON 解析。
 - **`SubscribeBackend`**：`fetch_service` / `list_services` / `subscribe` / `unsubscribe` 四个协议方法；Nacos 实现统一包裹 5 秒超时，实例映射函数 `map_nacos_instance` 与推送回调共用同一过滤口径（enabled + healthy）。
+  - Nacos SDK 关闭 `naming_push_empty_protection`：全部实例不健康/被禁用或列表为空属于合法下线条数，必须广播空快照清空负载均衡池；仅 `instances = None` 的异常推送被忽略，避免误清已有快照。
+  - Nacos SDK 关闭磁盘缓存（`CacheKind::None`）：网关默认不从本地磁盘缓存启动，关闭后消除每次推送的全量实例 JSON 序列化与写盘开销。服务列表级增删在 Nacos Rust SDK 中无推送订阅接口，由控制面 `dynamic_route_poll_interval_secs`（默认 1 秒）兜底轮询感知；实例级变更在订阅建立后由 gRPC 推送事件驱动。
 - **`SubscribeSource<B>`**：订阅型通用内核，统一承担首次订阅取数、并发首建、失败回滚、零接收端自动退订、`dispose` 与生命周期管理。新增订阅型发现源只需实现 `SubscribeBackend`，无需再写订阅注册表与清理状态机。
 
 ### 2.4 订阅注册表 `SubscriptionRegistry`
