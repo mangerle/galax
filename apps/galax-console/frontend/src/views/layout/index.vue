@@ -12,7 +12,13 @@
         <NodeSelector />
 
         <!-- 顶部右侧 Github 图标 -->
-        <a href="https://github.com/mangerle/galax" target="_blank" class="action-item">
+        <a
+          href="https://github.com/mangerle/galax"
+          target="_blank"
+          rel="noopener noreferrer"
+          class="action-item header-github"
+          aria-label="打开 Galax GitHub 仓库"
+        >
           <GithubOutlined style="font-size: 18px" />
         </a>
         
@@ -373,7 +379,10 @@ const handleMenuClick = async ({ key }: { key: string }) => {
   margin-left: auto;
   display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 16px;
+  min-width: 0;
+  flex: 1;
 }
 
 .action-item {
@@ -400,6 +409,38 @@ const handleMenuClick = async ({ key }: { key: string }) => {
 .username {
   font-size: 14px;
   color: rgba(0, 0, 0, 0.65);
+  max-width: 120px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 1180px) {
+  .username {
+    display: none;
+  }
+
+  .right-actions {
+    gap: 8px;
+  }
+}
+
+@media (max-width: 900px) {
+  .header {
+    padding-right: 12px;
+  }
+
+  .header-github {
+    display: none;
+  }
+
+  .right-actions {
+    gap: 6px;
+  }
+
+  .action-item {
+    padding: 0 4px;
+  }
 }
 
 :global(.user-action-menu .ant-dropdown-menu) {

@@ -4,7 +4,7 @@
     <a-select
       :value="nodeStore.selectedNodeId"
       size="small"
-      style="width: 230px"
+      class="node-select"
       :loading="nodeStore.loading"
       @change="handleNodeChange"
     >
@@ -37,5 +37,12 @@ const handleNodeChange = (value: unknown) => {
 .node-selector {
   display: flex;
   align-items: center;
+  min-width: 0;
+  flex-shrink: 1;
+}
+
+.node-select {
+  width: clamp(140px, 22vw, 230px);
+  max-width: 100%;
 }
 </style>

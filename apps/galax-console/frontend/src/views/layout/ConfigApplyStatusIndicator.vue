@@ -13,7 +13,7 @@
     </template>
     <span class="config-status-indicator" :class="`level-${alertLevel}`">
       <a-badge :status="badgeStatus" />
-      <span>{{ shortState }}</span>
+      <span class="status-label">{{ shortState }}</span>
     </span>
   </a-popover>
 </template>
@@ -92,5 +92,15 @@ const badgeStatus = computed(() => {
 
 .muted {
   color: rgba(0, 0, 0, 0.45);
+}
+
+@media (max-width: 768px) {
+  .config-status-indicator {
+    padding: 0 6px;
+  }
+
+  .status-label {
+    display: none;
+  }
 }
 </style>
