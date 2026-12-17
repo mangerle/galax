@@ -33,6 +33,32 @@ export type BuildStaticSiteResult =
   | { ok: true; payload: StaticSiteConfig }
   | { ok: false; warning: string };
 
+/**
+ * 与后端 `RESERVED_STATIC_RESPONSE_HEADERS` 对齐的保留响应头清单。
+ * 前端用于尽早提示非法配置，后端校验仍是最终权威。
+ */
+export const RESERVED_STATIC_RESPONSE_HEADERS: ReadonlySet<string> = new Set([
+  'content-length',
+  'transfer-encoding',
+  'content-type',
+  'content-encoding',
+  'etag',
+  'last-modified',
+  'cache-control',
+  'accept-ranges',
+  'vary',
+  'content-range',
+]);
+
+const HTTP_HEADER_NAME_PATTERN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+// 与 http::HeaderValue 对齐：拒绝 CR、LF、NUL 等控制字符，允许 HTAB 与可见字符。
+const ILLEGAL_HEADER_VALUE_PATTERN = /[\x00-\x08\x0A-\x1F\x7F]/;
+
+/** 判断字符串是否包含非法响应头值控制字符。 */
+export function isValidHeaderValue(value: string): boolean {
+  return !ILLEGAL_HEADER_VALUE_PATTERN.test(value);
+}
+
 /** 预压缩编码可选项（固定 br 优先于 gzip 的展示顺序） */
 export const PRECOMPRESSED_OPTIONS: Array<{ label: string; value: PrecompressedEncoding }> = [
   { label: 'br (Brotli，对应 .br 文件)', value: 'br' },
@@ -77,8 +103,8 @@ export function hydrateStaticSiteForm(record: StaticSiteConfig): StaticSiteFormS
 function validateRelativePath(label: string, value: string): string | null {
   const trimmed = value.trim();
   if (!trimmed) return `${label}不能为空`;
-  if (trimmed.startsWith('/') || trimmed.includes('\\')) {
-    return `${label}必须是相对站点根目录的路径，且不得包含反斜杠`;
+  if (trimmed.includes('\0') || trimmed.startsWith('/') || trimmed.includes('\\')) {
+    return `${label}必须是相对站点根目录的路径，不得包含反斜杠或空字节`;
   }
   const segments = trimmed.split('/');
   if (segments.some((segment) => segment === '' || segment === '.' || segment === '..')) {
@@ -101,6 +127,7 @@ export function validateStaticSiteId(value: string): string | null {
 export function validateStaticSiteRoot(value: string): string | null {
   const root = value.trim();
   if (!root) return '请输入站点根目录';
+  if (root.includes('\0')) return '站点根目录不能包含空字节';
   if (root === '/') return '站点根目录不能是文件系统根目录 /';
   return null;
 }
@@ -126,9 +153,13 @@ export function validateStaticSiteCacheRules(rows: CacheRuleRow[]): string | nul
     if (!value) {
       return `第 ${index + 1} 条缓存规则的 Cache-Control 值不能为空`;
     }
+    if (!isValidHeaderValue(value)) {
+      return `第 ${index + 1} 条缓存规则的 Cache-Control 值包含非法控制字符`;
+    }
     const badPrefix =
       prefix.startsWith('/') ||
       prefix.includes('\\') ||
+      prefix.includes('\0') ||
       prefix.split('/').some((segment) => segment === '.' || segment === '..');
     if (badPrefix) {
       return `第 ${index + 1} 条缓存规则的路径前缀必须以相对路径书写，不得以 / 开头或包含点段`;
@@ -145,6 +176,15 @@ export function validateStaticSiteHeaderRows(rows: HeaderRow[]): string | null {
     if (!name && !value) continue;
     if (!name) {
       return `第 ${index + 1} 条响应头的名称不能为空`;
+    }
+    if (!HTTP_HEADER_NAME_PATTERN.test(name)) {
+      return `第 ${index + 1} 条响应头的名称 [${name}] 非法，仅支持合法 HTTP Token 字符`;
+    }
+    if (RESERVED_STATIC_RESPONSE_HEADERS.has(name.toLowerCase())) {
+      return `第 ${index + 1} 条响应头不得覆盖框架保留头 [${name}]`;
+    }
+    if (!isValidHeaderValue(value)) {
+      return `第 ${index + 1} 条响应头的值包含非法控制字符`;
     }
   }
   return null;

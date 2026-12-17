@@ -95,7 +95,7 @@ fn validate_root(root: &str, site_id: &str) -> ConfigValidationResult<()> {
 ///
 /// # Errors
 /// 当 `value` 为空或非合法 HTTP 头值，或 `prefix` 以 `/` 开头或包含 `.` / `..` / `\` / `\0` 时返回校验错误。
-pub fn compile_static_cache_rules(
+fn compile_static_cache_rules(
     site: &StaticSiteConfig,
 ) -> ConfigValidationResult<Vec<(String, HeaderValue)>> {
     let mut compiled = Vec::with_capacity(site.cache_control.len());
@@ -154,7 +154,7 @@ fn validate_precompressed(site: &StaticSiteConfig) -> ConfigValidationResult<()>
 ///
 /// # Errors
 /// 当头名非法、头值非法或试图覆盖 [`RESERVED_STATIC_RESPONSE_HEADERS`] 时返回校验错误。
-pub fn compile_static_headers(
+fn compile_static_headers(
     site: &StaticSiteConfig,
 ) -> ConfigValidationResult<Vec<(HeaderName, HeaderValue)>> {
     let mut compiled = Vec::with_capacity(site.headers.len());
@@ -183,7 +183,13 @@ pub fn compile_static_headers(
 }
 
 /// 预编译后的静态站点 HTTP 规则（供运行期直接复用，避免二次解析）。
-pub type CompiledStaticRules = (Vec<(String, HeaderValue)>, Vec<(HeaderName, HeaderValue)>);
+#[derive(Debug, Clone)]
+pub struct CompiledStaticRules {
+    /// 预解析的 Cache-Control 前缀规则（保持声明顺序，首个命中生效）。
+    pub cache_control: Vec<(String, HeaderValue)>,
+    /// 预解析的附加响应头（已校验非保留头）。
+    pub headers: Vec<(HeaderName, HeaderValue)>,
+}
 
 /// 校验除 `root == "/"` 外的静态站点非目录实体字段并返回编译后的缓存与响应头规则。
 ///
@@ -210,9 +216,10 @@ pub fn compile_static_site_rules(
         validate_relative_file_path("not_found", &site.id, not_found)?;
     }
     validate_precompressed(site)?;
-    let cache_control = compile_static_cache_rules(site)?;
-    let headers = compile_static_headers(site)?;
-    Ok((cache_control, headers))
+    Ok(CompiledStaticRules {
+        cache_control: compile_static_cache_rules(site)?,
+        headers: compile_static_headers(site)?,
+    })
 }
 
 /// 静态站点实体级校验（不依赖其他实体，可供控制台创建/更新预检复用）。

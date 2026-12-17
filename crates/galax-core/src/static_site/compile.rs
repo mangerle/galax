@@ -16,7 +16,7 @@ impl StaticSiteRuntime {
     /// 当站点实体校验失败、root 无法 canonicalize、root 不是目录或为文件系统根目录、
     /// 预压缩/缓存/响应头配置无法编译为合法 HTTP 头值时返回带站点上下文的结构化错误。
     pub(crate) fn compile(site: &StaticSiteConfig) -> Result<Self, StaticSiteCompileError> {
-        let (cache_control, headers) = compile_static_site_rules(site).map_err(|error| {
+        let compiled_rules = compile_static_site_rules(site).map_err(|error| {
             StaticSiteCompileError::new(
                 &site.id,
                 &site.root,
@@ -44,8 +44,8 @@ impl StaticSiteRuntime {
             index: site.index.clone(),
             spa_fallback: site.spa_fallback,
             precompressed: site.precompressed.clone(),
-            cache_control,
-            headers,
+            cache_control: compiled_rules.cache_control,
+            headers: compiled_rules.headers,
             not_found: site.not_found.clone(),
             verify_open_fd_path: crate::fs_capabilities::linux_fd_path_verification_supported(),
         })

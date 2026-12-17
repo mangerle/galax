@@ -5,6 +5,7 @@ import {
   createEmptyStaticSiteForm,
   hydrateStaticSiteForm,
   validateStaticSiteCacheRules,
+  RESERVED_STATIC_RESPONSE_HEADERS,
   validateStaticSiteHeaderRows,
   validateStaticSiteId,
   validateStaticSiteIndex,
@@ -147,5 +148,34 @@ describe('staticSiteForm 字段级校验器测试', () => {
       validateStaticSiteHeaderRows([{ name: '', value: '1' }]) ?? '',
       /响应头.*名称不能为空/
     );
+  });
+});
+
+describe('staticSiteForm 与后端保留头及头值校验对齐测试', () => {
+  it('保留响应头清单大小写无关拒绝覆盖', () => {
+    for (const reserved of RESERVED_STATIC_RESPONSE_HEADERS) {
+      assert.match(
+        validateStaticSiteHeaderRows([{ name: reserved.toUpperCase(), value: 'x' }]) ?? '',
+        /不得覆盖框架保留头/
+      );
+    }
+    assert.equal(validateStaticSiteHeaderRows([{ name: 'X-Custom', value: '1' }]), null);
+  });
+
+  it('拒绝非法 Header 名称、控制字符与空字节路径', () => {
+    assert.match(
+      validateStaticSiteHeaderRows([{ name: 'Bad Header', value: '1' }]) ?? '',
+      /仅支持合法 HTTP Token/
+    );
+    assert.match(
+      validateStaticSiteHeaderRows([{ name: 'X-Test', value: 'a\r\nInjected: 1' }]) ?? '',
+      /非法控制字符/
+    );
+    assert.match(
+      validateStaticSiteCacheRules([{ prefix: 'assets/', value: 'no-cache\nX: 1' }]) ?? '',
+      /非法控制字符/
+    );
+    assert.match(validateStaticSiteRoot('data\0dir') ?? '', /空字节/);
+    assert.match(validateStaticSiteIndex('index\0.html') ?? '', /空字节/);
   });
 });
