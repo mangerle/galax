@@ -1073,10 +1073,19 @@ async fn run_publish_status_scenario(harness: &Harness) {
         "static_site_root_not_found"
     );
     assert_eq!(
-        failed["last_failure"]["entities"][0]["entityType"],
-        "static_site"
+        failed["last_failure"]["summary"],
+        "静态站点 root 目录不存在"
     );
-    assert_eq!(failed["last_failure"]["entities"][0]["entityId"], "broken");
+    assert!(
+        failed["last_failure"].get("entities").is_none(),
+        "/health 属无鉴权端点，不得暴露实体级 root 路径明细"
+    );
+    assert!(
+        !failed
+            .to_string()
+            .contains("missing-galax-conformance-root"),
+        "/health 响应不得泄漏失败配置中的宿主机路径"
+    );
     assert_eq!(
         failed["active_generation"], initial["active_generation"],
         "发布失败必须保留旧代际"

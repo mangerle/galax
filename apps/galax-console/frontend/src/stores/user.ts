@@ -1,6 +1,7 @@
 import { defineStore } from 'pinia';
 import { ref } from 'vue';
 import type { UserInfo } from '../types/console';
+import { useConfigStatusStore } from './configStatus';
 
 const DEFAULT_USER: UserInfo = {
   username: '',
@@ -31,6 +32,8 @@ export const useUserStore = defineStore('user', () => {
   const reset = () => {
     currentUser.value = { ...DEFAULT_USER };
     initialized.value = false;
+    // 账号切换/登出时同步清空配置生效状态快照，避免上一账户（如管理员）的敏感详情残留。
+    useConfigStatusStore().reset();
   };
 
   const isAdmin = () => currentUser.value.type === 'admin';

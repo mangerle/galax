@@ -119,6 +119,24 @@ impl ConfigApplyFailureCategory {
     }
 }
 
+impl ConfigApplyFailureCategory {
+    /// 返回不包含站点 ID / 文件系统路径等敏感上下文的脱敏中文摘要，
+    /// 供无管理权限的普通用户与无鉴权 `/health` 摘要使用。
+    pub const fn summary_zh(self) -> &'static str {
+        match self {
+            Self::StaticSiteConfigInvalid => "静态站点配置非法",
+            Self::StaticSiteRootNotFound => "静态站点 root 目录不存在",
+            Self::StaticSiteRootInvalid => "静态站点 root 目录无效",
+            Self::StaticSiteRootNotDirectory => "静态站点 root 不是目录",
+            Self::StaticSiteRootForbidden => "静态站点 root 位置被禁止",
+            Self::RouteCompile => "路由编译失败",
+            Self::ConfigCompile => "配置编译失败",
+            Self::DiscoverySync => "服务发现源同步失败",
+            Self::ConcurrencyExhausted => "配置并发提交重试耗尽",
+        }
+    }
+}
+
 impl fmt::Display for ConfigApplyFailureCategory {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
@@ -328,6 +346,11 @@ mod tests {
         assert_eq!(
             ConfigApplyFailureCategory::StaticSiteRootInvalid.as_str(),
             "static_site_root_invalid"
+        );
+        assert!(
+            ConfigApplyFailureCategory::StaticSiteRootNotFound
+                .summary_zh()
+                .contains("静态站点")
         );
     }
 }

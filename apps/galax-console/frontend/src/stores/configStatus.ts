@@ -35,5 +35,12 @@ export const useConfigStatusStore = defineStore('configStatus', () => {
     return inflight;
   }
 
-  return { report, queryError, loaded, refresh };
+  function reset(): void {
+    report.value = null;
+    queryError.value = '';
+    loaded.value = false;
+    inflight = null;
+  }
+
+  return { report, queryError, loaded, refresh, reset };
 });

@@ -540,33 +540,71 @@ async fn console_router_enforces_auth_rbac_rest_and_security_headers() {
     let metrics_json: serde_json::Value = metrics_resp.json().await.expect("指标应为 JSON");
     assert!(metrics_json["data"].get("routesCount").is_some());
 
-    // 6.2 配置生效状态：目标节点状态、失败原因、最后一次成功代际与生效站点均可查询
-    let config_status_resp = client
+    // 6.2 配置生效状态按角色投影：普通用户仅获得脱敏摘要，管理员获得完整站点与实体明细
+    let user_status_resp = client
         .get(format!("{base}/system/config-status"))
         .bearer_auth(&user_token)
         .send()
         .await
         .expect("配置生效状态请求应完成");
-    assert_eq!(config_status_resp.status(), StatusCode::OK);
-    let config_status_json: serde_json::Value = config_status_resp
+    assert_eq!(user_status_resp.status(), StatusCode::OK);
+    let user_status_json: serde_json::Value = user_status_resp
         .json()
         .await
         .expect("配置生效状态应为 JSON");
-    let nodes = config_status_json["data"]["nodes"]
+    let user_nodes = user_status_json["data"]["nodes"]
         .as_array()
         .expect("配置生效状态应包含节点列表");
-    assert_eq!(nodes.len(), 1);
-    assert_eq!(nodes[0]["nodeId"], "mock-node");
-    assert_eq!(nodes[0]["status"]["state"], "failed");
-    assert_eq!(nodes[0]["status"]["activeGeneration"], 4);
-    assert_eq!(nodes[0]["status"]["lastSuccessRevision"], 3);
+    assert_eq!(user_nodes.len(), 1);
+    assert_eq!(user_nodes[0]["nodeId"], "mock-node");
+    assert_eq!(user_nodes[0]["status"]["state"], "failed");
+    assert_eq!(user_nodes[0]["status"]["activeGeneration"], 4);
+    assert_eq!(user_nodes[0]["status"]["lastSuccessRevision"], 3);
+    assert!(
+        user_nodes[0]["status"].get("activeStaticSites").is_none(),
+        "普通用户不得看到静态站点 root 路径"
+    );
     assert_eq!(
-        nodes[0]["status"]["lastFailure"]["entities"][0]["entityId"],
+        user_nodes[0]["status"]["lastFailure"]["message"],
+        "静态站点 root 目录不存在"
+    );
+    assert!(
+        user_nodes[0]["status"]["lastFailure"]
+            .get("entities")
+            .is_none(),
+        "普通用户不得看到失败实体级明细"
+    );
+    assert!(
+        !user_status_json.to_string().contains("/data/dist")
+            && !user_status_json.to_string().contains("/data/missing"),
+        "普通用户响应不得包含敏感宿主机路径"
+    );
+
+    let admin_status_resp = client
+        .get(format!("{base}/system/config-status"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .expect("管理员配置生效状态请求应完成");
+    assert_eq!(admin_status_resp.status(), StatusCode::OK);
+    let admin_status_json: serde_json::Value = admin_status_resp
+        .json()
+        .await
+        .expect("管理员配置生效状态应为 JSON");
+    let admin_nodes = admin_status_json["data"]["nodes"]
+        .as_array()
+        .expect("管理员配置生效状态应包含节点列表");
+    assert_eq!(
+        admin_nodes[0]["status"]["activeStaticSites"][0]["resolvedRoot"],
+        "/data/dist"
+    );
+    assert_eq!(
+        admin_nodes[0]["status"]["lastFailure"]["entities"][0]["entityId"],
         "demo"
     );
     assert_eq!(
-        nodes[0]["status"]["activeStaticSites"][0]["resolvedRoot"],
-        "/data/dist"
+        admin_nodes[0]["status"]["lastFailure"]["entities"][0]["detail"],
+        "/data/missing"
     );
     let services_resp = client
         .get(format!("{base}/services"))

@@ -8,7 +8,7 @@ use prometheus::{Encoder, TextEncoder};
 use std::sync::Arc;
 
 use crate::node_runtime_api::NodeRuntimeApi;
-use galax_common::{SystemInfo, paths};
+use galax_common::{ConfigApplyFailure, SystemInfo, paths};
 use galax_config::{ConfigViewHandle, ObservabilityConfig};
 use galax_core::Gateway;
 use galax_model::SecretString;
@@ -68,19 +68,7 @@ impl ObservabilityApp {
     /// `/health` 综合快照:返回 JSON,含 live/ready/版本/路由数/配置发布状态摘要。
     fn health_snapshot(&self) -> Response<Vec<u8>> {
         let status = self.runtime.config_apply_status(None);
-        let last_failure = status
-            .last_failure
-            .as_ref()
-            .map(|failure| {
-                serde_json::json!({
-                    "category": failure.category,
-                    "message": failure.message,
-                    "attempted_revision": failure.attempted_revision,
-                    "occurred_at_ms": failure.occurred_at_ms,
-                    "entities": failure.entities,
-                })
-            })
-            .unwrap_or(serde_json::Value::Null);
+        let last_failure = health_failure_summary(status.last_failure.as_ref());
         let body = serde_json::json!({
             "live": true,
             "ready": self.runtime.is_ready(),
@@ -163,6 +151,23 @@ impl ServeHttp for ObservabilityApp {
     }
 }
 
+/// 将最近发布失败投影为无鉴权 `/health` 使用的脱敏摘要。
+///
+/// 仅保留失败分类、脱敏中文摘要、尝试修订号与发生时间；完整原始错误与实体级 root
+/// 路径明细仅通过需节点令牌鉴权的内部运行态接口提供给管理控制台。
+fn health_failure_summary(failure: Option<&ConfigApplyFailure>) -> serde_json::Value {
+    failure
+        .map(|failure| {
+            serde_json::json!({
+                "category": failure.category,
+                "summary": failure.category.summary_zh(),
+                "attempted_revision": failure.attempted_revision,
+                "occurred_at_ms": failure.occurred_at_ms,
+            })
+        })
+        .unwrap_or(serde_json::Value::Null)
+}
+
 /// 构造纯文本响应。
 fn text_response(status: u16, body: &str) -> Response<Vec<u8>> {
     Response::builder()
@@ -188,6 +193,33 @@ pub(crate) fn json_response(body: &serde_json::Value) -> Response<Vec<u8>> {
 mod tests {
     use super::*;
     use galax_common::PortInfo;
+
+    #[test]
+    fn test_health_failure_summary_redacts_entity_paths() {
+        let failure = ConfigApplyFailure {
+            category: galax_common::ConfigApplyFailureCategory::StaticSiteRootNotFound,
+            message: "静态站点 [broken] 的 root 目录 [/data/secret] 不存在".to_string(),
+            attempted_revision: 2,
+            occurred_at_ms: 1_700_000_000_000,
+            entities: vec![galax_common::ConfigApplyEntityFailure {
+                entity_type: galax_common::ConfigApplyEntityKind::StaticSite,
+                entity_id: "broken".to_string(),
+                reason: "目录不存在".to_string(),
+                detail: Some("/data/secret".to_string()),
+            }],
+        };
+        let summary = health_failure_summary(Some(&failure));
+        assert_eq!(summary["category"], "static_site_root_not_found");
+        assert_eq!(summary["summary"], "静态站点 root 目录不存在");
+        assert!(summary.get("entities").is_none());
+        assert!(summary.get("message").is_none());
+        let text = summary.to_string();
+        assert!(
+            !text.contains("broken") && !text.contains("/data/secret"),
+            "/health 失败摘要不得泄漏站点 ID 或宿主机路径: {text}"
+        );
+        assert!(health_failure_summary(None).is_null());
+    }
 
     #[tokio::test]
     async fn test_metrics_response_encodes_off_async_worker() {
