@@ -96,7 +96,7 @@ const trafficSeries: ChartSeriesDef[] = [
     unit: 'req/s',
     decimals: 1,
   },
-  { key: 'wsActiveConnections', label: 'WS连接', color: '#722ed1', minMax: 2 },
+  { key: 'wsActiveConnections', label: 'WS连接', color: '#722ed1', minMax: 2, unit: '连接' },
 ];
 
 const resourceSeries: ChartSeriesDef[] = [

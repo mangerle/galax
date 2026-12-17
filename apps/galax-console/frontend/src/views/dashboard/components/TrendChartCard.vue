@@ -1,112 +1,160 @@
 <template>
-  <a-card :title="title" :bordered="false" class="trend-card" style="position: relative;">
+  <a-card :title="title" :bordered="false" class="trend-card">
     <template #extra>
       <div class="trend-legend">
         <span v-for="s in series" :key="s.key" class="legend-item">
-          <span class="legend-dot" :style="{ backgroundColor: s.color }"></span>{{ s.label }}
+          <span class="legend-dot" :style="{ backgroundColor: s.color }"></span>
+          <span>{{ s.label }}</span>
+          <span v-if="latestPoint" class="legend-value">
+            {{ formatPointVal(latestPoint[s.key], s) }}
+          </span>
         </span>
       </div>
     </template>
 
     <div class="trend-container">
-      <div v-if="points.length < 2" class="chart-loading">
-        <a-spin :tip="loadingTip" />
-      </div>
-
-      <template v-else>
-        <div
-          v-if="hoveredIndex !== null && points[hoveredIndex]"
-          class="chart-tooltip"
-          :style="getTooltipStyle(hoveredIndex)"
-        >
-          <div class="tooltip-time">{{ points[hoveredIndex].time }}</div>
-          <div
-            v-for="s in series"
-            :key="s.key"
-            class="tooltip-row"
-            :style="{ color: s.color }"
-          >
-            <span>{{ s.tooltipLabel || s.label }}:</span>
-            <strong>{{ formatPointVal(points[hoveredIndex][s.key], s) }}</strong>
+      <div v-if="hasChartData" class="plot-layout">
+        <div v-if="leftAxis" class="chart-axis chart-axis-left" aria-hidden="true">
+          <div class="axis-ticks">
+            <span
+              v-for="tick in leftAxis.ticks"
+              :key="tick.position"
+              class="axis-tick"
+              :class="{ 'is-top': tick.isTop }"
+              :style="{ top: `${tick.position}%`, color: tick.isTop ? leftAxis.color : undefined }"
+            >
+              {{ tick.label }}
+            </span>
           </div>
         </div>
 
-        <svg viewBox="0 0 1000 180" class="trend-svg" preserveAspectRatio="none">
-          <defs>
-            <linearGradient
-              v-for="s in series"
-              :id="`${idPrefix}-${s.key}`"
-              :key="s.key"
-              x1="0"
-              y1="0"
-              x2="0"
-              y2="1"
-            >
-              <stop offset="0%" :stop-color="s.color" stop-opacity="0.35" />
-              <stop offset="100%" :stop-color="s.color" stop-opacity="0.00" />
-            </linearGradient>
-          </defs>
-
-          <line x1="10" y1="10" x2="990" y2="10" stroke="#f0f0f0" stroke-width="1" />
-          <line x1="10" y1="50" x2="990" y2="50" stroke="#f0f0f0" stroke-width="1" />
-          <line x1="10" y1="90" x2="990" y2="90" stroke="#f0f0f0" stroke-width="1" />
-          <line x1="10" y1="130" x2="990" y2="130" stroke="#f0f0f0" stroke-width="1" />
-          <line x1="10" y1="170" x2="990" y2="170" stroke="#f5f5f5" stroke-width="1.5" />
-
-          <template v-for="s in series" :key="s.key">
-            <path :d="paths[s.key].area" :fill="`url(#${idPrefix}-${s.key})`" />
-            <path
-              :d="paths[s.key].line"
-              fill="none"
-              :stroke="s.color"
-              stroke-width="2.5"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            />
-          </template>
-
-          <line
+        <div class="plot-main">
+          <div
             v-if="hoveredIndex !== null && points[hoveredIndex]"
-            :x1="getX(hoveredIndex)"
-            y1="10"
-            :x2="getX(hoveredIndex)"
-            y2="170"
-            stroke="#d9d9d9"
-            stroke-dasharray="3,3"
-            stroke-width="1"
-          />
-
-          <g v-if="hoveredIndex !== null && points[hoveredIndex]">
-            <circle
+            class="chart-tooltip"
+            :style="getTooltipStyle(hoveredIndex)"
+          >
+            <div class="tooltip-time">{{ points[hoveredIndex].time }}</div>
+            <div
               v-for="s in series"
               :key="s.key"
-              :cx="getX(hoveredIndex)"
-              :cy="getY(hoveredIndex, s.key)"
-              r="5"
-              :fill="s.color"
-              stroke="#ffffff"
-              stroke-width="2"
-            />
-          </g>
+              class="tooltip-row"
+              :style="{ color: s.color }"
+            >
+              <span>{{ s.tooltipLabel || s.label }}:</span>
+              <strong>{{ formatPointVal(points[hoveredIndex][s.key], s) }}</strong>
+            </div>
+          </div>
 
-          <rect
-            v-for="(_, idx) in points"
-            :key="idx"
-            :x="getX(idx) - hitRectWidth / 2"
-            y="0"
-            :width="hitRectWidth"
-            height="180"
-            fill="transparent"
-            style="cursor: pointer"
-            @mouseenter="hoveredIndex = idx"
-            @mouseleave="hoveredIndex = null"
-          />
-        </svg>
-      </template>
+          <svg
+            viewBox="0 0 1000 180"
+            class="trend-svg"
+            preserveAspectRatio="none"
+            role="img"
+            :aria-label="`${title}趋势图`"
+          >
+            <defs>
+              <linearGradient
+                v-for="s in series"
+                :id="`${idPrefix}-${s.key}`"
+                :key="s.key"
+                x1="0"
+                y1="0"
+                x2="0"
+                y2="1"
+              >
+                <stop offset="0%" :stop-color="s.color" stop-opacity="0.35" />
+                <stop offset="100%" :stop-color="s.color" stop-opacity="0.00" />
+              </linearGradient>
+            </defs>
+
+            <line x1="10" y1="10" x2="990" y2="10" stroke="#f0f0f0" stroke-width="1" />
+            <line x1="10" y1="50" x2="990" y2="50" stroke="#f0f0f0" stroke-width="1" />
+            <line x1="10" y1="90" x2="990" y2="90" stroke="#f0f0f0" stroke-width="1" />
+            <line x1="10" y1="130" x2="990" y2="130" stroke="#f0f0f0" stroke-width="1" />
+            <line x1="10" y1="170" x2="990" y2="170" stroke="#f5f5f5" stroke-width="1.5" />
+
+            <template v-for="s in series" :key="s.key">
+              <path :d="paths[s.key].area" :fill="`url(#${idPrefix}-${s.key})`" />
+              <path
+                :d="paths[s.key].line"
+                fill="none"
+                :stroke="s.color"
+                stroke-width="2.5"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                vector-effect="non-scaling-stroke"
+              />
+            </template>
+
+            <line
+              v-if="hoveredIndex !== null && points[hoveredIndex]"
+              :x1="getX(hoveredIndex)"
+              y1="10"
+              :x2="getX(hoveredIndex)"
+              y2="170"
+              stroke="#d9d9d9"
+              stroke-dasharray="3,3"
+              stroke-width="1"
+            />
+
+            <g v-if="hoveredIndex !== null && points[hoveredIndex]">
+              <circle
+                v-for="s in series"
+                :key="s.key"
+                :cx="getX(hoveredIndex)"
+                :cy="getY(hoveredIndex, s.key)"
+                r="5"
+                :fill="s.color"
+                stroke="#ffffff"
+                stroke-width="2"
+              />
+            </g>
+
+            <rect
+              v-for="(_, idx) in points"
+              :key="idx"
+              :x="getX(idx) - hitRectWidth / 2"
+              y="0"
+              :width="hitRectWidth"
+              height="180"
+              fill="transparent"
+              style="cursor: pointer"
+              @mouseenter="hoveredIndex = idx"
+              @mouseleave="hoveredIndex = null"
+            />
+          </svg>
+        </div>
+
+        <div v-if="rightAxis" class="chart-axis chart-axis-right" aria-hidden="true">
+          <div class="axis-ticks">
+            <span
+              v-for="tick in rightAxis.ticks"
+              :key="tick.position"
+              class="axis-tick"
+              :class="{ 'is-top': tick.isTop }"
+              :style="{ top: `${tick.position}%`, color: tick.isTop ? rightAxis.color : undefined }"
+            >
+              {{ tick.label }}
+            </span>
+          </div>
+        </div>
+      </div>
+
+      <div v-else class="chart-placeholder" role="status" aria-live="polite">
+        <div class="placeholder-grid" aria-hidden="true"></div>
+        <div class="placeholder-content">
+          <div class="placeholder-icon" aria-hidden="true"><LineChartOutlined /></div>
+          <div class="placeholder-title">{{ loadingTip }}</div>
+          <div class="placeholder-subtitle">
+            已采集 {{ points.length }} / 2 个采样点，达到 2 个点后开始绘制趋势
+          </div>
+        </div>
+      </div>
     </div>
 
     <div class="chart-footer">
-      <div v-if="points.length >= 2" class="time-labels">
+      <div v-if="hasChartData" class="time-labels">
         <span>{{ points[0].time }}</span>
         <span>{{ points[Math.floor(points.length / 2)].time }}</span>
         <span>{{ points[points.length - 1].time }}</span>
@@ -117,6 +165,8 @@
 
 <script lang="ts" setup>
 import { computed, ref } from 'vue';
+import { LineChartOutlined } from '@ant-design/icons-vue';
+import { buildAxisTicks, type ChartAxisTick } from '../../../utils/chartAxis';
 
 export interface ChartSeriesDef {
   key: string;
@@ -127,6 +177,12 @@ export interface ChartSeriesDef {
   maxScale?: number;
   unit?: string;
   decimals?: number;
+}
+
+interface ChartAxisConfig {
+  key: string;
+  color: string;
+  ticks: ChartAxisTick[];
 }
 
 const props = withDefaults(
@@ -148,6 +204,8 @@ const hoveredIndex = ref<number | null>(null);
 // 防御 maxPoints <= 1 导致的除零异常
 const maxIntervalCount = computed(() => Math.max(1, props.maxPoints - 1));
 const hitRectWidth = computed(() => 1000 / maxIntervalCount.value);
+const hasChartData = computed(() => props.points.length >= 2);
+const latestPoint = computed(() => props.points[props.points.length - 1]);
 
 const getX = (index: number): number => {
   const width = 1000;
@@ -186,6 +244,19 @@ const maxVals = computed<Record<string, number>>(() => {
   }
   return result;
 });
+
+const buildAxis = (series?: ChartSeriesDef): ChartAxisConfig | null => {
+  if (!series) return null;
+  const maxValue = maxVals.value[series.key] ?? series.minMax;
+  return {
+    key: series.key,
+    color: series.color,
+    ticks: buildAxisTicks(maxValue, series.unit),
+  };
+};
+
+const leftAxis = computed(() => buildAxis(props.series[0]));
+const rightAxis = computed(() => (props.series.length > 1 ? buildAxis(props.series[1]) : null));
 
 const getY = (index: number, key: string): number => {
   const point = props.points[index];
@@ -233,13 +304,14 @@ const formatPointVal = (val: number | string | undefined, s: ChartSeriesDef): st
 
 .trend-legend {
   display: flex;
-  gap: 16px;
+  flex-wrap: wrap;
+  gap: 8px 16px;
   font-size: 13px;
   color: #595959;
 }
 
 .legend-item {
-  display: flex;
+  display: inline-flex;
   align-items: center;
   gap: 6px;
 }
@@ -251,23 +323,71 @@ const formatPointVal = (val: number | string | undefined, s: ChartSeriesDef): st
   display: inline-block;
 }
 
+.legend-value {
+  color: #8c8c8c;
+  font-variant-numeric: tabular-nums;
+}
+
 .trend-container {
   height: 180px;
   position: relative;
   display: flex;
-  align-items: center;
+  align-items: stretch;
   justify-content: center;
 }
 
-.chart-loading {
+.plot-layout {
+  width: 100%;
+  height: 180px;
   display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  height: 100%;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.chart-axis {
+  width: 64px;
+  height: 180px;
+  flex: none;
+  position: relative;
+}
+
+.axis-ticks {
+  position: absolute;
+  top: 10px;
+  bottom: 10px;
+  left: 0;
+  right: 0;
+}
+
+.axis-tick {
+  position: absolute;
+  right: 0;
+  transform: translateY(-50%);
+  font-size: 11px;
+  line-height: 12px;
+  color: #8c8c8c;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.chart-axis-right .axis-tick {
+  right: auto;
+  left: 0;
+}
+
+.axis-tick.is-top {
+  font-weight: 500;
+}
+
+.plot-main {
+  flex: 1;
+  min-width: 0;
+  height: 180px;
+  position: relative;
 }
 
 .trend-svg {
+  display: block;
   width: 100%;
   height: 100%;
   overflow: visible;
@@ -301,6 +421,64 @@ const formatPointVal = (val: number | string | undefined, s: ChartSeriesDef): st
   justify-content: space-between;
   gap: 10px;
   margin-top: 2px;
+}
+
+.chart-placeholder {
+  position: relative;
+  width: 100%;
+  height: 180px;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #fafafa;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.placeholder-grid {
+  position: absolute;
+  inset: 0;
+  background-image:
+    linear-gradient(#f0f0f0 1px, transparent 1px),
+    linear-gradient(90deg, #f0f0f0 1px, transparent 1px);
+  background-size: 100% 45px, 12.5% 100%;
+  opacity: 0.7;
+}
+
+.placeholder-content {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 12px 16px;
+  border-radius: 10px;
+  background: rgba(250, 250, 250, 0.88);
+  text-align: center;
+}
+
+.placeholder-icon {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  background: rgba(22, 119, 255, 0.08);
+  color: #1677ff;
+  font-size: 18px;
+}
+
+.placeholder-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: #595959;
+}
+
+.placeholder-subtitle {
+  font-size: 12px;
+  color: rgba(0, 0, 0, 0.4);
 }
 
 .chart-footer {
