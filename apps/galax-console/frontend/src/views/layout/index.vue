@@ -1,5 +1,5 @@
 <template>
-  <a-layout style="height: 100vh; overflow: hidden">
+  <a-layout class="app-shell">
     <!-- 顶部 Header 导航栏 -->
     <a-layout-header class="header">
       <!-- 左侧 Logo 区 (固定宽度 200px 永不折叠，显示 Galax 文本，与侧边栏对齐) -->
@@ -52,7 +52,7 @@
       </div>
     </a-layout-header>
 
-    <a-layout style="height: calc(100vh - 64px); overflow: hidden">
+    <a-layout class="app-body">
       <!-- 左侧 Sider 侧边栏 (只折叠菜单栏，宽度在 200px 和 56px 之间变化) -->
       <a-layout-sider
         v-model:collapsed="collapsed"
@@ -60,7 +60,7 @@
         collapsible
         width="200"
         collapsedWidth="56"
-        style="background: #fff; position: relative; height: 100%"
+        class="app-sider"
       >
         <!-- 悬浮圆形折叠按钮 (垂直定位下移到第一个菜单项即监控面板的中心点，高还原骑缝吸附) -->
         <button
@@ -77,7 +77,7 @@
         <a-menu
           v-model:selectedKeys="selectedKeys"
           mode="inline"
-          style="height: 100%; border-right: 0; padding-top: 8px; overflow-y: auto; overflow-x: hidden"
+          class="app-menu"
           @click="handleMenuSelect"
         >
           <a-menu-item v-for="menu in menuItems" :key="menu.path">
@@ -90,10 +90,8 @@
       </a-layout-sider>
 
       <!-- 右侧主体内容区域 -->
-      <a-layout style="padding: 24px; height: 100%; overflow: hidden">
-        <a-layout-content
-          style="background: #fff; padding: 24px; margin: 0; height: 100%; border-radius: 8px; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05); overflow-y: auto"
-        >
+      <a-layout class="app-main">
+        <a-layout-content class="app-content">
           <ConfigApplyFailureBanner />
           <router-view :key="routeViewKey" />
         </a-layout-content>
@@ -303,11 +301,51 @@ const handleMenuClick = async ({ key }: { key: string }) => {
 </script>
 
 <style scoped>
+
+.app-shell {
+  height: 100vh;
+  overflow: hidden;
+}
+
+.app-body {
+  height: calc(100vh - 64px);
+  overflow: hidden;
+}
+
+.app-sider {
+  background: var(--color-bg-container);
+  position: relative;
+  height: 100%;
+}
+
+.app-menu {
+  height: 100%;
+  border-right: 0;
+  padding-top: 8px;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.app-main {
+  padding: var(--page-padding);
+  height: 100%;
+  overflow: hidden;
+}
+
+.app-content {
+  background: var(--color-bg-container);
+  padding: var(--page-padding);
+  margin: 0;
+  height: 100%;
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-card);
+  overflow-y: auto;
+}
 .header {
   display: flex;
   justify-content: flex-end;
   align-items: center;
-  background: #fff;
+  background: var(--color-bg-container);
   padding: 0 24px 0 0; /* 左侧留空供 logo 占位 */
   box-shadow: 0 1px 4px rgba(0, 21, 41, 0.08);
   z-index: 1;
@@ -321,7 +359,7 @@ const handleMenuClick = async ({ key }: { key: string }) => {
   height: 64px;
   padding: 0 24px;
   box-sizing: border-box;
-  background: #fff;
+  background: var(--color-bg-container);
   overflow: hidden;
   transition: width 0.2s ease, padding 0.2s ease;
 }
@@ -340,8 +378,8 @@ const handleMenuClick = async ({ key }: { key: string }) => {
   width: 24px;
   height: 24px;
   padding: 0;
-  background: #fff;
-  border: 1px solid #e8e8e8;
+  background: var(--color-bg-container);
+  border: 1px solid var(--color-border-strong);
   border-radius: 50%;
   display: flex;
   align-items: center;
@@ -355,7 +393,7 @@ const handleMenuClick = async ({ key }: { key: string }) => {
 
 .sider-trigger:focus-visible {
   opacity: 1;
-  outline: 2px solid #1677ff;
+  outline: 2px solid var(--color-primary);
   outline-offset: 2px;
 }
 
@@ -368,11 +406,11 @@ const handleMenuClick = async ({ key }: { key: string }) => {
   opacity: 1; /* 悬停时恢复完全亮起 */
   transform: scale(1.05);
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.1);
-  border-color: #1890ff;
+  border-color: var(--color-primary);
 }
 
 .sider-trigger:hover :deep(svg) {
-  fill: #1890ff; /* 悬停时箭头变蓝 */
+  fill: var(--color-primary); /* 悬停时箭头变蓝 */
 }
 
 .right-actions {
@@ -388,7 +426,7 @@ const handleMenuClick = async ({ key }: { key: string }) => {
 .action-item {
   display: flex;
   align-items: center;
-  color: rgba(0, 0, 0, 0.65);
+  color: var(--color-text);
   cursor: pointer;
   padding: 0 8px;
   height: 64px;
@@ -397,7 +435,7 @@ const handleMenuClick = async ({ key }: { key: string }) => {
 
 .action-item:hover {
   background: rgba(0, 0, 0, 0.025);
-  color: #1890ff;
+  color: var(--color-primary);
 }
 
 .user-info {
@@ -408,7 +446,7 @@ const handleMenuClick = async ({ key }: { key: string }) => {
 
 .username {
   font-size: 14px;
-  color: rgba(0, 0, 0, 0.65);
+  color: var(--color-text);
   max-width: 120px;
   overflow: hidden;
   text-overflow: ellipsis;

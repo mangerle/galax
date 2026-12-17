@@ -54,8 +54,8 @@ const emit = defineEmits<{
   flex-wrap: wrap;
   padding: 16px 20px;
   margin-bottom: 20px;
-  background: #fafafa;
-  border: 1px solid #f0f0f0;
+  background: var(--color-bg-subtle);
+  border: 1px solid var(--color-border);
   border-radius: 10px;
 }
 

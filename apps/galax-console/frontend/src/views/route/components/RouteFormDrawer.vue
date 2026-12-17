@@ -551,7 +551,7 @@ const handleSubmit = async () => {
 <style scoped>
 .factor-table {
   overflow-x: auto;
-  border: 1px solid #f0f0f0;
+  border: 1px solid var(--color-border);
   border-radius: 6px;
   margin-bottom: 8px;
 }
@@ -562,18 +562,18 @@ const handleSubmit = async () => {
 }
 
 .factor-header {
-  background: #fafafa;
+  background: var(--color-bg-subtle);
   padding: 8px 12px;
   font-weight: 500;
   font-size: 13px;
-  border-bottom: 1px solid #f0f0f0;
+  border-bottom: 1px solid var(--color-border);
   margin: 0 !important;
 }
 
 .factor-row {
   padding: 8px 12px;
   align-items: center;
-  border-bottom: 1px solid #f5f5f5;
+  border-bottom: 1px solid var(--color-bg-muted);
   margin: 0 !important;
 }
 

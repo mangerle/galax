@@ -133,7 +133,7 @@ const {
   justify-content: space-between;
   align-items: center;
   margin-bottom: 24px;
-  background: #ffffff;
+  background: var(--color-bg-container);
   padding: 16px 24px;
   border-radius: 12px;
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.04);
@@ -149,13 +149,13 @@ const {
   margin: 0;
   font-weight: 600;
   font-size: 20px;
-  color: #1f1f1f;
+  color: var(--color-text-heading);
 }
 
 .icon-pulse {
   width: 10px;
   height: 10px;
-  background-color: #1890ff;
+  background-color: var(--color-primary);
   border-radius: 50%;
   display: inline-block;
   box-shadow: 0 0 0 0 rgba(24, 144, 255, 0.7);
@@ -176,7 +176,7 @@ const {
 
 .update-time {
   font-size: 13px;
-  color: #8c8c8c;
+  color: var(--color-text-muted);
   margin-right: 16px;
 }
 

@@ -217,7 +217,7 @@ const copyCode = (text: string) => {
 }
 
 .info-card :deep(.ant-card-head) {
-  border-bottom: 1px solid #f0f0f0;
+  border-bottom: 1px solid var(--color-border);
   font-weight: bold;
 }
 

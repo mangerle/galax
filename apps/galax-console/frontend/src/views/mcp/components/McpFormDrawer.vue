@@ -321,8 +321,8 @@ const onClose = () => {
 
 <style scoped>
 .tip-box {
-  color: #bfbfbf;
-  background: #f5f5f5;
+  color: var(--color-text-placeholder);
+  background: var(--color-bg-muted);
   border-radius: 6px;
   padding: 8px 12px;
   font-size: 13px;
@@ -338,7 +338,7 @@ const onClose = () => {
 .sub-form-title {
   font-weight: bold;
   margin-bottom: 12px;
-  color: #262626;
+  color: var(--color-text-heading);
   font-size: 14px;
 }
 </style>

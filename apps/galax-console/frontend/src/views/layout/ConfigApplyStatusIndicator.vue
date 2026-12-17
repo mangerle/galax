@@ -109,12 +109,12 @@ async function copyStatusDetail(): Promise<void> {
 }
 
 .config-status-indicator:focus-visible {
-  outline: 2px solid #1677ff;
+  outline: 2px solid var(--color-primary);
   outline-offset: 2px;
 }
 
 .config-status-indicator.level-error {
-  color: #cf1322;
+  color: var(--color-danger-text);
 }
 
 .config-status-indicator.level-warning {
@@ -122,7 +122,7 @@ async function copyStatusDetail(): Promise<void> {
 }
 
 .config-status-indicator.level-success {
-  color: rgba(0, 0, 0, 0.65);
+  color: var(--color-text);
 }
 
 .status-popover {
@@ -140,11 +140,11 @@ async function copyStatusDetail(): Promise<void> {
   justify-content: space-between;
   gap: 12px;
   padding-bottom: 4px;
-  border-bottom: 1px solid #f0f0f0;
+  border-bottom: 1px solid var(--color-border);
 }
 
 .popover-hint {
-  color: rgba(0, 0, 0, 0.45);
+  color: var(--color-text-tertiary);
 }
 
 .status-scroll {
@@ -162,13 +162,13 @@ async function copyStatusDetail(): Promise<void> {
 }
 
 .failure-detail {
-  color: #cf1322;
+  color: var(--color-danger-text);
   font-weight: 500;
   word-break: break-word;
 }
 
 .muted {
-  color: rgba(0, 0, 0, 0.45);
+  color: var(--color-text-tertiary);
 }
 
 @media (max-width: 768px) {

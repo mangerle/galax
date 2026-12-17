@@ -170,8 +170,8 @@ export function serializeTimeoutForm(
 
 <style scoped>
 .timeout-section {
-  background: #fafafa;
-  border: 1px solid #f0f0f0;
+  background: var(--color-bg-subtle);
+  border: 1px solid var(--color-border);
   border-radius: 6px;
   padding: 12px 12px 14px;
   margin-bottom: 16px;

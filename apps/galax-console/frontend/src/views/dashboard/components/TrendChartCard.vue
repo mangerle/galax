@@ -307,7 +307,7 @@ const formatPointVal = (val: number | string | undefined, s: ChartSeriesDef): st
   flex-wrap: wrap;
   gap: 8px 16px;
   font-size: 13px;
-  color: #595959;
+  color: var(--color-text-secondary);
 }
 
 .legend-item {
@@ -324,7 +324,7 @@ const formatPointVal = (val: number | string | undefined, s: ChartSeriesDef): st
 }
 
 .legend-value {
-  color: #8c8c8c;
+  color: var(--color-text-muted);
   font-variant-numeric: tabular-nums;
 }
 
@@ -365,7 +365,7 @@ const formatPointVal = (val: number | string | undefined, s: ChartSeriesDef): st
   transform: translateY(-50%);
   font-size: 11px;
   line-height: 12px;
-  color: #8c8c8c;
+  color: var(--color-text-muted);
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
 }
@@ -397,7 +397,7 @@ const formatPointVal = (val: number | string | undefined, s: ChartSeriesDef): st
   position: absolute;
   top: 8px;
   background: rgba(255, 255, 255, 0.96);
-  border: 1px solid #f0f0f0;
+  border: 1px solid var(--color-border);
   border-radius: 8px;
   padding: 8px 12px;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.12);
@@ -410,9 +410,9 @@ const formatPointVal = (val: number | string | undefined, s: ChartSeriesDef): st
 
 .tooltip-time {
   font-weight: 600;
-  color: #595959;
+  color: var(--color-text-secondary);
   margin-bottom: 4px;
-  border-bottom: 1px solid #f0f0f0;
+  border-bottom: 1px solid var(--color-border);
   padding-bottom: 4px;
 }
 
@@ -429,7 +429,7 @@ const formatPointVal = (val: number | string | undefined, s: ChartSeriesDef): st
   height: 180px;
   border-radius: 8px;
   overflow: hidden;
-  background: #fafafa;
+  background: var(--color-bg-subtle);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -439,8 +439,8 @@ const formatPointVal = (val: number | string | undefined, s: ChartSeriesDef): st
   position: absolute;
   inset: 0;
   background-image:
-    linear-gradient(#f0f0f0 1px, transparent 1px),
-    linear-gradient(90deg, #f0f0f0 1px, transparent 1px);
+    linear-gradient(var(--color-border) 1px, transparent 1px),
+    linear-gradient(90deg, var(--color-border) 1px, transparent 1px);
   background-size: 100% 45px, 12.5% 100%;
   opacity: 0.7;
 }
@@ -466,14 +466,14 @@ const formatPointVal = (val: number | string | undefined, s: ChartSeriesDef): st
   height: 32px;
   border-radius: 8px;
   background: rgba(22, 119, 255, 0.08);
-  color: #1677ff;
+  color: var(--color-primary);
   font-size: 18px;
 }
 
 .placeholder-title {
   font-size: 13px;
   font-weight: 500;
-  color: #595959;
+  color: var(--color-text-secondary);
 }
 
 .placeholder-subtitle {
@@ -483,7 +483,7 @@ const formatPointVal = (val: number | string | undefined, s: ChartSeriesDef): st
 
 .chart-footer {
   margin-top: 8px;
-  border-top: 1px solid #f5f5f5;
+  border-top: 1px solid var(--color-bg-muted);
   padding-top: 8px;
 }
 
@@ -491,6 +491,6 @@ const formatPointVal = (val: number | string | undefined, s: ChartSeriesDef): st
   display: flex;
   justify-content: space-between;
   font-size: 12px;
-  color: #bfbfbf;
+  color: var(--color-text-placeholder);
 }
 </style>

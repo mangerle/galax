@@ -56,7 +56,7 @@ const lines = computed(() => buildNodeStatusLines(store.report, store.queryError
 }
 
 .failure-detail {
-  color: #cf1322;
+  color: var(--color-danger-text);
   font-weight: 500;
 }
 </style>

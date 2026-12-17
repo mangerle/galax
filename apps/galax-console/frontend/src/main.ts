@@ -3,6 +3,7 @@ import App from './App.vue';
 import router from './router';
 import { createPinia } from 'pinia';
 import 'ant-design-vue/dist/reset.css';
+import './styles/global.css';
 import { registerAntdComponents } from './plugins/antd';
 
 const app = createApp(App);

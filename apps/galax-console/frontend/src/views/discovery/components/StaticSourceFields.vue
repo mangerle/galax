@@ -148,7 +148,7 @@ defineProps<{
 .service-card {
   border: 1px solid #e2e8f0;
   border-radius: 8px;
-  background: #ffffff;
+  background: var(--color-bg-container);
   margin-bottom: 16px;
   overflow: hidden;
   box-shadow: 0 1px 3px 0 rgba(0, 0, 0, 0.02);

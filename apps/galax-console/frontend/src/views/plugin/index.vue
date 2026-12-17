@@ -166,7 +166,7 @@ onMounted(() => {
   padding: 4px 8px 12px 2px;
   margin: 0 -8px 0 -2px;
   scrollbar-width: thin;
-  scrollbar-color: rgba(0, 0, 0, 0.25) rgba(0, 0, 0, 0.03);
+  scrollbar-color: var(--color-text-disabled) rgba(0, 0, 0, 0.03);
 }
 
 .plugin-list-scroll::-webkit-scrollbar {
@@ -179,13 +179,13 @@ onMounted(() => {
 }
 
 .plugin-list-scroll::-webkit-scrollbar-thumb {
-  background: rgba(0, 0, 0, 0.25);
+  background: var(--color-text-disabled);
   border-radius: 3px;
   transition: background 0.2s ease;
 }
 
 .plugin-list-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgba(0, 0, 0, 0.45);
+  background: var(--color-text-tertiary);
 }
 
 :deep(.plugin-spin) {
@@ -202,7 +202,7 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   border-radius: 12px;
-  border: 1px solid #f0f0f0;
+  border: 1px solid var(--color-border);
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
   transition: border-color 0.2s ease, box-shadow 0.2s ease, transform 0.2s ease;
 }
@@ -241,12 +241,12 @@ onMounted(() => {
 }
 
 .tone-auth .plugin-icon {
-  color: #1677ff;
+  color: var(--color-primary);
   background: rgba(22, 119, 255, 0.1);
 }
 
 .tone-security .plugin-icon {
-  color: #fa541c;
+  color: var(--color-danger-accent);
   background: rgba(250, 84, 28, 0.1);
 }
 
@@ -256,7 +256,7 @@ onMounted(() => {
 }
 
 .tone-default .plugin-icon {
-  color: #595959;
+  color: var(--color-text-secondary);
   background: rgba(0, 0, 0, 0.05);
 }
 
@@ -268,7 +268,7 @@ onMounted(() => {
   font-size: 15px;
   font-weight: 600;
   line-height: 22px;
-  color: #1f1f1f;
+  color: var(--color-text-heading);
   min-height: 44px;
   margin-bottom: 6px;
   display: -webkit-box;
@@ -281,7 +281,7 @@ onMounted(() => {
 .plugin-desc {
   font-size: 13px;
   line-height: 20px;
-  color: rgba(0, 0, 0, 0.45);
+  color: var(--color-text-tertiary);
   min-height: 60px;
   margin-bottom: 12px;
   display: -webkit-box;
@@ -294,7 +294,7 @@ onMounted(() => {
 .card-footer {
   margin-top: auto;
   padding-top: 12px;
-  border-top: 1px solid #f0f0f0;
+  border-top: 1px solid var(--color-border);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -302,7 +302,7 @@ onMounted(() => {
 
 .priority-label {
   font-size: 12px;
-  color: rgba(0, 0, 0, 0.45);
+  color: var(--color-text-tertiary);
 }
 
 .config-link {

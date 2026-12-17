@@ -211,7 +211,7 @@ watch(
   justify-content: space-between;
   align-items: center;
   margin-bottom: 24px;
-  background: #fff;
+  background: var(--color-bg-container);
   padding: 16px 24px;
   border-radius: 8px;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
@@ -226,23 +226,23 @@ watch(
 .back-icon {
   font-size: 18px;
   cursor: pointer;
-  color: #595959;
+  color: var(--color-text-secondary);
   transition: color 0.3s;
 }
 
 .back-icon:hover {
-  color: #1890ff;
+  color: var(--color-primary);
 }
 
 .header-title {
   font-size: 20px;
   font-weight: 600;
-  color: #262626;
+  color: var(--color-text-heading);
 }
 
 .edit-btn {
-  background: #1890ff;
-  border-color: #1890ff;
+  background: var(--color-primary);
+  border-color: var(--color-primary);
 }
 
 .edit-btn:hover {
@@ -251,8 +251,8 @@ watch(
 }
 
 .delete-btn {
-  background: #ff4d4f;
-  border-color: #ff4d4f;
+  background: var(--color-danger);
+  border-color: var(--color-danger);
 }
 
 .delete-btn:hover {
@@ -262,7 +262,7 @@ watch(
 
 .custom-tabs :deep(.ant-tabs-nav) {
   margin-bottom: 16px;
-  background: #fff;
+  background: var(--color-bg-container);
   padding: 0 24px;
   border-radius: 8px 8px 0 0;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
@@ -275,7 +275,7 @@ watch(
 }
 
 .info-card :deep(.ant-card-head) {
-  border-bottom: 1px solid #f0f0f0;
+  border-bottom: 1px solid var(--color-border);
   font-weight: bold;
 }
 </style>

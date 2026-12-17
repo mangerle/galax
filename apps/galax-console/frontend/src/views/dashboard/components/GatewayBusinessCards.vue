@@ -104,7 +104,7 @@ defineProps<{
 .card-row-title {
   font-size: 15px;
   font-weight: 600;
-  color: #595959;
+  color: var(--color-text-secondary);
   margin: 16px 0 12px 4px;
 }
 
@@ -116,7 +116,7 @@ defineProps<{
   display: flex;
   align-items: center;
   gap: 16px;
-  background: #ffffff;
+  background: var(--color-bg-container);
   padding: 18px 20px;
   border-radius: 12px;
   box-shadow: 0 4px 10px rgba(0, 0, 0, 0.03);
@@ -149,7 +149,7 @@ defineProps<{
 
 .stat-label {
   font-size: 12px;
-  color: #8c8c8c;
+  color: var(--color-text-muted);
   margin-bottom: 4px;
 }
 
@@ -157,13 +157,13 @@ defineProps<{
   font-size: 24px;
   font-weight: 700;
   line-height: 1.2;
-  color: #262626;
+  color: var(--color-text-heading);
 }
 
 .unit-span {
   font-size: 13px;
   font-weight: 500;
-  color: #8c8c8c;
+  color: var(--color-text-muted);
   margin-left: 3px;
 }
 
@@ -188,7 +188,7 @@ defineProps<{
 
 .grid-label {
   font-size: 11px;
-  color: #8c8c8c;
+  color: var(--color-text-muted);
   margin-bottom: 4px;
   white-space: nowrap;
 }
@@ -200,32 +200,32 @@ defineProps<{
 }
 
 .text-dark {
-  color: #262626;
+  color: var(--color-text-heading);
 }
 
 .text-green {
-  color: #52c41a;
+  color: var(--color-success);
 }
 
 .text-blue {
-  color: #1890ff;
+  color: var(--color-primary);
 }
 
 .text-orange {
-  color: #fa8c16;
+  color: var(--color-warning);
 }
 
 .text-red {
-  color: #ff4d4f;
+  color: var(--color-danger);
 }
 
 .stat-blue .stat-icon {
   background: rgba(24, 144, 255, 0.09);
-  color: #1890ff;
+  color: var(--color-primary);
 }
 
 .stat-blue .stat-value {
-  color: #1890ff;
+  color: var(--color-primary);
 }
 
 .stat-purple .stat-icon {

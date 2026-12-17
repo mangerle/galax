@@ -216,12 +216,12 @@ const handleSetup = async () => {
 
 .logo-desc {
   font-size: 14px;
-  color: rgba(0, 0, 0, 0.45);
+  color: var(--color-text-tertiary);
   margin-top: 12px;
 }
 
 .login-form-wrapper {
-  background: #ffffff;
+  background: var(--color-bg-container);
   padding: 32px 24px;
   border-radius: 12px;
   border: 1px solid rgba(15, 23, 42, 0.04);
@@ -237,14 +237,14 @@ const handleSetup = async () => {
   gap: 14px;
   padding: 32px 0;
   font-size: 14px;
-  color: rgba(0, 0, 0, 0.45);
+  color: var(--color-text-tertiary);
 }
 
 .setup-title {
   text-align: center;
   font-size: 16px;
   font-weight: 600;
-  color: #1f2937;
+  color: var(--color-text-heading);
   margin-bottom: 24px;
 }
 </style>

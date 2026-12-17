@@ -33,7 +33,7 @@ withDefaults(
 
 .brand-logo-text {
   font-weight: 700;
-  color: #1f2937;
+  color: var(--color-text-heading);
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   letter-spacing: 0.1px;
 }

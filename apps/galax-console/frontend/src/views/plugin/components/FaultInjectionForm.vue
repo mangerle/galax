@@ -293,6 +293,6 @@ const { syncFormToYaml } = usePluginYamlForm(
 
 <style scoped>
 .ant-card :deep(.ant-card-head) {
-  background-color: #fafafa;
+  background-color: var(--color-bg-subtle);
 }
 </style>

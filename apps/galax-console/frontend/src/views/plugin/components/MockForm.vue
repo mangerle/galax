@@ -178,24 +178,24 @@ const removeMockHeader = (index: number) => {
 
 <style scoped>
 .factor-table {
-  border: 1px solid #f0f0f0;
+  border: 1px solid var(--color-border);
   border-radius: 4px;
   overflow: hidden;
   margin-bottom: 8px;
 }
 
 .factor-header {
-  background: #fafafa;
+  background: var(--color-bg-subtle);
   padding: 8px 12px;
   font-weight: bold;
-  border-bottom: 1px solid #e8e8e8;
+  border-bottom: 1px solid var(--color-border-strong);
   font-size: 13px;
   color: rgba(0, 0, 0, 0.85);
 }
 
 .factor-row {
   padding: 8px 12px;
-  border-bottom: 1px solid #f0f0f0;
+  border-bottom: 1px solid var(--color-border);
   align-items: center;
 }
 
@@ -206,7 +206,7 @@ const removeMockHeader = (index: number) => {
 .factor-empty {
   padding: 16px 0;
   text-align: center;
-  background: #fff;
+  background: var(--color-bg-container);
 }
 
 .factor-empty :deep(.ant-empty-image) {
