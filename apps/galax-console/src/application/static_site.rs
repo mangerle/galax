@@ -53,12 +53,18 @@ impl StaticSiteApplication {
         Ok(())
     }
 
-    /// 严格更新单个静态站点（目标不存在返回 404）。
+    /// 严格更新单个静态站点（目标不存在返回 404，禁止修改站点 ID）。
     pub(crate) async fn update(
         &self,
         site_id: &str,
         site: StaticSiteConfig,
     ) -> ConfigStoreResult<()> {
+        if site.id != site_id {
+            return Err(StoreError::Validation(format!(
+                "静态站点 ID 不可修改:路径 [{}] 与请求体 id [{}] 不一致,改名请删除后重建",
+                site_id, site.id
+            )));
+        }
         validate_static_site_entity(&site)
             .map_err(|error| StoreError::Validation(error.message().to_string()))?;
         let site_id_for_modify = site_id.to_string();
@@ -178,6 +184,15 @@ mod tests {
             .expect("更新静态站点应成功");
         let listed = app.list().await.expect("读取更新后静态站点应成功");
         assert_eq!(listed[0].root, "./dist-v2");
+        assert!(
+            matches!(
+                app.update("web", site("renamed", "./dist-v2")).await,
+                Err(StoreError::Validation(_))
+            ),
+            "应用服务层必须禁止通过更新接口修改站点 ID"
+        );
+        let still_web = app.list().await.expect("读取静态站点应成功");
+        assert_eq!(still_web[0].id, "web", "拒绝改名后原站点不得被修改");
 
         route_app
             .create(RouteDefinition::new("front", "static://web"))

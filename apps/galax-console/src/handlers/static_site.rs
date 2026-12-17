@@ -39,18 +39,12 @@ pub async fn create_static_site(
     created_json(())
 }
 
-/// 严格更新静态站点配置（不支持改名，目标不存在返回 404 NotFound）。
+/// 严格更新静态站点配置（不支持改名由应用服务层原子校验，目标不存在返回 404 NotFound）。
 pub async fn update_static_site(
     State(state): State<Arc<AppState>>,
     AxumPath(site_id): AxumPath<String>,
     Json(payload): Json<StaticSiteConfig>,
 ) -> ApiResult<()> {
-    if payload.id != site_id {
-        return Err(ApiError::bad_request(format!(
-            "静态站点 ID 不可修改:路径 [{}] 与请求体 id [{}] 不一致,改名请删除后重建",
-            site_id, payload.id
-        )));
-    }
     state.static_site_app().update(&site_id, payload).await?;
     ok_json(())
 }
