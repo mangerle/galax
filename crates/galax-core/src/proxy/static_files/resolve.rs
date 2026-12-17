@@ -260,7 +260,9 @@ fn locate_base_target_sync(
 ) -> std::io::Result<LocatedBase> {
     let candidate = build_candidate_path(site, decoded);
     let relative = decoded.trim_start_matches('/');
-    if site.verify_open_fd_path
+    // 带尾斜杠的请求只可能指向目录，跳过目录快速打开尝试并按目录路径解析。
+    if !ends_with_slash
+        && site.verify_open_fd_path
         && !hints.has_accepted_encodings()
         && let OpenAttempt::File(file) = try_open_restricted_sync(site, &candidate)?
     {
@@ -275,11 +277,18 @@ fn locate_base_target_sync(
     }
 
     match resolve_fs_sync(&site.root, &candidate)? {
-        Some(resolved) if resolved.kind == FsEntryKind::File => Ok(LocatedBase::Found {
-            path: resolved.path,
-            relative_path: relative.to_string(),
-            preopened: None,
-        }),
+        Some(resolved) if resolved.kind == FsEntryKind::File => {
+            if ends_with_slash {
+                // 普通文件后追加尾斜杠不是合法目录请求（与 Nginx ENOTDIR -> 404 语义对齐）。
+                Ok(LocatedBase::NotFound)
+            } else {
+                Ok(LocatedBase::Found {
+                    path: resolved.path,
+                    relative_path: relative.to_string(),
+                    preopened: None,
+                })
+            }
+        }
         Some(resolved) if resolved.kind == FsEntryKind::Directory => {
             locate_directory_index_sync(site, &resolved.path, ends_with_slash, relative)
         }

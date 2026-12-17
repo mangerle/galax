@@ -1392,3 +1392,20 @@ async fn missing_custom_not_found_warns_once_at_compile_and_stays_silent_per_req
         "重复 404 请求不得在运行期重复输出自定义 404 不可用告警"
     );
 }
+
+#[tokio::test]
+async fn trailing_slash_is_rejected_for_regular_file_targets() {
+    let dir = TempDir::new().expect("创建临时目录失败");
+    write_file(dir.path(), "app.js", b"asset");
+    let gateway = gateway_for(runtime_config(static_site_config(dir.path())));
+
+    let (response, _) = send_request(&gateway, "GET", "/app.js/", &[]).await;
+    assert_eq!(
+        response.status, 404,
+        "普通文件目标携带尾斜杠时不得按文件成功返回（应对齐目录缺失语义）"
+    );
+    assert_eq!(response.header("content-type"), Some("application/json"));
+
+    let (head, _) = send_request(&gateway, "HEAD", "/app.js/", &[]).await;
+    assert_eq!(head.status, 404);
+}
