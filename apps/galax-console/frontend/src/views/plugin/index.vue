@@ -27,33 +27,40 @@
     <!-- 插件卡片展示区 -->
     <div class="plugin-list-scroll">
       <a-spin :spinning="loading" wrapper-class-name="plugin-spin">
-        <a-row :gutter="[24, 24]">
+        <a-row :gutter="[20, 20]">
           <a-col v-for="plugin in filteredPluginList" :key="plugin.name" :span="6">
-            <a-card hoverable class="plugin-card">
-              <a-card-meta :title="plugin.title || plugin.name">
-                <template #avatar>
-                  <a-avatar
-                    shape="square"
-                    size="large"
-                    style="padding: 4px; background: #fafafa; border: 1px solid #f0f0f0; color: #1890ff; font-weight: 600"
-                  >{{ plugin.name.charAt(0).toUpperCase() }}</a-avatar>
-                </template>
-                <template #description>
-                  <div class="plugin-desc" :title="plugin.description">
-                    {{ plugin.description }}
-                  </div>
-                </template>
-              </a-card-meta>
-
-              <div class="card-status">
-                <span class="priority-label">优先级: {{ plugin.priority ?? -100 }}</span>
-                <a-tag v-if="plugin.enabled" color="green">已启用</a-tag>
-                <a-tag v-else color="default">未启用</a-tag>
+            <a-card
+              hoverable
+              class="plugin-card"
+              :class="`tone-${resolvePluginTone(plugin.category)}`"
+            >
+              <div class="card-header">
+                <div class="plugin-icon" aria-hidden="true">
+                  <component :is="resolvePluginIcon(plugin.name)" />
+                </div>
+                <a-tag :color="plugin.enabled ? 'green' : 'default'" class="status-tag">
+                  {{ plugin.enabled ? '已启用' : '未启用' }}
+                </a-tag>
               </div>
 
-              <template #actions>
-                <a-button type="link" size="small" @click="showConfigureDrawer(plugin)">配置</a-button>
-              </template>
+              <div class="plugin-title" :title="plugin.title || plugin.name">
+                {{ plugin.title || plugin.name }}
+              </div>
+              <div class="plugin-desc" :title="plugin.description">
+                {{ plugin.description }}
+              </div>
+
+              <div class="card-footer">
+                <span class="priority-label">优先级: {{ plugin.priority ?? -100 }}</span>
+                <a-button
+                  type="link"
+                  size="small"
+                  class="config-link"
+                  @click="showConfigureDrawer(plugin)"
+                >
+                  配置
+                </a-button>
+              </div>
             </a-card>
           </a-col>
         </a-row>
@@ -80,6 +87,7 @@ import { pluginApi } from '../../api/console';
 import { getErrorMessage } from '../../utils/request';
 import type { PluginConfigPayload, PluginViewItem } from '../../types/console';
 import PluginConfigDrawer from '../../components/PluginConfigDrawer.vue';
+import { resolvePluginIcon, resolvePluginTone } from './pluginVisuals';
 
 const loading = ref(false);
 const submitting = ref(false);
@@ -198,46 +206,107 @@ onMounted(() => {
 }
 
 .plugin-card {
-  height: 250px;
+  height: 100%;
+  min-height: 244px;
   display: flex;
   flex-direction: column;
-  border-radius: 8px;
-  overflow: hidden;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
+  border-radius: 12px;
+  border: 1px solid #f0f0f0;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+  transition: border-color 0.2s ease, box-shadow 0.2s ease, transform 0.2s ease;
+}
+
+.plugin-card:hover {
+  transform: translateY(-2px);
+  border-color: #d6e4ff;
+  box-shadow: 0 8px 20px rgba(15, 23, 42, 0.08);
 }
 
 .plugin-card :deep(.ant-card-body) {
   flex: 1;
+  height: 100%;
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
-  padding: 20px 20px 16px 20px;
+  padding: 18px 20px 14px;
 }
 
-.plugin-card :deep(.ant-card-meta) {
-  flex: 1;
+.card-header {
   display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.plugin-icon {
+  width: 42px;
+  height: 42px;
+  border-radius: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 20px;
+  flex-shrink: 0;
+}
+
+.tone-auth .plugin-icon {
+  color: #1677ff;
+  background: rgba(22, 119, 255, 0.1);
+}
+
+.tone-security .plugin-icon {
+  color: #fa541c;
+  background: rgba(250, 84, 28, 0.1);
+}
+
+.tone-traffic .plugin-icon {
+  color: #13a8a8;
+  background: rgba(19, 168, 168, 0.1);
+}
+
+.tone-default .plugin-icon {
+  color: #595959;
+  background: rgba(0, 0, 0, 0.05);
+}
+
+.status-tag {
+  margin-inline-end: 0;
+}
+
+.plugin-title {
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 22px;
+  color: #1f1f1f;
+  min-height: 44px;
+  margin-bottom: 6px;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  overflow-wrap: anywhere;
 }
 
 .plugin-desc {
+  font-size: 13px;
+  line-height: 20px;
+  color: rgba(0, 0, 0, 0.45);
+  min-height: 60px;
+  margin-bottom: 12px;
   display: -webkit-box;
   -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
   overflow: hidden;
-  text-overflow: ellipsis;
-  height: 54px;
-  line-height: 18px;
-  margin-top: 8px;
-  font-size: 13px;
-  color: rgba(0, 0, 0, 0.45);
+  overflow-wrap: anywhere;
 }
 
-.card-status {
+.card-footer {
   margin-top: auto;
   padding-top: 12px;
+  border-top: 1px solid #f0f0f0;
   display: flex;
-  justify-content: space-between;
   align-items: center;
+  justify-content: space-between;
 }
 
 .priority-label {
@@ -245,8 +314,9 @@ onMounted(() => {
   color: rgba(0, 0, 0, 0.45);
 }
 
-.plugin-card :deep(.ant-card-actions) {
-  background: #fafafa;
-  border-top: 1px solid #f0f0f0;
+.config-link {
+  padding: 0;
+  height: auto;
+  font-weight: 500;
 }
 </style>

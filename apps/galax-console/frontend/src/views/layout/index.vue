@@ -3,10 +3,10 @@
     <!-- 顶部 Header 导航栏 -->
     <a-layout-header class="header">
       <!-- 左侧 Logo 区 (固定宽度 200px 永不折叠，显示 Galax 文本，与侧边栏对齐) -->
-      <div class="logo-area" style="width: 200px">
+      <div class="logo-area">
         <div class="logo">
-          <img src="/favicon.svg" class="logo-img" alt="logo" />
-          <span class="logo-text">alax</span>
+          <img src="/favicon.svg" class="logo-img" alt="Galax 图标" />
+          <span class="logo-text">Galax</span>
         </div>
       </div>
       
@@ -20,7 +20,11 @@
         </a>
         
         <!-- 用户信息下拉头像 -->
-        <a-dropdown :trigger="['click']">
+        <a-dropdown
+          :trigger="['click']"
+          overlay-class-name="user-action-menu"
+          :overlay-style="{ minWidth: '152px' }"
+        >
           <span class="action-item user-info">
             <a-avatar
               size="small"
@@ -34,6 +38,7 @@
                 <template #icon><LockOutlined /></template>
                 修改密码
               </a-menu-item>
+              <a-menu-divider />
               <a-menu-item key="logout">
                 <template #icon><LogoutOutlined /></template>
                 安全退出
@@ -266,8 +271,11 @@ const handleMenuClick = async ({ key }: { key: string }) => {
 .logo-area {
   display: flex;
   align-items: center;
-  justify-content: center;
+  justify-content: flex-start;
+  width: 200px;
   height: 64px;
+  padding: 0 24px;
+  box-sizing: border-box;
   background: #fff;
   overflow: hidden;
 }
@@ -275,23 +283,24 @@ const handleMenuClick = async ({ key }: { key: string }) => {
 .logo {
   display: flex;
   align-items: center;
-  gap: 0px;
+  gap: 9px;
   white-space: nowrap;
 }
 
 .logo-img {
-  width: 24px;
-  height: 24px;
+  width: 28px;
+  height: 28px;
   flex: none;
+  border-radius: 7px;
+  box-shadow: 0 2px 6px rgba(37, 99, 235, 0.18);
 }
 
 .logo-text {
-  font-size: 22px;
-  font-weight: bold;
-  color: #2c3e50;
+  font-size: 21px;
+  font-weight: 700;
+  color: #1f2937;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  letter-spacing: -0.2px;
-  margin-left: 2px;
+  letter-spacing: 0.1px;
 }
 
 /* 骑缝悬浮圆形折叠按钮 (垂直定位移到第一个菜单项即监控面板文字的中心线上，默认呈现暗淡融入效果) */
@@ -361,5 +370,19 @@ const handleMenuClick = async ({ key }: { key: string }) => {
 .username {
   font-size: 14px;
   color: rgba(0, 0, 0, 0.65);
+}
+
+:global(.user-action-menu .ant-dropdown-menu) {
+  min-width: 152px;
+  padding: 6px;
+}
+
+:global(.user-action-menu .ant-dropdown-menu-item) {
+  padding: 7px 12px;
+  white-space: nowrap;
+}
+
+:global(.user-action-menu .ant-dropdown-menu-item .ant-dropdown-menu-title-content) {
+  white-space: nowrap;
 }
 </style>

@@ -3,13 +3,8 @@
   <a-row :gutter="[16, 16]" class="metrics-row">
     <a-col :xs="24" :sm="8" :md="8" :lg="8" :xl="8">
       <div class="stat-card stat-orange">
-        <div class="stat-icon">
-          <svg viewBox="0 0 24 24" width="24" height="24">
-            <path
-              fill="currentColor"
-              d="M12,6A6,6 0 0,1 18,12C18,14.21 16.79,16.14 15,17.12V19.18C17.91,18.1 20,15.3 20,12A8,8 0 0,0 12,4A8,8 0 0,0 4,12C4,15.3 6.09,18.1 9,19.18V17.12C7.21,16.14 6,14.21 6,12A6,6 0 0,1 12,6M12,10A2,2 0 0,0 10,12A2,2 0 0,0 12,14A2,2 0 0,0 14,12A2,2 0 0,0 12,10M12,2A10,10 0 0,0 2,12A10,10 0 0,0 12,22A10,10 0 0,0 22,12A10,10 0 0,0 12,2Z"
-            />
-          </svg>
+        <div class="stat-icon" aria-hidden="true">
+          <DashboardOutlined />
         </div>
         <div class="stat-content">
           <div class="stat-label">进程 CPU 使用率</div>
@@ -20,13 +15,8 @@
 
     <a-col :xs="24" :sm="8" :md="8" :lg="8" :xl="8">
       <div class="stat-card stat-green">
-        <div class="stat-icon">
-          <svg viewBox="0 0 24 24" width="24" height="24">
-            <path
-              fill="currentColor"
-              d="M2,17h20v2H2v-2zm0-4h20v2H2v-2zm0-4h20v2H2V9zm0-4h20v2H2V5z"
-            />
-          </svg>
+        <div class="stat-icon" aria-hidden="true">
+          <HddOutlined />
         </div>
         <div class="stat-content">
           <div class="stat-label">常驻物理内存 (Resident Memory)</div>
@@ -39,13 +29,8 @@
 
     <a-col :xs="24" :sm="8" :md="8" :lg="8" :xl="8">
       <div class="stat-card stat-blue">
-        <div class="stat-icon">
-          <svg viewBox="0 0 24 24" width="24" height="24">
-            <path
-              fill="currentColor"
-              d="M14,2H6A2,2 0 0,0 4,4V20A2,2 0 0,0 6,20H18A2,2 0 0,0 20,18V8L14,2M18,18H6V4H13V9H18V18M11,12.5A1.5,1.5 0 0,1 12.5,11A1.5,1.5 0 0,1 14,12.5A1.5,1.5 0 0,1 12.5,14A1.5,1.5 0 0,1 11,12.5Z"
-            />
-          </svg>
+        <div class="stat-icon" aria-hidden="true">
+          <FolderOpenOutlined />
         </div>
         <div class="stat-content">
           <div class="stat-label">系统文件描述符 (FD)</div>
@@ -59,6 +44,8 @@
 </template>
 
 <script lang="ts" setup>
+import { DashboardOutlined, FolderOpenOutlined, HddOutlined } from '@ant-design/icons-vue';
+
 defineProps<{
   cpuUsage: string;
   memoryResidentMB: string;
@@ -105,6 +92,7 @@ defineProps<{
   height: 46px;
   border-radius: 10px;
   flex-shrink: 0;
+  font-size: 22px;
 }
 
 .stat-content {

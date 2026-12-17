@@ -72,6 +72,7 @@ export const antdComponents: Record<AntdComponentKey, Component> = {
   LayoutHeader: Layout.Header,
   LayoutSider: Layout.Sider,
   Menu,
+  MenuDivider: Menu.Divider,
   MenuItem: Menu.Item,
   Modal,
   Popconfirm,

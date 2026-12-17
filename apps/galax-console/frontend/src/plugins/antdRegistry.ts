@@ -33,6 +33,7 @@ export const ANTD_COMPONENT_KEYS = [
   'LayoutHeader',
   'LayoutSider',
   'Menu',
+  'MenuDivider',
   'MenuItem',
   'Modal',
   'Popconfirm',

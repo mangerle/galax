@@ -3,13 +3,8 @@
   <a-row :gutter="[16, 16]" class="metrics-row">
     <a-col :xs="24" :sm="12" :md="6" :lg="6" :xl="6">
       <div class="stat-card stat-blue">
-        <div class="stat-icon">
-          <svg viewBox="0 0 24 24" width="24" height="24">
-            <path
-              fill="currentColor"
-              d="M12,2A10,10 0 0,0 2,12A10,10 0 0,0 12,22A10,10 0 0,0 22,12A10,10 0 0,0 12,2M12,4A8,8 0 0,1 20,12A8,8 0 0,1 12,20A8,8 0 0,1 4,12A8,8 0 0,1 12,4M12,6A6,6 0 0,0 6,12A6,6 0 0,0 12,18A6,6 0 0,0 18,12A6,6 0 0,0 12,6Z"
-            />
-          </svg>
+        <div class="stat-icon" aria-hidden="true">
+          <ThunderboltOutlined />
         </div>
         <div class="stat-content">
           <div class="stat-label">实时吞吐量 (QPS)</div>
@@ -22,13 +17,8 @@
 
     <a-col :xs="24" :sm="12" :md="6" :lg="6" :xl="6">
       <div class="stat-card stat-purple">
-        <div class="stat-icon">
-          <svg viewBox="0 0 24 24" width="24" height="24">
-            <path
-              fill="currentColor"
-              d="M12,2c-.07,0-.13,.01-.2,.02C6.54,2.5,2.5,6.54,2.02,11.8c-.02,.13-.02,.27-.02,.4,0,3.31,1.69,6.23,4.28,7.98V22h4.5v-3.75h2.48V22h4.5v-1.82c2.59-1.75,4.28-4.67,4.28-7.98,0-.13,0-.27-.02-.4C21.5,6.54,17.46,2.5,12.2,2.02c-.07-.01-.13-.02-.2-.02zm0,2c4.1,0,7.46,3.14,7.94,7.18,.04,.34,.06,.69,.06,1.05,0,2.62-1.28,4.92-3.25,6.34L16.25,19h-8.5l-.5-0.42C5.28,17.15,4,14.85,4,12.23c0-.36,.02-.71,.06-1.05C4.54,7.14,7.9,4,12,4z"
-            />
-          </svg>
+        <div class="stat-icon" aria-hidden="true">
+          <SwapOutlined />
         </div>
         <div class="stat-content">
           <div class="stat-label">WebSocket 活跃连接</div>
@@ -95,6 +85,8 @@
 </template>
 
 <script lang="ts" setup>
+import { SwapOutlined, ThunderboltOutlined } from '@ant-design/icons-vue';
+
 defineProps<{
   currentQps: number;
   wsActiveConnections: number;
@@ -146,6 +138,7 @@ defineProps<{
   height: 46px;
   border-radius: 10px;
   flex-shrink: 0;
+  font-size: 22px;
 }
 
 .stat-content {
