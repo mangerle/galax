@@ -337,3 +337,83 @@ Nacos standalone 承载 1.1 万持久化实例时，仅持久化实例健康检�
 - 指标基数收敛（动态路由每路由约 17 条 series）涉及监控语义，需产品/运维确认按服务聚合还是按路由聚合后再改。
 - Nacos SDK 内部全量实例 JSON 解析与推送全量快照模型无法在 Galax 应用层绕过；若需要更低 churn CPU，需要评估更换 SDK、定制协议解码或规避大服务高频全量推送。
 - 主动健康检查大规模实例（1000 实例 TCP/HTTP 探针）、DNS/Eureka 多源聚合、Nacos 集群/鉴权/TLS、MySQL/etcd 配置源、真实跨机网络与长于 10 分钟的路由重建内存稳定性仍需补测。
+
+---
+
+## 十、后续补测（2026-12-18 继续）
+
+### 10.1 主动健康检查（1000 实例）
+
+结果：`results/20261218-011206/`。配置 Static 源 1 个服务 1000 个可达实例 + 10 个不可达实例，`interval_secs=2`、`timeout_ms=1000`、`consecutive_failure=3`、`parallel=true`。
+
+| 检查类型 | 失败识别 | 稳定后请求 | 空闲 CPU / RSS / FD | wrk QPS / p50 / p99 | wrk 期间 FD 峰值 |
+|---|---|---|---|---|---:|
+| TCP | `galax_hc_failures_total=10`，不可达实例全部摘除，预热 50/50 为 200 | 200 | 1.73% / 49.7MB / 51 | 162,350 / 1.15ms / 3.94ms | 3,312 |
+| HTTP | `galax_hc_failures_total=10`，预热 50/50 为 200 | 200 | 3.19% / 63.2MB / 60 | 152,325 / 1.20ms / 28.71ms | 3,354 |
+
+结论：`parallel=true` 内置 64 并发上限，1000 实例主动探活的空闲 CPU 增量约为 TCP 1.7% / HTTP 3.2%（单核百分比），内存增加约 15–30 MB；HTTP 探活会抬高请求 p99 尾部，大规模实例建议优先 TCP 或拉长探测间隔。
+
+### 10.2 Eureka 与 DNS 发现源
+
+Eureka（`results/20261218-011306/`，200 服务 × 10 实例 = 2000 实例，1s 刷新，mock 报文 268KB）：
+
+- 10s 内实际拉取 9 次（约 1.1Hz）；空闲 CPU 1.79%、RSS 79.1MB、线程 20、FD 36；
+- 200 服务首请求平均 17.28ms；wrk QPS 185,781，p50 1.01ms，p99 3.38ms，0 错误；
+- 服务级变更：新增 10 个服务 0.728s 生效，删除 10 个服务 1.041s 回收（新增服务 200，已删除服务 404），符合 1s 刷新周期；
+- `/metrics` 320KB / 3,437 series（约 17.2 条/路由）。
+
+DNS（`results/20261218-011349/`，`localhost:18080`，1s 周期解析）：
+
+- 请求 200；空闲 6s CPU 0.36%、RSS 45.1MB、线程 20、FD 31，周期解析开销可忽略。
+
+### 10.3 配置中心补充源（MySQL / etcd）
+
+115,168 字节大配置（1000 条路由 + Header 插件），通过响应头 `X-Config-Seq` 确认生效：
+
+| 配置源 | 初始生效 | 空闲/轮询 CPU | 安静态 QPS / p50 / p99 | 热更新 avg / p50 / p99 / max | 更新期间 QPS / p50 / p99 | 错误 |
+|---|---:|---:|---|---:|---|---|
+| MySQL（poll 200ms，12 次更新） | 26.95ms | 0.89% | 188,761 / 0.99ms / 12.90ms | 58.21 / 47.87 / 91.56 / 91.56 ms | 184,927 / 1.02ms / 2.54ms | 0 |
+| etcd（Watch，25 次更新） | 3.34ms | - | 188,234 / 1.00ms / 2.91ms | 24.40 / 24.31 / 25.45 / 25.45 ms | 181,984 / 1.02ms / 2.77ms | 0 |
+
+- MySQL 结果：`results/20261218-011543/`；空闲轮询 RSS 53.8MB、线程 18、FD 30；更新窗口 RSS 73.8→98.6MB（峰值 106MB）。热更新延迟受 200ms 轮询周期约束，SQL 执行通过 `docker exec` 完成（平均 94ms，未计入网关生效耗时）。测试容器已在结束时销毁。
+- etcd 结果：`results/20261218-011630/`；更新窗口 RSS 85.8→96.8MB；etcdctl 进程启动耗时平均 214ms（未计入网关生效耗时）。etcd 进程与数据目录已清理。
+- 至此四类配置源（File / Nacos / MySQL / etcd）与四类发现源（Static / Nacos / Eureka / DNS）均完成了实测。
+
+### 10.4 10 分钟高负载长稳（300 ops/s）
+
+结果：`results/20261218-011710/soak_200x20/`。200 服务 × 20 实例，持续 600s，300 ops/s 上下线：
+
+- 驱动完成 190,001 次操作，0 失败，实际 299.99 ops/s；单次操作延迟 avg 14.97ms / p99 77.42ms；
+- 网关 CPU avg 3.77% / max 12.5%，线程 avg 41.3 / max 47，FD 空闲 34（churn 期间峰值 62）；
+- 网关 RSS：启动后 80.3MB → 90.0MB（前 30s 预热/分配器稳态），此后 10 分钟内首三分位均值 89.91MB → 末三分位 91.44MB，仅 +1.53MB，无持续泄漏趋势；
+- Nacos 进程 RSS 由 1242MB 线性升至 1428MB（+186MB），CPU avg 100.5% / max 430%；说明长时间高频写入/推送下，Nacos 服务端（嵌入式存储/推送状态）才是主要内存增长方，生产需按实例变更频率给 Nacos 留余量并优先使用临时实例/集群部署；
+- 火焰图：`results/20261218-011710/soak_200x20/flamegraph.svg`。用户态 Top：mimalloc `_mi_page_malloc_zero` 8.33%、`memmove` 7.41%（含 `map_nacos_instance_ref` 与 SDK `ServiceInstance::clone`）、`serde_json` `parse_str` 4.63%；与短时 churn 结论一致，热点集中在 SDK 推送解析、快照映射与分配器。
+
+### 10.5 指标基数问题的建议
+
+现状与实测证据：
+
+- 每条路由首次命中会在 `RouteMetricCache` 懒绑定 `galax_requests_total{route,method,status}` 与 `galax_request_duration_seconds{route,method}`（11 桶 + sum/count），实测约 **17 条 series / 1.53KB 文本 / 路由**；
+- 1000 条动态路由全命中：1.53MB / 17,037 series，抓取 21–31ms；500 条动态路由：784KB / 8,704 series，抓取 8–32ms；
+- 更严重的是**陈旧 series 不回收**：服务增删波次中命中 10 个临时服务后删除，`/metrics` 仍从 8,554 增至 8,704 series（约 15 条/路由残留），因为这些标签子指标注册在 `GatewayMetrics.registry` 后不会随路由条目销毁；服务名滚动更新会持续累积。
+
+建议方案（按推荐优先级）：
+
+1. **动态兜底路由默认聚合到一个固定 `route` 标签值（如 `dynamic`）**：
+   - 显式配置路由保留精确 `route` 标签；`build_dynamic_routes` 生成的路由共享同一个 `RouteMetricCache`（或 `RouteMetricCache` 内部固化 `metric_route_label`），所有 `/service/**` 兜底流量汇总为固定标签；
+   - 500/1000 个动态服务的指标 series 从万级降到常数级（约 17 条），`/metrics` 体积与抓取耗时回到 KB/毫秒级；仍保留动态路由总 QPS、延迟、错误与短路观测；
+   - 服务维度排障使用访问日志 / trace 标签或控制台按服务聚合，不进入 Prometheus 高基数标签。
+2. **如确需动态服务维度指标，做成显式可选 + 有界基数**：
+   - 在 `observability` 下增加配置（例如 `dynamic_route_metrics: aggregate | per_route | off`，默认 `aggregate`）；
+   - 选择 `per_route` 时必须配套基数上限/白名单（如只允许 `services` 显式声明的服务或 Top-N 业务服务），超限统一映射 `other`，禁止无界按服务名建标签；
+   - 可改为独立低基数指标（仅保留 `galax_dynamic_requests_total` 计数，不挂直方图 11 桶）供按服务观测，避免 17× 放大。
+3. **补齐路由/服务移除时的指标清理（无论是否聚合）**：
+   - 当前 `prometheus 0.13` 的 `IntCounterVec` / `HistogramVec` 支持 `remove_label_values`，可在动态路由被 GC / 显式路由删除时按记录的 `(method,status)` 标签删除对应子指标；
+   - 若采用方案 1 的共享缓存，动态路由不再产生独立 series，清理仅针对显式的少量路由即可，改动更小更安全；
+   - 需增加单测/基准断言：增加并命中 1000 条动态路由后 `/metrics` series 数保持有界；删除服务后 series 不残留。
+4. **辅助优化**：
+   - 动态路由可关闭逐路由 Histogram 或共享固定桶；显式路由保持完整直方图；
+   - 对 `/metrics` 编码继续保留 `spawn_blocking`，并结合 Prometheus 抓取侧 `metric_relabel_configs` 仅作为最后兜底（无法减少网关内部构造/内存开销，不能替代网关侧聚合）；
+   - 在 `observability_design.md` 中补充「动态路由默认聚合、显式路由可控基数」的标签基数原则。
+
+本轮未直接修改指标语义，建议确认上述默认策略后再实施代码与回归基准。

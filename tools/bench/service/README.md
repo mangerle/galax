@@ -16,6 +16,8 @@ tools/bench/service/
 ├── scenarios_nacos.py        Nacos 大规模服务/实例、churn、perf、服务增删、故障恢复
 ├── scenarios_extra.py        长稳压测与细粒度 CPU 采样
 ├── scenarios_config.py       配置中心（File/Nacos）大配置热更新、故障恢复与火焰图
+├── scenarios_config_extra.py 配置中心补充源（MySQL 轮询 / etcd Watch）
+├── scenarios_sources.py      主动健康检查、Eureka 轮询源、DNS 周期解析
 ├── run_bench.py              统一入口
 ├── upstream/                 多端口回显上游（0.0.0.0:18080-18084，供回环多 IP 实例复用）
 └── results/<时间戳>/         每次运行的 summary.json、日志、perf 产物与火焰图
@@ -48,6 +50,11 @@ python3 run_bench.py --scenario correctness  # SingleFlight / 空快照 / 服务
 python3 run_bench.py --scenario nacos-scale  # 500 服务 × 20 实例 + 1k 大服务、churn、perf、故障恢复
 python3 run_bench.py --scenario soak         # 60s 长稳 + perf
 python3 run_bench.py --scenario config       # 配置中心（File/Nacos）大配置热更新 + 火焰图
+python3 run_bench.py --scenario config-mysql # MySQL 轮询配置源（需本机 Docker 与 mysql:8.0 镜像）
+python3 run_bench.py --scenario config-etcd  # etcd Watch 配置源（需 etcd 二进制）
+python3 run_bench.py --scenario health       # 1000 实例主动健康检查（TCP/HTTP）
+python3 run_bench.py --scenario eureka       # Eureka 200 服务 × 10 实例轮询与增删感知
+python3 run_bench.py --scenario dns          # DNS 周期解析源基础验证
 python3 run_bench.py --scenario all          # 全量顺序执行
 ```
 
@@ -56,9 +63,12 @@ python3 run_bench.py --scenario all          # 全量顺序执行
 - `--service-count` / `--instances` / `--big-instances`：Nacos 场景规模（默认 500 / 20 / 1000）。
 - `--churn-duration`：每轮上下线持续秒数（默认 10）。
 - `--soak-seconds`：长稳场景秒数（默认 60）。
+- `--soak-rate`：长稳场景上下线速率（默认 150 ops/s）。
 - `--skip-perf` / `--skip-wave` / `--skip-chaos`：跳过对应子阶段。
 - `--skip-config-chaos`：跳过 Nacos 配置中心故障恢复子阶段。
 - `--results-dir`：指定结果目录。
+
+补充说明：`config-mysql` 会自动启动并销毁临时容器 `galax-bench-mysql`（端口 13308）；`config-etcd` 默认使用 `/home/wangle/.cache/galax-bench-etcd/etcd-v3.5.15/etcd-v3.5.15-linux-amd64`，可用环境变量 `GALAX_BENCH_ETCD_DIR` 覆盖。
 
 脚本会自动启动/停止上游，按需重置并启动 Nacos（使用嵌入式存储与 1GB 堆）；运行结束后不会自动停止 Nacos，需要时可用 `NacosServer.stop()` 或 `nacos/bin/shutdown.sh` 停止。
 

@@ -21,7 +21,9 @@ from scenarios_basic import (
 )
 from scenarios_extra import scenario_soak_perf
 from scenarios_config import scenario_config_center
+from scenarios_config_extra import scenario_config_etcd, scenario_config_mysql
 from scenarios_nacos import scenario_nacos_scale
+from scenarios_sources import scenario_dns, scenario_eureka, scenario_health_check
 
 
 def main() -> None:
@@ -38,6 +40,11 @@ def main() -> None:
             "nacos-scale",
             "soak",
             "config",
+            "config-mysql",
+            "config-etcd",
+            "health",
+            "eureka",
+            "dns",
         ],
         help="要执行的场景",
     )
@@ -50,6 +57,7 @@ def main() -> None:
     parser.add_argument("--skip-wave", action="store_true", help="跳过服务增删波次")
     parser.add_argument("--skip-chaos", action="store_true", help="跳过 Nacos 故障恢复")
     parser.add_argument("--soak-seconds", type=float, default=60.0, help="长稳压测时长")
+    parser.add_argument("--soak-rate", type=float, default=150.0, help="长稳压测上下线速率")
     parser.add_argument("--skip-config-chaos", action="store_true", help="跳过 Nacos 配置中心故障恢复")
     args = parser.parse_args()
 
@@ -68,7 +76,7 @@ def main() -> None:
         "scenarios": {},
     }
     scenarios = (
-        ["direct", "static", "lb", "correctness", "nacos-scale", "soak", "config"]
+        ["direct", "static", "lb", "correctness", "nacos-scale", "soak", "config", "health", "eureka", "dns"]
         if args.scenario == "all"
         else [args.scenario]
     )
@@ -90,11 +98,22 @@ def main() -> None:
                     results_dir,
                     with_chaos=not args.skip_config_chaos,
                 )
+            elif name == "config-mysql":
+                summary = scenario_config_mysql(results_dir)
+            elif name == "config-etcd":
+                summary = scenario_config_etcd(results_dir)
+            elif name == "health":
+                summary = scenario_health_check(results_dir)
+            elif name == "eureka":
+                summary = scenario_eureka(results_dir)
+            elif name == "dns":
+                summary = scenario_dns(results_dir)
             elif name == "soak":
                 summary = scenario_soak_perf(
                     results_dir,
                     service_count=min(200, args.service_count),
                     instances_per_service=args.instances,
+                    churn_rate=args.soak_rate,
                     soak_seconds=args.soak_seconds,
                 )
             elif name == "nacos-scale":
