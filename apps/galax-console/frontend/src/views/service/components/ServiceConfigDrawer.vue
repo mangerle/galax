@@ -1,9 +1,12 @@
 <template>
   <!-- 编辑服务级配置抽屉表单 -->
   <AppDrawer
+    ref="drawerRef"
     title="编辑服务级配置"
     :width="480"
     :open="open"
+    :dirty="isDirty"
+    :submitting="submitting"
     @close="emit('close')"
   >
     <a-form :model="formState" layout="vertical" ref="formRef">
@@ -105,7 +108,7 @@
 
     <template #extra>
       <a-space>
-        <a-button @click="emit('close')">取消</a-button>
+        <a-button :disabled="submitting" @click="requestClose">取消</a-button>
         <a-button type="primary" :loading="submitting" @click="handleSubmit">确认</a-button>
       </a-space>
     </template>
@@ -115,6 +118,7 @@
 <script lang="ts" setup>
 import { reactive, ref, watch } from 'vue';
 import AppDrawer from '../../../components/AppDrawer.vue';
+import { useFormDirty } from '../../../composables/useFormDirty';
 import { message } from 'ant-design-vue';
 import { serviceApi } from '../../../api/console';
 import { getErrorMessage } from '../../../utils/request';
@@ -160,6 +164,15 @@ const formState = reactive({
   },
   timeout: createEmptyTimeoutForm() as TimeoutFormModel,
 });
+const drawerRef = ref<InstanceType<typeof AppDrawer> | null>(null);
+const { isDirty, resetBaseline } = useFormDirty(() => ({
+  form: formState,
+  enableTimeout: enableTimeout.value,
+  enableKeepalive: enableKeepalive.value,
+}));
+const requestClose = () => {
+  drawerRef.value?.requestClose();
+};
 
 watch(
   () => [props.open, props.record] as const,
@@ -193,6 +206,7 @@ watch(
     const timeoutState = hydrateTimeoutForm(formState.timeout, record.timeout);
     enableTimeout.value = timeoutState.enabled;
     enableKeepalive.value = timeoutState.keepaliveEnabled;
+    resetBaseline();
   },
   { immediate: true }
 );

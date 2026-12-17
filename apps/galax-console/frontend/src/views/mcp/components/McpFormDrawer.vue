@@ -1,14 +1,16 @@
 <template>
   <AppDrawer
+    ref="drawerRef"
     :title="mode === 'create' ? '添加 MCP 服务' : '编辑 MCP 服务'"
     :width="600"
     :open="visible"
-    :destroy-on-close="true"
+    :dirty="isDirty"
+    :submitting="submitting"
     @close="onClose"
   >
     <template #extra>
       <a-space>
-        <a-button @click="onClose">取消</a-button>
+        <a-button :disabled="submitting" @click="requestClose">取消</a-button>
         <a-button type="primary" :loading="submitting" @click="handleFormSubmit">确定</a-button>
       </a-space>
     </template>
@@ -143,6 +145,7 @@
 <script setup lang="ts">
 import { ref, watch, computed } from 'vue';
 import AppDrawer from '../../../components/AppDrawer.vue';
+import { useFormDirty } from '../../../composables/useFormDirty';
 import { serviceApi } from '../../../api/console';
 import { useUserStore } from '../../../stores/user';
 
@@ -180,6 +183,12 @@ const formState = ref({
   exclude: [] as string[],
   basePath: undefined as string | undefined
 });
+
+const drawerRef = ref<InstanceType<typeof AppDrawer> | null>(null);
+const { isDirty, resetBaseline } = useFormDirty(() => formState.value);
+const requestClose = () => {
+  drawerRef.value?.requestClose();
+};
 
 // 选项列表
 const serviceOptions = ref<{ value: string; label: string }[]>([]);
@@ -250,6 +259,7 @@ watch(() => props.visible, (newVal) => {
         exclude: rec.openapi?.exclude || [],
         basePath: rec.base_path || undefined
       };
+      resetBaseline();
     } else {
       formState.value = {
         name: '',
@@ -265,6 +275,7 @@ watch(() => props.visible, (newVal) => {
         exclude: [],
         basePath: undefined
       };
+      resetBaseline();
     }
   }
 });

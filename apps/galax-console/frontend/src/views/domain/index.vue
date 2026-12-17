@@ -52,9 +52,12 @@
 
     <!-- 创建/编辑域名抽屉-->
     <AppDrawer
+      ref="drawerRef"
       :title="drawerState.isEdit ? '编辑域名' : '创建域名'"
       :width="560"
       :open="drawerState.visible"
+      :dirty="isDirty"
+      :submitting="submitting"
       @close="closeDrawer"
     >
       <a-form :model="formState" ref="formRef" layout="vertical">
@@ -108,7 +111,7 @@
       </a-form>
       <template #extra>
         <a-space>
-          <a-button @click="closeDrawer">取消</a-button>
+          <a-button :disabled="submitting" @click="requestClose">取消</a-button>
           <a-button type="primary" :loading="submitting" @click="handleDrawerSubmit">确认</a-button>
         </a-space>
       </template>
@@ -119,6 +122,7 @@
 <script lang="ts" setup>
 import { onMounted, reactive, ref } from 'vue';
 import AppDrawer from '../../components/AppDrawer.vue';
+import { useFormDirty } from '../../composables/useFormDirty';
 import { message } from 'ant-design-vue';
 import { certificateApi, domainApi } from '../../api/console';
 import { getErrorMessage } from '../../utils/request';
@@ -166,6 +170,11 @@ const formState = reactive({
   certIdentifier: undefined as string | undefined,
   mustHttps: false
 });
+const drawerRef = ref<InstanceType<typeof AppDrawer> | null>(null);
+const { isDirty, resetBaseline } = useFormDirty(() => formState);
+const requestClose = () => {
+  drawerRef.value?.requestClose();
+};
 
 const fetchDomains = async () => {
   loading.value = true;
@@ -205,6 +214,7 @@ const showCreateDrawer = () => {
   formState.protocol = 'http';
   formState.certIdentifier = undefined;
   formState.mustHttps = false;
+  resetBaseline();
 };
 
 const showEditDrawer = (record: any) => {
@@ -216,6 +226,7 @@ const showEditDrawer = (record: any) => {
   formState.protocol = record.https_mode === 'off' ? 'http' : 'https';
   formState.certIdentifier = record.certificate_id || undefined;
   formState.mustHttps = record.https_mode === 'force';
+  resetBaseline();
 };
 
 const closeDrawer = () => {

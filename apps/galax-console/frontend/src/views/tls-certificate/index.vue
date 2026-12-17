@@ -42,9 +42,12 @@
 
     <!-- 创建/编辑证书 Drawer-->
     <AppDrawer
+      ref="drawerRef"
       :title="drawerState.isEdit ? '编辑证书' : '创建证书'"
       :width="560"
       :open="drawerState.visible"
+      :dirty="isDirty"
+      :submitting="submitting"
       @close="closeDrawer"
     >
       <a-form :model="formState" ref="formRef" layout="vertical">
@@ -93,7 +96,7 @@
       </a-form>
       <template #extra>
         <a-space>
-          <a-button @click="closeDrawer">取消</a-button>
+          <a-button :disabled="submitting" @click="requestClose">取消</a-button>
           <a-button type="primary" :loading="submitting" @click="handleDrawerSubmit">确认</a-button>
         </a-space>
       </template>
@@ -104,6 +107,7 @@
 <script lang="ts" setup>
 import { onMounted, reactive, ref } from 'vue';
 import AppDrawer from '../../components/AppDrawer.vue';
+import { useFormDirty } from '../../composables/useFormDirty';
 import { message } from 'ant-design-vue';
 import { certificateApi } from '../../api/console';
 import { getErrorMessage } from '../../utils/request';
@@ -139,6 +143,11 @@ const formState = reactive({
   cert: '',
   key: ''
 });
+const drawerRef = ref<InstanceType<typeof AppDrawer> | null>(null);
+const { isDirty, resetBaseline } = useFormDirty(() => formState);
+const requestClose = () => {
+  drawerRef.value?.requestClose();
+};
 
 // 私钥校验:编辑模式私钥不回显,留空表示保持不变(后端保留原值)。
 // 模板内联函数不支持 TS 类型注解与 Promise 全局解析(vue-tsc 报错),定义在 script 中。
@@ -176,6 +185,7 @@ const showCreateDrawer = () => {
   formState.name = '';
   formState.cert = '';
   formState.key = '';
+  resetBaseline();
 };
 
 const showEditDrawer = (record: any) => {
@@ -187,6 +197,7 @@ const showEditDrawer = (record: any) => {
   // 不再用 Mock PEM 兜底——保存 Mock 数据会把网关 TLS 污染成假证书。
   formState.cert = record.cert || '';
   formState.key = '';
+  resetBaseline();
 };
 
 const closeDrawer = () => {

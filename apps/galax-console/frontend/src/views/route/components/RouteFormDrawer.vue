@@ -1,8 +1,11 @@
 <template>
   <AppDrawer
+    ref="drawerRef"
     :title="isEdit ? '编辑路由' : '创建路由'"
     :width="640"
     :open="open"
+    :dirty="isDirty"
+    :submitting="submitting"
     @close="emit('close')"
   >
     <a-form :model="formState" layout="vertical" ref="formRef">
@@ -296,7 +299,7 @@
 
     <template #extra>
       <a-space>
-        <a-button @click="emit('close')">取消</a-button>
+        <a-button :disabled="submitting" @click="requestClose">取消</a-button>
         <a-button type="primary" :loading="submitting" @click="handleSubmit">确认</a-button>
       </a-space>
     </template>
@@ -308,6 +311,7 @@
 import { computed, reactive, ref, watch } from 'vue';
 import { DeleteOutlined, PlusOutlined } from '@ant-design/icons-vue';
 import AppDrawer from '../../../components/AppDrawer.vue';
+import { useFormDirty } from '../../../composables/useFormDirty';
 import UpstreamTimeoutForm, {
   createEmptyTimeoutForm,
   hydrateTimeoutForm,
@@ -407,6 +411,16 @@ const resetTimeout = () => {
   enableKeepalive.value = state.keepaliveEnabled;
 };
 
+const drawerRef = ref<InstanceType<typeof AppDrawer> | null>(null);
+const { isDirty, resetBaseline } = useFormDirty(() => ({
+  form: formState,
+  enableTimeout: enableTimeout.value,
+  enableKeepalive: enableKeepalive.value,
+}));
+const requestClose = () => {
+  drawerRef.value?.requestClose();
+};
+
 watch(
   () => [props.open, props.isEdit, props.record] as const,
   ([isOpen, isEdit, record]) => {
@@ -431,6 +445,7 @@ watch(
       formState.staticMount = 'root';
       formState.scheme = 'http';
       formState.tls = false;
+      resetBaseline();
       return;
     }
 
@@ -471,6 +486,7 @@ watch(
     formState.directHost = host;
     formState.scheme = record.scheme || 'http';
     formState.tls = !!record.tls;
+    resetBaseline();
   },
   { immediate: true }
 );

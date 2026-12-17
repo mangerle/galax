@@ -1,8 +1,11 @@
 <template>
   <AppDrawer
+    ref="drawerRef"
     :open="open"
     :title="mode === 'add' ? '新增服务来源' : '编辑服务来源'"
     :width="680"
+    :dirty="isDirty"
+    :submitting="submitting"
     @close="emit('close')"
   >
     <a-form layout="vertical" class="discovery-form">
@@ -60,7 +63,7 @@
     <template #footer>
       <div class="drawer-footer">
         <a-space>
-          <a-button @click="emit('close')">取消</a-button>
+          <a-button :disabled="submitting" @click="requestClose">取消</a-button>
           <a-button type="primary" :loading="submitting" @click="handleSubmit">保存配置</a-button>
         </a-space>
       </div>
@@ -71,6 +74,7 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue';
 import AppDrawer from '../../../components/AppDrawer.vue';
+import { useFormDirty } from '../../../composables/useFormDirty';
 import { message } from 'ant-design-vue';
 import {
   CloudServerOutlined,
@@ -106,6 +110,11 @@ const emit = defineEmits<{
 }>();
 
 const formState = ref<DiscoveryFormState>(createEmptyDiscoveryForm());
+const drawerRef = ref<InstanceType<typeof AppDrawer> | null>(null);
+const { isDirty, resetBaseline } = useFormDirty(() => formState.value);
+const requestClose = () => {
+  drawerRef.value?.requestClose();
+};
 
 watch(
   () => [props.open, props.mode, props.record] as const,
@@ -113,9 +122,11 @@ watch(
     if (!isOpen) return;
     if (mode === 'add' || !record) {
       formState.value = createEmptyDiscoveryForm();
+      resetBaseline();
       return;
     }
     formState.value = hydrateDiscoveryForm(record);
+    resetBaseline();
   },
   { immediate: true }
 );

@@ -22,6 +22,7 @@
     "src/utils/configStatus.ts",
     "src/utils/configStatusCoordinator.ts",
     "src/utils/passwordValidation.ts",
+    "src/utils/formSnapshot.ts",
     "src/utils/staticSiteTypes.ts",
     "src/views/static-site/components/staticSiteForm.ts"
   ]

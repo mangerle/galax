@@ -1,8 +1,11 @@
 <template>
   <AppDrawer
+    ref="drawerRef"
     :title="drawerTitle"
     :width="640"
     :open="open"
+    :dirty="isDirty"
+    :submitting="submitting"
     @close="emit('close')"
   >
     <div v-if="plugin" style="margin-bottom: 24px">
@@ -68,7 +71,7 @@
 
     <template #extra>
       <a-space>
-        <a-button @click="emit('close')">取消</a-button>
+        <a-button :disabled="submitting" @click="requestClose">取消</a-button>
         <a-button type="primary" :loading="submitting" @click="handleSubmit">保存配置</a-button>
       </a-space>
     </template>
@@ -82,6 +85,7 @@ import * as jsYaml from 'js-yaml';
 import type { PluginConfigPayload, PluginViewItem } from '../types/console';
 import { resolvePluginFormComponent } from '../views/plugin/registry';
 import AppDrawer from './AppDrawer.vue';
+import { useFormDirty } from '../composables/useFormDirty';
 
 const props = withDefaults(
   defineProps<{
@@ -110,6 +114,11 @@ const formState = reactive({
   priority: 0,
   configYaml: '',
 });
+const drawerRef = ref<InstanceType<typeof AppDrawer> | null>(null);
+const { isDirty, resetBaseline } = useFormDirty(() => formState);
+const requestClose = () => {
+  drawerRef.value?.requestClose();
+};
 
 const defaultPriority = computed(() => (props.scope === 'global' ? -100 : 0));
 
@@ -158,6 +167,7 @@ watch(
     formState.configYaml = plugin.configYaml || '';
     activeTabKey.value = hasForm ? 'form' : 'yaml';
     validateYamlSyntax();
+    resetBaseline();
   },
   { immediate: true }
 );

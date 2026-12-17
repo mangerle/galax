@@ -1,8 +1,11 @@
 <template>
   <AppDrawer
+    ref="drawerRef"
     :open="open"
     :title="mode === 'add' ? '新增静态站点' : '编辑静态站点'"
     :width="740"
+    :dirty="isDirty"
+    :submitting="submitting"
     @close="emit('close')"
   >
     <a-form layout="vertical">
@@ -152,7 +155,7 @@
 
     <template #extra>
       <a-space>
-        <a-button @click="emit('close')">取消</a-button>
+        <a-button :disabled="submitting" @click="requestClose">取消</a-button>
         <a-button type="primary" :loading="submitting" @click="handleSubmit">
           保存配置
         </a-button>
@@ -166,6 +169,7 @@ import { ref, watch } from 'vue';
 import { message } from 'ant-design-vue';
 import { DeleteOutlined, PlusOutlined } from '@ant-design/icons-vue';
 import AppDrawer from '../../../components/AppDrawer.vue';
+import { useFormDirty } from '../../../composables/useFormDirty';
 import type { StaticSiteConfig } from '../../../types/console';
 import {
   PRECOMPRESSED_OPTIONS,
@@ -193,6 +197,11 @@ const emit = defineEmits<{
 }>();
 
 const formState = ref<StaticSiteFormState>(createEmptyStaticSiteForm());
+const drawerRef = ref<InstanceType<typeof AppDrawer> | null>(null);
+const { isDirty, resetBaseline } = useFormDirty(() => formState.value);
+const requestClose = () => {
+  drawerRef.value?.requestClose();
+};
 
 watch(
   () => [props.open, props.mode, props.record] as const,
@@ -200,9 +209,11 @@ watch(
     if (!isOpen) return;
     if (mode === 'add' || !record) {
       formState.value = createEmptyStaticSiteForm();
+      resetBaseline();
       return;
     }
     formState.value = hydrateStaticSiteForm(record);
+    resetBaseline();
   },
   { immediate: true }
 );
