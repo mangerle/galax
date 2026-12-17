@@ -3,8 +3,8 @@
     <!-- 顶部 Header 导航栏 -->
     <a-layout-header class="header">
       <!-- 左侧 Logo 区 (固定宽度 200px 永不折叠，显示 Galax 文本，与侧边栏对齐) -->
-      <div class="logo-area">
-        <BrandLogo />
+      <div class="logo-area" :class="{ collapsed }">
+        <BrandLogo :compact="collapsed" />
       </div>
       
       <div class="right-actions">
@@ -57,10 +57,16 @@
         style="background: #fff; position: relative; height: 100%"
       >
         <!-- 悬浮圆形折叠按钮 (垂直定位下移到第一个菜单项即监控面板的中心点，高还原骑缝吸附) -->
-        <div class="sider-trigger" @click="toggleCollapse">
+        <button
+          type="button"
+          class="sider-trigger"
+          :aria-label="collapsed ? '展开侧边栏' : '收起侧边栏'"
+          :aria-expanded="!collapsed"
+          @click="toggleCollapse"
+        >
           <RightOutlined v-if="collapsed" />
           <LeftOutlined v-else />
-        </div>
+        </button>
 
         <a-menu
           v-model:selectedKeys="selectedKeys"
@@ -145,7 +151,32 @@ const userStore = useUserStore();
 const nodeStore = useNodeStore();
 const configStatusStore = useConfigStatusStore();
 
-const collapsed = ref(false);
+const SIDEBAR_COLLAPSED_STORAGE_KEY = 'galax-console-sidebar-collapsed';
+const NARROW_VIEWPORT_QUERY = '(max-width: 1024px)';
+
+function readStoredCollapsed(): boolean {
+  try {
+    return localStorage.getItem(SIDEBAR_COLLAPSED_STORAGE_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function persistStoredCollapsed(collapsedValue: boolean): void {
+  try {
+    localStorage.setItem(SIDEBAR_COLLAPSED_STORAGE_KEY, collapsedValue ? '1' : '0');
+  } catch {
+    // 隐私模式或存储不可用时仅保留内存状态
+  }
+}
+
+function isNarrowViewport(): boolean {
+  return typeof window !== 'undefined' && window.innerWidth <= 1024;
+}
+
+const storedCollapsed = ref(readStoredCollapsed());
+const collapsed = ref(storedCollapsed.value || isNarrowViewport());
+let viewportQuery: MediaQueryList | null = null;
 let nodeRefreshTimer: ReturnType<typeof setInterval> | null = null;
 let configStatusTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -179,6 +210,10 @@ function handleVisibilityChange() {
   startConfigStatusPolling();
 }
 
+function handleViewportChange(event: MediaQueryListEvent) {
+  collapsed.value = event.matches ? true : storedCollapsed.value;
+}
+
 watch(
   () => nodeStore.selectedNodeId,
   () => {
@@ -194,10 +229,14 @@ onMounted(() => {
   }, 30000);
   startConfigStatusPolling();
   document.addEventListener('visibilitychange', handleVisibilityChange);
+  viewportQuery = window.matchMedia(NARROW_VIEWPORT_QUERY);
+  viewportQuery.addEventListener('change', handleViewportChange);
 });
 
 onUnmounted(() => {
   document.removeEventListener('visibilitychange', handleVisibilityChange);
+  viewportQuery?.removeEventListener('change', handleViewportChange);
+  viewportQuery = null;
   if (nodeRefreshTimer !== null) {
     clearInterval(nodeRefreshTimer);
     nodeRefreshTimer = null;
@@ -207,6 +246,8 @@ onUnmounted(() => {
 
 const toggleCollapse = () => {
   collapsed.value = !collapsed.value;
+  storedCollapsed.value = collapsed.value;
+  persistStoredCollapsed(collapsed.value);
 };
 
 // 使用 computed 实时关联当前路由（详情页优先高亮其归属菜单 activeMenu），确保刷新与跳转时侧边栏高亮完全同步
@@ -276,6 +317,13 @@ const handleMenuClick = async ({ key }: { key: string }) => {
   box-sizing: border-box;
   background: #fff;
   overflow: hidden;
+  transition: width 0.2s ease, padding 0.2s ease;
+}
+
+.logo-area.collapsed {
+  width: 56px;
+  padding: 0;
+  justify-content: center;
 }
 
 /* 骑缝悬浮圆形折叠按钮 (垂直定位移到第一个菜单项即监控面板文字的中心线上，默认呈现暗淡融入效果) */
@@ -285,6 +333,7 @@ const handleMenuClick = async ({ key }: { key: string }) => {
   right: -12px;
   width: 24px;
   height: 24px;
+  padding: 0;
   background: #fff;
   border: 1px solid #e8e8e8;
   border-radius: 50%;
@@ -296,6 +345,12 @@ const handleMenuClick = async ({ key }: { key: string }) => {
   z-index: 101;
   opacity: 0.6; /* 默认状态半透明，稍微暗淡，减少视觉干扰 */
   transition: all 0.25s ease-in-out;
+}
+
+.sider-trigger:focus-visible {
+  opacity: 1;
+  outline: 2px solid #1677ff;
+  outline-offset: 2px;
 }
 
 .sider-trigger :deep(svg) {
