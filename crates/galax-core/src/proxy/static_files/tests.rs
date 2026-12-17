@@ -2,6 +2,10 @@
 
 use super::*;
 use std::collections::BTreeMap;
+use std::path::Path;
+
+use super::open::open_static_file;
+use super::stream::STATIC_CHUNK_SIZE;
 
 use galax_config::{ChangeMask, DiscoveryDiff};
 use galax_model::{
