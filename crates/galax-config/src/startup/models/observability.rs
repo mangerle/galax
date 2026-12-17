@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 pub struct ObservabilityConfig {
     #[serde(default)]
     pub enabled: bool,
-    /// 监听主机地址；默认仅绑定回环 `127.0.0.1`，避免默认把 `/metrics` 与节点内部接口暴露到所有网卡。
+    /// 监听主机地址；默认 `0.0.0.0` 对外提供管理/指标服务，仅需本机访问时可显式配置 `127.0.0.1`。
     #[serde(default = "ObservabilityConfig::default_host")]
     pub host: IpAddr,
     #[serde(default = "ObservabilityConfig::default_port")]
@@ -27,7 +27,7 @@ pub struct ObservabilityConfig {
 
 impl ObservabilityConfig {
     pub fn default_host() -> IpAddr {
-        IpAddr::V4(Ipv4Addr::LOCALHOST)
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
     }
 
     pub fn default_port() -> u16 {

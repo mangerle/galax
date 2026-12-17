@@ -182,7 +182,7 @@ graph TD
 | 字段 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `enabled` | bool | `false` | 是否启用管理端口 |
-| `host` | IpAddr | `127.0.0.1` | 监听主机地址；默认仅回环，跨主机采集时显式配置 `0.0.0.0` |
+| `host` | IpAddr | `0.0.0.0` | 监听主机地址；默认对外监听，仅需本机访问时显式配置 `127.0.0.1` |
 | `port` | u16 | `9000` | 管理端口,必须与 `http.port` / `tls.port` / `console.port` 不同 |
 | `metrics_path` | String | `/metrics` | Prometheus 指标路径 |
 | `live_path` | String | `/live` | liveness 路径 |

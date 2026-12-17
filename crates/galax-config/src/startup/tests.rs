@@ -489,8 +489,8 @@ console:
         yaml_serde::from_str(console_yaml).expect("管理端配置应可反序列化");
     assert_eq!(cfg.console.port, 9001);
     assert!(
-        cfg.console.host.is_loopback(),
-        "管理端默认监听地址必须收敛到回环地址"
+        cfg.console.host.is_unspecified(),
+        "管理端默认监听地址必须为 0.0.0.0 对外监听"
     );
     assert!(cfg.validate().is_ok());
 
@@ -512,8 +512,8 @@ console:
         Some("http://127.0.0.1:9001")
     );
     assert!(
-        gateway.observability.host.is_loopback(),
-        "可观测性端口默认监听地址必须收敛到回环地址"
+        gateway.observability.host.is_unspecified(),
+        "可观测性端口默认监听地址必须为 0.0.0.0 对外监听"
     );
     assert!(
         yaml_serde::from_str::<GatewayConfig>(

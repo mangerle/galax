@@ -28,8 +28,8 @@ log:
     enabled: false
 
 console:
-  # 默认仅监听回环 127.0.0.1；跨主机访问管理端时显式配置 host: "0.0.0.0"
-  # host: "127.0.0.1"
+  # 监听地址，默认 0.0.0.0 对外提供管理端服务；仅需本机访问可显式配置 127.0.0.1
+  # host: "0.0.0.0"
   port: 9001
   # JWT 签名密钥（必填）：base64 编码，解码后须 ≥32 字节；请使用 `openssl rand -base64 32` 生成
   jwt_secret: "change_me_base64_jwt_secret_with_at_least_32_bytes"

@@ -106,9 +106,8 @@ log:
 # 详细说明见 docs/observability_design.md。
 observability:
   enabled: true              # 是否启用管理端口
-  # 默认仅监听回环 127.0.0.1，避免 /metrics 与节点内部接口暴露到所有网卡；
-  # 容器或跨主机采集场景需显式配置 host: "0.0.0.0"
-  # host: "127.0.0.1"
+  # 监听地址，默认 0.0.0.0 对外提供管理/指标服务；仅需本机访问可显式配置 127.0.0.1
+  # host: "0.0.0.0"
   port: 9000                 # 管理端口,必须与业务 port 不同
 
 # 节点向独立管理端注册心跳（可选；管理端服务由 `galax-console` 独立二进制与 configs/console.yaml 提供）。

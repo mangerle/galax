@@ -39,7 +39,7 @@
 | 密码存储 | argon2id PHC 编码字符串 | per-user salt 内含于字符串;salt 公开无害,抗爆破靠 argon2id 代价参数 |
 | 首个管理员建立途径 | 首次启动引导(`setup/init` 接口) | users 为空时进入未初始化状态 |
 | `setup/init` 来源限制 | **不限制**(接受 bind 0.0.0.0 下的抢占窗口) | 见 §6.1 风险标注 |
-| `bind` 字段 | 不新增,监听地址保持固定 `0.0.0.0` | |
+| `host` 字段 | 新增可选监听地址,默认 `0.0.0.0`,可按需显式收敛到 `127.0.0.1` | |
 | 旧 `accounts` 兼容 | **不兼容**,直接删除字段 | 动态配置严格反序列化后，未知 `accounts` 字段会在加载时显式报错 |
 | 用户存储位置 | 独立管理端数据库 `console_users` | 与管理端审计/限流/节点注册共用管理端库，与配置中心完全解耦 |
 | 权限模型 | admin / user 两级 | 第一版不做细粒度资源权限 |
@@ -113,7 +113,11 @@ pub struct AdminConsoleConfig {
     #[serde(default)]
     pub enabled: bool,
 
-    /// 控制台服务监听端口,默认 9001。监听地址固定 "0.0.0.0"。
+    /// 控制台服务监听主机地址,默认 "0.0.0.0"(仅需本机访问时显式配置 "127.0.0.1")。
+    #[serde(default = "AdminConsoleConfig::default_host")]
+    pub host: IpAddr,
+
+    /// 控制台服务监听端口,默认 9001。
     #[serde(default = "AdminConsoleConfig::default_port")]
     pub port: u16,
 

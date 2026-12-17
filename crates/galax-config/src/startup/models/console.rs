@@ -48,7 +48,7 @@ pub struct NodeRegistrationConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConsoleAdminConfig {
-    /// 监听主机地址；默认仅绑定回环 `127.0.0.1`，避免管理端默认暴露到所有网卡。
+    /// 监听主机地址；默认 `0.0.0.0` 对外提供管理端服务，仅需本机访问时可显式配置 `127.0.0.1`。
     #[serde(default = "ConsoleAdminConfig::default_host")]
     pub host: IpAddr,
     #[serde(default = "ConsoleAdminConfig::default_port")]
@@ -68,9 +68,9 @@ pub struct ConsoleAdminConfig {
 }
 
 impl ConsoleAdminConfig {
-    /// 管理端默认监听主机（仅回环）。
+    /// 管理端默认监听主机（对外监听所有网卡）。
     pub fn default_host() -> IpAddr {
-        IpAddr::V4(Ipv4Addr::LOCALHOST)
+        IpAddr::V4(Ipv4Addr::UNSPECIFIED)
     }
 
     /// 管理端默认监听端口。
