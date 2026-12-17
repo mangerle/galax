@@ -26,6 +26,10 @@ const MAX_CONCURRENT_NODE_QUERIES: usize = 16;
 const NODE_LIST_CACHE_TTL: Duration = Duration::from_secs(1);
 /// 运行指标快照短时缓存 TTL：吸收多用户轮询造成的集群指标扇出风暴。
 const METRICS_SNAPSHOT_CACHE_TTL: Duration = Duration::from_secs(2);
+/// 节点配置生效状态快照缓存 TTL：与前端轮询解耦，吸收多用户/多页签的集群状态扇出。
+const CONFIG_STATUS_CACHE_TTL: Duration = Duration::from_secs(2);
+/// 配置状态缓存最大条目数。
+const MAX_CONFIG_STATUS_CACHE_ENTRIES: usize = 256;
 /// 运行指标缓存最大条目数，防止节点大量更替或异常查询导致内存无界增长。
 const MAX_METRICS_CACHE_ENTRIES: usize = 256;
 /// 单次节点运行态 HTTP 响应体读取上限（8MB），防止异常节点返回超大响应撑爆控制台内存。
@@ -37,6 +41,7 @@ const MAX_REMOTE_ERROR_PREVIEW_BYTES: usize = 4 * 1024;
 struct RemoteCache {
     nodes: Option<(Instant, Arc<Vec<NodeRecord>>)>,
     metrics: HashMap<NodeSelector, (Instant, Arc<SystemMetrics>)>,
+    config_status: HashMap<NodeSelector, (Instant, Arc<Vec<NodeConfigApplyStatus>>)>,
 }
 
 #[derive(Clone)]
@@ -49,6 +54,8 @@ pub(crate) struct NodeRuntimeClient {
     nodes_refresh_lock: Arc<tokio::sync::Mutex<()>>,
     /// 按 `NodeSelector` 分组的指标刷新 Singleflight 锁，防止多面板轮询在过期瞬间触发扇出风暴。
     metrics_inflight: Arc<Mutex<HashMap<NodeSelector, Arc<tokio::sync::Mutex<()>>>>>,
+    /// 按 `NodeSelector` 分组的配置状态刷新 Singleflight 锁。
+    config_status_inflight: Arc<Mutex<HashMap<NodeSelector, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 impl NodeRuntimeClient {
@@ -68,6 +75,7 @@ impl NodeRuntimeClient {
             cache: Arc::new(Mutex::new(RemoteCache::default())),
             nodes_refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             metrics_inflight: Arc::new(Mutex::new(HashMap::new())),
+            config_status_inflight: Arc::new(Mutex::new(HashMap::new())),
         })
     }
 
@@ -340,10 +348,61 @@ impl NodeRuntimeClient {
 
     /// 查询目标节点的动态配置发布与生效状态；单节点查询失败以节点级错误返回，
     /// 便于界面同时展示成功节点的状态与失败节点的原因。
+    fn cached_config_status(
+        &self,
+        selector: &NodeSelector,
+    ) -> Option<Arc<Vec<NodeConfigApplyStatus>>> {
+        let guard = self.cache.lock();
+        guard
+            .config_status
+            .get(selector)
+            .and_then(|(captured_at, statuses)| {
+                (captured_at.elapsed() < CONFIG_STATUS_CACHE_TTL).then(|| Arc::clone(statuses))
+            })
+    }
+
+    fn store_config_status(
+        &self,
+        selector: NodeSelector,
+        statuses: Arc<Vec<NodeConfigApplyStatus>>,
+    ) {
+        let mut guard = self.cache.lock();
+        guard
+            .config_status
+            .retain(|_, (captured_at, _)| captured_at.elapsed() < CONFIG_STATUS_CACHE_TTL);
+        if guard.config_status.len() < MAX_CONFIG_STATUS_CACHE_ENTRIES {
+            guard
+                .config_status
+                .insert(selector, (Instant::now(), statuses));
+        }
+    }
+
+    fn config_status_singleflight_lock(
+        &self,
+        selector: &NodeSelector,
+    ) -> Arc<tokio::sync::Mutex<()>> {
+        let mut inflight = self.config_status_inflight.lock();
+        if inflight.len() >= MAX_CONFIG_STATUS_CACHE_ENTRIES && !inflight.contains_key(selector) {
+            inflight.retain(|_, lock| Arc::strong_count(lock) > 1);
+        }
+        inflight
+            .entry(selector.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
     pub(crate) async fn config_apply_status(
         &self,
         selector: &NodeSelector,
     ) -> anyhow::Result<Vec<NodeConfigApplyStatus>> {
+        if let Some(cached) = self.cached_config_status(selector) {
+            return Ok(cached.as_ref().clone());
+        }
+        let lock = self.config_status_singleflight_lock(selector);
+        let _guard = lock.lock().await;
+        if let Some(cached) = self.cached_config_status(selector) {
+            return Ok(cached.as_ref().clone());
+        }
         let nodes = self.resolve_nodes(selector).await?;
         let outcomes = self
             .fetch_many_outcomes::<ConfigApplyStatus>(&nodes, paths::CONFIG_APPLY_STATUS, &[])
@@ -357,7 +416,6 @@ impl NodeRuntimeClient {
                     error: None,
                 }),
                 Err(error) => {
-                    // 状态查询按 4 秒周期轮询，节点级失败以 debug 记录，避免瞬时故障刷屏告警。
                     log::debug!("查询节点 [{}] 配置生效状态失败: {}", node_id, error);
                     results.push(NodeConfigApplyStatus {
                         node_id,
@@ -368,6 +426,7 @@ impl NodeRuntimeClient {
             }
         }
         results.sort_by(|left, right| left.node_id.cmp(&right.node_id));
+        self.store_config_status(selector.clone(), Arc::new(results.clone()));
         Ok(results)
     }
 
@@ -929,6 +988,65 @@ mod tests {
             "集群扇出并发不得超过上限 {}，实际 {}",
             MAX_CONCURRENT_NODE_QUERIES,
             peak.load(Ordering::SeqCst)
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    pub(crate) async fn config_apply_status_caches_and_singleflights_per_selector() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::Duration;
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let route_hits = hits.clone();
+        let app = axum::Router::new().route(
+            paths::CONFIG_APPLY_STATUS,
+            get(move || {
+                let hits = route_hits.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    axum::Json(minimal_status_json())
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("测试节点端口应绑定成功");
+        let addr = listener.local_addr().expect("应能读取监听地址");
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let admin_store = Arc::new(MemoryAdminStore::new());
+        register_node(&admin_store, "node-1", addr.port()).await;
+        let view =
+            NodeRuntimeClient::new(admin_store, String::new().into()).expect("构造远程视图应成功");
+
+        let (first, second) = tokio::join!(
+            view.config_apply_status(&NodeSelector::Latest),
+            view.config_apply_status(&NodeSelector::Latest)
+        );
+        assert_eq!(first.expect("并发查询应成功").len(), 1);
+        assert_eq!(second.expect("并发查询应成功").len(), 1);
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "同选择器并发查询必须由 Singleflight 合并为一次节点扇出"
+        );
+        view.config_apply_status(&NodeSelector::Latest)
+            .await
+            .expect("缓存命中查询应成功");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "TTL 内应命中短时状态缓存");
+
+        view.config_apply_status(&NodeSelector::Node("node-1".to_string()))
+            .await
+            .expect("指定节点查询应成功");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            2,
+            "不同节点选择维度应独立缓存与查询"
         );
 
         server.abort();

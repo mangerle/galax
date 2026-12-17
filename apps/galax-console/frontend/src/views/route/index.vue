@@ -189,6 +189,7 @@ import { onMounted, reactive, ref } from 'vue';
 import { message } from 'ant-design-vue';
 import { RedoOutlined } from '@ant-design/icons-vue';
 import { domainApi, routeApi, serviceApi, staticSiteApi } from '../../api/console';
+import { useConfigStatusStore } from '../../stores/configStatus';
 import { getErrorMessage } from '../../utils/request';
 import { routeDefToView, type RouteDefinitionDto, type RouteView } from '../../utils/routeCodec';
 import type {
@@ -200,6 +201,7 @@ import PluginConfigDrawer from '../../components/PluginConfigDrawer.vue';
 import RouteFormDrawer from './components/RouteFormDrawer.vue';
 import RoutePluginDrawer from './components/RoutePluginDrawer.vue';
 
+const configStatusStore = useConfigStatusStore();
 const loading = ref(false);
 const routeSubmitting = ref(false);
 const rawDataSource = ref<RouteView[]>([]);
@@ -417,6 +419,7 @@ const handleRouteSubmit = async (payload: RouteDefinitionDto) => {
     }
     routeDrawer.visible = false;
     await fetchRoutes();
+    void configStatusStore.refresh();
   } catch (error) {
     message.error(getErrorMessage(error, routeDrawer.isEdit ? '修改路由失败' : '创建路由失败'));
   } finally {
@@ -429,6 +432,7 @@ const handleDelete = async (name: string) => {
     await routeApi.remove(name);
     message.success('删除路由成功');
     await fetchRoutes();
+    void configStatusStore.refresh();
   } catch (error) {
     message.error(getErrorMessage(error, '删除路由失败'));
   }
@@ -466,6 +470,7 @@ const handleRoutePluginConfigSubmit = async (payload: PluginConfigPayload) => {
     message.success(payload.enabled ? '插件配置已保存' : '插件已禁用');
     pluginConfigDrawer.visible = false;
     await fetchRoutePlugins(routeName);
+    void configStatusStore.refresh();
     if (pluginListDrawer.visible) {
       pluginListDrawer.plugins = (await routeApi.listPlugins(routeName)) || [];
     }

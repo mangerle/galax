@@ -70,10 +70,12 @@ import { onMounted, ref } from 'vue';
 import { message } from 'ant-design-vue';
 import { RedoOutlined } from '@ant-design/icons-vue';
 import { staticSiteApi } from '../../api/console';
+import { useConfigStatusStore } from '../../stores/configStatus';
 import { getErrorMessage } from '../../utils/request';
 import type { StaticSiteConfig } from '../../types/console';
 import StaticSiteFormDrawer from './components/StaticSiteFormDrawer.vue';
 
+const configStatusStore = useConfigStatusStore();
 const loading = ref(false);
 const submitting = ref(false);
 const dataSource = ref<StaticSiteConfig[]>([]);
@@ -129,6 +131,7 @@ const handleSubmit = async (payload: StaticSiteConfig) => {
     }
     drawerVisible.value = false;
     await fetchSites();
+    void configStatusStore.refresh();
   } catch (error) {
     message.error(getErrorMessage(error, '保存静态站点失败'));
   } finally {
@@ -141,6 +144,7 @@ const handleDelete = async (id: string) => {
     await staticSiteApi.remove(id);
     message.success('删除静态站点成功');
     await fetchSites();
+    void configStatusStore.refresh();
   } catch (error) {
     message.error(getErrorMessage(error, '删除静态站点失败'));
   }

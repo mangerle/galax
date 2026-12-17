@@ -146,11 +146,35 @@ const collapsed = ref(false);
 let nodeRefreshTimer: ReturnType<typeof setInterval> | null = null;
 let configStatusTimer: ReturnType<typeof setInterval> | null = null;
 
-const CONFIG_STATUS_POLL_INTERVAL_MS = 4000;
+const CONFIG_STATUS_POLL_INTERVAL_MS = 10000;
 
 const routeViewKey = computed(
   () => `${route.fullPath}::${nodeStore.selectedNodeId}`
 );
+
+function stopConfigStatusPolling() {
+  if (configStatusTimer !== null) {
+    clearInterval(configStatusTimer);
+    configStatusTimer = null;
+  }
+}
+
+function startConfigStatusPolling() {
+  stopConfigStatusPolling();
+  if (document.hidden) return;
+  configStatusTimer = setInterval(() => {
+    void configStatusStore.refresh();
+  }, CONFIG_STATUS_POLL_INTERVAL_MS);
+}
+
+function handleVisibilityChange() {
+  if (document.hidden) {
+    stopConfigStatusPolling();
+    return;
+  }
+  void configStatusStore.refresh();
+  startConfigStatusPolling();
+}
 
 watch(
   () => nodeStore.selectedNodeId,
@@ -165,20 +189,17 @@ onMounted(() => {
   nodeRefreshTimer = setInterval(() => {
     void nodeStore.fetchNodes();
   }, 30000);
-  configStatusTimer = setInterval(() => {
-    void configStatusStore.refresh();
-  }, CONFIG_STATUS_POLL_INTERVAL_MS);
+  startConfigStatusPolling();
+  document.addEventListener('visibilitychange', handleVisibilityChange);
 });
 
 onUnmounted(() => {
+  document.removeEventListener('visibilitychange', handleVisibilityChange);
   if (nodeRefreshTimer !== null) {
     clearInterval(nodeRefreshTimer);
     nodeRefreshTimer = null;
   }
-  if (configStatusTimer !== null) {
-    clearInterval(configStatusTimer);
-    configStatusTimer = null;
-  }
+  stopConfigStatusPolling();
 });
 
 const toggleCollapse = () => {
