@@ -12,8 +12,8 @@
 //!   失败原因与最后成功代际 -> 修复后自动收敛”的 Fail-Closed 闭环。
 //!
 //! 运行：`cargo test -p galax --test static_site_conformance -- --nocapture`
-//! 环境缺少 `nginx` 可执行文件时打印跳过原因并直接返回，避免在无 Nginx 的开发/CI
-//! 环境中误报失败。
+//! 环境缺少 `nginx` 可执行文件时打印跳过原因并直接返回，避免在无 Nginx 的开发环境中
+//! 误报失败；CI 可通过 `REQUIRE_NGINX_CONFORMANCE=1` 强制要求存在 Nginx，缺失时直接失败。
 
 #[path = "static_site_conformance/matrix.rs"]
 mod matrix;
@@ -23,7 +23,7 @@ mod scenarios;
 mod support;
 
 use scenarios::{run_async_semantics, run_matrix, run_publish_status_scenario};
-use support::{find_nginx, spawn_services};
+use support::{find_nginx, require_nginx_conformance, spawn_services};
 
 /// 校验 `docs/static_site_semantics_matrix.md` 与可执行语义矩阵用例 ID 保持一一对应。
 #[test]
@@ -63,6 +63,10 @@ fn semantic_matrix_doc_matches_executable_matrix_ids() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn static_site_semantics_matrix_matches_real_nginx_and_apply_status() {
     let Some(nginx_bin) = find_nginx() else {
+        assert!(
+            !require_nginx_conformance(),
+            "REQUIRE_NGINX_CONFORMANCE 已启用但未找到 nginx 可执行文件（可通过 NGINX_BIN 指定路径）"
+        );
         eprintln!("跳过静态站点 Nginx 差分测试：未找到 nginx 可执行文件（可通过 NGINX_BIN 指定）");
         return;
     };

@@ -112,6 +112,12 @@ fn free_port() -> u16 {
     listener.local_addr().expect("读取随机端口失败").port()
 }
 
+/// 是否强制要求执行真实 Nginx 差分（CI 设置 `REQUIRE_NGINX_CONFORMANCE=1`）。
+pub(crate) fn require_nginx_conformance() -> bool {
+    std::env::var("REQUIRE_NGINX_CONFORMANCE")
+        .is_ok_and(|value| matches!(value.trim(), "1") || value.trim().eq_ignore_ascii_case("true"))
+}
+
 pub(crate) fn find_nginx() -> Option<String> {
     if let Ok(bin) = std::env::var("NGINX_BIN")
         && !bin.trim().is_empty()

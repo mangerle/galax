@@ -10,10 +10,14 @@
 ```bash
 # 要求系统存在 nginx 可执行文件（或通过 NGINX_BIN 指定路径）
 cargo test -p galax --test static_site_conformance -- --nocapture
+
+# CI 强制门禁：缺失 nginx 时直接失败而不是跳过
+REQUIRE_NGINX_CONFORMANCE=1 cargo test -p galax --test static_site_conformance -- --nocapture
 ```
 
-环境未安装 Nginx 时测试会打印跳过原因并直接通过；安装 Nginx 后将执行全部一致性用例、
-显式差异用例、动态条件请求检查与发布状态端到端场景。
+开发环境未安装 Nginx 且未设置 `REQUIRE_NGINX_CONFORMANCE` 时测试会打印跳过原因并直接
+通过；CI 设置 `REQUIRE_NGINX_CONFORMANCE=1` 后必须真实执行，安装 Nginx 后将执行全部
+一致性用例、显式差异用例、动态条件请求检查与发布状态端到端场景。
 
 ## 1. 路径挂载语义决策表（Root vs Alias）
 

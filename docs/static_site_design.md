@@ -243,7 +243,9 @@ request_filter
 - 显式差异用例锁住有意设计取舍（裸前缀 alias 行为、SPA 缺失 `.js` 严格 404、多区间
   Range 返回 200、编码穿越 400 vs 404、符号链接逃逸阻断 404 vs Nginx 200、405 Allow 头）；
 - 端到端发布状态场景验证坏配置 Fail-Closed、`/health` 暴露结构化失败原因与最后成功代际、
-  修复后自动收敛。
+  修复后自动收敛；
+- 开发环境缺失 Nginx 时允许跳过并打印原因，CI 设置 `REQUIRE_NGINX_CONFORMANCE=1` 后
+  缺失 Nginx 直接判定失败，避免差分门禁静默失效。
 
 ## 4. 安全模型
 
