@@ -14,6 +14,7 @@ mod stream;
 #[cfg(test)]
 mod tests;
 
+use std::path::Path;
 use std::sync::Arc;
 
 use http::header::HeaderValue;
@@ -44,6 +45,22 @@ struct NegotiatedRange {
     content_length: u64,
     range_header: Option<String>,
     start_offset: u64,
+}
+
+/// 单次文件体写回的站点上下文（收敛站点标识、路径、长度与偏移参数）。
+#[derive(Clone, Copy)]
+struct FileWriteSpec<'a> {
+    site_id: &'a str,
+    serve_path: &'a Path,
+    content_length: u64,
+    start_offset: u64,
+}
+
+/// 已构建响应头与文件体载荷的统一写回计划。
+struct FileWritePlan<'a> {
+    spec: FileWriteSpec<'a>,
+    header: pingora::http::ResponseHeader,
+    payload: FilePayload,
 }
 
 /// 静态资源请求入口（在路由前置插件链执行之后调用）。
@@ -212,29 +229,22 @@ async fn respond_not_found_outcome(
         return respond_file_not_found(session, ctx).await;
     };
     let header = build_not_found_file_header(site, &not_found)?;
-    let content_length = not_found.stat.len();
-    let is_head = session.req_header().method == http::Method::HEAD;
-    if is_head || content_length == 0 {
-        return write_static_header(session, ctx, header, true).await;
-    }
-    write_static_header(session, ctx, header, false).await?;
-    match not_found.payload {
-        FilePayload::Inlined(bytes) => {
-            write_inlined_body(session, ctx, bytes, site.id(), &not_found.path).await
-        }
-        FilePayload::Stream(file) => {
-            let async_file = tokio::fs::File::from_std(file);
-            stream_with_error_log(
-                session,
-                ctx,
-                async_file,
-                content_length,
-                site.id(),
-                &not_found.path,
-            )
-            .await
-        }
-    }
+    let spec = FileWriteSpec {
+        site_id: site.id(),
+        serve_path: &not_found.path,
+        content_length: not_found.stat.len(),
+        start_offset: 0,
+    };
+    write_file_response(
+        session,
+        ctx,
+        FileWritePlan {
+            spec,
+            header,
+            payload: not_found.payload,
+        },
+    )
+    .await
 }
 
 /// 对已打开的普通文件执行条件协商、Range 求值与写回（小文件直读零拷贝或大文件分块流式）。
@@ -269,49 +279,100 @@ async fn serve_opened_file(
     header_spec.status = negotiated.status;
     header_spec.content_length = negotiated.content_length;
     header_spec.range_header = negotiated.range_header.as_deref();
+    let header = build_file_header(&header_spec)?;
+    let spec = FileWriteSpec {
+        site_id: site.id(),
+        serve_path: opened.representation.serve_path(),
+        content_length: negotiated.content_length,
+        start_offset: negotiated.start_offset,
+    };
+    write_file_response(
+        session,
+        ctx,
+        FileWritePlan {
+            spec,
+            header,
+            payload: opened.payload,
+        },
+    )
+    .await
+}
 
+/// 统一写回文件响应：处理 HEAD/零长、按偏移切片或定位流式文件，并分派内联/流式写回。
+async fn write_file_response(
+    session: &mut Session,
+    ctx: &mut ProxyCtx,
+    plan: FileWritePlan<'_>,
+) -> pingora::Result<()> {
+    let FileWritePlan {
+        spec,
+        header,
+        payload,
+    } = plan;
     let is_head = session.req_header().method == http::Method::HEAD;
-    if is_head || negotiated.content_length == 0 {
-        let header = build_file_header(&header_spec)?;
+    if is_head || spec.content_length == 0 {
         return write_static_header(session, ctx, header, true).await;
     }
-
-    let serve_path = opened.representation.serve_path().to_path_buf();
-    match opened.payload {
+    match payload {
         FilePayload::Inlined(bytes) => {
-            let header = build_file_header(&header_spec)?;
+            let body = slice_inlined_payload(session, ctx, bytes, spec).await?;
+            let Some(body) = body else {
+                return Ok(());
+            };
             write_static_header(session, ctx, header, false).await?;
-            write_inlined_body(session, ctx, bytes, site.id(), &serve_path).await
+            write_inlined_body(session, ctx, body, spec).await
         }
         FilePayload::Stream(file) => {
             let mut async_file = tokio::fs::File::from_std(file);
-            if negotiated.start_offset > 0
+            if spec.start_offset > 0
                 && let Err(error) = async_file
-                    .seek(std::io::SeekFrom::Start(negotiated.start_offset))
+                    .seek(std::io::SeekFrom::Start(spec.start_offset))
                     .await
             {
                 warn!(
                     "静态站点 [{}] 定位文件 [{}] 偏移 {} 失败: {}",
-                    site.id(),
-                    serve_path.display(),
-                    negotiated.start_offset,
+                    spec.site_id,
+                    spec.serve_path.display(),
+                    spec.start_offset,
                     error
                 );
                 return respond_internal_error(session, ctx).await;
             }
-            let header = build_file_header(&header_spec)?;
             write_static_header(session, ctx, header, false).await?;
-            stream_with_error_log(
-                session,
-                ctx,
-                async_file,
-                negotiated.content_length,
-                site.id(),
-                &serve_path,
-            )
-            .await
+            stream_with_error_log(session, ctx, async_file, spec).await
         }
     }
+}
+
+/// 从阻塞阶段预读的小文件字节块中按 Range 偏移切出待写响应体。
+async fn slice_inlined_payload(
+    session: &mut Session,
+    ctx: &mut ProxyCtx,
+    bytes: bytes::Bytes,
+    spec: FileWriteSpec<'_>,
+) -> pingora::Result<Option<bytes::Bytes>> {
+    let Ok(start) = usize::try_from(spec.start_offset) else {
+        return respond_internal_error(session, ctx).await.map(|_| None);
+    };
+    let Ok(length) = usize::try_from(spec.content_length) else {
+        return respond_internal_error(session, ctx).await.map(|_| None);
+    };
+    let Some(end) = start.checked_add(length) else {
+        return respond_internal_error(session, ctx).await.map(|_| None);
+    };
+    if end > bytes.len() {
+        warn!(
+            "静态站点 [{}] 预读文件 [{}] 长度 {} 小于待写响应区间 [{}, {})",
+            spec.site_id,
+            spec.serve_path.display(),
+            bytes.len(),
+            start,
+            end
+        );
+        respond_internal_error(session, ctx).await?;
+        return Ok(None);
+    }
+    Ok(Some(bytes.slice(start..end)))
 }
 
 /// 评估 Range / If-Range；越界时直接写回 416 并返回 `None`。
@@ -350,15 +411,14 @@ async fn write_inlined_body(
     session: &mut Session,
     ctx: &mut ProxyCtx,
     body: bytes::Bytes,
-    site_id: &str,
-    serve_path: &std::path::Path,
+    spec: FileWriteSpec<'_>,
 ) -> pingora::Result<()> {
     if let Err(error) = session.write_response_body(Some(body), true).await {
         ctx.local_response_stream_failed = true;
         warn!(
             "静态站点 [{}] 写回文件 [{}] 响应体失败: {}",
-            site_id,
-            serve_path.display(),
+            spec.site_id,
+            spec.serve_path.display(),
             error
         );
         return Err(error);
@@ -371,16 +431,14 @@ async fn stream_with_error_log(
     session: &mut Session,
     ctx: &mut ProxyCtx,
     file: tokio::fs::File,
-    content_length: u64,
-    site_id: &str,
-    serve_path: &std::path::Path,
+    spec: FileWriteSpec<'_>,
 ) -> pingora::Result<()> {
-    if let Err(error) = stream_file_body(session, file, content_length).await {
+    if let Err(error) = stream_file_body(session, file, spec.content_length).await {
         ctx.local_response_stream_failed = true;
         warn!(
             "静态站点 [{}] 流式写回文件 [{}] 失败: {}",
-            site_id,
-            serve_path.display(),
+            spec.site_id,
+            spec.serve_path.display(),
             error
         );
         return Err(error);
