@@ -4,6 +4,12 @@ import {
   buildStaticSitePayload,
   createEmptyStaticSiteForm,
   hydrateStaticSiteForm,
+  validateStaticSiteCacheRules,
+  validateStaticSiteHeaderRows,
+  validateStaticSiteId,
+  validateStaticSiteIndex,
+  validateStaticSiteNotFound,
+  validateStaticSiteRoot,
   type StaticSiteFormState,
 } from '../src/views/static-site/components/staticSiteForm.ts';
 
@@ -112,5 +118,34 @@ describe('staticSiteForm 纯表单契约测试', () => {
     const headerResult = buildStaticSitePayload(missingHeaderName);
     assert.equal(headerResult.ok, false);
     if (!headerResult.ok) assert.match(headerResult.warning, /响应头的名称不能为空/);
+  });
+});
+
+describe('staticSiteForm 字段级校验器测试', () => {
+  it('基础字段校验规则与窗口提交校验保持一致', () => {
+    assert.equal(validateStaticSiteId('web-1'), null);
+    assert.equal(validateStaticSiteId('  '), '请输入站点 ID');
+    assert.match(validateStaticSiteId('bad/id') ?? '', /站点 ID 仅支持/);
+
+    assert.equal(validateStaticSiteRoot('/data/a'), null);
+    assert.equal(validateStaticSiteRoot(' / '), '站点根目录不能是文件系统根目录 /');
+
+    assert.equal(validateStaticSiteIndex('index.html'), null);
+    assert.match(validateStaticSiteIndex('/index.html') ?? '', /相对站点根目录/);
+    assert.equal(validateStaticSiteNotFound(''), null);
+    assert.match(validateStaticSiteNotFound('a//b') ?? '', /不得包含空路径段/);
+  });
+
+  it('缓存规则与响应头行校验返回首个错误', () => {
+    assert.equal(validateStaticSiteCacheRules([{ prefix: '', value: '' }]), null);
+    assert.match(
+      validateStaticSiteCacheRules([{ prefix: 'assets/', value: ' ' }]) ?? '',
+      /Cache-Control 值不能为空/
+    );
+    assert.equal(validateStaticSiteHeaderRows([{ name: '', value: '' }]), null);
+    assert.match(
+      validateStaticSiteHeaderRows([{ name: '', value: '1' }]) ?? '',
+      /响应头.*名称不能为空/
+    );
   });
 });

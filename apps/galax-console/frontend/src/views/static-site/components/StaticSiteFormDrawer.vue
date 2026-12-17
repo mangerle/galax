@@ -8,8 +8,15 @@
     :submitting="submitting"
     @close="emit('close')"
   >
-    <a-form layout="vertical">
+    <a-form
+      ref="formRef"
+      :model="formState"
+      :rules="formRules"
+      layout="vertical"
+      scroll-to-first-error
+    >
       <a-form-item
+        name="id"
         label="站点 ID"
         required
         tooltip="路由通过 static://<站点 ID> 引用该站点，创建后不可修改"
@@ -22,6 +29,7 @@
       </a-form-item>
 
       <a-form-item
+        name="root"
         label="站点根目录 (root)"
         required
         tooltip="磁盘目录路径，相对路径按网关进程当前工作目录解析；发布新版本时修改 root 并保存即可热切换；不得为文件系统根目录 /"
@@ -34,12 +42,13 @@
 
       <a-row :gutter="16">
         <a-col :xs="24" :sm="12">
-          <a-form-item label="默认首页文件 (index)" required>
+          <a-form-item name="index" label="默认首页文件 (index)" required>
             <a-input v-model:value="formState.index" placeholder="index.html" />
           </a-form-item>
         </a-col>
         <a-col :xs="24" :sm="12">
           <a-form-item
+            name="notFound"
             label="自定义 404 页面 (可选)"
             tooltip="相对于站点根目录的文件路径；留空时返回标准 JSON 404 响应"
           >
@@ -66,6 +75,7 @@
       </a-form-item>
 
       <a-form-item
+        name="cacheRules"
         label="Cache-Control 规则 (cache_control)"
         tooltip="按请求路径（不含前导斜杠）前缀匹配，首个命中生效；空前缀可作为兜底规则匹配全部文件"
       >
@@ -117,6 +127,7 @@
       </a-form-item>
 
       <a-form-item
+        name="headerRows"
         label="附加响应头 (headers)"
         tooltip="为所有静态响应附加自定义响应头；Content-Length/Content-Type/ETag/Cache-Control 等框架控制头禁止覆盖"
       >
@@ -188,6 +199,14 @@ import {
   buildStaticSitePayload,
   createEmptyStaticSiteForm,
   hydrateStaticSiteForm,
+  validateStaticSiteCacheRules,
+  validateStaticSiteHeaderRows,
+  validateStaticSiteId,
+  validateStaticSiteIndex,
+  validateStaticSiteNotFound,
+  validateStaticSiteRoot,
+  type CacheRuleRow,
+  type HeaderRow,
   type StaticSiteFormState,
 } from './staticSiteForm';
 
@@ -208,7 +227,54 @@ const emit = defineEmits<{
   (e: 'submit', payload: StaticSiteConfig): void;
 }>();
 
+const formRef = ref();
 const formState = ref<StaticSiteFormState>(createEmptyStaticSiteForm());
+const toRuleResult = (error: string | null) =>
+  error ? Promise.reject(new Error(error)) : Promise.resolve();
+const formRules = {
+  id: [
+    {
+      trigger: 'blur',
+      validator: (_rule: unknown, value?: string) =>
+        toRuleResult(validateStaticSiteId(value ?? '')),
+    },
+  ],
+  root: [
+    {
+      trigger: 'blur',
+      validator: (_rule: unknown, value?: string) =>
+        toRuleResult(validateStaticSiteRoot(value ?? '')),
+    },
+  ],
+  index: [
+    {
+      trigger: 'blur',
+      validator: (_rule: unknown, value?: string) =>
+        toRuleResult(validateStaticSiteIndex(value ?? '')),
+    },
+  ],
+  notFound: [
+    {
+      trigger: 'blur',
+      validator: (_rule: unknown, value?: string) =>
+        toRuleResult(validateStaticSiteNotFound(value ?? '')),
+    },
+  ],
+  cacheRules: [
+    {
+      trigger: 'change',
+      validator: (_rule: unknown, value?: CacheRuleRow[]) =>
+        toRuleResult(validateStaticSiteCacheRules(value ?? [])),
+    },
+  ],
+  headerRows: [
+    {
+      trigger: 'change',
+      validator: (_rule: unknown, value?: HeaderRow[]) =>
+        toRuleResult(validateStaticSiteHeaderRows(value ?? [])),
+    },
+  ],
+};
 const drawerRef = ref<InstanceType<typeof AppDrawer> | null>(null);
 const { isDirty, resetBaseline } = useFormDirty(() => formState.value);
 const requestClose = () => {
@@ -230,7 +296,12 @@ watch(
   { immediate: true }
 );
 
-const handleSubmit = () => {
+const handleSubmit = async () => {
+  try {
+    await formRef.value.validate();
+  } catch {
+    return;
+  }
   const result = buildStaticSitePayload(formState.value);
   if (!result.ok) {
     message.warning(result.warning);

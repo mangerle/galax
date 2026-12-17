@@ -87,40 +87,92 @@ function validateRelativePath(label: string, value: string): string | null {
   return null;
 }
 
-function buildCacheRules(
-  rows: CacheRuleRow[]
-): { rules: StaticCacheRule[] } | { error: string } {
-  const rules: StaticCacheRule[] = [];
+/** 校验站点 ID：必填且仅允许字母、数字、下划线、中划线与点。 */
+export function validateStaticSiteId(value: string): string | null {
+  const id = value.trim();
+  if (!id) return '请输入站点 ID';
+  if (!/^[A-Za-z0-9_.-]+$/.test(id)) {
+    return '站点 ID 仅支持字母、数字、下划线、中划线和点';
+  }
+  return null;
+}
+
+/** 校验站点根目录：必填且不能为文件系统根目录 /。 */
+export function validateStaticSiteRoot(value: string): string | null {
+  const root = value.trim();
+  if (!root) return '请输入站点根目录';
+  if (root === '/') return '站点根目录不能是文件系统根目录 /';
+  return null;
+}
+
+/** 校验默认首页相对路径。 */
+export function validateStaticSiteIndex(value: string): string | null {
+  return validateRelativePath('默认首页文件', value);
+}
+
+/** 校验可选的自定义 404 相对路径，空值视为未配置。 */
+export function validateStaticSiteNotFound(value: string): string | null {
+  const notFound = value.trim();
+  if (!notFound) return null;
+  return validateRelativePath('自定义 404 页面', notFound);
+}
+
+/** 校验缓存规则编辑行，跳过完全空白的占位行。 */
+export function validateStaticSiteCacheRules(rows: CacheRuleRow[]): string | null {
   for (let index = 0; index < rows.length; index += 1) {
     const prefix = rows[index].prefix.trim();
     const value = rows[index].value.trim();
     if (!prefix && !value) continue;
     if (!value) {
-      return { error: `第 ${index + 1} 条缓存规则的 Cache-Control 值不能为空` };
+      return `第 ${index + 1} 条缓存规则的 Cache-Control 值不能为空`;
     }
     const badPrefix =
       prefix.startsWith('/') ||
       prefix.includes('\\') ||
       prefix.split('/').some((segment) => segment === '.' || segment === '..');
     if (badPrefix) {
-      return {
-        error: `第 ${index + 1} 条缓存规则的路径前缀必须以相对路径书写，不得以 / 开头或包含点段`,
-      };
+      return `第 ${index + 1} 条缓存规则的路径前缀必须以相对路径书写，不得以 / 开头或包含点段`;
     }
+  }
+  return null;
+}
+
+/** 校验附加响应头编辑行，跳过完全空白的占位行。 */
+export function validateStaticSiteHeaderRows(rows: HeaderRow[]): string | null {
+  for (let index = 0; index < rows.length; index += 1) {
+    const name = rows[index].name.trim();
+    const value = rows[index].value.trim();
+    if (!name && !value) continue;
+    if (!name) {
+      return `第 ${index + 1} 条响应头的名称不能为空`;
+    }
+  }
+  return null;
+}
+
+function buildCacheRules(
+  rows: CacheRuleRow[]
+): { rules: StaticCacheRule[] } | { error: string } {
+  const error = validateStaticSiteCacheRules(rows);
+  if (error) return { error };
+  const rules: StaticCacheRule[] = [];
+  for (const row of rows) {
+    const prefix = row.prefix.trim();
+    const value = row.value.trim();
+    if (!prefix && !value) continue;
     rules.push({ prefix, value });
   }
   return { rules };
 }
 
 function buildHeaders(rows: HeaderRow[]): { headers: Record<string, string> } | { error: string } {
+  const error = validateStaticSiteHeaderRows(rows);
+  if (error) return { error };
   const headers: Record<string, string> = {};
-  for (let index = 0; index < rows.length; index += 1) {
-    const name = rows[index].name.trim();
-    const value = rows[index].value.trim();
+  for (const row of rows) {
+    const name = row.name.trim();
+    const value = row.value.trim();
     if (!name && !value) continue;
-    if (!name) {
-      return { error: `第 ${index + 1} 条响应头的名称不能为空` };
-    }
     headers[name] = value;
   }
   return { headers };
@@ -136,22 +188,22 @@ interface ValidatedBasicFields {
 function validateBasicFields(
   state: StaticSiteFormState
 ): { fields: ValidatedBasicFields } | { warning: string } {
-  const id = state.id.trim();
-  if (!id) return { warning: '请输入站点 ID' };
-  if (!/^[A-Za-z0-9_.-]+$/.test(id)) {
-    return { warning: '站点 ID 仅支持字母、数字、下划线、中划线和点' };
-  }
-  const root = state.root.trim();
-  if (!root) return { warning: '请输入站点根目录' };
-  if (root === '/') return { warning: '站点根目录不能是文件系统根目录 /' };
-  const indexError = validateRelativePath('默认首页文件', state.index);
+  const idError = validateStaticSiteId(state.id);
+  if (idError) return { warning: idError };
+  const rootError = validateStaticSiteRoot(state.root);
+  if (rootError) return { warning: rootError };
+  const indexError = validateStaticSiteIndex(state.index);
   if (indexError) return { warning: indexError };
-  const notFound = state.notFound.trim();
-  if (notFound) {
-    const notFoundError = validateRelativePath('自定义 404 页面', notFound);
-    if (notFoundError) return { warning: notFoundError };
-  }
-  return { fields: { id, root, index: state.index.trim(), notFound } };
+  const notFoundError = validateStaticSiteNotFound(state.notFound);
+  if (notFoundError) return { warning: notFoundError };
+  return {
+    fields: {
+      id: state.id.trim(),
+      root: state.root.trim(),
+      index: state.index.trim(),
+      notFound: state.notFound.trim(),
+    },
+  };
 }
 
 /** 校验表单状态并构建后端静态站点配置载荷。 */
