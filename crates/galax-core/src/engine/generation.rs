@@ -47,6 +47,18 @@ pub struct CompiledLbBinding {
     pub policy: LbPolicy,
 }
 
+/// 静态资源路由在编译期固化的执行目标。
+///
+/// 将站点运行视图与 `alias` 挂载前缀裁剪段数收敛为同一可选结构，使
+/// “静态执行器必有站点、仅 alias 语义存在裁剪段数”成为编译期不变式。
+#[derive(Clone)]
+pub struct CompiledStaticTarget {
+    /// 静态站点运行期视图（已 canonicalize 与预编译响应头/缓存规则）。
+    pub(crate) site: Arc<StaticSiteRuntime>,
+    /// `alias` 语义下裁剪路径前缀段数；`root` 语义为 `None`。
+    pub(crate) alias_segments: Option<usize>,
+}
+
 /// 单个路由的编译期执行载荷（仅含路由自身属性，与服务级策略和 LB 实例解耦）。
 ///
 /// 通过将 `peer_policy` 与 `lb` 移出路由树、放入按服务索引的 [`ServiceRuntimePolicy`]，
@@ -63,10 +75,8 @@ pub struct CompiledRoute {
     /// 显式配置了 `route.timeout` 的路由在 [`PolicySnapshot::route_timeout_policies`]
     /// 中的预合并超时槽位，避免在数据面现场重算四级超时。
     pub timeout_slot: Option<u32>,
-    /// `static://` 路由引用的静态站点运行期视图；非静态路由为 `None`。
-    pub(crate) static_site: Option<Arc<StaticSiteRuntime>>,
-    /// 静态路由 `alias` 挂载语义需裁剪的路径前缀段数；`root` 语义或非静态路由为 `None`。
-    pub(crate) static_alias_segments: Option<usize>,
+    /// `static://` 路由编译期目标；非静态路由为 `None`。
+    pub(crate) static_target: Option<CompiledStaticTarget>,
     pub metrics: RouteMetricCache,
 }
 

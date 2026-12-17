@@ -130,7 +130,12 @@ impl ProxyEngine {
             route.id, route.uri
         );
 
-        if entry.payload.static_alias_segments.is_some()
+        let static_alias_segments = entry
+            .payload
+            .static_target
+            .as_ref()
+            .and_then(|target| target.alias_segments);
+        if static_alias_segments.is_some()
             || route.strip_prefix.is_some()
             || route.strip_index.is_some()
         {
@@ -138,7 +143,7 @@ impl ProxyEngine {
                 session,
                 ctx,
                 route,
-                entry.payload.static_alias_segments,
+                static_alias_segments,
                 entry.payload.plugins.needs_original_path(),
             )?;
         }

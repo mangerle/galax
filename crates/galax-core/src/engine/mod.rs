@@ -36,7 +36,9 @@ pub(crate) use builder::{
     PluginInstanceCache, PrefetchedOpenapi, SelectiveRebuildParams, build_dynamic_routes,
     try_build_state, try_rebuild_state_selective,
 };
-pub use generation::{CompiledDirectTarget, CompiledLbBinding, CompiledRoute, RouteExecutor};
+pub use generation::{
+    CompiledDirectTarget, CompiledLbBinding, CompiledRoute, CompiledStaticTarget, RouteExecutor,
+};
 pub(crate) use generation::{
     ControlConfigSnapshot, DefaultPeerPolicies, GatewayGeneration, GatewayGenerationRuntime,
     GenerationParts, GenerationPatch, MCP_ROUTE_ID, PolicySnapshot, ProtocolPeerPolicies,

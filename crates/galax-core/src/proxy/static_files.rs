@@ -1,7 +1,7 @@
 //! 静态资源站点请求执行器。
 //!
 //! # 设计原理（Why）
-//! 路由目标 `static://<site-id>` 在匹配阶段已固化到 `CompiledRoute.static_site`，请求在
+//! 路由目标 `static://<site-id>` 在匹配阶段已固化到 `CompiledRoute.static_target`，请求在
 //! 前置插件链放行后进入本执行器直接读取本地文件并流式写回，不经过网络上游。所有文件
 //! 路径必须先经过全局 URI 规范化（编码穿越拦截），再经过本模块的隐藏路径拒绝、root
 //! canonical 前缀校验与符号链接逃逸防护；大文件按固定块大小流式写出，绝不整文件入内存。
@@ -49,10 +49,18 @@ enum PathParseOutcome {
     NotFound,
 }
 
+/// 解析阶段文件系统条目类型（完整元数据在受限打开后从文件描述符读取）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FsEntryKind {
+    File,
+    Directory,
+    Other,
+}
+
 /// 已确认落在站点 root 内的文件系统条目。
 struct ResolvedFs {
     path: PathBuf,
-    metadata: std::fs::Metadata,
+    kind: FsEntryKind,
 }
 
 /// 最终响应的文件表示（可能为预压缩变体）。
@@ -120,7 +128,7 @@ enum TargetDecision {
     /// 命中普通文件或目录默认文档；`relative_path` 为相对站点 root 的实际资源路径，
     /// 用于 Cache-Control 前缀规则匹配（目录 index 与 SPA 回退均按真实返回的 index 文件计算）。
     File {
-        file: Box<ResolvedFs>,
+        file: ResolvedFs,
         relative_path: String,
     },
     RedirectTrailingSlash,
@@ -135,7 +143,8 @@ pub(crate) async fn handle_static_request(
     let Some(site) = ctx
         .matched_entry
         .as_ref()
-        .and_then(|entry| entry.payload.static_site.clone())
+        .and_then(|entry| entry.payload.static_target.as_ref())
+        .map(|target| Arc::clone(&target.site))
     else {
         return Err(pingora::Error::new_str(proxy_err::ROUTE_MISSING));
     };
@@ -206,7 +215,7 @@ async fn serve_parsed_request(
         Ok(TargetDecision::File {
             file,
             relative_path,
-        }) => match select_representation(site, *file, negotiation).await {
+        }) => match select_representation(site, file, negotiation).await {
             Ok(representation) => {
                 let spec = FileSpec {
                     site,
@@ -286,10 +295,19 @@ async fn resolve_fs(root: &Path, candidate: &Path) -> std::io::Result<Option<Res
         return Ok(None);
     }
     match tokio::fs::metadata(&canonical).await {
-        Ok(metadata) => Ok(Some(ResolvedFs {
-            path: canonical,
-            metadata,
-        })),
+        Ok(metadata) => {
+            let kind = if metadata.is_file() {
+                FsEntryKind::File
+            } else if metadata.is_dir() {
+                FsEntryKind::Directory
+            } else {
+                FsEntryKind::Other
+            };
+            Ok(Some(ResolvedFs {
+                path: canonical,
+                kind,
+            }))
+        }
         Err(error) if is_missing_io(error.kind()) => Ok(None),
         Err(error) => Err(error),
     }
@@ -307,7 +325,7 @@ fn is_missing_io(kind: ErrorKind) -> bool {
 async fn resolve_file(root: &Path, candidate: &Path) -> std::io::Result<Option<ResolvedFs>> {
     Ok(resolve_fs(root, candidate)
         .await?
-        .filter(|resolved| resolved.metadata.is_file()))
+        .filter(|resolved| resolved.kind == FsEntryKind::File))
 }
 
 /// 根据安全校验后的路径分段构造候选磁盘路径。
@@ -327,11 +345,11 @@ async fn resolve_target(
 ) -> std::io::Result<TargetDecision> {
     let candidate = build_candidate_path(site, &parsed.segments);
     match resolve_fs(&site.root, &candidate).await? {
-        Some(resolved) if resolved.metadata.is_file() => Ok(TargetDecision::File {
-            file: Box::new(resolved),
+        Some(resolved) if resolved.kind == FsEntryKind::File => Ok(TargetDecision::File {
+            file: resolved,
             relative_path: parsed.relative.clone(),
         }),
-        Some(resolved) if resolved.metadata.is_dir() => {
+        Some(resolved) if resolved.kind == FsEntryKind::Directory => {
             resolve_directory(site, resolved, parsed.ends_with_slash, &parsed.relative).await
         }
         Some(_) => Ok(TargetDecision::NotFound),
@@ -354,7 +372,7 @@ async fn resolve_directory(
         return Ok(TargetDecision::RedirectTrailingSlash);
     }
     Ok(TargetDecision::File {
-        file: Box::new(index),
+        file: index,
         relative_path: join_site_relative(request_relative, &site.index),
     })
 }
@@ -382,7 +400,7 @@ async fn resolve_miss(
         let index_candidate = site.root.join(&site.index);
         if let Some(index) = resolve_file(&site.root, &index_candidate).await? {
             return Ok(TargetDecision::File {
-                file: Box::new(index),
+                file: index,
                 relative_path: site.index.clone(),
             });
         }

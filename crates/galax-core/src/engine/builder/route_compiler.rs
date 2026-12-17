@@ -14,7 +14,9 @@ use galax_model::{
 use galax_plugin::{CompiledPluginPipeline, GatewayPlugin, PluginPipelineLayout};
 use galax_router::{Route, RouteEntry, RouteRegistry};
 
-use super::super::{CompiledDirectTarget, CompiledRoute, MCP_ROUTE_ID, RouteExecutor};
+use super::super::{
+    CompiledDirectTarget, CompiledRoute, CompiledStaticTarget, MCP_ROUTE_ID, RouteExecutor,
+};
 use super::plugin_cache::{
     PluginCacheGcPlan, PluginCacheStaged, PluginChain, PluginInstanceCache,
     resolve_global_plugin_list,
@@ -224,14 +226,18 @@ impl RouteCompileState<'_> {
             }
             _ => None,
         };
-        let static_site = match &route.target {
+        let static_target = match &route.target {
             UpstreamTarget::Static { site_id } => {
-                Some(self.static_sites.get(site_id).cloned().ok_or_else(|| {
+                let site = self.static_sites.get(site_id).cloned().ok_or_else(|| {
                     std::io::Error::new(
                         std::io::ErrorKind::NotFound,
                         format!("路由 [{}] 引用的静态站点 [{}] 不存在", route.id, site_id),
                     )
-                })?)
+                })?;
+                Some(CompiledStaticTarget {
+                    site,
+                    alias_segments: static_alias_segments_for_route(route),
+                })
             }
             _ => None,
         };
@@ -241,8 +247,7 @@ impl RouteCompileState<'_> {
             direct_target: preparse_direct_target(route),
             service_slot,
             timeout_slot,
-            static_site,
-            static_alias_segments: static_alias_segments_for_route(route),
+            static_target,
             metrics,
         })
     }
@@ -513,8 +518,7 @@ pub(crate) fn build_dynamic_routes(
                     direct_target: preparse_direct_target(&route),
                     service_slot,
                     timeout_slot: None,
-                    static_site: None,
-                    static_alias_segments: None,
+                    static_target: None,
                     metrics,
                 },
             }),
