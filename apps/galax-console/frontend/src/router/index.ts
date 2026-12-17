@@ -78,7 +78,7 @@ const routes: RouteRecordRaw[] = [
         path: 'plugin',
         name: 'PluginManagement',
         component: () => import('../views/plugin/index.vue'),
-        meta: { title: '插件配置', icon: 'WindowsOutlined' }
+        meta: { title: '插件配置', icon: 'AppstoreOutlined' }
       },
       {
         path: 'system',
