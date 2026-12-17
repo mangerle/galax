@@ -192,6 +192,8 @@ request_filter
   `Content-Length` 与 `/proc/self/fd` 路径使用栈上编码缓冲。
 - **路径内部映射零污染**：`alias` / `strip_prefix` / `strip_index` 在静态执行器内部通过
   `Cow<'_, str>` 零拷贝计算，不再修改 `Session` 请求 URI，也消除了 `ProxyCtx` 上的双份路径拷贝。
+- **Cache-Control 前缀规则索引**：站点编译期将声明顺序规则构建为字节前缀树，查询路径经过的
+  前缀节点取最小声明序号，在保持“声明顺序首个命中”语义的同时避免规则数量线性扫描。
 - **Linux root 目录句柄与 `openat2` 沙箱打开**：站点编译期打开 root 目录句柄，Linux 下优先以
   `openat2(..., RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS)` 单次系统调用完成受限打开，替代逐文件
   `/proc/self/fd` `readlink` 复核与全路径解析；内核不支持或绝对符号链接等内核级回退场景继续走

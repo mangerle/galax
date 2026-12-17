@@ -6,6 +6,84 @@ use std::sync::Arc;
 use galax_model::PrecompressedEncoding;
 use http::header::{HeaderName, HeaderValue};
 
+/// 站点 Cache-Control 前缀规则索引：编译期构建字节前缀树，热路径按路径字节 O(len) 匹配。
+///
+/// # 设计原理（Why）
+/// 规则语义要求“按声明顺序首个命中的前缀生效”，而非最长前缀优先。线性遍历在规则数量增长时
+/// 会增加每请求比较成本；前缀树在每个终端节点记录最小声明序号，查询路径经过的全部前缀节点
+/// 并取最小序号，即可在保持声明顺序语义的同时消除对规则总数的线性依赖。
+/// # 代价与局限
+/// 构建阶段需要按规则前缀长度建立节点；站点规则数量通常较小，内存增量远低于热路径收益。
+#[derive(Debug, Default)]
+struct CacheControlRules {
+    values: Vec<HeaderValue>,
+    nodes: Vec<CacheControlNode>,
+}
+
+#[derive(Debug, Default)]
+struct CacheControlNode {
+    rule_index: Option<usize>,
+    children: Vec<(u8, usize)>,
+}
+
+impl CacheControlRules {
+    /// 编译声明顺序的缓存规则列表。
+    fn from_rules(rules: Vec<(String, HeaderValue)>) -> Self {
+        let mut index = Self {
+            values: Vec::with_capacity(rules.len()),
+            nodes: vec![CacheControlNode::default()],
+        };
+        for (prefix, value) in rules {
+            let rule_index = index.values.len();
+            index.values.push(value);
+            index.insert_prefix(&prefix, rule_index);
+        }
+        index
+    }
+
+    fn insert_prefix(&mut self, prefix: &str, rule_index: usize) {
+        let mut node = 0usize;
+        for &byte in prefix.as_bytes() {
+            let position = self.nodes[node]
+                .children
+                .binary_search_by_key(&byte, |(edge, _)| *edge);
+            let next = match position {
+                Ok(found) => self.nodes[node].children[found].1,
+                Err(insert_at) => {
+                    let new_node = self.nodes.len();
+                    self.nodes.push(CacheControlNode::default());
+                    self.nodes[node]
+                        .children
+                        .insert(insert_at, (byte, new_node));
+                    new_node
+                }
+            };
+            node = next;
+        }
+        let slot = &mut self.nodes[node].rule_index;
+        *slot = Some(slot.map_or(rule_index, |current| current.min(rule_index)));
+    }
+
+    /// 返回声明顺序首个前缀命中的 Cache-Control 值。
+    fn match_path(&self, relative_path: &str) -> Option<&HeaderValue> {
+        let mut node = 0usize;
+        let mut best = self.nodes[0].rule_index;
+        for &byte in relative_path.as_bytes() {
+            let Ok(found) = self.nodes[node]
+                .children
+                .binary_search_by_key(&byte, |(edge, _)| *edge)
+            else {
+                break;
+            };
+            node = self.nodes[node].children[found].1;
+            if let Some(index) = self.nodes[node].rule_index {
+                best = Some(best.map_or(index, |current| current.min(index)));
+            }
+        }
+        best.and_then(|index| self.values.get(index))
+    }
+}
+
 /// 静态站点代际编译产物（由编译模块一次性构造后冻结为不可变运行期视图）。
 pub(super) struct StaticSiteRuntimeInit {
     pub(super) id: Arc<str>,
@@ -34,7 +112,7 @@ pub(crate) struct StaticSiteRuntime {
     index: String,
     spa_fallback: bool,
     precompressed: Vec<PrecompressedEncoding>,
-    cache_control: Vec<(String, HeaderValue)>,
+    cache_control: CacheControlRules,
     headers: Vec<(HeaderName, HeaderValue)>,
     not_found: Option<String>,
     verify_open_fd_path: bool,
@@ -52,7 +130,7 @@ impl StaticSiteRuntime {
             index: init.index,
             spa_fallback: init.spa_fallback,
             precompressed: init.precompressed,
-            cache_control: init.cache_control,
+            cache_control: CacheControlRules::from_rules(init.cache_control),
             headers: init.headers,
             not_found: init.not_found,
             verify_open_fd_path: init.verify_open_fd_path,
@@ -114,9 +192,60 @@ impl StaticSiteRuntime {
 
     /// 按声明顺序返回首个前缀命中的 Cache-Control 响应头值。
     pub(crate) fn cache_control_for(&self, relative_path: &str) -> Option<&HeaderValue> {
-        self.cache_control
-            .iter()
-            .find(|(prefix, _)| relative_path.starts_with(prefix.as_str()))
-            .map(|(_, value)| value)
+        self.cache_control.match_path(relative_path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rules(entries: &[(&str, &str)]) -> CacheControlRules {
+        CacheControlRules::from_rules(
+            entries
+                .iter()
+                .map(|(prefix, value)| {
+                    (
+                        (*prefix).to_string(),
+                        HeaderValue::from_str(value).expect("测试缓存头合法"),
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn cache_rule_matcher_preserves_declaration_order_over_prefix_length() {
+        let table = rules(&[
+            ("assets/", "first"),
+            ("assets/js/", "second"),
+            ("", "fallback"),
+        ]);
+        assert_eq!(
+            table
+                .match_path("assets/js/app.js")
+                .and_then(|v| v.to_str().ok()),
+            Some("first"),
+            "声明在前的短前缀必须优先于声明在后的长前缀"
+        );
+        assert_eq!(
+            table.match_path("other.txt").and_then(|v| v.to_str().ok()),
+            Some("fallback")
+        );
+        assert_eq!(
+            table.match_path("").and_then(|v| v.to_str().ok()),
+            Some("fallback")
+        );
+    }
+
+    #[test]
+    fn cache_rule_matcher_handles_duplicate_and_byte_prefix_semantics() {
+        let table = rules(&[("a", "first"), ("a", "duplicate-later"), ("api/", "second")]);
+        assert_eq!(
+            table.match_path("api/x").and_then(|v| v.to_str().ok()),
+            Some("first"),
+            "重复前缀取最早声明，且保持原始字符串前缀语义"
+        );
+        assert_eq!(table.match_path("b"), None);
     }
 }
