@@ -13,6 +13,7 @@ use galax_model::{
     StaticSiteConfig, TimeoutConfig,
 };
 use galax_plugin::{OutcomeInfo, UpstreamInfo};
+use http::{HeaderMap, HeaderValue};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1008,4 +1009,136 @@ async fn static_site_hot_update_and_failed_publish_keep_old_generation() {
     let (after_route_change, _) = send_request(&gateway, "GET", "/", &[]).await;
     assert_eq!(after_route_change.status, 200);
     assert_eq!(after_route_change.body, b"v2");
+}
+
+fn parsed_path(target: &str) -> ParsedRequestPath {
+    match parse_request_path(target, target.to_string(), None) {
+        PathParseOutcome::Valid(parsed) => parsed,
+        PathParseOutcome::NotFound => panic!("测试路径应合法: {target}"),
+    }
+}
+
+fn negotiation_with_accept_encoding(value: &str) -> RequestNegotiation {
+    let mut headers = HeaderMap::new();
+    if !value.is_empty() {
+        headers.insert(
+            http::header::ACCEPT_ENCODING,
+            HeaderValue::from_str(value).expect("构造 Accept-Encoding 测试头失败"),
+        );
+    }
+    RequestNegotiation::from_headers(&headers)
+}
+
+#[tokio::test]
+async fn fast_path_prepares_regular_file_and_precompressed_variant_with_lightweight_stat() {
+    let dir = TempDir::new().expect("创建临时目录失败");
+    write_file(dir.path(), "app.js", b"raw-js");
+    write_file(dir.path(), "app.js.br", b"compressed-br");
+    let mut site = static_site_config(dir.path());
+    site.precompressed = vec![PrecompressedEncoding::Br];
+    let runtime = StaticSiteRuntime::compile(&site).expect("合法站点应编译成功");
+    if !runtime.verify_open_fd_path {
+        return;
+    }
+
+    let parsed = parsed_path("/app.js");
+    let with_br = negotiation_with_accept_encoding("br");
+    match resolve_target(&runtime, &parsed, &with_br)
+        .await
+        .expect("快速路径解析不应失败")
+    {
+        TargetDecision::PreparedFile {
+            file,
+            relative_path,
+        } => {
+            assert_eq!(relative_path, "app.js");
+            assert_eq!(
+                file.representation.encoding(),
+                Some(PrecompressedEncoding::Br)
+            );
+            assert_eq!(
+                file.representation.base_path().file_name(),
+                Some(std::ffi::OsStr::new("app.js"))
+            );
+            assert_eq!(file.stat.len(), b"compressed-br".len() as u64);
+        }
+        _ => panic!("普通文件应命中融合受限打开快速路径"),
+    }
+
+    let identity = negotiation_with_accept_encoding("");
+    match resolve_target(&runtime, &parsed, &identity)
+        .await
+        .expect("快速路径解析不应失败")
+    {
+        TargetDecision::PreparedFile { file, .. } => {
+            assert_eq!(file.representation.encoding(), None);
+            assert_eq!(file.stat.len(), b"raw-js".len() as u64);
+        }
+        _ => panic!("未协商预压缩编码时应命中基础文件快速路径"),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn fast_path_falls_back_for_internal_symlink_and_directory_targets() {
+    let dir = TempDir::new().expect("创建临时目录失败");
+    write_file(dir.path(), "ok.txt", b"ok");
+    write_file(dir.path(), "index.html", b"home");
+    std::os::unix::fs::symlink(dir.path().join("ok.txt"), dir.path().join("link.txt"))
+        .expect("创建内部符号链接失败");
+    let runtime =
+        StaticSiteRuntime::compile(&static_site_config(dir.path())).expect("合法站点应编译成功");
+    if !runtime.verify_open_fd_path {
+        return;
+    }
+    let negotiation = negotiation_with_accept_encoding("");
+
+    let parsed_link = parsed_path("/link.txt");
+    match resolve_target(&runtime, &parsed_link, &negotiation)
+        .await
+        .expect("符号链接回退解析不应失败")
+    {
+        TargetDecision::File {
+            file,
+            relative_path,
+        } => {
+            assert!(file.path.ends_with("ok.txt"));
+            assert_eq!(relative_path, "link.txt");
+        }
+        _ => panic!("内部符号链接必须回退慢路径并解析为 root 内真实文件"),
+    }
+
+    let parsed_dir = parsed_path("/");
+    match resolve_target(&runtime, &parsed_dir, &negotiation)
+        .await
+        .expect("目录回退解析不应失败")
+    {
+        TargetDecision::File { relative_path, .. } => assert_eq!(relative_path, "index.html"),
+        _ => panic!("目录目标必须回退慢路径并解析默认文档"),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn custom_not_found_rejects_symlink_escape_and_falls_back_to_json() {
+    let dir = TempDir::new().expect("创建临时目录失败");
+    let outside = TempDir::new().expect("创建外部目录失败");
+    write_file(dir.path(), "index.html", b"home");
+    write_file(outside.path(), "404.html", b"OUTSIDE-404");
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("errors"))
+        .expect("创建目录符号链接失败");
+    let mut site = static_site_config(dir.path());
+    site.not_found = Some("errors/404.html".to_string());
+    let gateway = gateway_for(runtime_config(site));
+
+    let (response, _) = send_request(&gateway, "GET", "/missing", &[]).await;
+    assert_eq!(response.status, 404);
+    assert_eq!(response.header("content-type"), Some("application/json"));
+    assert!(
+        !response
+            .body
+            .windows(b"OUTSIDE-404".len())
+            .any(|window| window == b"OUTSIDE-404"),
+        "越出站点 root 的自定义 404 页面不得被读取或泄露"
+    );
 }

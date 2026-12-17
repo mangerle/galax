@@ -1,6 +1,6 @@
 //! 静态文件受限打开：最终段禁止符号链接并在 Linux 上复核已打开 fd 真实路径位于 root 内。
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::resolve::is_unavailable_io;
 use crate::static_site::StaticSiteRuntime;
@@ -17,19 +17,49 @@ pub(super) enum OpenedStaticFile {
     Unavailable,
 }
 
+/// 无 fd 真实路径复核能力时的兜底沙箱校验：规范化父目录并要求位于 root 内，
+/// 同时保留最终段 `O_NOFOLLOW` 拒绝符号链接，避免直接打开未规范化路径造成沙箱逃逸。
+async fn resolve_sandboxed_parent(
+    site: &StaticSiteRuntime,
+    path: &Path,
+) -> std::io::Result<Option<PathBuf>> {
+    let Some(parent) = path.parent() else {
+        return Ok(None);
+    };
+    let canonical_parent = match tokio::fs::canonicalize(parent).await {
+        Ok(canonical) => canonical,
+        Err(error) if is_unavailable_io(error.kind()) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if !canonical_parent.starts_with(&site.root) {
+        return Ok(None);
+    }
+    let Some(file_name) = path.file_name() else {
+        return Ok(None);
+    };
+    Ok(Some(canonical_parent.join(file_name)))
+}
+
 pub(super) async fn open_static_file(
     site: &StaticSiteRuntime,
     path: &Path,
 ) -> std::io::Result<OpenedStaticFile> {
-    #[cfg(not(target_os = "linux"))]
-    let _ = site;
+    let fallback_path = if site.verify_open_fd_path {
+        None
+    } else {
+        match resolve_sandboxed_parent(site, path).await? {
+            Some(sandboxed) => Some(sandboxed),
+            None => return Ok(OpenedStaticFile::Unavailable),
+        }
+    };
+    let target_path = fallback_path.as_deref().unwrap_or(path);
     let mut options = tokio::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         options.custom_flags(libc::O_NOFOLLOW);
     }
-    let file = match options.open(path).await {
+    let file = match options.open(target_path).await {
         Ok(file) => file,
         Err(error) if is_unavailable_io(error.kind()) => return Ok(OpenedStaticFile::Unavailable),
         #[cfg(unix)]

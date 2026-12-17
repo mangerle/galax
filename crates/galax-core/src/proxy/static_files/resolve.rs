@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use galax_model::PrecompressedEncoding;
 
 use super::super::static_http::{self, RequestNegotiation};
-use super::Representation;
+use super::open::{OpenedStaticFile, open_static_file};
 use super::path::ParsedRequestPath;
+use super::{FileStat, Representation};
 use crate::static_site::StaticSiteRuntime;
 
 /// 解析阶段文件系统条目类型（完整元数据在受限打开后从文件描述符读取）。
@@ -24,9 +25,21 @@ pub(super) struct ResolvedFs {
     kind: FsEntryKind,
 }
 
+/// 快速路径已受限打开并解析完成的目标文件（含预压缩变体选择结果）。
+pub(super) struct PreparedFile {
+    pub(super) representation: Representation,
+    pub(super) file: tokio::fs::File,
+    pub(super) stat: FileStat,
+}
+
 /// 路径解析决策。
 pub(super) enum TargetDecision {
-    /// 命中普通文件或目录默认文档；`relative_path` 为相对站点 root 的实际资源路径，
+    /// 快速路径：已通过受限打开与 fd 沙箱复核得到文件句柄与元数据，无需再次解析/打开。
+    PreparedFile {
+        file: PreparedFile,
+        relative_path: String,
+    },
+    /// 慢路径：命中普通文件或目录默认文档；`relative_path` 为相对站点 root 的实际资源路径，
     /// 用于 Cache-Control 前缀规则匹配（目录 index 与 SPA 回退均按真实返回的 index 文件计算）。
     File {
         file: ResolvedFs,
@@ -88,29 +101,93 @@ pub(super) async fn resolve_file(
         .filter(|resolved| resolved.kind == FsEntryKind::File))
 }
 
-/// 根据安全校验后的路径分段构造候选磁盘路径。
-fn build_candidate_path(site: &StaticSiteRuntime, segments: &[String]) -> PathBuf {
+/// 根据已安全校验的解码路径构造候选磁盘路径（逐段构造避免预分配字符串分段集合）。
+fn build_candidate_path(site: &StaticSiteRuntime, decoded: &str) -> PathBuf {
     let mut candidate = site.root.clone();
-    for segment in segments {
-        candidate.push(segment);
+    for segment in decoded.split('/') {
+        if !segment.is_empty() {
+            candidate.push(segment);
+        }
     }
     candidate
 }
 
-/// 解析请求目标：普通文件、目录 index（含尾斜杠重定向）或 SPA 回退。
+/// 快速路径：在支持 fd 真实路径复核的平台上，直接对候选路径执行受限打开并以 fd 元数据
+/// 完成普通文件命中与预压缩表示选择，消除慢路径的 canonicalize + metadata + 二次 open。
+///
+/// 目录、符号链接、缺失/权限拒绝或非 Linux 平台返回 `None` 回退慢路径，保持既有语义不变。
+async fn try_prepare_file(
+    site: &StaticSiteRuntime,
+    candidate: &Path,
+    negotiation: &RequestNegotiation,
+) -> std::io::Result<Option<PreparedFile>> {
+    if !site.verify_open_fd_path {
+        return Ok(None);
+    }
+    let base_file = match open_static_file(site, candidate).await? {
+        OpenedStaticFile::File(file) => file,
+        OpenedStaticFile::Unavailable => return Ok(None),
+    };
+    let base_metadata = base_file.metadata().await?;
+    if !base_metadata.is_file() {
+        return Ok(None);
+    }
+    if !site.precompressed.is_empty() {
+        for encoding in &site.precompressed {
+            if !negotiation.accepts_encoding(encoding.http_token()) {
+                continue;
+            }
+            let mut path_os = candidate.as_os_str().to_os_string();
+            path_os.push(encoding.extension());
+            let variant_path = PathBuf::from(path_os);
+            match open_static_file(site, &variant_path).await? {
+                OpenedStaticFile::File(variant_file) => {
+                    let variant_metadata = variant_file.metadata().await?;
+                    if !variant_metadata.is_file() {
+                        continue;
+                    }
+                    return Ok(Some(PreparedFile {
+                        representation: Representation::encoded(
+                            candidate.to_path_buf(),
+                            variant_path,
+                            *encoding,
+                        ),
+                        file: variant_file,
+                        stat: FileStat::from_metadata(&variant_metadata),
+                    }));
+                }
+                OpenedStaticFile::Unavailable => continue,
+            }
+        }
+    }
+    Ok(Some(PreparedFile {
+        representation: Representation::identity(candidate.to_path_buf()),
+        file: base_file,
+        stat: FileStat::from_metadata(&base_metadata),
+    }))
+}
+
+/// 解析请求目标：优先融合打开快速路径，否则回退 canonicalize 慢路径处理目录/SPA/符号链接。
 pub(super) async fn resolve_target(
     site: &StaticSiteRuntime,
     parsed: &ParsedRequestPath,
     negotiation: &RequestNegotiation,
 ) -> std::io::Result<TargetDecision> {
-    let candidate = build_candidate_path(site, &parsed.segments);
+    let candidate = build_candidate_path(site, &parsed.decoded);
+    if let Some(file) = try_prepare_file(site, &candidate, negotiation).await? {
+        return Ok(TargetDecision::PreparedFile {
+            file,
+            relative_path: parsed.relative_path(),
+        });
+    }
+    let relative_path = parsed.relative_path();
     match resolve_fs(&site.root, &candidate).await? {
         Some(resolved) if resolved.kind == FsEntryKind::File => Ok(TargetDecision::File {
             file: resolved,
-            relative_path: parsed.relative.clone(),
+            relative_path,
         }),
         Some(resolved) if resolved.kind == FsEntryKind::Directory => {
-            resolve_directory(site, resolved, parsed.ends_with_slash, &parsed.relative).await
+            resolve_directory(site, resolved, parsed.ends_with_slash, &relative_path).await
         }
         Some(_) => Ok(TargetDecision::NotFound),
         None => resolve_miss(site, parsed, negotiation).await,
@@ -180,19 +257,11 @@ pub(super) async fn select_representation(
                 continue;
             }
             if let Some(variant) = resolve_precompressed(site, &base.path, *encoding).await? {
-                return Ok(Representation {
-                    base_path: base.path.clone(),
-                    serve_path: variant.path,
-                    encoding: Some(*encoding),
-                });
+                return Ok(Representation::encoded(base.path, variant.path, *encoding));
             }
         }
     }
-    Ok(Representation {
-        base_path: base.path.clone(),
-        serve_path: base.path,
-        encoding: None,
-    })
+    Ok(Representation::identity(base.path))
 }
 
 /// 解析 `<base_path>.<ext>` 预压缩变体，并确保其仍位于 root 沙箱内。

@@ -4,7 +4,6 @@ use http::header::{self, HeaderName, HeaderValue};
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
 
-use super::resolve::resolve_file;
 use super::{FileContext, FileOptions, FileSpec, Representation, serve_file};
 use crate::ProxyCtx;
 use crate::error::{GatewayErrorResponse, respond_short_circuit};
@@ -19,7 +18,7 @@ pub(super) fn build_file_header(
     range_header: Option<&str>,
 ) -> pingora::Result<ResponseHeader> {
     let mut header = build_header(status)?;
-    let content_type = static_http::content_type_for(&context.representation.base_path);
+    let content_type = static_http::content_type_for(context.representation.base_path());
     insert_str_header(
         &mut header,
         header::CONTENT_TYPE,
@@ -48,7 +47,7 @@ pub(super) fn build_file_header(
             "写入 Content-Range 响应头失败",
         )?;
     }
-    if let Some(encoding) = context.representation.encoding {
+    if let Some(encoding) = context.representation.encoding() {
         insert_owned_header(
             &mut header,
             header::CONTENT_ENCODING,
@@ -129,7 +128,7 @@ pub(super) async fn write_range_not_satisfiable(
         "0",
         "写入 Content-Length 响应头失败",
     )?;
-    if let Some(encoding) = context.representation.encoding {
+    if let Some(encoding) = context.representation.encoding() {
         insert_owned_header(
             &mut header,
             header::CONTENT_ENCODING,
@@ -159,37 +158,23 @@ pub(super) async fn respond_not_found(
     negotiation: &RequestNegotiation,
 ) -> pingora::Result<()> {
     if let Some(not_found) = site.not_found.as_deref() {
+        // 直接交给受限打开流程处理：沙箱复核、存在性与元数据均以已打开 fd 为准，
+        // 避免 404 冷路径额外执行一次 canonicalize + metadata。
         let candidate = site.root.join(not_found);
-        match resolve_file(&site.root, &candidate).await {
-            Ok(Some(file)) => {
-                let representation = Representation {
-                    base_path: file.path.clone(),
-                    serve_path: file.path,
-                    encoding: None,
-                };
-                let spec = FileSpec {
-                    site,
-                    representation: &representation,
-                    options: FileOptions {
-                        status: 404,
-                        relative_path: not_found,
-                        conditional: false,
-                        range: false,
-                    },
-                    negotiation,
-                };
-                return serve_file(session, ctx, spec).await;
-            }
-            Ok(None) => {}
-            Err(error) => {
-                log::debug!(
-                    "静态站点 [{}] 读取 not_found 文件 [{}] 失败，回退标准 404 响应: {}",
-                    site.id,
-                    not_found,
-                    error
-                );
-            }
-        }
+        let representation = Representation::identity(candidate);
+        let spec = FileSpec {
+            site,
+            representation: &representation,
+            options: FileOptions {
+                status: 404,
+                relative_path: not_found,
+                conditional: false,
+                range: false,
+            },
+            negotiation,
+            preopened: None,
+        };
+        return serve_file(session, ctx, spec).await;
     }
     respond_error_json(
         session,

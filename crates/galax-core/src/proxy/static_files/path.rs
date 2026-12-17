@@ -8,14 +8,20 @@ pub(super) struct ParsedRequestPath {
     pub(super) raw_path: String,
     /// 原始查询串（重定向时保留）。
     pub(super) query: Option<String>,
-    /// percent-decode 后的路径（用于 SPA 回退判定与隐藏路径校验）。
+    /// percent-decode 后的路径（用于 SPA 回退判定、候选路径构造与缓存规则相对路径推导）。
     pub(super) decoded: String,
-    /// 去除前导斜杠后的相对路径（用于 Cache-Control 前缀匹配）。
-    pub(super) relative: String,
-    /// 路径分段（已通过 `..`、隐藏文件等安全校验）。
-    pub(super) segments: Vec<String>,
     /// 请求路径是否以 `/` 结尾（目录 index 判定）。
     pub(super) ends_with_slash: bool,
+}
+
+impl ParsedRequestPath {
+    /// 返回去除前导斜杠后的相对路径（用于 Cache-Control 前缀匹配与目标相对路径）。
+    pub(super) fn relative_path(&self) -> String {
+        self.decoded
+            .strip_prefix('/')
+            .unwrap_or(&self.decoded)
+            .to_string()
+    }
 }
 
 /// 路径解析结果。
@@ -37,7 +43,6 @@ pub(super) fn parse_request_path(
     if decoded.contains('\0') || decoded.contains('\\') {
         return PathParseOutcome::NotFound;
     }
-    let mut segments = Vec::new();
     for segment in decoded.split('/') {
         if segment.is_empty() {
             continue;
@@ -45,16 +50,12 @@ pub(super) fn parse_request_path(
         if segment == "." || segment == ".." || segment.starts_with('.') {
             return PathParseOutcome::NotFound;
         }
-        segments.push(segment.to_string());
     }
-    let relative = decoded.trim_start_matches('/').to_string();
     let ends_with_slash = decoded.ends_with('/');
     PathParseOutcome::Valid(ParsedRequestPath {
         raw_path: client_path,
         query,
         decoded,
-        relative,
-        segments,
         ends_with_slash,
     })
 }

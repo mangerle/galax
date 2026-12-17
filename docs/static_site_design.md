@@ -170,7 +170,22 @@ request_filter
   避免额外 memcpy，再 `write_response_body` 写回，绝不整文件读入内存；`HEAD` 与零长
   响应直接写头 `eos`。
 
-### 3.4 日志、发布状态与可观测性
+### 3.4 性能路径设计
+
+- **解析与受限打开融合**：普通文件与预压缩变体在支持 fd 真实路径复核的平台直接执行
+  `open_static_file` 并以 fd metadata 完成普通文件确认与编码选择，省去慢路径的
+  `canonicalize + metadata + 二次 open`。目录、符号链接、缺失/权限拒绝目标回退同一
+  慢路径处理目录默认文档、重定向与 SPA 回退，保证语义不分叉。
+- **表示类型去重复分配**：`Representation` 以 `Identity` / `Encoded` 枚举建模，普通文件
+  只保存一份 `PathBuf`；响应校验元数据收敛为轻量 `FileStat`，避免在结构与枚举间搬运
+  完整 `std::fs::Metadata`；站点相对路径在快速路径命中后才生成一次。
+- **请求解析零冗余**：`ParsedRequestPath` 仅保留原始路径、查询串、解码路径与尾斜杠标记，
+  不再预分配分段 `Vec`；`Method` 以引用比较而非克隆，候选路径按已校验段逐个拼接。
+- **自定义 404 直接受限打开**：`not_found` 文件直接走受限打开与 `O_NOFOLLOW` / fd 沙箱
+  复核，不再预先 `canonicalize + metadata`；缺失、非普通文件或越界时静默回退标准 JSON
+  404，编译期仅告警一次。
+
+### 3.5 日志、发布状态与可观测性
 
 静态响应不标记 `PluginCtx::is_short_circuited()`，而是通过 `set_upstream_status(status)`
 记录最终状态码，并设置 `ProxyCtx::local_response_written`：
@@ -237,8 +252,8 @@ request_filter
 | 全局 URI 守卫 | `normalize_and_guard_request_uri` 拦截编码斜杠/点段穿越，返回 `400` |
 | 站点路径解析 | percent-decode 后拒绝空字节、反斜杠、`.`、`..` 与点开头隐藏段，统一 `404` |
 | 不可访问语义收敛 | `NotFound` / `NotADirectory` / `PermissionDenied`、符号链接逃逸与打开后 fd 越界复核统一归为 `OpenedStaticFile::Unavailable` 并返回 `404`，避免通过 403/404 差异探测宿主机路径存在性（Nginx 权限错误默认 403，属有意差异） |
-| 文件系统沙箱 | 所有候选路径（文件、index、预压缩变体、404 文件）经 `tokio::fs::canonicalize` 后要求 `starts_with(root)`，阻断符号链接逃逸 |
-| 受限打开防竞态 | 最终文件以 `O_NOFOLLOW` 打开（Unix），Linux procfs 可用时复核已打开 fd 真实路径仍位于 root 内；路径解析与打开之间被替换为符号链接时返回 `404` |
+| 文件系统沙箱 | 慢路径解析候选路径（文件、index、预压缩变体、SPA 回退）经 `tokio::fs::canonicalize` 后要求 `starts_with(root)`；快速路径与自定义 404 直接受限打开并依赖平台复核兜底，阻断符号链接逃逸 |
+| 受限打开防竞态 | 最终文件以 `O_NOFOLLOW` 打开（Unix），Linux procfs 可用时复核已打开 fd 真实路径仍位于 root 内；无 fd 复核能力的平台在打开前校验规范化父目录位于 root 内并拼接原文件名；路径解析与打开之间被替换为符号链接时返回 `404` |
 | root 编译期校验 | `std::fs::canonicalize(root)` 必须成功、为目录且非根目录 `/`；失败阻止代际发布 |
 | 响应头保护 | 模型与编译期双重校验，禁止 `headers` 覆盖框架控制的响应头 |
 | 管理端权限 | 静态站点完整 CRUD 仅 admin 角色可访问（root 指向任意本地目录属敏感能力）；普通用户仅可读取 `/api/static-sites/names` 用于路由目标选择 |
@@ -297,4 +312,5 @@ request_filter
   回退；比 Nginx 通用 `try_files ... /index.html` 更严格，避免资源缺失被 HTML 响应污染缓存。
 - 目录 `root` 在代际编译期 canonicalize，若目录本身为符号链接且切换目标，需要重新保存
   配置触发重编译。
-- 静态文件读取不处理并发删除导致的 `File::open` 失败，统一返回 `500` 由运维日志排查。
+- 打开阶段的缺失、权限拒绝与符号链接逃逸统一按不可访问 `404` 处理；已打开 fd 后流式读取
+  阶段若发生非预期 I/O 错误返回 `500` 并记录告警日志。
