@@ -4,10 +4,7 @@
     <a-layout-header class="header">
       <!-- 左侧 Logo 区 (固定宽度 200px 永不折叠，显示 Galax 文本，与侧边栏对齐) -->
       <div class="logo-area">
-        <div class="logo">
-          <img src="/favicon.svg" class="logo-img" alt="Galax 图标" />
-          <span class="logo-text">Galax</span>
-        </div>
+        <BrandLogo />
       </div>
       
       <div class="right-actions">
@@ -103,6 +100,7 @@ import { useNodeStore } from '../../stores/node';
 import { useUserStore } from '../../stores/user';
 import { message } from 'ant-design-vue';
 import { authApi } from '../../api/console';
+import BrandLogo from '../../components/BrandLogo.vue';
 import ChangePasswordModal from './ChangePasswordModal.vue';
 import ConfigApplyFailureBanner from './ConfigApplyFailureBanner.vue';
 import ConfigApplyStatusIndicator from './ConfigApplyStatusIndicator.vue';
@@ -278,29 +276,6 @@ const handleMenuClick = async ({ key }: { key: string }) => {
   box-sizing: border-box;
   background: #fff;
   overflow: hidden;
-}
-
-.logo {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  white-space: nowrap;
-}
-
-.logo-img {
-  width: 28px;
-  height: 28px;
-  flex: none;
-  border-radius: 7px;
-  box-shadow: 0 2px 6px rgba(37, 99, 235, 0.18);
-}
-
-.logo-text {
-  font-size: 21px;
-  font-weight: 700;
-  color: #1f2937;
-  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-  letter-spacing: 0.1px;
 }
 
 /* 骑缝悬浮圆形折叠按钮 (垂直定位移到第一个菜单项即监控面板文字的中心线上，默认呈现暗淡融入效果) */

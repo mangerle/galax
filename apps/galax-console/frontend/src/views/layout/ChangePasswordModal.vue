@@ -22,22 +22,18 @@
       <a-form-item
         label="新密码"
         name="newPassword"
-        :rules="[
-          { required: true, message: '请输入新密码' },
-          { min: 8, max: 72, message: '密码长度须为 8-72 位' },
-          { pattern: /^(?=.*[A-Za-z])(?=.*\d).+$/, message: '密码必须同时包含字母和数字' }
-        ]"
+        :rules="[newPasswordRule]"
       >
         <a-input-password
           v-model:value="passwordForm.newPassword"
-          placeholder="8-72 位，必须同时包含字母和数字"
+          :placeholder="passwordHint"
           autocomplete="new-password"
         />
       </a-form-item>
       <a-form-item
         label="确认新密码"
         name="confirmPassword"
-        :rules="[{ validator: validateConfirmPassword, trigger: 'change' }]"
+        :rules="[confirmPasswordRule]"
       >
         <a-input-password
           v-model:value="passwordForm.confirmPassword"
@@ -56,6 +52,11 @@ import { message } from 'ant-design-vue';
 import { userApi } from '../../api/console';
 import { getErrorMessage } from '../../utils/request';
 import { useUserStore } from '../../stores/user';
+import {
+  createConfirmPasswordRule,
+  createPasswordRule,
+  PASSWORD_HINT,
+} from '../../utils/passwordValidation';
 
 const open = defineModel<boolean>('open', { default: false });
 const router = useRouter();
@@ -67,16 +68,12 @@ const passwordForm = reactive({
   newPassword: '',
   confirmPassword: '',
 });
-
-const validateConfirmPassword = (_: unknown, value: string): Promise<void> => {
-  if (!value) {
-    return Promise.reject('请再次输入新密码');
-  }
-  if (value !== passwordForm.newPassword) {
-    return Promise.reject('两次输入的新密码不一致');
-  }
-  return Promise.resolve();
-};
+const passwordHint = PASSWORD_HINT;
+const newPasswordRule = createPasswordRule(true, '请输入新密码');
+const confirmPasswordRule = createConfirmPasswordRule(
+  () => passwordForm.newPassword,
+  '请再次输入新密码'
+);
 
 const closePasswordModal = () => {
   open.value = false;
