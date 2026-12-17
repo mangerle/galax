@@ -4,7 +4,7 @@ use crate::admin::AdminStore;
 use crate::application::{
     AuditApplication, AuthApplication, CertificateApplication, DiscoveryApplication,
     DomainApplication, McpApplication, NodeApplication, PluginApplication, RouteApplication,
-    ServiceApplication, UserApplication,
+    ServiceApplication, StaticSiteApplication, UserApplication,
 };
 use crate::runtime::NodeRuntimeClient;
 use galax_common::SystemInfo;
@@ -45,6 +45,7 @@ pub struct AppState {
     mcp_app: McpApplication,
     certificate_app: CertificateApplication,
     route_app: RouteApplication,
+    static_site_app: StaticSiteApplication,
     domain_app: DomainApplication,
     plugin_app: PluginApplication,
     user_app: UserApplication,
@@ -77,6 +78,7 @@ impl AppState {
         let mcp_app = McpApplication::new(init.runtime_client.clone(), init.config_store.clone());
         let certificate_app = CertificateApplication::new(init.config_store.clone());
         let route_app = RouteApplication::new(init.config_store.clone());
+        let static_site_app = StaticSiteApplication::new(init.config_store.clone());
         let domain_app = DomainApplication::new(init.config_store.clone());
         let plugin_app = PluginApplication::new(init.config_store.clone());
         let user_app = UserApplication::new(init.admin_store.clone());
@@ -99,6 +101,7 @@ impl AppState {
             mcp_app,
             certificate_app,
             route_app,
+            static_site_app,
             domain_app,
             plugin_app,
             user_app,
@@ -140,6 +143,11 @@ impl AppState {
     /// 借用路由配置应用层实例。
     pub(crate) fn route_app(&self) -> &RouteApplication {
         &self.route_app
+    }
+
+    /// 借用静态站点配置应用层实例。
+    pub(crate) fn static_site_app(&self) -> &StaticSiteApplication {
+        &self.static_site_app
     }
 
     /// 借用域名配置应用层实例。

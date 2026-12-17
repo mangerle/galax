@@ -1,0 +1,287 @@
+# 静态资源托管设计（Static Site）
+
+## 1. 背景与目标
+
+前端单页应用（Vue / React 构建产物）与静态站点部署长期依赖 Nginx `root` + `try_files`
+配置。Galax 在保持统一路由、插件、动态配置与可观测体系的前提下，新增原生静态资源
+托管能力，使网关无需前置 Nginx 即可直接服务前端构建产物。
+
+核心目标：
+
+- 配置模型与现有动态配置热更新、管理端 REST 契约、RBAC 权限体系一致。
+- HTTP 行为对齐 Nginx 常用语义（方法限制、目录 index、尾斜杠重定向、304 协商缓存、
+  Range、预压缩、前缀缓存规则、自定义 404、SPA history 回退）。
+- 安全默认开启：路径穿越、隐藏文件、符号链接逃逸与保留响应头覆盖在多层校验中拦截。
+- 大文件统一流式写出，禁止整文件读入内存；热更新失败保留旧代际（Fail-Closed）。
+
+## 2. 配置模型
+
+### 2.1 独立 `static_sites` 资源段
+
+站点建模为动态配置顶层独立资源段 `static_sites`，路由通过
+`uri: "static://<site-id>"` 引用：
+
+```yaml
+static_sites:
+  - id: "web"
+    root: "/var/www/frontend/dist"
+    index: "index.html"            # 默认 index.html
+    spa_fallback: true             # SPA history 回退
+    precompressed: ["br", "gzip"]  # 按声明顺序选择预压缩变体
+    cache_control:
+      - prefix: "assets/"
+        value: "public, max-age=31536000, immutable"
+      - prefix: ""
+        value: "no-cache"
+    headers:
+      X-Content-Type-Options: "nosniff"
+    not_found: "errors/404.html"
+
+routes:
+  - id: "frontend-web"
+    uri: "static://web"
+    predicates:
+      path: ["/**"]
+
+  # 子路径挂载：alias 语义等价 Nginx location /test/ { alias /var/www/frontend/dist/; }
+  - id: "frontend-test"
+    uri: "static://web"
+    static_mount: "alias"
+    predicates:
+      path: ["/test/**"]
+```
+
+### 2.2 字段语义与校验
+
+| 字段 | 说明 | 校验要点 |
+| :--- | :--- | :--- |
+| `id` | 站点唯一标识 | 仅字母、数字、下划线、中划线、点；与 `static://` 引用一一对应 |
+| `root` | 站点根目录 | 非空、无空字节、不能为 `/`；编译期必须存在且为目录 |
+| `index` | 目录默认首页 | 相对路径，不得以 `/` 开头或包含 `..`、空段、反斜杠 |
+| `spa_fallback` | SPA history 回退 | 仅无扩展名末段或 `Accept` **显式**包含 `text/html` / `application/xhtml+xml`（q>0）时回退 `index`；`*/*`、`text/*` 通配不触发 |
+| `precompressed` | 预压缩编码列表 | 仅 `br` / `gzip`，不允许重复 |
+| `cache_control` | 前缀缓存规则 | 按**最终服务文件相对站点 root 的路径**前缀匹配（目录 index / SPA 回退按实际返回的 index 文件计算）；`value` 为合法响应头值；`prefix` 不得以 `/` 开头或包含点段；首个命中生效，空前缀兜底 |
+| `headers` | 附加响应头 | 头名/头值合法，禁止覆盖框架保留头（`Content-Length`、`Content-Type`、`ETag`、`Cache-Control`、`Vary` 等） |
+| `not_found` | 自定义 404 文件 | 相对路径规则同 `index`；编译期校验可用性并仅告警一次，不可用时回退标准 JSON 404 |
+
+跨实体校验：`validate_routes` 校验所有 `static://<id>` 引用的站点必须存在于
+`static_sites` 中；控制台删除仍被路由引用的站点会返回 `409 Conflict`。
+
+### 2.4 路由挂载语义（Root vs Alias）
+
+路由字段 `static_mount` 显式建模两种 Nginx 经典语义（仅 `static://` 路由可配置，默认 `root`）：
+
+| 语义 | 文件路径映射规则 | 等价 Nginx |
+| :--- | :--- | :--- |
+| `root` | 完整请求路径（或显式 `strip_prefix`/`strip_index` 改写后的路径）拼接到站点 `root` 下 | `location /prefix/ { root /data/a; }` |
+| `alias` | 先自动裁剪路由路径谓词匹配到的挂载前缀，再执行显式 `strip_prefix`/`strip_index`，剩余路径拼接到站点 `root` 下 | `location /prefix/ { alias /data/a/; }` |
+
+以路由路径 `/test/**`、站点 root `/data/a` 为例：
+
+| 请求 | `root` 语义解析目标 | `alias` 语义解析目标 |
+| :--- | :--- | :--- |
+| `/test` | `/data/a/test`（若为含 index 目录且缺尾斜杠 → `301 /test/`） | 裁剪 `/test` 得 `/` → `/data/a/` 默认文档 |
+| `/test/` | `/data/a/test/` 目录 index | `/data/a/` 目录 index |
+| `/test/a.js` | `/data/a/test/a.js` | 裁剪 `/test` 得 `/a.js` → `/data/a/a.js` |
+| `/test/sub`（`/data/a/sub` 为目录） | 查 `/data/a/test/sub` | 裁剪得 `/sub` → `301 /test/sub/`（保留客户端原始路径与查询串） |
+
+前缀裁剪规则：
+
+1. `alias` 挂载前缀段数 = 路径模式中除末尾通配符段（`*` / `**` / `{*name}`）外的非空段数：
+   `/test/**` 与 `/test` 为 1，`/a/b/{id}/**` 为 3，`/**` 与 `/` 为 0（等价 root）。
+2. 同一路由配置 `alias` 时，所有 `path` 断言必须具有相同挂载前缀段数，否则模型校验拒绝。
+3. 顺序固定为“`alias` 自动裁剪 -> 显式 `strip_prefix` -> 显式 `strip_index`”；`root`
+   语义跳过第一步，保留既有显式裁剪能力兼容历史配置。
+4. 目录尾斜杠 `301` 的 `Location` 始终由路由改写前的客户端原始路径构造，避免泄漏内部
+   裁剪路径（例如 `/test/sub` 重定向到 `/test/sub/` 而非 `/sub/`）。
+
+### 2.3 为何采用独立资源段
+
+- 多个路由或域名可复用同一站点，避免把文件系统参数重复写入每条路由。
+- 站点配置独立变更只触发布局相关的 `ChangeMask::STATIC_SITES` 维度，与路由增量化
+  编译解耦；路由 `uri` 保持纯字符串契约，不破坏现有 DTO 与管理端表单编解码结构。
+
+## 3. 数据面架构
+
+### 3.1 `RouteExecutor::Static`
+
+路由编译阶段根据 `UpstreamTarget::Static { site_id }` 将执行器固化为
+`RouteExecutor::Static`，并把编译后的 `Arc<StaticSiteRuntime>` 直接挂到
+`CompiledRoute.static_site` 上，请求热路径无需查表或加载配置。
+
+请求在路由匹配与前置 `request_filter` 插件链执行后，由
+`RouteExecutor::post_request_filter` 分派到 `handle_static_request`：
+
+```text
+request_filter
+  ├─ URI 规范化与编码穿越拦截（全局）
+  ├─ 路由匹配（记录命中的路由路径模式）
+  ├─ 路径挂载改写（alias 裁剪匹配前缀 -> strip_prefix -> strip_index；保留原始客户端路径）
+  ├─ 前置插件链（Jwt / BasicAuth / RateLimit / IPRestriction ...）
+  └─ RouteExecutor::Static
+       ├─ 路径解析与安全校验 -> 目标解析（普通文件 / 目录 index / 301 / SPA 回退 / 404）
+       ├─ 预压缩变体选择（按声明顺序 + Accept-Encoding）
+       └─ 条件协商 / Range -> 写响应头 -> 64KiB 分块流式写回
+```
+
+### 3.2 第一版边界：不经过响应类插件
+
+`post_request_filter` 返回 `true` 后，Pingora 不再执行 `response_filter` /
+`response_body_filter`，因此 `Compression`、`CORS`、`Header`、`ResponseCache` 等
+响应阶段插件**不会**作用于静态响应：
+
+- 缓存头由站点 `cache_control` 规则负责，压缩由构建产物预压缩 `.br` / `.gz` 负责。
+- 避免 `ResponseCache` 缓存磁盘文件造成内存放大，以及响应改写插件破坏 `Content-Length`
+  与流式写回一致性。
+- 前置请求插件（鉴权、限流、IP 限制、WAF 等）照常生效，短路响应仍走原有链路。
+
+### 3.3 HTTP 语义
+
+- **方法**：仅允许 `GET` / `HEAD`，其余返回 `405` 并携带 `Allow: GET, HEAD`。
+- **目录**：请求目录且存在 `index` 时，缺尾斜杠返回 `301` 并补齐 `/`（保留查询串）；
+  带尾斜杠返回 `index`；无 `index` 返回 `404`，不提供目录列表。
+- **隐藏文件**：任一路径段以 `.` 开头或为 `.` / `..` 一律按 `404` 处理。
+- **SPA 回退**：仅在 `spa_fallback=true` 且（路径末段不含 `.` 或 `Accept` **显式**接受
+  `text/html` / `application/xhtml+xml`）时回退根目录 `index`。`*/*`、`text/*` 通配
+  （浏览器加载 `.js` / `.css` 时常见）不视为接受 HTML，防止缺失的 `.js` 被错误返回
+  `200 index.html` 污染缓存。
+- **MIME**：`mime_guess` 按基础资源路径推导，文本类补充 `charset=utf-8`。
+- **缓存协商**：`ETag` 基于 `mtime + size`（与 Nginx 同策略），预压缩变体追加编码后缀；
+  同时输出 `Last-Modified`。`If-None-Match` 弱比较优先于 `If-Modified-Since`，命中返回
+  `304`（带校验头、无响应体）。
+- **Range**：支持单区间 `bytes=start-end` / `start-` / `-suffix`，返回 `206` 与
+  `Content-Range`；越界或零长度返回 `416` 与 `Content-Range: bytes */<len>`；
+  `If-Range` 不匹配或合法多区间请求忽略 Range 返回完整 `200`。
+- **预压缩**：按 `precompressed` 声明顺序与 `Accept-Encoding`（含 q 值与 `*` 通配、
+  显式 `q=0` 优先）选择首个存在且位于 root 内的 `.br` / `.gz` 变体，附加
+  `Content-Encoding` 与 `Vary: Accept-Encoding`。
+- **缓存与附加头**：`cache_control` 按**实际返回文件相对站点 root 的路径**（目录 index
+  与 SPA 回退使用真实 index 路径，如 `index.html`；预压缩变体仍按基础资源路径）首个
+  前缀命中生效；`headers` 附加自定义头。
+- **自定义 404**：命中 `not_found` 文件时以 `404` 状态码返回该文件内容（不参与条件协商
+  与 Range），仍应用站点附加头与缓存规则；文件不可用仅在编译期告警一次，运行期静默
+  回退标准 JSON 404，避免每请求告警日志风暴。
+- **受限打开与一致性元数据**：响应前以 `O_NOFOLLOW` 打开目标文件（Unix），Linux 且
+  procfs 可用时复核 `/proc/self/fd/<fd>` 真实路径仍位于 root 内；Content-Length、ETag、
+  Last-Modified 与 Range 计算全部基于**已打开文件描述符的 metadata**，消除解析与
+  打开之间的竞态导致头体不一致。打开失败或非普通文件统一按 `404` 处理。
+- **流式大文件**：响应体按 `64 KiB` 分块读取，直接 `Bytes::from(Vec<u8>)` 移交块所有权
+  避免额外 memcpy，再 `write_response_body` 写回，绝不整文件读入内存；`HEAD` 与零长
+  响应直接写头 `eos`。
+
+### 3.4 日志、发布状态与可观测性
+
+静态响应不标记 `PluginCtx::is_short_circuited()`，而是通过 `set_upstream_status(status)`
+记录最终状态码，并设置 `ProxyCtx::local_response_written`：
+
+- `handle_logging` 正常计入请求数、状态码与耗时指标，访问日志目标服务解析为站点 ID。
+- 响应头写出后若流式读文件失败，Pingora 的 `fail_to_proxy` 通过
+  `local_response_written` 识别已写出响应头，返回不可复用错误而不二次写出错误响应。
+
+#### 配置发布生效状态（Control Plane -> Data Plane 可观测闭环）
+
+控制面（`galax-console`）只能校验配置结构与跨实体引用（可能不与网关同机，无法校验本地
+目录）；文件系统 `root` 校验在数据面代际编译期执行。为避免“控制面保存成功但数据面未生效”
+的错觉，系统新增结构化发布状态契约 `ConfigApplyStatus`（定义于 `galax-common`）：
+
+- 数据面节点内部接口：`GET /internal/runtime/config-status`（节点令牌鉴权）返回
+  `ConfigApplyStatus`：`state`（`starting/applied/pending/failed`）、生命周期、
+  `activeGeneration`、`activeRevision`、`desiredRevision`、生效路由数、生效站点摘要
+  （配置 root 与 canonicalize 后 root）、`lastSuccessRevision`/`lastSuccessGeneration`/
+  `lastSuccessAtMs`、累计失败次数、`pendingDimensions` 与 `lastFailure`（分类代码、
+  完整中文原因、尝试修订号、发生时间、实体级失败明细）。
+- 观测端口 `/health` 同步暴露 `config_state`、`active_generation`、
+  `last_success_generation/revision`、`pending_dimensions` 与 `last_failure` 摘要，供运维
+  监控直接采集。
+- 静态站点编译错误采用强类型 `StaticSiteCompileError` 并按代际收集全部失败站点
+  （而非仅首个），失败分类包括 `static_site_root_not_found`、`static_site_root_invalid`、
+  `static_site_root_not_directory`、`static_site_root_forbidden`、
+  `static_site_config_invalid`；路由编译失败归类 `route_compile`，并发冲突归类
+  `concurrency_exhausted`。
+- 发布失败时旧代际继续提供服务，状态为 `failed` 并保留 `activeGeneration` /
+  `lastSuccessGeneration`；修复配置并成功提交后状态回到 `applied`、清空 `lastFailure`
+  并推进成功代际。
+- 控制台聚合接口 `GET /api/system/config-status`（已登录用户可用，`node_id` 支持
+  `auto`/`cluster`/指定节点）拉取目标节点状态；前端布局顶部全局横幅轮询展示每个节点的
+  生效状态、修订/代际、最后成功发布、待收敛维度与失败实体原因，使“保存成功”后能立即
+  看到目标节点的真实生效结果。
+
+### 3.5 语义矩阵与真实 Nginx 差分测试
+
+静态资源行为契约沉淀在 [static_site_semantics_matrix.md](static_site_semantics_matrix.md)，
+并由 `apps/galax/tests/static_site_conformance.rs` 使用真实 `nginx` 与真实 `galax`
+双进程夹具执行：
+
+- 一致性用例覆盖 root/alias 映射、目录重定向、默认文档、405/404、HEAD、Range 单区间/
+  不可满足/非法区间、gzip 预压缩与 Range 组合、SPA 历史回退、条件请求 `304`/`If-Range`；
+- 显式差异用例锁住有意设计取舍（裸前缀 alias 行为、SPA 缺失 `.js` 严格 404、多区间
+  Range 返回 200、编码穿越 400 vs 404、符号链接逃逸阻断 404 vs Nginx 200、405 Allow 头）；
+- 端到端发布状态场景验证坏配置 Fail-Closed、`/health` 暴露结构化失败原因与最后成功代际、
+  修复后自动收敛。
+
+## 4. 安全模型
+
+| 层次 | 措施 |
+| :--- | :--- |
+| 全局 URI 守卫 | `normalize_and_guard_request_uri` 拦截编码斜杠/点段穿越，返回 `400` |
+| 站点路径解析 | percent-decode 后拒绝空字节、反斜杠、`.`、`..` 与点开头隐藏段，统一 `404` |
+| 文件系统沙箱 | 所有候选路径（文件、index、预压缩变体、404 文件）经 `tokio::fs::canonicalize` 后要求 `starts_with(root)`，阻断符号链接逃逸 |
+| 受限打开防竞态 | 最终文件以 `O_NOFOLLOW` 打开（Unix），Linux procfs 可用时复核已打开 fd 真实路径仍位于 root 内；路径解析与打开之间被替换为符号链接时返回 `404` |
+| root 编译期校验 | `std::fs::canonicalize(root)` 必须成功、为目录且非根目录 `/`；失败阻止代际发布 |
+| 响应头保护 | 模型与编译期双重校验，禁止 `headers` 覆盖框架控制的响应头 |
+| 管理端权限 | 静态站点完整 CRUD 仅 admin 角色可访问（root 指向任意本地目录属敏感能力）；普通用户仅可读取 `/api/static-sites/names` 用于路由目标选择 |
+
+## 5. 热更新与代际快照
+
+- `ChangeMask` 新增 `STATIC_SITES = 1 << 7`，`diff_configs` 比较 `static_sites` 维度，
+  `RebuildPlan::from_mask` 将其纳入 `need_route`。
+- `ControlConfigSnapshot` 保存站点定义，选择性重建时若站点定义未变化则跨代际复用同一
+  `Arc<HashMap<String, Arc<StaticSiteRuntime>>>`，避免无谓重编译。
+- 站点定义变化时强制全量重建路由（禁用增量路由复用），确保旧 `CompiledRoute` 不再
+  持有旧站点运行态引用。
+- 站点 `compile_static_sites` 任一站点 root 校验失败 → 本次重建失败并记录
+  `rebuild_fail_count`，`ArcSwap` 代际维持上一个成功版本继续服务（Fail-Closed）。
+- 磁盘文件内容变化不进入配置快照，读取时即时生效；切换发布目录通过更新 `root` 并保存
+  配置实现原子切换。
+
+## 6. 控制台管理
+
+### 6.1 后端接口
+
+| 方法 | 路径 | 权限 | 说明 |
+| :--- | :--- | :--- | :--- |
+| GET | `/api/static-sites` | admin | 站点完整配置列表 |
+| POST | `/api/static-sites` | admin | 严格新建，重复 ID 返回 `409`，非法配置 `400` |
+| PUT | `/api/static-sites/{id}` | admin | 严格更新，不允许改名，不存在 `404` |
+| DELETE | `/api/static-sites/{id}` | admin | 严格删除，仍被路由引用返回 `409`，不存在 `404` |
+| GET | `/api/static-sites/names` | 已登录 | 站点 ID 列表，供路由编辑表单选择 |
+| GET | `/api/system/config-status` | 已登录 | 聚合目标节点配置发布状态（`node_id` 支持节点/集群选择） |
+
+后端应用层 `StaticSiteApplication` 复用 `vec_store` 与 `modify_all_with_mask` 原子
+提交契约，跨实体引用保护在修改闭包内原子完成。
+
+### 6.2 前端页面
+
+- 新增「静态站点」管理页（`/static-site`，`requireAdmin`）：列表展示 ID、root、首页、
+  SPA 回退、预压缩与缓存规则数量，支持新增/编辑/删除；抽屉表单支持预压缩多选、
+  `cache_control` 行编辑与 `headers` 键值行编辑。
+- 静态站点可选挂载语义 `Root`（完整路径映射）或 `Alias`（自动裁剪挂载前缀）；选择
+  `Alias` 但路径谓词非 `/前缀/**` 形式时表单展示精确路径不覆盖子路径/尾斜杠的提示。
+- 布局层每 4 秒轮询 `/api/system/config-status`（Node 选择器变化即时刷新，Store 内
+  单飞去重）：顶部栏节点选择器旁展示紧凑状态指示器（绿/橙/红圆点 + 已生效/同步中/
+  发布失败/状态未知），点击弹出每个节点的生效/最后成功修订与代际、失败原因与实体
+  明细；仅异常状态（发布失败、同步中、查询失败或无在线节点）才在内容区顶部显示全局
+  告警横幅，正常状态不再占用所有页面内容区。
+
+## 7. 局限与后续演进
+
+- 静态响应不经过响应类插件（Compression / CORS / Header / ResponseCache 等），第一版
+  由站点配置承担缓存头与预压缩职责；如需统一安全头，可在站点 `headers` 中配置。
+- Range 仅支持单区间；多区间请求按 RFC 允许忽略并返回完整 `200`（Nginx 返回 multipart
+  `206`，差异已在语义矩阵中显式登记）。
+- SPA 回退仅覆盖无扩展名或 `Accept` 显式接受 HTML（`text/html` /
+  `application/xhtml+xml`）的请求（缺失 `.js` 返回 `404`），`*/*` 与 `text/*` 通配不触发
+  回退；比 Nginx 通用 `try_files ... /index.html` 更严格，避免资源缺失被 HTML 响应污染缓存。
+- 目录 `root` 在代际编译期 canonicalize，若目录本身为符号链接且切换目标，需要重新保存
+  配置触发重编译。
+- 静态文件读取不处理并发删除导致的 `File::open` 失败，统一返回 `500` 由运维日志排查。

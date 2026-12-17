@@ -69,7 +69,9 @@ pub fn parse_mcp_upstream(raw_upstream: &str) -> McpUpstreamTarget {
                 protocol: None,
             }
         }
-        UpstreamTarget::Direct { .. } => McpUpstreamTarget::InvalidDirect,
+        UpstreamTarget::Direct { .. } | UpstreamTarget::Static { .. } => {
+            McpUpstreamTarget::InvalidDirect
+        }
         UpstreamTarget::Mcp => McpUpstreamTarget::InvalidMcpScheme,
     }
 }

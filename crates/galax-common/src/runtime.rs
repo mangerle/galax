@@ -78,6 +78,8 @@ pub mod paths {
     pub const MCP_RUNTIME: &str = "/internal/runtime/mcp-runtime";
     /// MCP 服务工具明细（查询参数 `id`）。
     pub const MCP_TOOLS: &str = "/internal/runtime/mcp-tools";
+    /// 节点动态配置发布与生效状态快照。
+    pub const CONFIG_APPLY_STATUS: &str = "/internal/runtime/config-status";
     /// 节点内部接口与心跳共用的鉴权请求头。
     pub const NODE_TOKEN_HEADER: &str = "x-galax-node-token";
 }

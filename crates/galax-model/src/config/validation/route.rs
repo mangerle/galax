@@ -1,7 +1,8 @@
 use std::collections::HashSet;
 
 use super::{ConfigValidationResult, validate_plugins, validation_err};
-use crate::route::{RouteDefinition, is_valid_wildcard_placement};
+use crate::route::{RouteDefinition, is_valid_wildcard_placement, static_alias_prefix_segments};
+use crate::static_site::StaticMountMode;
 use crate::upstream::UpstreamTarget;
 
 /// 实体级校验子集:路由 id、uri 非空、目标协议合法、path 断言非空且通配符位置合法、插件名非空。
@@ -45,6 +46,14 @@ pub fn validate_route_entity(route: &RouteDefinition) -> ConfigValidationResult<
                 )));
             }
         }
+        UpstreamTarget::Static { site_id } => {
+            if site_id.trim().is_empty() {
+                return Err(validation_err(format!(
+                    "路由 [{}] 的 uri [{}] 静态站点前缀后缺少站点 id",
+                    route.id, route.uri
+                )));
+            }
+        }
         UpstreamTarget::LoadBalance { .. } => {}
     }
 
@@ -78,17 +87,55 @@ pub fn validate_route_entity(route: &RouteDefinition) -> ConfigValidationResult<
         }
     }
 
+    let is_static = matches!(
+        UpstreamTarget::parse(&route.uri),
+        UpstreamTarget::Static { .. }
+    );
+    if route.static_mount.is_some() && !is_static {
+        return Err(validation_err(format!(
+            "路由 [{}] 配置了 static_mount，但目标 uri [{}] 不是 static:// 静态站点路由",
+            route.id, route.uri
+        )));
+    }
+    if is_static && route.static_mount == Some(StaticMountMode::Alias) {
+        let counts: Vec<usize> = paths
+            .iter()
+            .filter(|pattern| !pattern.trim().is_empty())
+            .map(|pattern| static_alias_prefix_segments(pattern))
+            .collect();
+        if let Some(first) = counts.first()
+            && counts.iter().any(|count| count != first)
+        {
+            return Err(validation_err(format!(
+                "路由 [{}] 配置 alias 挂载语义时，所有 path 断言的挂载前缀段数必须一致，\
+                 避免同一路由内不同路径产生歧义的前缀裁剪深度",
+                route.id
+            )));
+        }
+    }
+
     validate_plugins(&format!("路由 [{}]", route.id), &route.plugins)?;
     Ok(())
 }
 
-/// 跨实体:实体级校验 + 路由 id 唯一性。
-pub(super) fn validate_routes(routes: &[RouteDefinition]) -> ConfigValidationResult<()> {
+/// 跨实体:实体级校验 + 路由 id 唯一性 + `static://` 站点引用存在性。
+pub(super) fn validate_routes(
+    routes: &[RouteDefinition],
+    static_site_ids: &HashSet<&str>,
+) -> ConfigValidationResult<()> {
     let mut seen = HashSet::with_capacity(routes.len());
     for r in routes {
         validate_route_entity(r)?;
         if !seen.insert(&r.id) {
             return Err(validation_err(format!("路由 id 重复: {}", r.id)));
+        }
+        if let UpstreamTarget::Static { site_id } = UpstreamTarget::parse(&r.uri)
+            && !static_site_ids.contains(site_id.as_str())
+        {
+            return Err(validation_err(format!(
+                "路由 [{}] 引用的静态站点 [{}] 不存在，请先在 static_sites 中声明",
+                r.id, site_id
+            )));
         }
     }
     Ok(())

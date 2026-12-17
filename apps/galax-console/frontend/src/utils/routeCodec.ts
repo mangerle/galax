@@ -37,8 +37,12 @@ export interface RouteDefinitionDto {
   plugins?: unknown[];
   strip_prefix?: number | null;
   strip_index?: number | null;
+  static_mount?: StaticMountMode | null;
   timeout?: RouteTimeoutConfig | null;
 }
+
+/** 静态资源路由挂载语义：root 按完整请求路径映射，alias 自动裁剪匹配到的挂载前缀。 */
+export type StaticMountMode = 'root' | 'alias';
 
 export interface UiMatchItem {
   key: string;
@@ -62,9 +66,11 @@ export interface RouteView {
   stripPrefix: number | null;
   stripIndex: number | null;
   timeout: RouteTimeoutConfig | null;
-  upstreamType: 'lb' | 'direct';
+  upstreamType: 'lb' | 'direct' | 'static';
   serviceName: string;
   directHost: string;
+  staticSiteName: string;
+  staticMount: StaticMountMode;
   isWebsocket: boolean;
   scheme: 'http' | 'h2' | 'websocket';
   tls: boolean;
@@ -125,24 +131,31 @@ function parseSimpleHostRegex(pattern: string): string[] | null {
 
 export function routeDefToView(def: RouteDefinitionDto): RouteView {
   const lowerUri = def.uri.toLowerCase();
-  let upstreamType: 'lb' | 'direct' = 'direct';
+  let upstreamType: 'lb' | 'direct' | 'static' = 'direct';
   let serviceName = '';
   let directHost = def.uri;
+  let staticSiteName = '';
   let scheme: 'http' | 'h2' | 'websocket' = 'http';
   let tls = false;
 
-  const lbMatched = LB_SCHEMES.find((item) => lowerUri.startsWith(item.prefix));
-  if (lbMatched) {
-    upstreamType = 'lb';
-    serviceName = def.uri.slice(lbMatched.prefix.length);
+  if (lowerUri.startsWith('static://')) {
+    upstreamType = 'static';
+    staticSiteName = def.uri.slice('static://'.length);
     directHost = '';
-    scheme = lbMatched.scheme;
-    tls = lbMatched.tls;
   } else {
-    const dirMatched = DIRECT_SCHEMES.find((item) => lowerUri.startsWith(item.prefix));
-    if (dirMatched) {
-      scheme = dirMatched.scheme;
-      tls = dirMatched.tls;
+    const lbMatched = LB_SCHEMES.find((item) => lowerUri.startsWith(item.prefix));
+    if (lbMatched) {
+      upstreamType = 'lb';
+      serviceName = def.uri.slice(lbMatched.prefix.length);
+      directHost = '';
+      scheme = lbMatched.scheme;
+      tls = lbMatched.tls;
+    } else {
+      const dirMatched = DIRECT_SCHEMES.find((item) => lowerUri.startsWith(item.prefix));
+      if (dirMatched) {
+        scheme = dirMatched.scheme;
+        tls = dirMatched.tls;
+      }
     }
   }
 
@@ -199,6 +212,8 @@ export function routeDefToView(def: RouteDefinitionDto): RouteView {
     upstreamType,
     serviceName,
     directHost,
+    staticSiteName,
+    staticMount: def.static_mount === 'alias' ? 'alias' : 'root',
     isWebsocket: scheme === 'websocket',
     scheme,
     tls,
@@ -217,9 +232,11 @@ export interface RouteFormPayloadInput {
   stripPrefix: number | null;
   stripIndex: number | null;
   timeout: RouteTimeoutConfig | null;
-  upstreamType: 'lb' | 'direct';
+  upstreamType: 'lb' | 'direct' | 'static';
   serviceName: string;
   directHostVal: string;
+  staticSiteName?: string;
+  staticMount?: StaticMountMode;
   scheme: string;
   tls: boolean;
 }
@@ -239,7 +256,9 @@ export function routeFormToDef(input: RouteFormPayloadInput): RouteDefinitionDto
   const uri =
     input.upstreamType === 'lb'
       ? buildLbUri(input.scheme, input.tls, input.serviceName)
-      : input.directHostVal.trim();
+      : input.upstreamType === 'static'
+        ? `static://${(input.staticSiteName ?? '').trim()}`
+        : input.directHostVal.trim();
 
   const header: Record<string, RouteHeaderMatch> = {};
   const cleanDomains = Array.from(
@@ -306,6 +325,8 @@ export function routeFormToDef(input: RouteFormPayloadInput): RouteDefinitionDto
     predicates,
     strip_prefix: input.stripPrefix ?? undefined,
     strip_index: input.stripIndex ?? undefined,
+    static_mount:
+      input.upstreamType === 'static' && input.staticMount === 'alias' ? 'alias' : undefined,
     timeout: input.timeout ?? undefined,
   };
 }

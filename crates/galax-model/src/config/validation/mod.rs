@@ -2,6 +2,7 @@ mod discovery;
 mod mcp;
 mod route;
 mod service;
+mod static_site;
 
 #[cfg(test)]
 mod tests;
@@ -18,6 +19,9 @@ pub use mcp::{
 };
 pub use route::validate_route_entity;
 pub use service::{validate_service_entity, validate_services};
+pub use static_site::{
+    RESERVED_STATIC_RESPONSE_HEADERS, validate_static_site_entity, validate_static_sites,
+};
 
 /// 领域配置校验统一结果类型。
 pub type ConfigValidationResult<T> = Result<T, ConfigValidationError>;
@@ -31,12 +35,13 @@ pub(super) fn validation_err(msg: impl Into<String>) -> ConfigValidationError {
 impl RuntimeConfig {
     /// 校验数据面运行时配置语义。
     ///
-    /// 仅检查路由、插件、服务、TLS、MCP 与发现源，不读取任何管理面字段。
+    /// 仅检查静态站点、路由、插件、服务、TLS、MCP 与发现源，不读取任何管理面字段。
     ///
     /// # Errors
     /// 当任意数据面实体或跨实体规则校验失败时返回配置校验错误。
     pub fn validate(&self) -> ConfigValidationResult<()> {
-        route::validate_routes(&self.routes)?;
+        let static_site_ids = validate_static_sites(&self.static_sites)?;
+        route::validate_routes(&self.routes, &static_site_ids)?;
         validate_plugins("全局", &self.global_plugins)?;
         service::validate_services(&self.services)?;
         let cert_ids = validate_certificates(&self.certificates)?;

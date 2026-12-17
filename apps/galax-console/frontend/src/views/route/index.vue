@@ -113,15 +113,23 @@
           <span v-else>-</span>
         </template>
         <template v-else-if="column.key === 'services'">
-          <a-tag :color="record.tls ? 'purple' : 'blue'" style="margin-right: 4px">
-            {{ (record.scheme || 'http').toUpperCase() }}{{ record.tls ? ' (TLS)' : ' (明文)' }}
-          </a-tag>
-          <span v-if="record.upstreamType === 'lb'">
-            <a-tag color="cyan">负载均衡</a-tag> {{ record.serviceName }}
+          <span v-if="record.upstreamType === 'static'">
+            <a-tag color="green">静态站点</a-tag>
+            <a-tag v-if="record.staticMount === 'alias'" color="blue" style="margin-left: 4px">Alias</a-tag>
+            <a-tag v-else color="default" style="margin-left: 4px">Root</a-tag>
+            {{ record.staticSiteName }}
           </span>
-          <span v-else-if="record.upstreamType === 'direct'">
-            <a-tag color="orange">静态直连</a-tag> {{ record.directHost }}
-          </span>
+          <template v-else>
+            <a-tag :color="record.tls ? 'purple' : 'blue'" style="margin-right: 4px">
+              {{ (record.scheme || 'http').toUpperCase() }}{{ record.tls ? ' (TLS)' : ' (明文)' }}
+            </a-tag>
+            <span v-if="record.upstreamType === 'lb'">
+              <a-tag color="cyan">负载均衡</a-tag> {{ record.serviceName }}
+            </span>
+            <span v-else-if="record.upstreamType === 'direct'">
+              <a-tag color="orange">静态直连</a-tag> {{ record.directHost }}
+            </span>
+          </template>
         </template>
         <template v-else-if="column.key === 'action'">
           <a-space>
@@ -146,6 +154,7 @@
       :is-edit="routeDrawer.isEdit"
       :record="routeDrawer.record"
       :services="allServices"
+      :static-sites="staticSiteNames"
       :domain-options="domainListOptions"
       :submitting="routeSubmitting"
       @close="routeDrawer.visible = false"
@@ -179,7 +188,7 @@
 import { onMounted, reactive, ref } from 'vue';
 import { message } from 'ant-design-vue';
 import { RedoOutlined } from '@ant-design/icons-vue';
-import { domainApi, routeApi, serviceApi } from '../../api/console';
+import { domainApi, routeApi, serviceApi, staticSiteApi } from '../../api/console';
 import { getErrorMessage } from '../../utils/request';
 import { routeDefToView, type RouteDefinitionDto, type RouteView } from '../../utils/routeCodec';
 import type {
@@ -196,6 +205,7 @@ const routeSubmitting = ref(false);
 const rawDataSource = ref<RouteView[]>([]);
 const filteredDataSource = ref<RouteView[]>([]);
 const allServices = ref<ServiceNameItem[]>([]);
+const staticSiteNames = ref<string[]>([]);
 const domainListOptions = ref<Array<{ label: string; value: string }>>([]);
 
 const filterState = reactive({
@@ -276,6 +286,14 @@ const fetchServices = async () => {
   }
 };
 
+const fetchStaticSiteNames = async () => {
+  try {
+    staticSiteNames.value = (await staticSiteApi.listNames()) || [];
+  } catch {
+    // 非阻断式加载
+  }
+};
+
 const fetchDomainList = async () => {
   try {
     const res = (await domainApi.list()) || [];
@@ -300,7 +318,7 @@ const fetchRoutes = async () => {
   loading.value = true;
   routePluginsMap.value = {};
   try {
-    const [routesRes] = await Promise.all([routeApi.list(), fetchServices()]);
+    const [routesRes] = await Promise.all([routeApi.list(), fetchServices(), fetchStaticSiteNames()]);
     rawDataSource.value = (routesRes || []).map(routeDefToView);
 
     nameOptions.value = rawDataSource.value.map((item) => ({ label: item.name, value: item.name }));
@@ -313,6 +331,8 @@ const fetchRoutes = async () => {
         services.add(item.serviceName);
       } else if (item.upstreamType === 'direct' && item.directHost) {
         services.add(item.directHost);
+      } else if (item.upstreamType === 'static' && item.staticSiteName) {
+        services.add(item.staticSiteName);
       }
     });
     allServices.value.forEach((s) => {
@@ -348,6 +368,9 @@ const handleSearch = () => {
       }
       if (r.upstreamType === 'direct' && r.directHost) {
         return filterState.services.includes(r.directHost);
+      }
+      if (r.upstreamType === 'static' && r.staticSiteName) {
+        return filterState.services.includes(r.staticSiteName);
       }
       return false;
     });

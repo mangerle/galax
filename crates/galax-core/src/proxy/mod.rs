@@ -11,6 +11,8 @@ pub(crate) mod path;
 pub(crate) mod peer;
 pub(crate) mod plugin_runner;
 pub(crate) mod short_circuit;
+pub(crate) mod static_files;
+pub(crate) mod static_http;
 pub(crate) mod timeout;
 
 pub use access_log::set_access_log_query_policy;
@@ -31,6 +33,7 @@ pub(crate) mod proxy_err {
     pub(crate) const MCP_UPSTREAM_CANNOT_BE_MCP_SCHEME: &str = "McpUpstreamCannotBeMcpScheme";
     pub(crate) const MCP_ROUTE_DIRECT_PROXY_FORBIDDEN: &str = "McpRouteDirectProxyForbidden";
     pub(crate) const PLUGIN_UPSTREAM_PEER_FILTER_ERROR: &str = "PluginUpstreamPeerFilterError";
+    pub(crate) const STATIC_ROUTE_NO_UPSTREAM: &str = "StaticRouteNoUpstream";
 }
 
 use std::time::Duration;
@@ -155,7 +158,7 @@ impl ProxyHttp for ProxyEngine {
     /// 插件在 body 过滤阶段已写完短路响应(如请求体超限)时,错误仅用于终止转发流程,
     /// 不是真实代理故障:吞掉 "Fail to proxy" 伪错误日志。
     fn suppress_error_log(&self, _session: &Session, ctx: &Self::CTX, _e: &pingora::Error) -> bool {
-        ctx.plugin.is_short_circuited()
+        ctx.plugin.is_short_circuited() || ctx.local_response_written
     }
 
     /// 建连重试已由 `fail_to_connect` 记录结构化中文重试日志，抑制 Pingora 0.9.1 内置的

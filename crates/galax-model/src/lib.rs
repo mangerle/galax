@@ -13,6 +13,7 @@ pub mod predicates;
 pub mod route;
 pub mod secret;
 pub mod service;
+pub mod static_site;
 pub mod timeout;
 pub mod upstream;
 pub mod url_util;
@@ -36,9 +37,10 @@ pub fn atomic_saturating_dec(atom: &AtomicUsize, order: Ordering) -> usize {
 pub use config::{
     CertificateConfig, ConfigValidationError, ConfigValidationResult,
     DEFAULT_MCP_RESPONSE_BUFFER_LIMIT, DomainConfig, DynamicConfig, HttpsMode, McpGlobalConfig,
-    McpServiceConfig, OpenapiConfig, OpenapiLocation, RuntimeConfig, validate_certificate_entity,
-    validate_discovery_source_entity, validate_discovery_sources, validate_domain_entity,
-    validate_mcp_entity, validate_route_entity, validate_service_entity, validate_services,
+    McpServiceConfig, OpenapiConfig, OpenapiLocation, RESERVED_STATIC_RESPONSE_HEADERS,
+    RuntimeConfig, validate_certificate_entity, validate_discovery_source_entity,
+    validate_discovery_sources, validate_domain_entity, validate_mcp_entity, validate_route_entity,
+    validate_service_entity, validate_services, validate_static_site_entity, validate_static_sites,
 };
 pub use discovery::{DiscoveryConfig, IpVersion, ServiceInstance};
 pub use mcp::{
@@ -48,10 +50,11 @@ pub use mcp::{
 pub use nacos::NacosClientSpec;
 pub use plugin::PluginDefinition;
 pub use predicates::{HeaderMatch, Predicates, RegexSpec, matches_wildcard_suffix};
-pub use route::RouteDefinition;
+pub use route::{RouteDefinition, static_alias_prefix_segments};
 pub use secret::SecretString;
 pub use service::{
     HealthCheckConfig, HealthCheckType, LbPolicy, ServiceConfig, ServiceName, ServiceNameError,
 };
+pub use static_site::{PrecompressedEncoding, StaticCacheRule, StaticMountMode, StaticSiteConfig};
 pub use timeout::{TcpKeepaliveConfig, TimeoutConfig};
 pub use upstream::{UpstreamProtocol, UpstreamTarget};

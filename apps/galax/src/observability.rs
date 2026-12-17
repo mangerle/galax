@@ -65,8 +65,22 @@ impl ObservabilityApp {
         }
     }
 
-    /// `/health` 综合快照:返回 JSON,含 live/ready/版本/路由数/重建失败计数。
+    /// `/health` 综合快照:返回 JSON,含 live/ready/版本/路由数/配置发布状态摘要。
     fn health_snapshot(&self) -> Response<Vec<u8>> {
+        let status = self.runtime.config_apply_status(None);
+        let last_failure = status
+            .last_failure
+            .as_ref()
+            .map(|failure| {
+                serde_json::json!({
+                    "category": failure.category,
+                    "message": failure.message,
+                    "attempted_revision": failure.attempted_revision,
+                    "occurred_at_ms": failure.occurred_at_ms,
+                    "entities": failure.entities,
+                })
+            })
+            .unwrap_or(serde_json::Value::Null);
         let body = serde_json::json!({
             "live": true,
             "ready": self.runtime.is_ready(),
@@ -74,6 +88,12 @@ impl ObservabilityApp {
             "version": env!("CARGO_PKG_VERSION"),
             "route_count": self.runtime.route_count(),
             "applied_local_revision": self.runtime.applied_local_revision(),
+            "active_generation": status.active_generation,
+            "last_success_generation": status.last_success_generation,
+            "last_success_revision": status.last_success_revision,
+            "config_state": status.state.as_str(),
+            "pending_dimensions": status.pending_dimensions,
+            "last_failure": last_failure,
             "rebuild_failures": self.runtime.rebuild_fail_count(),
         });
         json_response(&body)

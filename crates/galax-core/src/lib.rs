@@ -8,6 +8,7 @@ mod metrics;
 mod proxy;
 mod resources;
 mod sharded_metrics;
+mod static_site;
 mod tls;
 
 pub use control::{

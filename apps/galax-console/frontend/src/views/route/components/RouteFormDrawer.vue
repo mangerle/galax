@@ -83,6 +83,13 @@
             <PlusOutlined style="margin-right: 4px" />路径
           </span>
         </div>
+        <a-alert
+          v-if="aliasPathHint"
+          type="warning"
+          show-icon
+          style="margin-top: 8px"
+          :message="aliasPathHint"
+        />
       </a-form-item>
 
       <a-form-item name="methods" label="方法（Method）">
@@ -203,6 +210,39 @@
         <a-radio-group v-model:value="formState.upstreamType">
           <a-radio value="lb">服务发现 (负载均衡)</a-radio>
           <a-radio value="direct">静态直连 (物理地址/外部域名)</a-radio>
+          <a-radio value="static">静态站点 (本地静态资源)</a-radio>
+        </a-radio-group>
+      </a-form-item>
+
+      <a-form-item
+        v-if="formState.upstreamType === 'static'"
+        label="静态站点"
+        name="staticSiteName"
+        required
+        :rules="[{ required: true, message: '请选择静态站点' }]"
+        tooltip="站点由「静态站点」管理页统一维护；静态响应不经过响应类插件，前置鉴权/限流等请求插件照常生效"
+      >
+        <a-select
+          v-model:value="formState.staticSiteName"
+          placeholder="请选择静态站点"
+          style="width: 100%"
+          :not-found-content="staticSites.length ? undefined : '暂无静态站点，请先到「静态站点」页面创建'"
+        >
+          <a-select-option v-for="site in staticSites" :key="site" :value="site">
+            {{ site }}
+          </a-select-option>
+        </a-select>
+      </a-form-item>
+
+      <a-form-item
+        v-if="formState.upstreamType === 'static'"
+        label="静态站点挂载语义 (static_mount)"
+        name="staticMount"
+        tooltip="root（默认）：等价 Nginx root，文件路径为完整请求路径；alias：等价 Nginx alias，先自动裁剪匹配到的路由挂载前缀再映射到站点文件（例如路径 /test/** 时 /test 映射为站点根 /，/test/a.js 映射为 /a.js）。alias 会在 strip_prefix/strip_index 之前生效。"
+      >
+        <a-radio-group v-model:value="formState.staticMount">
+          <a-radio value="root">Root 语义（完整请求路径映射）</a-radio>
+          <a-radio value="alias">Alias 语义（自动裁剪挂载前缀）</a-radio>
         </a-radio-group>
       </a-form-item>
 
@@ -278,6 +318,7 @@ import {
   type HostMatcherRaw,
   type RouteDefinitionDto,
   type RouteView,
+  type StaticMountMode,
   type UiMatchItem,
 } from '../../../utils/routeCodec';
 
@@ -289,6 +330,7 @@ const props = withDefaults(
     isEdit: boolean;
     record: RouteView | null;
     services: Array<{ name: string }>;
+    staticSites: string[];
     domainOptions: Array<{ label: string; value: string }>;
     submitting?: boolean;
   }>(),
@@ -316,10 +358,12 @@ const formState = reactive({
   stripPrefix: null as number | null,
   stripIndex: null as number | null,
   timeout: createEmptyTimeoutForm() as TimeoutFormModel,
-  upstreamType: 'lb' as 'lb' | 'direct',
+  upstreamType: 'lb' as 'lb' | 'direct' | 'static',
   serviceName: '',
   directHost: '',
   directProtocol: 'http://',
+  staticSiteName: '',
+  staticMount: 'root' as StaticMountMode,
   scheme: 'http' as 'http' | 'h2' | 'websocket',
   tls: false,
 });
@@ -334,6 +378,18 @@ const hostMatcherDescription = computed(() => {
     return `该路由含 Host 前缀匹配 ${m.value}*,保存时原样保留(无法在域名列表中编辑)`;
   }
   return '该路由含原始 Host 匹配器,保存时原样保留';
+});
+
+const aliasPathHint = computed(() => {
+  if (formState.upstreamType !== 'static' || formState.staticMount !== 'alias') {
+    return '';
+  }
+  const paths = formState.paths.map((path) => path.trim()).filter((path) => path.length > 0);
+  const exactPaths = paths.filter((path) => !path.endsWith('/**'));
+  if (exactPaths.length === 0) {
+    return '';
+  }
+  return `Alias 挂载建议将路径谓词写为 /前缀/**：当前 ${exactPaths.join('、')} 仅匹配精确路径，带尾斜杠或子路径请求（如 /test/、/test/a.js）不会命中该路由。`;
 });
 
 const validatePaths = (_: unknown, value: string[]): Promise<void> => {
@@ -370,6 +426,8 @@ watch(
       formState.serviceName = '';
       formState.directHost = '';
       formState.directProtocol = 'http://';
+      formState.staticSiteName = '';
+      formState.staticMount = 'root';
       formState.scheme = 'http';
       formState.tls = false;
       return;
@@ -396,6 +454,8 @@ watch(
 
     formState.upstreamType = record.upstreamType || 'lb';
     formState.serviceName = record.serviceName || '';
+    formState.staticSiteName = record.staticSiteName || '';
+    formState.staticMount = record.staticMount || 'root';
     const rawDirectHost = record.directHost || '';
     let protocol = 'http://';
     let host = rawDirectHost;
@@ -449,6 +509,8 @@ const handleSubmit = async () => {
     upstreamType: formState.upstreamType,
     serviceName: formState.serviceName,
     directHostVal,
+    staticSiteName: formState.staticSiteName,
+    staticMount: formState.staticMount,
     scheme: formState.scheme,
     tls: formState.tls,
   });

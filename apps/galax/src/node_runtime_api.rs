@@ -79,6 +79,7 @@ impl NodeRuntimeApi {
                     .map(|ids| ids.into_iter().collect::<Vec<_>>()),
             ),
             paths::MCP_RUNTIME => runtime_json(view.mcp_runtime_statuses().await),
+            paths::CONFIG_APPLY_STATUS => runtime_json(view.config_apply_status().await),
             paths::SERVICES => {
                 let params = parse_query(query);
                 let keyword = params.get("keyword").map(String::as_str);
@@ -185,7 +186,9 @@ mod tests {
             .await
             .expect("缓存配置源应创建成功");
         let config_view = ConfigViewHandle::default();
-        config_view.install(store).expect("安装配置仓库应成功");
+        config_view
+            .install(store.clone())
+            .expect("安装配置仓库应成功");
 
         let gateway = Arc::new(
             Gateway::new(RuntimeConfig::default(), TimeoutConfig::default(), None).unwrap(),
@@ -217,6 +220,24 @@ mod tests {
         let metrics_json: serde_json::Value =
             serde_json::from_slice(metrics.body()).expect("指标应为合法 JSON");
         assert!(metrics_json.get("routesCount").is_some());
+
+        let config_status = api
+            .response(paths::CONFIG_APPLY_STATUS, None, &headers)
+            .await;
+        assert_eq!(config_status.status(), 200);
+        let config_status_json: serde_json::Value =
+            serde_json::from_slice(config_status.body()).expect("配置生效状态应为合法 JSON");
+        assert_eq!(config_status_json["state"], "starting");
+        assert_eq!(config_status_json["activeGeneration"], 1);
+        assert_eq!(
+            config_status_json["desiredRevision"],
+            store.current_local_revision()
+        );
+        assert!(
+            config_status_json["lastSuccessGeneration"]
+                .as_u64()
+                .is_some()
+        );
 
         let services = api
             .response(paths::SERVICES, Some("force_refresh=true"), &headers)

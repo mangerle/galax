@@ -19,6 +19,7 @@ use anyhow::Result;
 use galax_config::{ChangeMask, DiscoveryDiff};
 use galax_model::RuntimeConfig;
 
+use super::super::apply_status::{classify_apply_failure, concurrency_failure};
 use super::super::{CompiledGeneration, Gateway, PrefetchedOpenapi};
 use super::{LockedCommitOutcome, MAX_OPTIMISTIC_ATTEMPTS};
 use commit::ApplyCommitResult;
@@ -105,11 +106,11 @@ impl Gateway {
                 }
             }
         }
-        self.exhausted_apply_outcome(request.mode)
+        self.exhausted_apply_outcome(request.mode, request.local_revision)
     }
 
     /// 生成并发冲突重试耗尽后的结果：全量模式返回错误并登记脏维度，增量模式告警后收敛。
-    fn exhausted_apply_outcome(&self, mode: ApplyMode) -> ApplyOutcome {
+    fn exhausted_apply_outcome(&self, mode: ApplyMode, attempted_revision: u64) -> ApplyOutcome {
         match mode {
             ApplyMode::Full => {
                 self.control.mark_pending_dirty(ChangeMask::FULL_RELOAD);
@@ -117,6 +118,10 @@ impl Gateway {
                     "全量配置编译连续 {} 次遇到并发状态变化",
                     MAX_OPTIMISTIC_ATTEMPTS
                 );
+                self.control.record_apply_failure(concurrency_failure(
+                    attempted_revision,
+                    error.to_string(),
+                ));
                 self.handle_rebuild_failure("动态配置", &error);
                 ApplyOutcome::Failed(error)
             }
@@ -137,6 +142,8 @@ impl Gateway {
             ApplyMode::Incremental => (prepared.effective_mask, "动态配置(增量)"),
         };
         self.control.mark_pending_dirty(dirty_mask);
+        self.control
+            .record_apply_failure(classify_apply_failure(error, prepared.local_revision));
         self.handle_rebuild_failure(context, error);
     }
 

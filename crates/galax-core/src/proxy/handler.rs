@@ -66,6 +66,9 @@ impl HttpExecutor {
                         proxy_err::MCP_ROUTE_DIRECT_PROXY_FORBIDDEN,
                     ));
                 }
+                UpstreamTarget::Static { .. } => {
+                    return Err(pingora::Error::new_str(proxy_err::STATIC_ROUTE_NO_UPSTREAM));
+                }
             };
             (
                 kind,

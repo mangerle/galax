@@ -7,7 +7,7 @@ use galax_model::DynamicConfig;
 /// 对比两份 [`DynamicConfig`]，产出轻量 [`ChangeMask`] 位掩码与 [`DiscoveryDiff`]。
 ///
 /// # 设计原理（Why）
-/// 路由、插件、服务、TLS、MCP 与用户维度仅做结构判等并置位掩码，**零大对象克隆**；
+/// 路由、插件、服务、静态站点、TLS、MCP 与发现源维度仅做结构判等并置位掩码，**零大对象克隆**；
 /// 同时直接对比列表相等性（`prev.routes != new.routes`、`prev.global_plugins != new.global_plugins`），
 /// 天然覆盖纯顺序调整与内容修改两类变更。
 /// 仅对 `discovery_sources` 计算精确增删列表供控制面增删子发现客户端。
@@ -26,6 +26,9 @@ pub fn diff_configs(prev: &DynamicConfig, new: &DynamicConfig) -> (ChangeMask, D
     }
     if prev.services != new.services {
         mask |= ChangeMask::SERVICES;
+    }
+    if prev.static_sites != new.static_sites {
+        mask |= ChangeMask::STATIC_SITES;
     }
     if prev.certificates != new.certificates || prev.domains != new.domains {
         mask |= ChangeMask::TLS;

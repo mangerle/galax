@@ -61,6 +61,7 @@ impl RouteExecutor {
             Self::Mcp => McpSessionHandler::on_upstream_peer(engine, session, ctx)
                 .await
                 .unwrap_or_else(|| Err(pingora::Error::new_str(proxy_err::MCP_UPSTREAM_MISSING))),
+            Self::Static => Err(pingora::Error::new_str(proxy_err::STATIC_ROUTE_NO_UPSTREAM)),
         }
     }
 
@@ -74,6 +75,10 @@ impl RouteExecutor {
         match self {
             Self::Http => Ok(false),
             Self::Mcp => McpSessionHandler::handle_control_request(engine, session, ctx).await,
+            Self::Static => {
+                super::static_files::handle_static_request(session, ctx).await?;
+                Ok(true)
+            }
         }
     }
 
@@ -84,7 +89,7 @@ impl RouteExecutor {
         headers: Option<galax_plugin::ShortCircuitHeaders>,
     ) -> Option<galax_plugin::ShortCircuitHeaders> {
         match self {
-            Self::Http => headers,
+            Self::Http | Self::Static => headers,
             Self::Mcp => Some(crate::mcp::control::mcp_cors_headers(headers.as_deref())),
         }
     }
@@ -105,6 +110,7 @@ impl RouteExecutor {
                 McpSessionHandler::on_request_body_filter(ctx, body);
                 Ok(())
             }
+            Self::Static => Ok(()),
         }
     }
 
@@ -138,6 +144,7 @@ impl RouteExecutor {
         match self {
             Self::Http => HttpExecutor::on_response_header(ctx),
             Self::Mcp => McpSessionHandler::on_response_filter(ctx, upstream_response),
+            Self::Static => {}
         }
         if let Some(ref matched) = ctx.matched_entry {
             super::plugin_runner::run_response_filters(
@@ -165,6 +172,7 @@ impl RouteExecutor {
                 McpSessionHandler::on_response_body_filter(engine, body, end_of_stream, ctx);
                 Ok(None)
             }
+            Self::Static => Ok(None),
         }
     }
 
@@ -177,7 +185,7 @@ impl RouteExecutor {
         info: ProxyErrorInfo<'_>,
     ) -> pingora::Result<()> {
         match self {
-            Self::Http => {
+            Self::Http | Self::Static => {
                 if !info.responded {
                     respond_gateway_error(session, info.status_code, info.err_code, info.err_msg)
                         .await?;

@@ -5,6 +5,7 @@
 
 pub mod access_log;
 mod auth;
+pub mod config_status;
 pub mod logging;
 mod metrics;
 mod net;
@@ -15,6 +16,10 @@ pub mod runtime_info;
 mod system_info;
 
 pub use auth::constant_time_token_eq;
+pub use config_status::{
+    ActiveStaticSite, ConfigApplyEntityFailure, ConfigApplyFailure, ConfigApplyState,
+    ConfigApplyStatus, NodeConfigApplyStatus,
+};
 pub use metrics::*;
 pub use net::{detect_local_ip_for_ip, detect_local_ip_for_url};
 pub use node::NodeHeartbeat;

@@ -90,6 +90,42 @@ async fn spawn_test_console() -> (TempDir, SocketAddr, tokio::task::JoinHandle<(
         .route(
             paths::MCP_RUNTIME,
             get(|| async { Json(Vec::<serde_json::Value>::new()) }),
+        )
+        .route(
+            paths::CONFIG_APPLY_STATUS,
+            get(|| async {
+                Json(serde_json::json!({
+                    "state": "failed",
+                    "lifecycle": "ready",
+                    "activeGeneration": 4,
+                    "activeRevision": 3,
+                    "desiredRevision": 5,
+                    "activeRoutesCount": 2,
+                    "activeStaticSites": [{
+                        "id": "web",
+                        "configuredRoot": "./dist",
+                        "resolvedRoot": "/data/dist"
+                    }],
+                    "lastAttemptRevision": 5,
+                    "lastSuccessRevision": 3,
+                    "lastSuccessGeneration": 4,
+                    "lastSuccessAtMs": 1_700_000_000_000_i64,
+                    "failureCount": 2,
+                    "pendingDimensions": ["StaticSites"],
+                    "lastFailure": {
+                        "category": "static_site_root_not_found",
+                        "message": "静态站点 [demo] 的 root 目录 [/data/missing] 不存在",
+                        "attemptedRevision": 5,
+                        "occurredAtMs": 1_700_000_001_000_i64,
+                        "entities": [{
+                            "entityType": "static_site",
+                            "entityId": "demo",
+                            "reason": "root 目录不存在",
+                            "detail": "/data/missing"
+                        }]
+                    }
+                }))
+            }),
         );
     let _node_server = tokio::spawn(async move {
         let _ = axum::serve(node_listener, node_app).await;
@@ -250,6 +286,166 @@ async fn console_router_enforces_auth_rbac_rest_and_security_headers() {
         StatusCode::OK
     );
 
+    // 4.1 静态站点完整 CRUD 仅 admin 可用（root 指向任意目录属敏感能力），
+    // 普通用户只能读取名称列表用于路由目标选择；跨实体引用校验与删除保护生效。
+    assert_eq!(
+        client
+            .get(format!("{base}/static-sites"))
+            .bearer_auth(&user_token)
+            .send()
+            .await
+            .expect("请求应完成")
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let site_payload = serde_json::json!({
+        "id": "web",
+        "root": "./dist",
+        "spa_fallback": true
+    });
+    assert_eq!(
+        client
+            .post(format!("{base}/static-sites"))
+            .bearer_auth(&user_token)
+            .json(&site_payload)
+            .send()
+            .await
+            .expect("请求应完成")
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/static-sites"))
+            .bearer_auth(&admin_token)
+            .json(&site_payload)
+            .send()
+            .await
+            .expect("创建静态站点请求应完成")
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/static-sites"))
+            .bearer_auth(&admin_token)
+            .json(&site_payload)
+            .send()
+            .await
+            .expect("重复创建静态站点请求应完成")
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let names_resp = client
+        .get(format!("{base}/static-sites/names"))
+        .bearer_auth(&user_token)
+        .send()
+        .await
+        .expect("站点名称列表请求应完成");
+    assert_eq!(names_resp.status(), StatusCode::OK);
+    let names_json: serde_json::Value = names_resp.json().await.expect("名称列表应为 JSON");
+    assert_eq!(names_json["data"], serde_json::json!(["web"]));
+
+    assert_eq!(
+        client
+            .put(format!("{base}/static-sites/web"))
+            .bearer_auth(&admin_token)
+            .json(&serde_json::json!({
+                "id": "web",
+                "root": "./dist-v2"
+            }))
+            .send()
+            .await
+            .expect("更新静态站点请求应完成")
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .put(format!("{base}/static-sites/web"))
+            .bearer_auth(&admin_token)
+            .json(&serde_json::json!({
+                "id": "renamed",
+                "root": "./dist-v2"
+            }))
+            .send()
+            .await
+            .expect("改名静态站点请求应完成")
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        client
+            .post(format!("{base}/routes"))
+            .bearer_auth(&user_token)
+            .json(&serde_json::json!({
+                "id": "dangling-static",
+                "uri": "static://missing",
+                "predicates": { "path": ["/dangling/**"] }
+            }))
+            .send()
+            .await
+            .expect("悬空静态站点路由请求应完成")
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    let static_route_payload = serde_json::json!({
+        "id": "front-web",
+        "uri": "static://web",
+        "predicates": { "path": ["/**"] }
+    });
+    assert_eq!(
+        client
+            .post(format!("{base}/routes"))
+            .bearer_auth(&user_token)
+            .json(&static_route_payload)
+            .send()
+            .await
+            .expect("静态路由创建请求应完成")
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        client
+            .delete(format!("{base}/static-sites/web"))
+            .bearer_auth(&user_token)
+            .send()
+            .await
+            .expect("普通用户删除静态站点请求应完成")
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .delete(format!("{base}/static-sites/web"))
+            .bearer_auth(&admin_token)
+            .send()
+            .await
+            .expect("被引用静态站点删除请求应完成")
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        client
+            .delete(format!("{base}/routes/front-web"))
+            .bearer_auth(&admin_token)
+            .send()
+            .await
+            .expect("解绑路由删除请求应完成")
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .delete(format!("{base}/static-sites/web"))
+            .bearer_auth(&admin_token)
+            .send()
+            .await
+            .expect("解除引用后删除静态站点请求应完成")
+            .status(),
+        StatusCode::OK
+    );
+
     // 5. 严格 REST 语义：域名创建 201、重复 409、更新 200
     let domain_payload = serde_json::json!({
         "host": "app.example.com",
@@ -343,6 +539,35 @@ async fn console_router_enforces_auth_rbac_rest_and_security_headers() {
     assert_eq!(metrics_resp.status(), StatusCode::OK);
     let metrics_json: serde_json::Value = metrics_resp.json().await.expect("指标应为 JSON");
     assert!(metrics_json["data"].get("routesCount").is_some());
+
+    // 6.2 配置生效状态：目标节点状态、失败原因、最后一次成功代际与生效站点均可查询
+    let config_status_resp = client
+        .get(format!("{base}/system/config-status"))
+        .bearer_auth(&user_token)
+        .send()
+        .await
+        .expect("配置生效状态请求应完成");
+    assert_eq!(config_status_resp.status(), StatusCode::OK);
+    let config_status_json: serde_json::Value = config_status_resp
+        .json()
+        .await
+        .expect("配置生效状态应为 JSON");
+    let nodes = config_status_json["data"]["nodes"]
+        .as_array()
+        .expect("配置生效状态应包含节点列表");
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0]["nodeId"], "mock-node");
+    assert_eq!(nodes[0]["status"]["state"], "failed");
+    assert_eq!(nodes[0]["status"]["activeGeneration"], 4);
+    assert_eq!(nodes[0]["status"]["lastSuccessRevision"], 3);
+    assert_eq!(
+        nodes[0]["status"]["lastFailure"]["entities"][0]["entityId"],
+        "demo"
+    );
+    assert_eq!(
+        nodes[0]["status"]["activeStaticSites"][0]["resolvedRoot"],
+        "/data/dist"
+    );
     let services_resp = client
         .get(format!("{base}/services"))
         .bearer_auth(&admin_token)

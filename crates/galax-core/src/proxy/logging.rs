@@ -221,6 +221,14 @@ impl ProxyEngine {
         e: &pingora::Error,
         ctx: &mut ProxyCtx,
     ) -> pingora::proxy::FailToProxy {
+        if ctx.local_response_written {
+            // 静态资源响应头已写出后响应体传输失败（多为下游中断），不能再拼装错误响应；
+            // 关闭连接防止半截流进入复用连接池造成串流。
+            return pingora::proxy::FailToProxy {
+                error_code: 0,
+                can_reuse_downstream: false,
+            };
+        }
         if ctx.plugin.is_short_circuited() {
             // 插件已在请求过滤阶段完整写完短路响应(如请求体大小限制/认证 401/
             // 限流 429/CORS 预检),短路响应由 respond_short_circuit 统一写出完整
@@ -328,6 +336,7 @@ impl ProxyEngine {
                 UpstreamTarget::LoadBalance { service_name, .. } => service_name.as_str(),
                 UpstreamTarget::Direct { host, .. } => host.as_str(),
                 UpstreamTarget::Mcp => "mcp",
+                UpstreamTarget::Static { site_id } => site_id.as_str(),
             })
             .unwrap_or("未知服务")
     }

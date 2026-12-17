@@ -1,6 +1,7 @@
 import { http } from '../utils/request';
 import type {
   CertificateSummary,
+  ConfigStatusReport,
   DiscoverySourceSummary,
   DomainConfig,
   LoginResponse,
@@ -12,6 +13,7 @@ import type {
   ServiceConfigPayload,
   ServiceNameItem,
   ServiceSummary,
+  StaticSiteConfig,
   SystemInfo,
   SystemMetrics,
   UserInfo,
@@ -60,6 +62,16 @@ export const discoveryApi = {
   toggle: (id: string, enabled: boolean) =>
     http.post(`/discovery-sources/${encodeURIComponent(id)}/toggle`, { enabled }),
   remove: (id: string) => http.delete(`/discovery-sources/${encodeURIComponent(id)}`),
+};
+
+/** 静态资源站点 API */
+export const staticSiteApi = {
+  list: () => http.get<StaticSiteConfig[]>('/static-sites'),
+  listNames: () => http.get<string[]>('/static-sites/names'),
+  create: (payload: StaticSiteConfig) => http.post('/static-sites', payload),
+  update: (id: string, payload: StaticSiteConfig) =>
+    http.put(`/static-sites/${encodeURIComponent(id)}`, payload),
+  remove: (id: string) => http.delete(`/static-sites/${encodeURIComponent(id)}`),
 };
 
 /** 域名与证书 API */
@@ -120,6 +132,7 @@ export const authApi = {
 
 export const systemApi = {
   getInfo: () => http.get<SystemInfo>('/system/info'),
+  getConfigStatus: () => http.get<ConfigStatusReport>('/system/config-status'),
 };
 
 /** 节点注册与选择器 API */

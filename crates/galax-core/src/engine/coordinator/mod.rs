@@ -12,11 +12,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arc_swap::ArcSwap;
+use galax_common::ConfigApplyFailure;
 use galax_config::{ChangeMask, DiscoveryDiff};
 use galax_model::{DiscoveryConfig, ServiceName, UpstreamTarget};
 use galax_router::RouteRegistry;
 use tokio::sync::MutexGuard;
 
+use super::apply_status::{ApplyStatusHistory, ApplyStatusTracker};
 use super::{CompiledRoute, Gateway, GatewayGeneration, GenerationPatch, build_dynamic_routes};
 
 mod apply;
@@ -59,6 +61,8 @@ pub(crate) struct ControlPlaneCoordinator {
     default_cert_paths: Option<(String, String)>,
     /// 热更新失败时累积待重试的脏维度掩码，防止 Store 基线推进导致永久状态漂移。
     pending_dirty_mask: parking_lot::Mutex<ChangeMask>,
+    /// 动态配置发布历史与最近失败原因（供节点生效状态接口查询）。
+    apply_status: ApplyStatusTracker,
 }
 
 impl ControlPlaneCoordinator {
@@ -72,7 +76,23 @@ impl ControlPlaneCoordinator {
             rebuild_fail_count: AtomicU64::new(0),
             default_cert_paths,
             pending_dirty_mask: parking_lot::Mutex::new(ChangeMask::default()),
+            apply_status: ApplyStatusTracker::default(),
         }
+    }
+
+    /// 读取发布历史快照（供 [`Gateway::config_apply_status`] 拼装状态）。
+    pub(crate) fn apply_status_snapshot(&self) -> ApplyStatusHistory {
+        self.apply_status.snapshot()
+    }
+
+    /// 记录一次配置发布成功（推进最近成功修订号与代际编号）。
+    pub(crate) fn record_apply_success(&self, revision: u64, generation: u64) {
+        self.apply_status.record_success(revision, generation);
+    }
+
+    /// 记录一次配置发布失败（保存结构化失败原因，保留上一成功代际信息）。
+    pub(crate) fn record_apply_failure(&self, failure: ConfigApplyFailure) {
+        self.apply_status.record_failure(failure);
     }
 
     /// 返回默认证书路径副本，供阻塞编译任务持有。
@@ -228,6 +248,9 @@ impl Gateway {
                 state.derive(GenerationPatch::new().with_applied_local_revision(local_revision)),
             )
         });
+        let updated = self.engine.state.load();
+        self.control
+            .record_apply_success(local_revision, updated.generation_id());
         self.engine
             .resources
             .metrics

@@ -12,8 +12,8 @@ use galax_discovery::DiscoveryQuery;
 use galax_model::{RuntimeConfig, UpstreamProtocol};
 
 use galax_common::{
-    McpRuntimeStatus, ServiceInstanceSummary, ServiceNameItem, ServiceSummary, SystemInfo,
-    SystemMetrics,
+    ConfigApplyStatus, McpRuntimeStatus, ServiceInstanceSummary, ServiceNameItem, ServiceSummary,
+    SystemInfo, SystemMetrics,
 };
 
 use super::metrics::build_system_metrics;
@@ -58,6 +58,12 @@ impl LocalRuntimeView {
     /// 返回本节点静态系统信息快照。
     pub async fn system_info(&self) -> anyhow::Result<SystemInfo> {
         Ok((*self.system_info).clone())
+    }
+
+    /// 返回本节点动态配置发布与生效状态（附带配置仓库当前目标修订号）。
+    pub async fn config_apply_status(&self) -> anyhow::Result<ConfigApplyStatus> {
+        let desired_revision = self.config_store.current_local_revision();
+        Ok(self.runtime.config_apply_status(Some(desired_revision)))
     }
 
     /// 采集本节点运行监控指标。

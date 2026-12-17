@@ -41,6 +41,11 @@
 - **全协议上游支持**：覆盖 HTTP/1.1、HTTP/2（`h2` / `h2c`）、gRPC、WebSocket（`ws` / `wss` / `lb:ws` / `lb:wss`）与下游 SNI 动态 TLS 终止（支持证书热加载与 HTTP/2）。
 - **四级细粒度超时**：路由级 `routes[].timeout` > 服务级 `services.<name>.timeout` > 全局热更新基线 > 内置默认，支持独立 `connect` / `read` / `write` / `idle` 与上游 `tcp_keepalive`。
 
+### 静态资源托管
+- **独立 `static_sites` 资源与显式挂载语义**：站点以独立配置段声明（`root` / `index` / `spa_fallback` / `precompressed` / `cache_control` / `headers` / `not_found`），路由通过 `static://<site-id>` 引用并显式选择 `static_mount: root | alias`（分别对齐 Nginx `root` / `alias` 语义，`alias` 自动裁剪挂载前缀并在目录重定向中保留客户端路径）。
+- **Nginx 语义对齐**：仅允许 GET/HEAD、目录 index 与缺尾斜杠 `301`、ETag/Last-Modified 与 `304` 协商缓存、单区间 Range `206`/`416`、`.br`/`.gz` 预压缩协商、前缀 `Cache-Control` 规则、自定义 404 与 SPA history 回退；行为契约由真实 Nginx 差分一致性测试锁定。
+- **安全、流式与生效可观测**：隐藏路径拒绝、全局 URI 穿越拦截、root canonical 沙箱防符号链接逃逸；文件按 64KiB 分块流式写回。站点配置热更新编译失败保留旧代际，节点通过 `ConfigApplyStatus` / `/health` 与控制台全局状态横幅暴露当前生效代际、最近成功修订与 `root` 不存在等实体级失败原因。
+
 ### 服务发现与负载均衡
 - **多源流式发现**：统一 `tokio::sync::watch` 快照推送模型，原生支持 `Static`、`Nacos`、`Eureka`、`Dns` 与 `Composite` 多源聚合。
 - **7 种内置均衡算法**：轮询（`round_robin`）、平滑加权轮询（`weighted_round_robin`）、随机（`random`）、加权随机（`weighted_random`）、最少连接（`least_connections`）、二选一均衡（`power_of_two_choices`）与一致性哈希（`consistent_hash`）。
@@ -61,7 +66,7 @@
 - 支持 `include` / `exclude` 接口白黑名单裁剪与自定义挂载路径，冷路径上下文按需激活，不增加普通 HTTP 代理内存开销。
 
 ### 独立可视化控制台（Galax Console）
-- 覆盖监控面板（串行轮询 + 退避 + 实时曲线）、服务发现源、服务列表与实例健康、路由与路由级插件、MCP 集成与工具明细、域名、TLS 证书、全局插件、系统信息与用户管理。
+- 覆盖监控面板（串行轮询 + 退避 + 实时曲线）、服务发现源、服务列表与实例健康、路由与路由级插件、静态站点、MCP 集成与工具明细、域名、TLS 证书、全局插件、系统信息与用户管理。
 - 管理端以独立二进制 `galax-console` 运行，不依赖 Pingora 数据面；内置 Vue 3 + Ant Design Vue 前端（默认经 `rust-embed` 编译期嵌入），后端采用统一应用服务层与严格 REST 契约（创建返回 `201 Created` / 冲突 `409`，更新 `PUT` / 不存在 `404`），内置跨资源引用完整性校验（证书/域名防误删）、ISO-8601 UTC 证书有效期解析与静态资源 `ETag`/`304` 协商缓存。
 
 ## 快速开始
@@ -242,6 +247,8 @@ mcp_services:
 | :--- | :--- |
 | [整体架构设计](docs/architecture_design.md) | 12 个 Workspace Crate 职责边界、运行快照与请求生命周期 |
 | [路由与断言设计](docs/router_design.md) | 基数树前缀索引、候选链评估、多值 Header 断言与路径规范化 |
+| [静态资源托管设计](docs/static_site_design.md) | `static_sites` 配置模型、`RouteExecutor::Static`、HTTP 语义、安全沙箱与控制台管理 |
+| [静态资源语义矩阵](docs/static_site_semantics_matrix.md) | Root/Alias 映射决策表、真实 Nginx 差分一致性与显式差异登记 |
 | [负载均衡设计](docs/lb_design.md) | `CompiledBackendSet`、`AtomicU64` 主动健康检查与 7 种均衡算法 |
 | [服务发现设计](docs/discovery_design.md) | `Static` / `Nacos` / `Eureka` / `Dns` 与 `watch` 快照流机制 |
 | [插件架构设计](docs/plugin_design.md) | `inventory` 编译期汇聚、7 阶段洋葱模型与 WebSocket 兼容矩阵 |

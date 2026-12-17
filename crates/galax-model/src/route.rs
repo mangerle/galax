@@ -1,5 +1,6 @@
 use crate::plugin::PluginDefinition;
 use crate::predicates::Predicates;
+use crate::static_site::StaticMountMode;
 use crate::timeout::TimeoutConfig;
 use serde::{Deserialize, Serialize};
 
@@ -27,13 +28,16 @@ pub struct RouteDefinition {
     /// 精确裁剪第 N 个路径前缀分段 (1-indexed)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub strip_index: Option<usize>,
+    /// 静态资源路由的挂载语义（仅 `static://` 路由可用；默认 `root`，`alias` 自动裁剪匹配前缀）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub static_mount: Option<StaticMountMode>,
     /// 路由级连接与超时细粒度配置。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<TimeoutConfig>,
 }
 
 impl RouteDefinition {
-    /// 创建一个新的便捷路由定义，默认断言路径为 "/**"，插件列表为空，超时与前缀裁剪配置为空。
+    /// 创建一个新的便捷路由定义，默认断言路径为 "/**"，插件列表为空，超时、前缀裁剪与静态挂载配置为空。
     pub fn new(id: impl Into<String>, uri: impl Into<String>) -> Self {
         let predicates = Predicates {
             path: Some(vec!["/**".to_string()]),
@@ -47,9 +51,29 @@ impl RouteDefinition {
             plugins: vec![],
             strip_prefix: None,
             strip_index: None,
+            static_mount: None,
             timeout: None,
         }
     }
+}
+
+/// 计算静态 alias 挂载路由路径模式对应的挂载前缀段数。
+///
+/// 规则：统计路径模式中除末尾通配符段（`*` / `**` / `{*name}`）之外的全部非空路径段。
+/// 例如 `/test/**` 与 `/test` 均为 1 段，`/a/b/{id}/**` 为 3 段，`/**` 与 `/` 为 0 段。
+/// 该段数用于 alias 语义在请求期从请求路径中裁剪挂载前缀（与 Nginx `alias` 对齐）。
+pub fn static_alias_prefix_segments(pattern: &str) -> usize {
+    let mut segments: Vec<&str> = pattern
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .collect();
+    let is_trailing_wildcard = segments.last().is_some_and(|segment| {
+        *segment == "*" || *segment == "**" || (segment.starts_with("{*") && segment.ends_with('}'))
+    });
+    if is_trailing_wildcard {
+        segments.pop();
+    }
+    segments.len()
 }
 
 /// 校验路径模式中的裸通配符（花括号外）只能作为末尾独立分段（`/*` 或 `/**`）。
@@ -94,6 +118,16 @@ fn strip_trailing_wildcard(pattern: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_static_alias_prefix_segments_rule() {
+        assert_eq!(static_alias_prefix_segments("/test/**"), 1);
+        assert_eq!(static_alias_prefix_segments("/test"), 1);
+        assert_eq!(static_alias_prefix_segments("/a/b/{id}/**"), 3);
+        assert_eq!(static_alias_prefix_segments("/a/*"), 1);
+        assert_eq!(static_alias_prefix_segments("/**"), 0);
+        assert_eq!(static_alias_prefix_segments("/"), 0);
+    }
 
     #[test]
     fn test_wildcard_placement_validation() {

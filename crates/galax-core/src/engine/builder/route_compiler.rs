@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 
 use galax_model::{
     PluginDefinition, Predicates, RouteDefinition, RuntimeConfig, ServiceConfig, ServiceName,
-    UpstreamTarget,
+    StaticMountMode, UpstreamTarget, static_alias_prefix_segments,
 };
 use galax_plugin::{CompiledPluginPipeline, GatewayPlugin, PluginPipelineLayout};
 use galax_router::{Route, RouteEntry, RouteRegistry};
@@ -21,12 +21,14 @@ use super::plugin_cache::{
 };
 use super::policy_slots::PolicySlotTable;
 use crate::proxy::dns::parse_direct_target;
+use crate::static_site::StaticSiteRuntime;
 
 /// 路由编译上下文（收敛插件缓存、事务暂存区与可变槽位草稿，隔离锁外编译副作用）。
 pub(crate) struct RouteBuildContext<'a> {
     pub instance_cache: &'a PluginInstanceCache,
     pub staged_plugins: &'a mut PluginCacheStaged,
     pub policy_slots: Option<&'a mut PolicySlotTable>,
+    pub static_sites: &'a HashMap<String, Arc<StaticSiteRuntime>>,
 }
 
 /// 动态发现兜底路由构建参数对象。
@@ -37,6 +39,23 @@ pub(crate) struct DynamicRoutesParams<'a> {
     pub global_plugin_chain: &'a PluginChain,
     pub prev_dynamic_routes: Option<&'a HashMap<ServiceName, Arc<RouteEntry<CompiledRoute>>>>,
     pub policy_slots: Option<&'a mut PolicySlotTable>,
+}
+
+/// 编译期预解析静态路由的 alias 挂载前缀段数。
+///
+/// 模型校验保证同一路由的所有 path 断言具有一致的前缀段数；这里取首个非空模式计算，
+/// 非静态路由或 `root` 语义返回 `None`（数据面不做隐式路径裁剪）。
+fn static_alias_segments_for_route(route: &Route) -> Option<usize> {
+    if !matches!(route.target, UpstreamTarget::Static { .. })
+        || route.static_mount != Some(StaticMountMode::Alias)
+    {
+        return None;
+    }
+    let paths = route.predicates.path.as_deref()?;
+    paths
+        .iter()
+        .find(|pattern| !pattern.trim().is_empty())
+        .map(|pattern| static_alias_prefix_segments(pattern))
 }
 
 /// 编译期预解析 `UpstreamTarget::Direct` 为强类型结构，消除热路径 IPv6/端口解析与 `format!`。
@@ -73,6 +92,7 @@ pub(crate) fn build_mcp_catchall_route(base: &RuntimeConfig) -> Option<RouteDefi
         strip_prefix: None,
         strip_index: None,
         timeout: None,
+        static_mount: None,
     })
 }
 
@@ -103,6 +123,8 @@ struct RouteCompileState<'a> {
     policy_slots: Option<&'a mut PolicySlotTable>,
     global_list_opt: Option<Vec<(Arc<dyn GatewayPlugin>, i32)>>,
     shared_global_chain_opt: Option<PluginChain>,
+    /// 当前代际编译的静态站点运行视图映射，供 `static://` 路由绑定。
+    static_sites: &'a HashMap<String, Arc<StaticSiteRuntime>>,
     /// 插件流水线布局 interning 表：指纹 -> (规范化插件定义, 共享布局)。
     ///
     /// 相同插件定义组合的路由共享阶段布局骨架与插件名摘要，仅保留各自独立的插件实例；
@@ -202,12 +224,25 @@ impl RouteCompileState<'_> {
             }
             _ => None,
         };
+        let static_site = match &route.target {
+            UpstreamTarget::Static { site_id } => {
+                Some(self.static_sites.get(site_id).cloned().ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::NotFound,
+                        format!("路由 [{}] 引用的静态站点 [{}] 不存在", route.id, site_id),
+                    )
+                })?)
+            }
+            _ => None,
+        };
         Ok(CompiledRoute {
             executor: RouteExecutor::for_target(&route.target),
             plugins,
             direct_target: preparse_direct_target(route),
             service_slot,
             timeout_slot,
+            static_site,
+            static_alias_segments: static_alias_segments_for_route(route),
             metrics,
         })
     }
@@ -318,6 +353,7 @@ fn collect_incremental_route_diff(
                 && r.plugins == def.plugins
                 && r.strip_prefix == def.strip_prefix
                 && r.strip_index == def.strip_index
+                && r.static_mount == def.static_mount
                 && r.timeout == def.timeout
         });
         if !unchanged {
@@ -375,6 +411,7 @@ pub(crate) fn build_compiled_route_registry(
             policy_slots: build_ctx.policy_slots.as_deref_mut(),
             global_list_opt: None,
             shared_global_chain_opt: None,
+            static_sites: build_ctx.static_sites,
             pipeline_layouts: HashMap::new(),
         };
         return prev_reg
@@ -395,6 +432,7 @@ pub(crate) fn build_compiled_route_registry(
         policy_slots: build_ctx.policy_slots.as_deref_mut(),
         global_list_opt: None,
         shared_global_chain_opt: None,
+        static_sites: build_ctx.static_sites,
         pipeline_layouts: HashMap::new(),
     };
     RouteRegistry::with_payload_refs(base.routes.iter().chain(mcp_route.as_ref()), |route| {
@@ -455,6 +493,7 @@ pub(crate) fn build_dynamic_routes(
             strip_prefix: Some(1),
             strip_index: None,
             timeout: None,
+            static_mount: None,
         };
         let route = Arc::new(Route::from(def));
         let metrics = prev_dynamic_routes
@@ -474,6 +513,8 @@ pub(crate) fn build_dynamic_routes(
                     direct_target: preparse_direct_target(&route),
                     service_slot,
                     timeout_slot: None,
+                    static_site: None,
+                    static_alias_segments: None,
                     metrics,
                 },
             }),

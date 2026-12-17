@@ -35,8 +35,12 @@ impl RebuildPlan {
         let is_full = effective_mask.contains(ChangeMask::FULL_RELOAD);
         Self {
             need_route: is_full
-                || effective_mask
-                    .intersects(ChangeMask::ROUTES | ChangeMask::GLOBAL_PLUGINS | ChangeMask::MCP),
+                || effective_mask.intersects(
+                    ChangeMask::ROUTES
+                        | ChangeMask::GLOBAL_PLUGINS
+                        | ChangeMask::MCP
+                        | ChangeMask::STATIC_SITES,
+                ),
             need_lb: is_full || effective_mask.contains(ChangeMask::SERVICES),
             need_tls: is_full || effective_mask.contains(ChangeMask::TLS),
             need_mcp: is_full || effective_mask.intersects(ChangeMask::MCP | ChangeMask::SERVICES),

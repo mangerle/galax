@@ -4,6 +4,7 @@ use crate::plugin::PluginDefinition;
 use crate::route::RouteDefinition;
 use crate::secret::SecretString;
 use crate::service::ServiceConfig;
+use crate::static_site::StaticSiteConfig;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
@@ -79,6 +80,9 @@ pub struct RuntimeConfig {
     /// 服务发现源列表(静态/Nacos),随动态配置热更新,详见 docs/discovery_design.md。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub discovery_sources: Vec<DiscoveryConfig>,
+    /// 静态资源站点列表，路由通过 `static://<site-id>` 引用，详见 docs/static_site_design.md。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub static_sites: Vec<StaticSiteConfig>,
 }
 
 /// 动态配置文档聚合。

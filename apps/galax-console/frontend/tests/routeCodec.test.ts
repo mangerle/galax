@@ -107,4 +107,86 @@ describe('routeCodec 编解码契约测试', () => {
     assert.match(hostRule.value, /beta\\\./);
     assert.match(hostRule.value, /canary\\\.example\\\.com/);
   });
+
+  it('支持 static:// 静态站点目标往返编解码', () => {
+    const dto: RouteDefinitionDto = {
+      id: 'frontend-web',
+      uri: 'static://web',
+      predicates: {
+        path: ['/**'],
+      },
+    };
+
+    const view = routeDefToView(dto);
+    assert.equal(view.upstreamType, 'static');
+    assert.equal(view.staticSiteName, 'web');
+    assert.equal(view.directHost, '');
+    assert.equal(view.serviceName, '');
+    assert.equal(view.tls, false);
+    assert.equal(view.scheme, 'http');
+
+    const rebuilt = routeFormToDef({
+      name: view.name,
+      order: view.order,
+      domains: view.domains,
+      hostMatcher: view.hostMatcher,
+      paths: view.paths,
+      methods: view.methods,
+      headers: view.headers,
+      queries: view.queries,
+      stripPrefix: view.stripPrefix,
+      stripIndex: view.stripIndex,
+      timeout: view.timeout,
+      upstreamType: view.upstreamType,
+      serviceName: view.serviceName,
+      directHostVal: view.directHost,
+      staticSiteName: view.staticSiteName,
+      scheme: view.scheme,
+      tls: view.tls,
+    });
+
+    assert.equal(rebuilt.id, 'frontend-web');
+    assert.equal(rebuilt.uri, 'static://web');
+    assert.equal(rebuilt.static_mount, undefined);
+    assert.deepEqual(rebuilt.predicates?.path, ['/**']);
+  });
+
+  it('支持 static_mount=alias 往返编解码并仅对静态路由输出', () => {
+    const dto: RouteDefinitionDto = {
+      id: 'frontend-alias',
+      uri: 'static://web',
+      static_mount: 'alias',
+      predicates: {
+        path: ['/test/**'],
+      },
+    };
+
+    const view = routeDefToView(dto);
+    assert.equal(view.upstreamType, 'static');
+    assert.equal(view.staticSiteName, 'web');
+    assert.equal(view.staticMount, 'alias');
+
+    const rebuilt = routeFormToDef({
+      name: view.name,
+      order: view.order,
+      domains: view.domains,
+      hostMatcher: view.hostMatcher,
+      paths: view.paths,
+      methods: view.methods,
+      headers: view.headers,
+      queries: view.queries,
+      stripPrefix: view.stripPrefix,
+      stripIndex: view.stripIndex,
+      timeout: view.timeout,
+      upstreamType: view.upstreamType,
+      serviceName: view.serviceName,
+      directHostVal: view.directHost,
+      staticSiteName: view.staticSiteName,
+      staticMount: view.staticMount,
+      scheme: view.scheme,
+      tls: view.tls,
+    });
+    assert.equal(rebuilt.static_mount, 'alias');
+    assert.deepEqual(rebuilt.predicates?.path, ['/test/**']);
+  });
 });

@@ -24,6 +24,7 @@ fn dummy_route(id: &str, path: &str) -> RouteDefinition {
         plugins: vec![],
         strip_prefix: None,
         strip_index: None,
+        static_mount: None,
         timeout: None,
     }
 }
@@ -203,4 +204,30 @@ fn test_domain_force_https_requires_certificate_id() {
         https_mode: HttpsMode::Force,
     };
     validate_domain_entity(&valid).expect("绑定证书的强制 HTTPS 域名应校验通过");
+}
+
+#[test]
+fn test_static_mount_validation_contract() {
+    use crate::static_site::StaticMountMode;
+
+    let mut static_alias = dummy_route("static-alias", "/test/**");
+    static_alias.uri = "static://web".to_string();
+    static_alias.static_mount = Some(StaticMountMode::Alias);
+    validate_route_entity(&static_alias).expect("静态路由 alias 挂载应校验通过");
+
+    let mut non_static_mount = dummy_route("lb-mount", "/test/**");
+    non_static_mount.static_mount = Some(StaticMountMode::Root);
+    assert_validation_error(
+        validate_route_entity(&non_static_mount)
+            .expect_err("非 static:// 路由不得配置 static_mount"),
+    );
+
+    let mut mixed_depth = dummy_route("mixed-depth", "/test/**");
+    mixed_depth.uri = "static://web".to_string();
+    mixed_depth.predicates.path = Some(vec!["/test/**".to_string(), "/v1/test/**".to_string()]);
+    mixed_depth.static_mount = Some(StaticMountMode::Alias);
+    assert_validation_error(
+        validate_route_entity(&mixed_depth)
+            .expect_err("alias 路由所有 path 断言的前缀段数不一致必须拒绝"),
+    );
 }

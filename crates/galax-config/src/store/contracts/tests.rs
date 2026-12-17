@@ -137,6 +137,25 @@ fn test_diff_services_domains_certs_mcp() {
 }
 
 #[test]
+fn test_diff_static_sites_is_selective() {
+    use galax_model::StaticSiteConfig;
+    let prev = DynamicConfig::from_runtime(RuntimeConfig {
+        static_sites: vec![StaticSiteConfig {
+            id: "web".to_string(),
+            root: "/data/web".to_string(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let mut new = prev.clone();
+    new.static_sites[0].root = "/data/web-v2".to_string();
+    let (mask, _) = diff_configs(&prev, &new);
+    assert_eq!(mask, ChangeMask::STATIC_SITES);
+    assert!(!mask.contains(ChangeMask::ROUTES));
+    assert!(!mask.contains(ChangeMask::FULL_RELOAD));
+}
+
+#[test]
 fn test_diff_discovery_sources() {
     let s1 = DiscoveryConfig::Static {
         id: "src-1".to_string(),

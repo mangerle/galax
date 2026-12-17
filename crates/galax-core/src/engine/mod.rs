@@ -20,6 +20,7 @@ use coordinator::ControlPlaneCoordinator;
 use crate::proxy::timeout::GlobalTimeouts;
 use crate::resources::GatewayResources;
 
+mod apply_status;
 mod builder;
 mod coordinator;
 mod generation;
@@ -182,6 +183,7 @@ impl Gateway {
         };
 
         let control = Arc::new(ControlPlaneCoordinator::new(default_cert_paths));
+        control.record_apply_success(0, engine.state.load().generation_id());
 
         Ok(Self { engine, control })
     }

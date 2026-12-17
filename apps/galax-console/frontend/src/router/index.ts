@@ -43,6 +43,13 @@ const routes: RouteRecordRaw[] = [
         meta: { title: '路由配置', icon: 'DeploymentUnitOutlined' }
       },
       {
+        path: 'static-site',
+        name: 'StaticSiteManagement',
+        component: () => import('../views/static-site/index.vue'),
+        // 静态站点完整 CRUD 仅 admin 可访问(root 指向宿主机目录):菜单与路由同步收敛,user 不可见
+        meta: { title: '静态站点', icon: 'FolderOutlined', requireAdmin: true }
+      },
+      {
         path: 'mcp',
         name: 'McpList',
         component: () => import('../views/mcp/index.vue'),

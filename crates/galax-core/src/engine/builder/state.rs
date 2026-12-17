@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -16,6 +16,7 @@ use crate::engine::{
     GenerationParts, GenerationPatch, PolicySnapshot, RouteSnapshot,
 };
 use crate::proxy::timeout::GlobalTimeouts;
+use crate::static_site::{StaticSiteRuntime, compile_static_sites};
 
 /// 锁外增量编译产物：待应用到基础代际的代际补丁与待原子提交的插件派生暂存集。
 ///
@@ -64,10 +65,12 @@ pub(crate) fn try_build_state(params: FullBuildParams<'_>) -> Result<(InitialGen
     let base = base_config.as_ref();
     let mut policy_slots = PolicySlotTable::default();
     let mut staged_plugins = PluginCacheStaged::default();
+    let static_sites = Arc::new(compile_static_sites(base)?);
     let mut build_ctx = RouteBuildContext {
         instance_cache,
         staged_plugins: &mut staged_plugins,
         policy_slots: Some(&mut policy_slots),
+        static_sites: static_sites.as_ref(),
     };
     let route_registry = build_compiled_route_registry(base, &mut build_ctx, None, false)?.registry;
     let global_plugin_chain =
@@ -102,6 +105,7 @@ pub(crate) fn try_build_state(params: FullBuildParams<'_>) -> Result<(InitialGen
         route_registry,
         Arc::new(dynamic_routes),
         global_plugin_chain,
+        static_sites,
     );
     let policies = PolicySnapshot::new(
         Arc::new(policy_slots),
@@ -176,6 +180,12 @@ pub(crate) fn try_rebuild_state_selective(
     let base = base_config.as_ref();
     let prev_slots = prev.policy_slots();
     let compact_slots = need_route && prev_slots.should_compact();
+    let static_sites_changed = prev.control_meta().static_sites != base.static_sites;
+    let static_sites: Arc<HashMap<String, Arc<StaticSiteRuntime>>> = if static_sites_changed {
+        Arc::new(compile_static_sites(base)?)
+    } else {
+        Arc::clone(prev.static_sites())
+    };
     let mut policy_slots = if compact_slots {
         log::info!(
             "路由超时槽位空洞占比超过压缩阈值，触发紧凑重排 (原槽位数: {})",
@@ -191,8 +201,10 @@ pub(crate) fn try_rebuild_state_selective(
             instance_cache,
             staged_plugins: &mut staged_plugins,
             policy_slots: Some(&mut policy_slots),
+            static_sites: static_sites.as_ref(),
         };
-        let prev_for_route = (!compact_slots).then_some(prev.route_registry());
+        let prev_for_route =
+            (!compact_slots && !static_sites_changed).then_some(prev.route_registry());
         let built = build_compiled_route_registry(
             base,
             &mut build_ctx,
@@ -265,7 +277,12 @@ pub(crate) fn try_rebuild_state_selective(
     } else {
         Arc::new(policy_slots)
     };
-    let routes = RouteSnapshot::new(route_registry, dynamic_routes, global_plugin_chain);
+    let routes = RouteSnapshot::new(
+        route_registry,
+        dynamic_routes,
+        global_plugin_chain,
+        static_sites,
+    );
     let policies = PolicySnapshot::new(
         next_policy_slots,
         service_policies,

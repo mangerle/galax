@@ -89,6 +89,27 @@ export interface DomainConfig {
   certificate_id: string | null;
 }
 
+/** 静态资源预压缩编码 */
+export type PrecompressedEncoding = 'br' | 'gzip';
+
+/** 静态站点缓存规则：按请求路径前缀首个命中生效 */
+export interface StaticCacheRule {
+  prefix: string;
+  value: string;
+}
+
+/** 静态资源站点配置（与后端 galax-model::StaticSiteConfig 对齐） */
+export interface StaticSiteConfig {
+  id: string;
+  root: string;
+  index: string;
+  spa_fallback: boolean;
+  precompressed?: PrecompressedEncoding[];
+  cache_control?: StaticCacheRule[];
+  headers?: Record<string, string>;
+  not_found?: string | null;
+}
+
 /** 证书摘要 */
 export interface CertificateSummary {
   id: string;
@@ -128,6 +149,64 @@ export interface UserView {
   role: 'admin' | 'user';
   createdAt: number;
   updatedAt: number;
+}
+
+/** 节点配置生效状态分类 */
+export type ConfigApplyState = 'starting' | 'applied' | 'pending' | 'failed';
+
+/** 配置发布失败的实体级明细 */
+export interface ConfigApplyEntityFailure {
+  entityType: string;
+  entityId: string;
+  reason: string;
+  detail?: string | null;
+}
+
+/** 配置发布失败详情 */
+export interface ConfigApplyFailure {
+  category: string;
+  message: string;
+  attemptedRevision: number;
+  occurredAtMs: number;
+  entities: ConfigApplyEntityFailure[];
+}
+
+/** 当前生效静态站点摘要 */
+export interface ActiveStaticSite {
+  id: string;
+  configuredRoot: string;
+  resolvedRoot: string;
+}
+
+/** 节点动态配置发布与生效状态 */
+export interface ConfigApplyStatus {
+  state: ConfigApplyState;
+  lifecycle: string;
+  activeGeneration: number;
+  activeRevision: number;
+  desiredRevision?: number | null;
+  activeRoutesCount: number;
+  activeStaticSites: ActiveStaticSite[];
+  lastAttemptRevision?: number | null;
+  lastSuccessRevision: number;
+  lastSuccessGeneration: number;
+  lastSuccessAtMs: number;
+  failureCount: number;
+  pendingDimensions: string[];
+  lastFailure?: ConfigApplyFailure | null;
+}
+
+/** 单节点生效状态查询结果 */
+export interface NodeConfigApplyStatus {
+  nodeId: string;
+  status?: ConfigApplyStatus | null;
+  error?: string | null;
+}
+
+/** 控制台节点配置生效状态报告 */
+export interface ConfigStatusReport {
+  configRevision: number;
+  nodes: NodeConfigApplyStatus[];
 }
 
 /** 运行监控指标 */

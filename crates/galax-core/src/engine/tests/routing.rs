@@ -28,6 +28,7 @@ fn test_build_plugin_cache_sorts_by_order() {
         strip_prefix: None,
         strip_index: None,
         timeout: None,
+        static_mount: None,
     }];
 
     let base = RuntimeConfig {
@@ -45,10 +46,12 @@ fn test_build_plugin_cache_sorts_by_order() {
 
     let cache = PluginInstanceCache::default();
     let mut staged = PluginCacheStaged::default();
+    let empty_static_sites = HashMap::new();
     let mut build_ctx = RouteBuildContext {
         instance_cache: &cache,
         staged_plugins: &mut staged,
         policy_slots: None,
+        static_sites: &empty_static_sites,
     };
     let registry = build_compiled_route_registry(&base, &mut build_ctx, None, false)
         .unwrap()
@@ -83,6 +86,7 @@ fn test_build_plugin_cache_fails_on_unknown_plugin() {
         strip_prefix: None,
         strip_index: None,
         timeout: None,
+        static_mount: None,
     }];
 
     let base = RuntimeConfig {
@@ -93,10 +97,12 @@ fn test_build_plugin_cache_fails_on_unknown_plugin() {
     // 若静默跳过,安全插件(鉴权等)构建失败会变成无鉴权放行。
     let cache = PluginInstanceCache::default();
     let mut staged = PluginCacheStaged::default();
+    let empty_static_sites = HashMap::new();
     let mut build_ctx = RouteBuildContext {
         instance_cache: &cache,
         staged_plugins: &mut staged,
         policy_slots: None,
+        static_sites: &empty_static_sites,
     };
     let err = match build_compiled_route_registry(&base, &mut build_ctx, None, false) {
         Err(e) => e,
@@ -124,6 +130,7 @@ fn test_merge_routes_avoids_duplicate_uri() {
         strip_prefix: None,
         strip_index: None,
         timeout: None,
+        static_mount: None,
     });
 
     let mut discovered = HashSet::new();
@@ -133,10 +140,12 @@ fn test_merge_routes_avoids_duplicate_uri() {
     let cache = PluginInstanceCache::default();
     let mut staged = PluginCacheStaged::default();
     let global_chain = build_global_plugin_chain(&[], &cache, &mut staged).unwrap();
+    let empty_static_sites = HashMap::new();
     let mut build_ctx = RouteBuildContext {
         instance_cache: &cache,
         staged_plugins: &mut staged,
         policy_slots: None,
+        static_sites: &empty_static_sites,
     };
     let route_registry = build_compiled_route_registry(&base, &mut build_ctx, None, false)
         .unwrap()
@@ -188,10 +197,12 @@ fn test_merge_routes_respects_service_tls_and_protocol() {
     let cache = PluginInstanceCache::default();
     let mut staged = PluginCacheStaged::default();
     let global_chain = build_global_plugin_chain(&[], &cache, &mut staged).unwrap();
+    let empty_static_sites = HashMap::new();
     let mut build_ctx = RouteBuildContext {
         instance_cache: &cache,
         staged_plugins: &mut staged,
         policy_slots: None,
+        static_sites: &empty_static_sites,
     };
     let empty_registry = build_compiled_route_registry(&base, &mut build_ctx, None, false)
         .unwrap()
@@ -238,10 +249,12 @@ fn test_identical_route_plugins_share_layout_but_isolate_instances() {
 
     let cache = PluginInstanceCache::default();
     let mut staged = PluginCacheStaged::default();
+    let empty_static_sites = HashMap::new();
     let mut build_ctx = RouteBuildContext {
         instance_cache: &cache,
         staged_plugins: &mut staged,
         policy_slots: None,
+        static_sites: &empty_static_sites,
     };
     let registry = build_compiled_route_registry(&config, &mut build_ctx, None, false)
         .expect("同配置双路由应构建成功")

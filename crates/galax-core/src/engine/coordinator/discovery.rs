@@ -313,6 +313,7 @@ async fn compile_discovered_route_snapshots(
             prev.route_registry().clone(),
             Arc::new(routes),
             prev.global_plugin_chain().clone(),
+            Arc::clone(prev.static_sites()),
         );
         let policy_snapshot = PolicySnapshot::new(
             Arc::new(policy_slots),

@@ -91,6 +91,57 @@ pub fn rewrite_path(
     Some(Cow::Owned(rewritten))
 }
 
+/// 裁剪静态 `alias` 挂载语义匹配到的路径前缀段数。
+///
+/// 规则：跳过前 `segments` 个非空路径段后返回剩余路径（始终以 `/` 开头）；
+/// 裁剪后无剩余段时归一为根路径 `/`；`segments == 0` 或请求路径段数不足时返回 `None`
+/// （表示无需裁剪）。
+pub(crate) fn strip_alias_mount_prefix(path: &str, segments: usize) -> Option<Cow<'_, str>> {
+    if segments == 0 {
+        return None;
+    }
+    let bytes = path.as_bytes();
+    let mut index = 0usize;
+    let mut consumed = 0usize;
+    while consumed < segments {
+        while index < bytes.len() && bytes[index] == b'/' {
+            index += 1;
+        }
+        if index == bytes.len() {
+            return None;
+        }
+        while index < bytes.len() && bytes[index] != b'/' {
+            index += 1;
+        }
+        consumed += 1;
+    }
+    if index == bytes.len() {
+        return Some(Cow::Borrowed("/"));
+    }
+    Some(Cow::Borrowed(&path[index..]))
+}
+
+/// 按“静态 alias 挂载前缀裁剪 -> 路由显式 `strip_prefix`/`strip_index`”顺序改写请求路径。
+///
+/// 无任何改写发生时返回 `None`，避免热路径无谓分配；该顺序与路由模型校验及文档中的
+/// 前缀裁剪规则保持唯一事实源，防止 `root`/`alias` 语义在不同模块出现分叉。
+pub(crate) fn rewrite_route_uri_path(
+    raw_path: &str,
+    static_alias_segments: Option<usize>,
+    strip_prefix: Option<usize>,
+    strip_index: Option<usize>,
+) -> Option<String> {
+    let alias_stage =
+        static_alias_segments.and_then(|segments| strip_alias_mount_prefix(raw_path, segments));
+    let strip_stage = match alias_stage.as_ref() {
+        Some(alias_path) => {
+            rewrite_path(alias_path.as_ref(), strip_prefix, strip_index).map(Cow::into_owned)
+        }
+        None => rewrite_path(raw_path, strip_prefix, strip_index).map(Cow::into_owned),
+    };
+    strip_stage.or_else(|| alias_stage.map(Cow::into_owned))
+}
+
 /// 替换 URI 路径部分（保留原有 Query 与可选 Scheme/Authority），避免 `uri.clone()` 与额外 `String` 分配。
 pub(super) fn rebuild_uri_with_path(
     uri: &http::Uri,
@@ -148,6 +199,47 @@ mod tests {
         assert_eq!(
             rewrite_path("/api/v1/orders/", None, Some(1)).as_deref(),
             Some("/v1/orders/")
+        );
+    }
+
+    #[test]
+    fn test_strip_alias_mount_prefix_boundaries() {
+        assert_eq!(strip_alias_mount_prefix("/test", 1).as_deref(), Some("/"));
+        assert_eq!(strip_alias_mount_prefix("/test/", 1).as_deref(), Some("/"));
+        assert_eq!(
+            strip_alias_mount_prefix("/test/a.js", 1).as_deref(),
+            Some("/a.js")
+        );
+        assert_eq!(
+            strip_alias_mount_prefix("/test/assets/app.js", 1).as_deref(),
+            Some("/assets/app.js")
+        );
+        assert_eq!(
+            strip_alias_mount_prefix("/test/a/", 1).as_deref(),
+            Some("/a/")
+        );
+        assert_eq!(
+            strip_alias_mount_prefix("/orgs/42/teams/x", 2).as_deref(),
+            Some("/teams/x")
+        );
+        assert_eq!(strip_alias_mount_prefix("/test/a", 0), None);
+        assert_eq!(strip_alias_mount_prefix("/test", 2), None);
+    }
+
+    #[test]
+    fn test_rewrite_route_uri_path_orders_alias_before_strip() {
+        assert_eq!(
+            rewrite_route_uri_path("/test/a/b", Some(1), Some(1), None).as_deref(),
+            Some("/b")
+        );
+        assert_eq!(
+            rewrite_route_uri_path("/test", Some(1), None, None).as_deref(),
+            Some("/")
+        );
+        assert_eq!(rewrite_route_uri_path("/test/a.js", None, None, None), None);
+        assert_eq!(
+            rewrite_route_uri_path("/test/a.js", Some(0), None, None),
+            None
         );
     }
 

@@ -21,6 +21,7 @@ const request = axios.create({
 // 这些 GET 接口返回运行态数据，支持通过 node_id 选择节点或集群聚合视图。
 const RUNTIME_GET_PATH_PREFIXES = [
   '/system/metrics',
+  '/system/config-status',
   '/system/info',
   '/services',
   '/discovery-sources',

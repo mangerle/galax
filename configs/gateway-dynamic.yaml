@@ -90,3 +90,32 @@ mcp_services:
         refresh_interval: 0      # 远程规范定期拉取(秒),首期启动时拉取一次
       # include: ["getPetById", "listPets"]   # 白名单:只暴露指定 operationId
       # exclude: ["deletePet"]                 # 黑名单:排除指定 operationId
+
+# 5. 静态资源站点(详见 docs/static_site_design.md)
+# 将前端构建产物直接由网关本地文件服务托管;路由通过 uri: "static://<站点 ID>" 引用。
+# 注意:root 在发布代际时 canonicalize,必须是已存在的目录;示例默认注释,启用前请按实际路径调整。
+# static_sites:
+#   - id: "web"
+#     root: "/var/www/frontend/dist"
+#     index: "index.html"
+#     spa_fallback: true
+#     precompressed: ["br", "gzip"]
+#     cache_control:
+#       - prefix: "assets/"
+#         value: "public, max-age=31536000, immutable"
+#       - prefix: ""
+#         value: "no-cache"
+#     headers:
+#       X-Content-Type-Options: "nosniff"
+#     not_found: "errors/404.html"
+#
+# 对应路由示例(合并到上方 routes 列表):
+#   - id: "frontend-web"
+#     uri: "static://web"
+#     predicates:
+#       path: ["/**"]
+#   - id: "frontend-test"
+#     uri: "static://web"
+#     static_mount: "alias"   # root(默认): 完整路径映射; alias: 自动裁剪 /test/** 挂载前缀
+#     predicates:
+#       path: ["/test/**"]

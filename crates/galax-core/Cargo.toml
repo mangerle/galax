@@ -26,6 +26,7 @@ galax-discovery = { path = "../galax-discovery" }
 galax-lb = { path = "../galax-lb" }
 serde_json = { workspace = true }
 http = { workspace = true }
+libc = { workspace = true }
 bytes = { workspace = true }
 serde = { workspace = true }
 prometheus = { workspace = true }
@@ -34,3 +35,9 @@ dashmap = { workspace = true }
 galax-mcp = { path = "../galax-mcp" }
 mini-moka = { workspace = true }
 futures = { workspace = true }
+mime_guess = { workspace = true }
+httpdate = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

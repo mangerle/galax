@@ -36,6 +36,10 @@ pub enum UpstreamTarget {
     /// 不代表真实上游--`upstream_peer` 时从 `ctx.mcp.upstream_service` 取真实 LB 服务名。
     /// 由 `merge_routes` 将 `mcp_services` 展开为 catch-all 路由时构造,uri 以 `mcp://` 标记。
     Mcp,
+    /// 静态资源站点：请求由网关本地文件服务执行器直接响应，不经过网络上游。
+    ///
+    /// `site_id` 引用 `RuntimeConfig.static_sites` 中声明的站点，uri 形如 `static://web`。
+    Static { site_id: String },
 }
 
 struct TargetScheme {
@@ -125,6 +129,11 @@ impl UpstreamTarget {
         if uri.strip_prefix("mcp://").is_some() {
             return Self::Mcp;
         }
+        if let Some(site_id) = uri.strip_prefix("static://") {
+            return Self::Static {
+                site_id: site_id.to_string(),
+            };
+        }
         for scheme in SCHEMES {
             if let Some(rest) = uri.strip_prefix(scheme.prefix) {
                 return if scheme.is_lb {
@@ -156,6 +165,9 @@ impl UpstreamTarget {
         if matches!(self, Self::Mcp) {
             return "mcp://";
         }
+        if matches!(self, Self::Static { .. }) {
+            return "static://";
+        }
         let (is_lb, protocol, is_tls) = match self {
             Self::LoadBalance {
                 is_tls, protocol, ..
@@ -163,7 +175,9 @@ impl UpstreamTarget {
             Self::Direct {
                 is_tls, protocol, ..
             } => (false, *protocol, *is_tls),
-            Self::Mcp => unreachable!("Mcp 已在上方提前返回"),
+            Self::Mcp | Self::Static { .. } => {
+                unreachable!("Mcp/Static 已在上方提前返回")
+            }
         };
         for scheme in SCHEMES {
             if scheme.is_lb == is_lb && scheme.protocol == protocol && scheme.is_tls == is_tls {
@@ -177,6 +191,7 @@ impl UpstreamTarget {
     pub fn to_uri(&self) -> String {
         match self {
             Self::Mcp => "mcp://".to_string(),
+            Self::Static { site_id } => format!("{}{}", self.to_uri_prefix(), site_id),
             Self::LoadBalance { service_name, .. } => {
                 format!("{}{}", self.to_uri_prefix(), service_name)
             }
@@ -230,7 +245,7 @@ impl UpstreamTarget {
     pub fn protocol(&self) -> UpstreamProtocol {
         match self {
             Self::LoadBalance { protocol, .. } | Self::Direct { protocol, .. } => *protocol,
-            Self::Mcp => UpstreamProtocol::Http,
+            Self::Mcp | Self::Static { .. } => UpstreamProtocol::Http,
         }
     }
 
@@ -238,7 +253,7 @@ impl UpstreamTarget {
     pub fn is_tls(&self) -> bool {
         match self {
             Self::LoadBalance { is_tls, .. } | Self::Direct { is_tls, .. } => *is_tls,
-            Self::Mcp => false,
+            Self::Mcp | Self::Static { .. } => false,
         }
     }
 

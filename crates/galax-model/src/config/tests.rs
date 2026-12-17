@@ -351,6 +351,7 @@ fn validate_route_entity_rejects_unknown_scheme() {
         "https://api.example.com",
         "ws://backend:8080",
         "127.0.0.1:8080",
+        "static://web",
     ] {
         let mut def = RouteDefinition::new("r", uri);
         def.predicates.path = Some(vec!["/x/**".to_string()]);
@@ -370,5 +371,35 @@ fn validate_route_entity_rejects_unknown_scheme() {
             format!("{err:?}").contains("未识别的 scheme"),
             "错误信息应指明 scheme 问题,实际: {err:?}"
         );
+    }
+}
+
+#[test]
+fn validate_runtime_rejects_dangling_static_site_reference() {
+    let mut def = RouteDefinition::new("frontend", "static://web");
+    def.predicates.path = Some(vec!["/**".to_string()]);
+    let config = RuntimeConfig {
+        routes: vec![def],
+        ..Default::default()
+    };
+    let err = config.validate().expect_err("引用不存在的静态站点应拒绝");
+    assert!(
+        format!("{err:?}").contains("静态站点 [web] 不存在"),
+        "错误信息应指明缺失站点,实际: {err:?}"
+    );
+
+    let config = RuntimeConfig {
+        routes: vec![RouteDefinition::new("frontend", "static://web")],
+        static_sites: vec![galax_model_static_site()],
+        ..Default::default()
+    };
+    assert!(config.validate().is_ok(), "站点存在时路由引用应通过");
+}
+
+fn galax_model_static_site() -> crate::static_site::StaticSiteConfig {
+    crate::static_site::StaticSiteConfig {
+        id: "web".to_string(),
+        root: "./dist".to_string(),
+        ..Default::default()
     }
 }

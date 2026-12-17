@@ -18,6 +18,7 @@ mod plugin;
 mod route;
 pub(crate) mod security;
 mod service;
+mod static_site;
 mod tls;
 mod user;
 
@@ -30,6 +31,7 @@ pub(crate) use node::{NodeApplication, NodeRecord};
 pub(crate) use plugin::PluginApplication;
 pub(crate) use route::RouteApplication;
 pub(crate) use service::ServiceApplication;
+pub(crate) use static_site::StaticSiteApplication;
 pub(crate) use tls::{CertificateApplication, CertificateSummary};
 pub(crate) use user::UserApplication;
 

@@ -77,6 +77,7 @@ fn test_h2_authority_matches_case_insensitive_host_predicate() {
         strip_prefix: None,
         strip_index: None,
         timeout: None,
+        static_mount: None,
     }];
     let registry = RouteRegistry::new(routes).unwrap();
 
@@ -154,6 +155,7 @@ async fn test_encoded_path_traversal_is_rejected_without_waf_plugin() {
         strip_prefix: None,
         strip_index: None,
         timeout: None,
+        static_mount: None,
     });
     let gateway = Gateway::new(config, TimeoutConfig::default(), None).unwrap();
     gateway.mark_ready();
@@ -207,6 +209,7 @@ fn test_cleanup_orphan_plugins_exact_set_difference() {
         strip_prefix: None,
         strip_index: None,
         timeout: None,
+        static_mount: None,
     };
     let base = RuntimeConfig {
         routes: vec![route],
@@ -215,10 +218,12 @@ fn test_cleanup_orphan_plugins_exact_set_difference() {
     };
     let instance_cache = PluginInstanceCache::default();
     let mut staged = PluginCacheStaged::default();
+    let empty_static_sites = HashMap::new();
     let mut build_ctx = RouteBuildContext {
         instance_cache: &instance_cache,
         staged_plugins: &mut staged,
         policy_slots: None,
+        static_sites: &empty_static_sites,
     };
     let registry = build_compiled_route_registry(&base, &mut build_ctx, None, false)
         .unwrap()

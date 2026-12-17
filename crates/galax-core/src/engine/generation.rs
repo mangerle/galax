@@ -12,13 +12,14 @@ use galax_lb::{LoadBalancerRegistry, ServiceLoadBalancer};
 use galax_mcp::{McpGatewaySnapshot, SessionRegistry};
 use galax_model::{
     DiscoveryConfig, LbPolicy, McpServiceConfig, PluginDefinition, RuntimeConfig, ServiceConfig,
-    ServiceName, TimeoutConfig, UpstreamProtocol, UpstreamTarget,
+    ServiceName, StaticSiteConfig, TimeoutConfig, UpstreamProtocol, UpstreamTarget,
 };
 use galax_router::{RouteEntry, RouteRegistry};
 
 use super::builder::{PluginChain, PluginInstanceCache, PolicySlotTable};
 use crate::metrics::RouteMetricCache;
 use crate::proxy::timeout::{GlobalTimeouts, PrecomputedPeerPolicy};
+use crate::static_site::StaticSiteRuntime;
 use crate::tls::TlsCertificateManager;
 
 /// MCP 路由的统一 id: 所有 `mcp_services` 共享一条 catch-all 路由。
@@ -62,6 +63,10 @@ pub struct CompiledRoute {
     /// 显式配置了 `route.timeout` 的路由在 [`PolicySnapshot::route_timeout_policies`]
     /// 中的预合并超时槽位，避免在数据面现场重算四级超时。
     pub timeout_slot: Option<u32>,
+    /// `static://` 路由引用的静态站点运行期视图；非静态路由为 `None`。
+    pub(crate) static_site: Option<Arc<StaticSiteRuntime>>,
+    /// 静态路由 `alias` 挂载语义需裁剪的路径前缀段数；`root` 语义或非静态路由为 `None`。
+    pub(crate) static_alias_segments: Option<usize>,
     pub metrics: RouteMetricCache,
 }
 
@@ -161,6 +166,7 @@ pub(crate) type DefaultPeerPolicies = ProtocolPeerPolicies;
 pub enum RouteExecutor {
     Http,
     Mcp,
+    Static,
 }
 
 impl RouteExecutor {
@@ -168,6 +174,7 @@ impl RouteExecutor {
     pub(crate) fn for_target(target: &UpstreamTarget) -> Self {
         match target {
             UpstreamTarget::Mcp => Self::Mcp,
+            UpstreamTarget::Static { .. } => Self::Static,
             _ => Self::Http,
         }
     }
@@ -196,6 +203,8 @@ pub(crate) struct ControlConfigSnapshot {
     pub(crate) services: BTreeMap<String, ServiceConfig>,
     pub(crate) discovery_sources: Vec<DiscoveryConfig>,
     pub(crate) mcp_services: Vec<McpServiceConfig>,
+    /// 静态站点定义快照，用于选择性重建时判断是否复用已编译的静态站点运行视图。
+    pub(crate) static_sites: Vec<StaticSiteConfig>,
 }
 
 impl ControlConfigSnapshot {
@@ -205,6 +214,7 @@ impl ControlConfigSnapshot {
             services: config.services.clone(),
             discovery_sources: config.discovery_sources.clone(),
             mcp_services: config.mcp_services.clone(),
+            static_sites: config.static_sites.clone(),
         }
     }
 }
@@ -222,6 +232,8 @@ pub(crate) struct RouteSnapshot {
     pub(crate) dynamic_routes: Arc<HashMap<ServiceName, Arc<RouteEntry<CompiledRoute>>>>,
     /// 仅含全局插件的预编译流水线，供自动发现兜底路由共享
     pub(crate) global_plugin_chain: PluginChain,
+    /// 本代际编译期固化的静态站点运行视图；无静态站点变更时跨代际复用同一 `Arc`。
+    pub(crate) static_sites: Arc<HashMap<String, Arc<StaticSiteRuntime>>>,
 }
 
 impl RouteSnapshot {
@@ -235,11 +247,13 @@ impl RouteSnapshot {
         registry: Arc<RouteRegistry<CompiledRoute>>,
         dynamic_routes: Arc<HashMap<ServiceName, Arc<RouteEntry<CompiledRoute>>>>,
         global_plugin_chain: PluginChain,
+        static_sites: Arc<HashMap<String, Arc<StaticSiteRuntime>>>,
     ) -> Self {
         Self {
             registry,
             dynamic_routes,
             global_plugin_chain,
+            static_sites,
         }
     }
 }
@@ -429,8 +443,7 @@ impl GatewayGeneration {
         }
     }
 
-    /// 当前代际编号（仅测试观测使用；生产路径通过日志与指标版本观测）。
-    #[cfg(test)]
+    /// 当前数据面代际编号（用于发布状态、日志与测试观测）。
     #[inline]
     pub(crate) fn generation_id(&self) -> u64 {
         self.generation_id
@@ -460,6 +473,12 @@ impl GatewayGeneration {
     #[inline]
     pub(crate) fn global_plugin_chain(&self) -> &PluginChain {
         &self.routes.global_plugin_chain
+    }
+
+    /// 路由表子快照中的静态站点运行视图映射。
+    #[inline]
+    pub(crate) fn static_sites(&self) -> &Arc<HashMap<String, Arc<StaticSiteRuntime>>> {
+        &self.routes.static_sites
     }
 
     /// 策略子快照中的槽位表。

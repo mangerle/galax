@@ -90,6 +90,14 @@ pub fn build_app_router(state: Arc<AppState>) -> Router {
             "/discovery-sources/{id}/toggle",
             post(toggle_discovery_source),
         )
+        .route(
+            "/static-sites",
+            get(get_static_sites).post(create_static_site),
+        )
+        .route(
+            "/static-sites/{id}",
+            put(update_static_site).delete(delete_static_site),
+        )
         .route("/system/info", get(system_info_handler))
         .layer(from_fn_with_state(state.clone(), require_admin));
 
@@ -100,6 +108,7 @@ pub fn build_app_router(state: Arc<AppState>) -> Router {
         .route("/nodes/options", get(list_node_options_handler))
         .route("/user/password", put(change_own_password_handler))
         .route("/system/metrics", get(metrics_handler))
+        .route("/system/config-status", get(config_status_handler))
         .route("/routes", get(get_routes).post(create_route))
         .route("/routes/{id}", put(update_route).delete(delete_route))
         .route("/routes/{id}/plugins", get(get_route_plugins))
@@ -113,6 +122,7 @@ pub fn build_app_router(state: Arc<AppState>) -> Router {
         .route("/domains", get(get_domains).post(create_domain))
         .route("/domains/{name}", put(update_domain).delete(delete_domain))
         .route("/tls-certificates/names", get(get_tls_certificate_names))
+        .route("/static-sites/names", get(get_static_site_names))
         .route(
             "/mcp/services",
             get(get_mcp_services).post(create_mcp_service),

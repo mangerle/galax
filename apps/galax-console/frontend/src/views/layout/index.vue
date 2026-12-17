@@ -11,6 +11,7 @@
       </div>
       
       <div class="right-actions">
+        <ConfigApplyStatusIndicator />
         <NodeSelector />
 
         <!-- 顶部右侧 Github 图标 -->
@@ -79,6 +80,7 @@
         <a-layout-content
           style="background: #fff; padding: 24px; margin: 0; height: 100%; border-radius: 8px; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05); overflow-y: auto"
         >
+          <ConfigApplyFailureBanner />
           <router-view :key="routeViewKey" />
         </a-layout-content>
       </a-layout>
@@ -89,13 +91,16 @@
 </template>
 
 <script lang="ts" setup>
-import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
+import { useConfigStatusStore } from '../../stores/configStatus';
 import { useNodeStore } from '../../stores/node';
 import { useUserStore } from '../../stores/user';
 import { message } from 'ant-design-vue';
 import { authApi } from '../../api/console';
 import ChangePasswordModal from './ChangePasswordModal.vue';
+import ConfigApplyFailureBanner from './ConfigApplyFailureBanner.vue';
+import ConfigApplyStatusIndicator from './ConfigApplyStatusIndicator.vue';
 import NodeSelector from './NodeSelector.vue';
 import {
   GithubOutlined,
@@ -104,6 +109,7 @@ import {
   DashboardOutlined,
   UnorderedListOutlined,
   DeploymentUnitOutlined,
+  FolderOutlined,
   GlobalOutlined,
   SafetyCertificateOutlined,
   WindowsOutlined,
@@ -120,6 +126,7 @@ const iconMap: Record<string, any> = {
   DashboardOutlined,
   UnorderedListOutlined,
   DeploymentUnitOutlined,
+  FolderOutlined,
   GlobalOutlined,
   SafetyCertificateOutlined,
   WindowsOutlined,
@@ -133,25 +140,44 @@ const route = useRoute();
 const router = useRouter();
 const userStore = useUserStore();
 const nodeStore = useNodeStore();
+const configStatusStore = useConfigStatusStore();
 
 const collapsed = ref(false);
 let nodeRefreshTimer: ReturnType<typeof setInterval> | null = null;
+let configStatusTimer: ReturnType<typeof setInterval> | null = null;
+
+const CONFIG_STATUS_POLL_INTERVAL_MS = 4000;
 
 const routeViewKey = computed(
   () => `${route.fullPath}::${nodeStore.selectedNodeId}`
 );
 
+watch(
+  () => nodeStore.selectedNodeId,
+  () => {
+    void configStatusStore.refresh();
+  }
+);
+
 onMounted(() => {
   void nodeStore.fetchNodes();
+  void configStatusStore.refresh();
   nodeRefreshTimer = setInterval(() => {
     void nodeStore.fetchNodes();
   }, 30000);
+  configStatusTimer = setInterval(() => {
+    void configStatusStore.refresh();
+  }, CONFIG_STATUS_POLL_INTERVAL_MS);
 });
 
 onUnmounted(() => {
   if (nodeRefreshTimer !== null) {
     clearInterval(nodeRefreshTimer);
     nodeRefreshTimer = null;
+  }
+  if (configStatusTimer !== null) {
+    clearInterval(configStatusTimer);
+    configStatusTimer = null;
   }
 });
 

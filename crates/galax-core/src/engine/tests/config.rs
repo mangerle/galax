@@ -14,6 +14,7 @@ async fn test_gateway_new_and_atomic_apply() {
         strip_prefix: None,
         strip_index: None,
         timeout: None,
+        static_mount: None,
     });
 
     let gw = Gateway::new(config.clone(), TimeoutConfig::default(), None).unwrap();
@@ -33,6 +34,7 @@ async fn test_gateway_new_and_atomic_apply() {
         strip_prefix: None,
         strip_index: None,
         timeout: None,
+        static_mount: None,
     });
 
     gw.apply_dynamic(Arc::new(new_config), 0)
@@ -81,6 +83,7 @@ async fn test_gateway_new_and_atomic_apply() {
         strip_prefix: None,
         strip_index: None,
         timeout: None,
+        static_mount: None,
     });
 
     assert!(
@@ -147,6 +150,7 @@ async fn test_apply_config_events_service_change_rebuilds_routes() {
         strip_prefix: None,
         strip_index: None,
         timeout: None,
+        static_mount: None,
     });
     config.services.insert(
         "svc1".to_string(),
@@ -218,6 +222,7 @@ async fn test_apply_config_events_service_timeout_rebuilds_explicit_route_policy
         strip_prefix: None,
         strip_index: None,
         timeout: None,
+        static_mount: None,
     });
     config.services.insert(
         "svc1".to_string(),
@@ -296,6 +301,7 @@ async fn test_stale_config_local_revision_does_not_overwrite_newer_runtime_state
         strip_prefix: None,
         strip_index: None,
         timeout: None,
+        static_mount: None,
     });
     let gw = Gateway::new(RuntimeConfig::default(), TimeoutConfig::default(), None).unwrap();
     gw.apply_dynamic(Arc::new(config), 10)
@@ -317,6 +323,7 @@ async fn test_stale_config_local_revision_does_not_overwrite_newer_runtime_state
         strip_prefix: None,
         strip_index: None,
         timeout: None,
+        static_mount: None,
     });
     gw.apply_config_events(
         Arc::new(stale),
@@ -420,10 +427,12 @@ fn test_incremental_route_registry_reuses_arc_when_routes_unchanged() {
     };
     let cache = PluginInstanceCache::default();
     let mut staged = PluginCacheStaged::default();
+    let empty_static_sites = HashMap::new();
     let mut build_ctx = RouteBuildContext {
         instance_cache: &cache,
         staged_plugins: &mut staged,
         policy_slots: None,
+        static_sites: &empty_static_sites,
     };
     let reg1 = build_compiled_route_registry(&config, &mut build_ctx, None, false)
         .unwrap()
@@ -462,6 +471,7 @@ async fn test_failed_compile_does_not_pollute_policy_slots_or_plugin_cache() {
             read: Some(2500),
             ..Default::default()
         }),
+        static_mount: None,
     });
     let gw = Gateway::new(initial, TimeoutConfig::default(), None).unwrap();
     let before = gw.engine.state.load_full();
@@ -500,6 +510,7 @@ async fn test_failed_compile_does_not_pollute_policy_slots_or_plugin_cache() {
         strip_prefix: None,
         strip_index: None,
         timeout: None,
+        static_mount: None,
     });
     broken.routes.push(RouteDefinition {
         id: "r-broken".to_string(),
@@ -517,6 +528,7 @@ async fn test_failed_compile_does_not_pollute_policy_slots_or_plugin_cache() {
         strip_prefix: None,
         strip_index: None,
         timeout: None,
+        static_mount: None,
     });
     assert!(
         gw.apply_dynamic(Arc::new(broken), 1).await.is_err(),
@@ -587,6 +599,7 @@ async fn test_route_timeout_premerged_slot_updates_with_service_without_rebuildi
             read: None,
             ..Default::default()
         }),
+        static_mount: None,
     });
     config.services.insert(
         "svc1".to_string(),

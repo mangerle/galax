@@ -13,8 +13,8 @@ use super::aggregate::{
 use crate::admin::{NodeRecord, NodeRegistryStore};
 use crate::application::security::now_secs_i64;
 use galax_common::{
-    McpRuntimeStatus, NodeSelector, ServiceNameItem, ServiceSummary, SystemInfo, SystemMetrics,
-    paths,
+    ConfigApplyStatus, McpRuntimeStatus, NodeConfigApplyStatus, NodeSelector, ServiceNameItem,
+    ServiceSummary, SystemInfo, SystemMetrics, paths,
 };
 use galax_model::SecretString;
 
@@ -306,6 +306,49 @@ impl NodeRuntimeClient {
         self.fetch_first(selector, paths::SYSTEM_INFO).await
     }
 
+    /// 查询目标节点的动态配置发布与生效状态；单节点查询失败以节点级错误返回，
+    /// 便于界面同时展示成功节点的状态与失败节点的原因。
+    pub(crate) async fn config_apply_status(
+        &self,
+        selector: &NodeSelector,
+    ) -> anyhow::Result<Vec<NodeConfigApplyStatus>> {
+        let nodes = self.resolve_nodes(selector).await?;
+        let capacity = nodes.len();
+        let mut set = tokio::task::JoinSet::new();
+        for node in nodes {
+            let view = self.clone();
+            set.spawn(async move {
+                match view
+                    .request_node_json::<ConfigApplyStatus>(&node, paths::CONFIG_APPLY_STATUS, &[])
+                    .await
+                {
+                    Ok(status) => NodeConfigApplyStatus {
+                        node_id: node.node_id,
+                        status: Some(status),
+                        error: None,
+                    },
+                    Err(error) => {
+                        log::warn!("查询节点 [{}] 配置生效状态失败: {}", node.node_id, error);
+                        NodeConfigApplyStatus {
+                            node_id: node.node_id,
+                            status: None,
+                            error: Some(error.to_string()),
+                        }
+                    }
+                }
+            });
+        }
+        let mut results = Vec::with_capacity(capacity);
+        while let Some(joined) = set.join_next().await {
+            match joined {
+                Ok(item) => results.push(item),
+                Err(error) => log::warn!("节点配置生效状态查询任务异常退出: {}", error),
+            }
+        }
+        results.sort_by(|left, right| left.node_id.cmp(&right.node_id));
+        Ok(results)
+    }
+
     fn metrics_singleflight_lock(&self, selector: &NodeSelector) -> Arc<tokio::sync::Mutex<()>> {
         let mut inflight = self.metrics_inflight.lock();
         if inflight.len() >= MAX_METRICS_CACHE_ENTRIES && !inflight.contains_key(selector) {
@@ -504,6 +547,38 @@ mod tests {
                     assert_eq!(query.get("id").map(String::as_str), Some("svc"));
                     axum::Json(serde_json::json!([{"name": "tool-a"}]))
                 }),
+            )
+            .route(
+                paths::CONFIG_APPLY_STATUS,
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "state": "failed",
+                        "lifecycle": "ready",
+                        "activeGeneration": 2,
+                        "activeRevision": 1,
+                        "desiredRevision": 3,
+                        "activeRoutesCount": 1,
+                        "activeStaticSites": [],
+                        "lastAttemptRevision": 3,
+                        "lastSuccessRevision": 1,
+                        "lastSuccessGeneration": 2,
+                        "lastSuccessAtMs": 1_700_000_000_000_i64,
+                        "failureCount": 1,
+                        "pendingDimensions": ["StaticSites"],
+                        "lastFailure": {
+                            "category": "static_site_root_not_found",
+                            "message": "root 不存在",
+                            "attemptedRevision": 3,
+                            "occurredAtMs": 1_700_000_001_000_i64,
+                            "entities": [{
+                                "entityType": "static_site",
+                                "entityId": "web",
+                                "reason": "root 不存在",
+                                "detail": "/data/missing"
+                            }]
+                        }
+                    }))
+                }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -547,6 +622,21 @@ mod tests {
             .await
             .expect("查询 MCP 工具应成功");
         assert_eq!(tools[0]["name"], "tool-a");
+        let statuses = view
+            .config_apply_status(&NodeSelector::Latest)
+            .await
+            .expect("查询节点配置生效状态应成功");
+        assert_eq!(statuses.len(), 1);
+        let status = statuses[0].status.as_ref().expect("节点配置状态应解析成功");
+        assert_eq!(status.state, galax_common::ConfigApplyState::Failed);
+        assert_eq!(status.active_generation, 2);
+        assert_eq!(
+            status
+                .last_failure
+                .as_ref()
+                .map(|failure| failure.category.as_str()),
+            Some("static_site_root_not_found")
+        );
 
         server.abort();
     }

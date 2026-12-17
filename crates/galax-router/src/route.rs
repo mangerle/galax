@@ -1,4 +1,6 @@
-use galax_model::{PluginDefinition, Predicates, RouteDefinition, TimeoutConfig, UpstreamTarget};
+use galax_model::{
+    PluginDefinition, Predicates, RouteDefinition, StaticMountMode, TimeoutConfig, UpstreamTarget,
+};
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::net::Ipv6Addr;
@@ -135,6 +137,7 @@ pub struct Route {
     pub plugins: Vec<PluginDefinition>,
     pub strip_prefix: Option<usize>,
     pub strip_index: Option<usize>,
+    pub static_mount: Option<StaticMountMode>,
     pub timeout: Option<TimeoutConfig>,
     pub target: UpstreamTarget,
     /// 预编译的 Method 位掩码
@@ -181,6 +184,7 @@ struct RouteFields {
     plugins: Vec<PluginDefinition>,
     strip_prefix: Option<usize>,
     strip_index: Option<usize>,
+    static_mount: Option<StaticMountMode>,
     timeout: Option<TimeoutConfig>,
 }
 
@@ -195,6 +199,7 @@ impl Route {
             plugins,
             strip_prefix,
             strip_index,
+            static_mount,
             timeout,
         } = fields;
         Route {
@@ -205,6 +210,7 @@ impl Route {
             plugins,
             strip_prefix,
             strip_index,
+            static_mount,
             timeout,
             target: compiled.target,
             method_mask: compiled.method_mask,
@@ -222,6 +228,7 @@ impl Route {
             plugins: def.plugins.clone(),
             strip_prefix: def.strip_prefix,
             strip_index: def.strip_index,
+            static_mount: def.static_mount,
             timeout: def.timeout.clone(),
         })
     }
@@ -237,6 +244,7 @@ impl From<RouteDefinition> for Route {
             plugins,
             strip_prefix,
             strip_index,
+            static_mount,
             timeout,
         } = def;
         Self::from_fields(RouteFields {
@@ -247,6 +255,7 @@ impl From<RouteDefinition> for Route {
             plugins,
             strip_prefix,
             strip_index,
+            static_mount,
             timeout,
         })
     }

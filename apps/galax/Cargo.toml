@@ -34,3 +34,6 @@ http = { workspace = true }
 # MSVC 工具链下 mimalloc 与 Windows CRT 交互存在已知注意点,回退到系统默认分配器。
 [target.'cfg(not(target_env = "msvc"))'.dependencies]
 mimalloc = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

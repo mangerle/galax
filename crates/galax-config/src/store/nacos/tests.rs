@@ -403,6 +403,7 @@ fn test_construct_serialize_parse_roundtrip() {
             strip_prefix: None,
             strip_index: None,
             timeout: None,
+            static_mount: None,
         }],
         ..Default::default()
     });

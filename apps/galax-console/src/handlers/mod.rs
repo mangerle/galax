@@ -15,6 +15,7 @@ mod nodes;
 mod plugin;
 mod route;
 mod service;
+mod static_site;
 mod users;
 
 pub use audit::*;
@@ -28,4 +29,5 @@ pub use nodes::*;
 pub use plugin::*;
 pub use route::*;
 pub use service::*;
+pub use static_site::*;
 pub use users::*;

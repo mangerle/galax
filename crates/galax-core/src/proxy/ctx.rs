@@ -44,6 +44,10 @@ pub struct ProxyCtx {
     pub(crate) is_long_connection: bool,
     /// WebSocket 连接是否已计入活跃指标，避免重复递增与确保释放时精确扣减
     pub(crate) has_incremented_ws_active: bool,
+    /// 本请求是否已由本地静态资源执行器写出响应头；流式写回中途失败时用于抑制二次错误响应
+    pub(crate) local_response_written: bool,
+    /// 路由内部路径改写前的客户端原始请求路径，用于静态目录重定向等需要保持客户端可见 URL 的场景。
+    original_request_path: Option<String>,
     /// 本请求已解析的负载均衡器句柄（供重试、被动健康检查与日志阶段复用）
     resolved_lb: Option<Arc<ServiceLoadBalancer>>,
     /// 冷路径/MCP 按需扩展上下文
@@ -67,6 +71,8 @@ impl ProxyCtx {
             upstream_reused: None,
             is_long_connection: false,
             has_incremented_ws_active: false,
+            local_response_written: false,
+            original_request_path: None,
             resolved_lb: None,
             cold: None,
         }
@@ -91,6 +97,20 @@ impl ProxyCtx {
     #[inline]
     pub(crate) fn set_generation(&mut self, generation: Arc<GatewayGeneration>) {
         self.generation = Some(generation);
+    }
+
+    /// 记录路由内部路径改写前的客户端原始请求路径（仅首次记录，避免重写覆盖）。
+    #[inline]
+    pub(crate) fn set_original_request_path(&mut self, raw_path: String) {
+        if self.original_request_path.is_none() {
+            self.original_request_path = Some(raw_path);
+        }
+    }
+
+    /// 返回路由内部路径改写前的客户端原始请求路径（未改写时为 `None`）。
+    #[inline]
+    pub(crate) fn original_request_path(&self) -> Option<&str> {
+        self.original_request_path.as_deref()
     }
 
     #[inline]
