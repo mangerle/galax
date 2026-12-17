@@ -7,7 +7,7 @@
 当前插件体系是**封闭的内置插件集合**，不是第三方动态插件平台：
 
 - `GatewayPlugin`、`PluginCtx` 属于 `galax-plugin` 与网关内核之间的内部契约，会随 Pingora 版本与内核演进调整，不承诺对外稳定。
-- 插件钩子直接使用 Pingora 的 `Session`、`ResponseHeader`、`Option<Bytes>` 等类型与流控约定；请求级有状态插件依赖 `galax-plugin` 内部的闭集状态枚举。
+- 插件钩子直接使用 Pingora 的 `Session`、`ResponseHeader`、`Option<Bytes>` 等类型与流控约定；请求级有状态插件通过 `PluginCtx` 槽位以类型擦除 `Box<dyn Any + Send + Sync>` 存取请求级状态。
 - 插件元数据、配置结构体与纯配置校验集中维护在 `galax-plugin-schema`，该 crate 不依赖 Pingora，管理端（`galax-console`）与数据面共享同一份元数据与校验入口。
 - 外部扩展能力不会直接复用本 trait，而应通过后续独立的领域协议层实现；在协议层落地前，不应向第三方承诺实现 `GatewayPlugin` 即可接入。
 
@@ -37,7 +37,7 @@
 
 `PluginCtx` 在插件钩子间传递请求级状态，与网关内核私有的 `ProxyCtx` 隔离：
 
-- **槽位隔离状态**：`SlotState` 是 crate 内封闭枚举，`PluginCtx::set_state/get_state/get_state_mut/take_state/has_state` 按 `current_slot` 存取。全局插件与路由插件挂载同类有状态插件时互不覆盖；小状态内联存放，大状态以 `Box` 包装，避免每请求 `HashMap` 分配与运行时 `TypeId` 擦除。
+- **槽位隔离状态**：`PluginCtx::set_state/get_state/get_state_mut/take_state/has_state` 按 `current_slot` 以类型擦除 `Box<dyn Any + Send + Sync>` 存取状态，避免每请求 `HashMap` 分配并让插件框架不依赖具体内置插件状态类型。全局插件与路由插件挂载同类有状态插件时互不覆盖；`slot_states` 底层 `Vec` 通过线程本地有界池跨请求复用，代价是每次状态写入产生一次状态对象装箱分配。
 - **字段封装**：`PluginCtx` 字段仅在 `galax-plugin` 内部可见，内核读写通过公开访问方法完成，避免外部调用方依赖不断扩张的字段布局。
 - **请求级共享资源**：`BodyMemoryBudget` 以 RAII 租约管理全局请求体缓冲内存；`SharedRequestBody` 让同一请求上多个全量请求体插件复用单份缓冲与配额；`PluginCtx` 还缓存已解析 JSON DOM 供先序校验插件与后序转换插件复用。
 - **构建期上下文**：`PluginBuildContext` 向插件注入服务发现解析器、全局请求体内存预算与响应缓存池等运行依赖，避免插件直接耦合引擎内部对象。

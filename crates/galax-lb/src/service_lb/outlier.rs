@@ -152,7 +152,7 @@ impl PassiveOutlierSlot {
 /// 被动异常节点摘除（Outlier Detection）状态机。
 ///
 /// # 设计原理（Why）
-/// 1. 无异常时热路径成功请求仅需 1 次 `Relaxed` 原子读，零锁零时钟查询；
+/// 1. 无异常时热路径成功请求仅需 1 次 `has_outliers` 原子读，零锁零时钟查询；
 /// 2. 失败/成功仅更新 `DashMap` 分片中的单实例原子槽位，不再持有全表互斥锁或逐请求
 ///    分配构造 `tracked_ids` 快照；门控快照只在首次跟踪、摘除、恢复、过期等低频状态
 ///    转移时串行重建；
@@ -181,7 +181,7 @@ impl PassiveOutlierTracker {
     /// 基于当前分片表重建无锁快路径门控（仅低频结构变化触发）。
     fn refresh_gate(&self) {
         let _guard = self.gate_lock.lock();
-        let mut ids: Vec<Box<str>> = Vec::new();
+        let mut ids: Vec<Box<str>> = Vec::with_capacity(self.states.len());
         let mut next_expiry = 0u64;
         for entry in self.states.iter() {
             let (expiry_ms, failures) = decode_state(entry.value().state.load(Ordering::Relaxed));
@@ -206,7 +206,7 @@ impl PassiveOutlierTracker {
     /// 清理所有已到期摘除状态，返回是否发生过状态恢复。
     fn expire_due(&self, now_ms: u64) -> bool {
         let mut cleared = false;
-        let mut remove_keys: Vec<String> = Vec::new();
+        let mut remove_keys: Vec<String> = Vec::with_capacity(self.states.len());
         for entry in self.states.iter() {
             let raw = entry.value().state.load(Ordering::Relaxed);
             let (expiry_ms, failures) = decode_state(raw);
@@ -228,12 +228,19 @@ impl PassiveOutlierTracker {
         }
         // 迭代结束后再移除零状态条目，避免遍历同一 DashMap 时重入写锁。
         for key in remove_keys {
-            self.states.remove(&key);
+            self.remove_zero_state(&key);
         }
         if cleared {
             self.refresh_gate();
         }
         cleared
+    }
+
+    /// 仅在槽位仍为零状态时移除键，避免与并发失败写入竞态丢失计数。
+    fn remove_zero_state(&self, instance_id: &str) {
+        self.states.remove_if(instance_id, |_, slot| {
+            slot.state.load(Ordering::Acquire) == 0
+        });
     }
 
     /// 实例快照更新后清理已不在当前节点集合中的被动摘除状态。
@@ -286,13 +293,14 @@ impl PassiveOutlierTracker {
         instance_id: &str,
         success: bool,
     ) -> bool {
-        let now_ms = monotonic_now_ms();
         if success {
             if !self.has_outliers.load(Ordering::Acquire) {
                 return false;
             }
             let next_expiry = self.next_expiry_ms.load(Ordering::Acquire);
-            let expiry_due = next_expiry != 0 && now_ms >= next_expiry;
+            // 仅在存在到期摘除任务时才读取单调时钟，保持无异常/无到期快速路径的零时钟查询。
+            let now_ms = (next_expiry != 0).then(monotonic_now_ms);
+            let expiry_due = now_ms.is_some_and(|now| now >= next_expiry);
             if !expiry_due {
                 let tracked = self.tracked_ids.load();
                 if !tracked.iter().any(|id| id.as_ref() == instance_id) {
@@ -300,7 +308,7 @@ impl PassiveOutlierTracker {
                 }
             }
             let mut need_rebuild = false;
-            if expiry_due {
+            if expiry_due && let Some(now_ms) = now_ms {
                 need_rebuild |= self.expire_due(now_ms);
             }
             let Some(slot) = self.states.get(instance_id) else {
@@ -310,10 +318,7 @@ impl PassiveOutlierTracker {
             drop(slot);
             if outcome.changed {
                 self.refresh_gate();
-                // 仅在槽位仍为零状态时移除键，避免与并发失败写入竞态丢失计数。
-                self.states.remove_if(instance_id, |_, slot| {
-                    slot.state.load(Ordering::Acquire) == 0
-                });
+                self.remove_zero_state(instance_id);
                 if outcome.was_ejected {
                     need_rebuild = true;
                 }
@@ -321,6 +326,7 @@ impl PassiveOutlierTracker {
             return need_rebuild;
         }
 
+        let now_ms = monotonic_now_ms();
         let next_expiry = self.next_expiry_ms.load(Ordering::Acquire);
         let expiry_due = next_expiry != 0 && now_ms >= next_expiry;
         let mut need_rebuild = if expiry_due {
@@ -474,5 +480,104 @@ mod tests {
         assert_eq!(tracker.next_expiry_ms.load(Ordering::Acquire), 0);
         assert!(tracker.tracked_ids.load().is_empty());
         assert!(tracker.states.is_empty());
+    }
+
+    #[test]
+    fn test_remove_zero_state_preserves_fresh_failure() {
+        let tracker = PassiveOutlierTracker::new();
+        tracker
+            .states
+            .insert("a".to_string(), PassiveOutlierSlot::default());
+        {
+            let slot = tracker.states.get("a").expect("槽位应存在");
+            slot.state.store(pack_state(0, 1), Ordering::Release);
+        }
+
+        tracker.remove_zero_state("a");
+        let kept = tracker
+            .states
+            .get("a")
+            .expect("并发新写入的失败计数不得被删除");
+        assert_eq!(
+            decode_state(kept.state.load(Ordering::Acquire)),
+            (0, 1),
+            "零状态条件不满足时不得移除槽位"
+        );
+        drop(kept);
+
+        {
+            let slot = tracker.states.get("a").expect("槽位应存在");
+            slot.state.store(0, Ordering::Release);
+        }
+        tracker.remove_zero_state("a");
+        assert!(
+            !tracker.states.contains_key("a"),
+            "槽位确为零状态时过期清理应正常回收"
+        );
+    }
+
+    #[test]
+    fn test_expire_due_clears_expiry_and_preserves_failure_state() {
+        let tracker = PassiveOutlierTracker::new();
+        let now_ms = monotonic_now_ms();
+        let expired_ms = now_ms.saturating_sub(10).max(1);
+        for (id, failures) in [("expired-zero", 0u64), ("expired-failures", 2u64)] {
+            tracker
+                .states
+                .insert(id.to_string(), PassiveOutlierSlot::default());
+            let slot = tracker.states.get(id).expect("槽位应存在");
+            slot.state
+                .store(pack_state(expired_ms, failures), Ordering::Release);
+        }
+        tracker.refresh_gate();
+        assert_ne!(tracker.next_expiry_ms.load(Ordering::Acquire), 0);
+
+        assert!(tracker.expire_due(now_ms), "应清理到期的摘除状态");
+        assert!(
+            !tracker.states.contains_key("expired-zero"),
+            "零失败到期条目应被移除"
+        );
+        {
+            let kept = tracker
+                .states
+                .get("expired-failures")
+                .expect("携带失败计数的条目应保留");
+            assert_eq!(
+                decode_state(kept.state.load(Ordering::Acquire)),
+                (0, 2),
+                "过期清理必须保留连续失败计数"
+            );
+        }
+        let tracked = tracker.tracked_ids.load();
+        assert_eq!(tracked.len(), 1);
+        assert_eq!(tracked[0].as_ref(), "expired-failures");
+        assert_eq!(
+            tracker.next_expiry_ms.load(Ordering::Acquire),
+            0,
+            "无剩余摘除任务时到期门控应归零"
+        );
+    }
+
+    #[test]
+    fn test_success_clears_tracked_failure_without_rebuilding() {
+        let tracker = PassiveOutlierTracker::new();
+        assert!(
+            !tracker.record_outcome("svc", "a", false),
+            "未达到摘除阈值的单次失败无需重建快照"
+        );
+        assert!(tracker.has_outliers.load(Ordering::Acquire));
+        assert_eq!(
+            tracker.next_expiry_ms.load(Ordering::Acquire),
+            0,
+            "未触发摘除时不存在到期任务"
+        );
+
+        assert!(
+            !tracker.record_outcome("svc", "a", true),
+            "清零未摘除的失败计数无需重建健康快照"
+        );
+        assert!(tracker.states.is_empty(), "成功请求应清除零槽位状态");
+        assert!(!tracker.has_outliers.load(Ordering::Acquire));
+        assert!(tracker.tracked_ids.load().is_empty());
     }
 }

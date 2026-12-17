@@ -2,11 +2,11 @@
 //!
 //! # 设计原理（Why）
 //! 原先 `Gateway` 同时承担数据面门面与控制面协调职责，锁、发现同步视图与待重试脏维度
-/// 横向散落在多个模块中，导致全量配置应用、增量事件应用与发现路由重建各自维护一套
-/// “锁外编译 + 锁内核对基础快照 + 冲突重试”协议。本模块将全部控制面可变协调状态
-/// 收口到 [`ControlPlaneCoordinator`]，并通过 [`ControlPlaneCoordinator::commit_if_base_current`]
-/// 暴露唯一乐观提交原语，使三类更新流程共享同一套锁边界、快照指针校验与结果分类语义；
-/// 数据面 [`ProxyEngine`](super::ProxyEngine) 仍只持有只读代际句柄，不受控制面状态影响。
+//! 横向散落在多个模块中，导致全量配置应用、增量事件应用与发现路由重建各自维护一套
+//! “锁外编译 + 锁内核对基础快照 + 冲突重试”协议。本模块将全部控制面可变协调状态
+//! 收口到 [`ControlPlaneCoordinator`]，并通过 [`ControlPlaneCoordinator::commit_if_base_current`]
+//! 暴露唯一乐观提交原语，使三类更新流程共享同一套锁边界、快照指针校验与结果分类语义；
+//! 数据面 [`ProxyEngine`](super::ProxyEngine) 仍只持有只读代际句柄，不受控制面状态影响。
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

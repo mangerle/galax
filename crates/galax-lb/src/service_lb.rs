@@ -322,11 +322,18 @@ impl ServiceLoadBalancer {
         }
     }
 
+    /// 是否存在等待后台消费的被动健康快照脏标记。
+    #[inline]
+    pub(crate) fn has_pending_passive_refresh(&self) -> bool {
+        self.passive_refresh_dirty.load(Ordering::Acquire)
+    }
+
     /// 记录一次上游请求的被动健康检查结果（Outlier Detection）。
     ///
     /// 热路径仅更新分片原子状态并在触发摘除/恢复时置位脏标记，不在此处同步重编
-    /// 健康后端快照；重编由控制面健康循环经 [`Self::flush_passive_refresh_off_thread`]
-    /// 卸载到阻塞线程池执行，避免阻塞 Pingora 工作线程。
+    /// 健康后端快照；重编由控制面被动健康刷新循环经
+    /// [`crate::LoadBalancerRegistry::flush_all_passive_refreshes`] 周期扫描并调用
+    /// [`Self::flush_passive_refresh_off_thread`] 卸载到阻塞线程池执行，避免阻塞 Pingora 工作线程。
     pub fn record_passive_outcome(&self, instance_id: &str, success: bool) {
         if self
             .passive_outlier
@@ -336,14 +343,14 @@ impl ServiceLoadBalancer {
         }
     }
 
-    /// 在阻塞线程池消费被动健康脏快照（由控制面健康检查循环周期调用）。
+    /// 在阻塞线程池消费被动健康脏快照（由控制面被动健康刷新循环周期调用）。
     ///
     /// # 设计原理（Why）
     /// 摘除/恢复触发的 `CompiledBackendSet::compile` 在大集群与一致性哈希策略下开销可观，
     /// 放到独立阻塞任务可避免占用 Pingora 请求工作线程；脏标记合并保证同一窗口内多次
     /// 状态变化只执行一次快照重编。
     pub(crate) async fn flush_passive_refresh_off_thread(self: &Arc<Self>) {
-        if !self.passive_refresh_dirty.load(Ordering::Acquire) {
+        if !self.has_pending_passive_refresh() {
             return;
         }
         let lb = Arc::clone(self);

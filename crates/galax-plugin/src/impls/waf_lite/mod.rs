@@ -54,7 +54,7 @@ fn select_body_decode_mode(content_type: &str) -> DecodeMode {
     }
 }
 
-/// 暂存在 PluginCtx 中的 WAF 请求体状态与解码语义（仅 1 字节，零堆分配内联存储）
+/// 暂存在 PluginCtx 中的 WAF 请求体状态与解码语义（仅 1 字节，按请求槽位隔离存储）
 #[derive(Clone, Copy)]
 pub(crate) struct WafBodyState(DecodeMode);
 

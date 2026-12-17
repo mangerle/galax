@@ -280,7 +280,11 @@ pub trait ConfigRuntime: ConfigView {
 
     /// 携带明确变更维度声明地原子修改配置，跳过全量结构 diff 比较。
     ///
-    /// 默认实现退化为 [`modify_all`](Self::modify_all)，由支持声明的装饰器覆盖。
+    /// # 契约
+    /// - `mask` 必须覆盖本次闭包相对当前权威快照引起的全部维度变更；空掩码由装饰器回退全量 diff。
+    /// - 同实例本地写由装饰器串行执行并保序提交；若后端可能存在绕过本实例的外部写者并发修改，
+    ///   应使用 [`modify_all`](Self::modify_all) 走全量 diff，避免声明掩码遗漏外部已合入快照的其它维度。
+    /// - 默认实现退化为 [`modify_all`](Self::modify_all)，由支持声明的装饰器覆盖。
     async fn modify_all_with_mask(
         &self,
         _mask: ChangeMask,

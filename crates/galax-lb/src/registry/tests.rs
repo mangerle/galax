@@ -365,3 +365,42 @@ async fn test_apply_policies_new_service_updates_previous_default_in_place() {
         "新增显式策略必须原位覆盖已按默认策略懒加载的 LB"
     );
 }
+
+#[tokio::test]
+async fn test_passive_refresh_sweep_flushes_dirty_lb_independently() {
+    let mut instances = StdHashMap::new();
+    instances.insert("X".to_string(), vec![svc_inst("1"), svc_inst("2")]);
+    let reg = LoadBalancerRegistry::new(StdHashMap::new());
+    reg.set_discovery_client(Arc::new(galax_discovery::StaticDiscoveryClient::new(
+        "test-static".to_string(),
+        instances,
+    )));
+
+    let lb = reg
+        .get_or_create_load_balancer("X")
+        .await
+        .expect("create ok");
+    assert_eq!(lb.healthy_instances().len(), 2);
+
+    // 连续失败达到默认摘除阈值（5 次）后只置位脏标记，等待独立刷新任务消费。
+    for _ in 0..5 {
+        lb.record_passive_outcome("1", false);
+    }
+    assert_eq!(
+        lb.healthy_instances().len(),
+        2,
+        "请求热路径记录失败只置脏，不得同步重编健康快照"
+    );
+
+    reg.run_all_health_checks().await;
+    assert_eq!(
+        lb.healthy_instances().len(),
+        2,
+        "主动健康检查遍历不得消费请求热路径置位的被动脏标记"
+    );
+
+    reg.flush_all_passive_refreshes().await;
+    let healthy = lb.healthy_instances();
+    assert_eq!(healthy.len(), 1, "独立被动刷新应消费脏标记并摘除失败实例");
+    assert_eq!(healthy[0].instance_id, "2");
+}

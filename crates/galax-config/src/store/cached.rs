@@ -39,6 +39,11 @@ const MAX_DIFF_RETRY_ATTEMPTS: usize = 3;
 /// 在锁外的阻塞线程池完成，提交前复核基础快照指针未变化，冲突时重算，避免大配置比较
 /// 阻塞 Tokio 工作线程或扩大临界区；声明变更掩码的写路径直接跳过全量 diff。
 ///
+/// [`modify_lock`](Self::modify_lock) 仅串行化同实例本地写请求的「后端修改 + 快照提交」
+/// 顺序，不阻塞外部快照提交与重载路径：若并发本地写乱序提交，后提交者仅按自身声明掩码
+/// 广播会遗漏先提交者已合入返回配置的其它维度。声明掩码写路径仍要求调用方保证后端不存在
+/// 绕过该实例的并发外部写入；外部变更应通过全量 diff 路径提交，空声明掩码会自动回退全量 diff。
+///
 /// # 权衡
 /// `Invalidated` 外部变更会多一次后端读取，配置变更属低频冷路径，以少量 I/O 换取
 /// 后端实现简洁与强一致性；敏感热路径应优先使用 [`ConfigView::snapshot`]
@@ -50,6 +55,8 @@ pub struct CachedConfigStore {
     event_tx: broadcast::Sender<ConfigNotification>,
     /// 只保护内存快照安装与修订号推进的短临界区异步锁，不跨越外部 I/O 或 CPU 密集 diff。
     commit_lock: AsyncMutex<()>,
+    /// 串行化同实例本地配置写请求（覆盖后端修改 I/O 与快照提交），防止并发写乱序提交导致声明掩码漏维。
+    modify_lock: AsyncMutex<()>,
     shutdown_token: CancellationToken,
     listener_task: Mutex<Option<JoinHandle<()>>>,
     local_revision: AtomicU64,
@@ -81,6 +88,7 @@ impl CachedConfigStore {
             snapshot: Arc::new(ArcSwap::from(initial.config)),
             event_tx,
             commit_lock: AsyncMutex::new(()),
+            modify_lock: AsyncMutex::new(()),
             shutdown_token: CancellationToken::new(),
             listener_task: Mutex::new(None),
             local_revision: AtomicU64::new(0),
@@ -292,6 +300,11 @@ impl CachedConfigStore {
         modify: ConfigModify,
         declared_mask: Option<ChangeMask>,
     ) -> ConfigStoreResult<Arc<DynamicConfig>> {
+        // 空声明掩码无法覆盖任何变更维度，按未声明维度回退全量 diff，避免漏装快照或漏发通知。
+        let declared_mask = declared_mask.filter(|&mask| !mask.is_empty());
+        // 同实例本地写按进入顺序串行执行后端修改与快照提交：若不串行，后发起的写可能先完成提交，
+        // 仅广播自身声明掩码而遗漏前一写已合并进返回配置的其它维度；外部快照提交不经过此锁。
+        let _modify_guard = self.modify_lock.lock().await;
         // 后端写入（可能包含网络/数据库 I/O）在提交锁外执行，完成后按返回修订号提交。
         let updated = self.backend.modify_all(modify).await?;
         self.commit_snapshot(updated.config.clone(), updated.revision, declared_mask)

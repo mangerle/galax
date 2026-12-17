@@ -37,3 +37,37 @@ pub(crate) async fn run_health_check_loop(
         }
     }
 }
+
+/// 定期消费被动健康脏标记并异步重编健康快照的后台循环。
+///
+/// 与主动健康检查循环独立运行，全局 tick 间隔为 1 秒：保留固定的刷新周期上界，
+/// 同时避免慢主动探测占满健康检查并发队列后拖延被动摘除/恢复生效。
+pub(crate) async fn run_passive_refresh_loop(
+    runtime: Arc<Gateway>,
+    lb_registry: Arc<LoadBalancerRegistry>,
+) {
+    log::info!("被动健康快照刷新后台任务已启动");
+    let shutdown = runtime.shutdown_token();
+
+    let mut interval = tokio::time::interval(Duration::from_secs(1));
+    interval.tick().await;
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            _ = interval.tick() => {
+                tokio::select! {
+                    _ = lb_registry.flush_all_passive_refreshes() => {}
+                    _ = shutdown.cancelled() => {
+                        log::info!("被动健康快照刷新后台任务在刷新期间收到优雅停机信号，退出");
+                        break;
+                    }
+                }
+            }
+            _ = shutdown.cancelled() => {
+                log::info!("被动健康快照刷新后台任务收到优雅停机信号，退出");
+                break;
+            }
+        }
+    }
+}

@@ -48,16 +48,7 @@ impl std::fmt::Display for ClientIpDisplay<'_> {
     }
 }
 
-/// 插件执行上下文，在 Pingora 代理生命周期各插件钩子间传递最小必要的请求级状态。
-///
-/// 通过将 `PluginCtx` 与网关引擎私有上下文 `ProxyCtx` 彻底隔离，消除插件层对路由树和
-/// 服务发现的反向依赖；同时采用编译期槽位索引 `slot_states` 替代每请求 `HashMap` 分配，
-/// 彻底杜绝全局插件与路由插件挂载同类插件时互踩状态的高危缺陷。槽位内容采用类型擦除
-/// `Box<dyn Any + Send>` 存储，使插件框架不再反向引用任何内置插件实现类型。
-///
-/// 字段仅在 `galax-plugin` 内部可见，跨 crate 的内核读写统一经公开访问方法完成，
-/// 避免外部调用方直接依赖持续扩张的字段布局。
-/// 请求标识、连接属性与原始请求快照（仅 `PluginCtx` 内部持有，通过访问方法读写）。
+/// 请求标识、连接属性与认证标记（仅 `PluginCtx` 内部持有，通过公开访问方法读写）。
 #[derive(Default)]
 struct RequestMeta {
     /// 当前命中路由 ID（由引擎在匹配完成后写入预构建 `Arc<str>`，热路径零堆分配）
@@ -142,14 +133,16 @@ struct OutcomeMeta {
 /// 通过将 `PluginCtx` 与网关引擎私有上下文 `ProxyCtx` 彻底隔离，消除插件层对路由树和
 /// 服务发现的反向依赖；同时采用编译期槽位索引 `slot_states` 替代每请求 `HashMap` 分配，
 /// 彻底杜绝全局插件与路由插件挂载同类插件时互踩状态的高危缺陷。槽位内容采用类型擦除
-/// `Box<dyn Any + Send>` 存储，使插件框架不再反向引用任何内置插件实现类型。
+/// `Box<dyn Any + Send + Sync>` 存储，使插件框架不再反向引用任何内置插件实现类型。
 ///
 /// 内部字段按热/冷路径分离：热路径核心字段内联存储，Body 缓冲/JSON 缓存/gRPC 等冷路径字段
-/// 延迟装入 `cold: Option<Box<ColdPluginExt>>`。有状态插件状态按槽位以类型擦除 `Any` 存储，
-/// 单次装箱换取插件框架与内置插件实现彻底解耦（新增有状态插件无需修改框架代码）。
+/// 延迟装入 `cold: Option<Box<ColdPluginExt>>`。有状态插件状态按槽位统一装箱为类型擦除
+/// `Box<dyn Any + Send + Sync>`，单次堆分配换取插件框架与内置插件实现彻底解耦
+/// （新增有状态插件无需修改框架代码）。
 ///
 /// `slot_states` 底层缓冲通过线程本地有界池跨请求复用（见 [`SLOT_STATE_POOL_BUDGET`]），
-/// 避免高并发下有状态插件请求反复触发 `Vec` 扩容分配，同时保持 `PluginCtx` 本身体积不变。
+/// 避免高并发下有状态插件请求反复触发 `Vec` 扩容分配，同时保持 `PluginCtx` 本身体积不变；
+/// 该缓冲池仅复用外层 `Vec` 容量，不复用状态对象自身的装箱。
 #[derive(Default)]
 pub struct PluginCtx {
     /// 请求标识、连接属性与认证标记
@@ -160,7 +153,7 @@ pub struct PluginCtx {
     outcome: OutcomeMeta,
     /// 当前正在执行钩子的插件在流水线中的编译期槽位索引；未由执行器设置时为 `None`
     current_slot: Option<usize>,
-    /// 按插件实例槽位隔离的请求级私有状态（O(1) 存取，强类型枚举内联小对象并按需 Box 大状态）
+    /// 按插件实例槽位隔离的请求级私有状态（O(1) 存取，按槽位类型擦除装箱存储）
     slot_states: SlotStateBuffer,
     /// 冷路径按需扩展状态（零初始化堆分配）
     cold: Option<Box<ColdPluginExt>>,
@@ -172,6 +165,9 @@ const SLOT_STATE_POOL_BUDGET: usize = 512;
 const SLOT_STATE_POOL_MAX_BUFFERS: usize = 32;
 
 /// 类型擦除的插件状态槽位载荷（按槽位隔离，框架不依赖具体插件状态类型）。
+///
+/// 有状态插件写入统一装箱为 `Box<dyn Any + Send + Sync>`：单次堆分配换取框架与内置
+/// 插件实现解耦；线程本地缓冲池仅复用外层 `Vec` 容量，不复用状态对象自身的装箱。
 type BoxedSlotState = Box<dyn Any + Send + Sync>;
 /// 请求级槽位状态缓冲。
 type SlotStateBuffer = Vec<Option<BoxedSlotState>>;
@@ -816,7 +812,7 @@ mod tests {
     }
 
     #[test]
-    fn test_inline_and_boxed_slot_lifecycle_no_leak_or_double_drop() {
+    fn test_slot_state_lifecycle_no_leak_or_double_drop() {
         let budget = BodyMemoryBudget::new(64 * 1024);
 
         {
@@ -862,7 +858,7 @@ mod tests {
         assert_eq!(
             budget.used_bytes(),
             0,
-            "上下文析构后所有盒装与内联槽位状态均应精准释放"
+            "上下文析构后所有槽位状态均应精准释放"
         );
     }
 

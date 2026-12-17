@@ -6,7 +6,7 @@ use futures::FutureExt;
 use futures::StreamExt;
 use galax_model::HealthCheckConfig;
 
-use super::{LoadBalancerRegistry, MAX_CONCURRENT_HEALTH_CHECKS};
+use super::{LoadBalancerRegistry, MAX_CONCURRENT_HEALTH_CHECKS, MAX_CONCURRENT_PASSIVE_REFRESHES};
 use crate::service_lb::ServiceLoadBalancer;
 
 impl LoadBalancerRegistry {
@@ -56,6 +56,8 @@ impl LoadBalancerRegistry {
     /// 不再为每个到期服务派生一个等待信号量的任务，避免大规模服务场景下任务堆积。
     /// 槽位抢占在并发流项真正被 poll 时执行并持有 RAII 守卫，确保被取消或尚在排队的项
     /// 不会遗留 `check_in_progress` 占用。
+    /// 被动健康脏快照由独立周期任务调用 [`Self::flush_all_passive_refreshes`] 消费，
+    /// 不占用本方法的健康检查并发槽位，避免慢主动探测阻塞被动摘除/恢复刷新。
     pub async fn run_all_health_checks(&self) {
         let lbs: Vec<Arc<ServiceLoadBalancer>> = self
             .inner
@@ -71,8 +73,6 @@ impl LoadBalancerRegistry {
 
         futures::stream::iter(lbs)
             .map(|lb| async move {
-                // 先消费请求热路径置位的被动健康脏快照，再执行本轮到期的主动探测。
-                lb.flush_passive_refresh_off_thread().await;
                 let Some(_slot) = lb.try_acquire_health_check_slot(Instant::now()) else {
                     return;
                 };
@@ -88,6 +88,33 @@ impl LoadBalancerRegistry {
                 }
             })
             .buffer_unordered(MAX_CONCURRENT_HEALTH_CHECKS)
+            .collect::<Vec<_>>()
+            .await;
+    }
+
+    /// 遍历所有已懒加载且存在被动健康脏标记的负载均衡器，将健康快照重编卸载到阻塞线程池。
+    ///
+    /// 由控制面被动健康刷新循环按独立周期调用，并使用单独的并发预算
+    /// [`MAX_CONCURRENT_PASSIVE_REFRESHES`]：只扫描 `ready_cache` 中各服务的原子脏标记，
+    /// 未置脏的服务不会进入阻塞重编流程；慢主动探测也不会占满其并发槽位而阻塞被动摘除/恢复。
+    pub async fn flush_all_passive_refreshes(&self) {
+        let lbs: Vec<Arc<ServiceLoadBalancer>> = self
+            .inner
+            .ready_cache
+            .load()
+            .values()
+            .filter(|lb| !lb.is_watch_closed() && lb.has_pending_passive_refresh())
+            .cloned()
+            .collect();
+        if lbs.is_empty() {
+            return;
+        }
+
+        futures::stream::iter(lbs)
+            .map(|lb| async move {
+                lb.flush_passive_refresh_off_thread().await;
+            })
+            .buffer_unordered(MAX_CONCURRENT_PASSIVE_REFRESHES)
             .collect::<Vec<_>>()
             .await;
     }

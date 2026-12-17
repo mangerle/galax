@@ -162,7 +162,7 @@ fn decompress_bytes(
     }
 }
 
-/// 解压状态（紧凑 24 字节，可直接内联存放于 PluginCtx 槽位）
+/// 解压状态（紧凑 24 字节，按请求存入 PluginCtx 槽位隔离保存）
 pub(crate) struct RequestDecompressState {
     algo: DecompressAlgo,
     decompressed_reservation: Option<BodyMemoryReservation>,

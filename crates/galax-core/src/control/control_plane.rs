@@ -18,7 +18,7 @@ use galax_model::{DiscoveryConfig, TimeoutConfig};
 
 use super::config_runtime::{ConfigRuntimeInit, init_config_runtime, run_config_runtime_loop};
 use super::dynamic_route::run_dynamic_route_loop;
-use super::health_check::run_health_check_loop;
+use super::health_check::{run_health_check_loop, run_passive_refresh_loop};
 use super::mcp::run_mcp_refresh_loop;
 use startup_config::run_startup_config_watch_loop;
 
@@ -74,6 +74,7 @@ pub struct ControlPlaneService {
 enum ControlTask {
     ConfigRuntime,
     HealthCheck,
+    PassiveRefresh,
     McpRefresh,
     DynamicRoute,
     StartupConfig,
@@ -163,6 +164,11 @@ impl ControlPlaneService {
             ControlTask::HealthCheck,
             TaskKind::Critical,
             run_health_check_loop(self.runtime.clone(), self.lb_registry.clone()),
+        ));
+        tasks.spawn(run_managed_task(
+            ControlTask::PassiveRefresh,
+            TaskKind::Degraded,
+            run_passive_refresh_loop(self.runtime.clone(), self.lb_registry.clone()),
         ));
         tasks.spawn(run_managed_task(
             ControlTask::McpRefresh,

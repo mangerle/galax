@@ -5,7 +5,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::store::change::{ChangeEmitter, ChangeSubscription, ConfigChangeSource};
 use crate::store::{ConfigBackend, StoreError, VersionedConfig};
-use galax_model::RouteDefinition;
+use galax_model::{RouteDefinition, ServiceConfig};
 
 /// 用于确定性阻塞后端 I/O 的测试闸门。
 struct IoGate {
@@ -69,6 +69,58 @@ impl ConfigBackend for MemoryStore {
             .map_err(super::super::map_validation_error)?;
         let revision = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
         Ok(VersionedConfig::new(config.clone(), revision))
+    }
+}
+
+/// 串行化回归用后端：首笔修改完成写入后暂停，用于确定性构造“后台写入已完成但
+/// 快照提交尚未发生”的并发交错窗口。
+struct OrderedModifyBackend {
+    config: Mutex<DynamicConfig>,
+    revision: AtomicU64,
+    entered: AtomicUsize,
+    first_modify_gate: Arc<IoGate>,
+    second_entered: tokio::sync::Notify,
+}
+
+impl OrderedModifyBackend {
+    fn new() -> Self {
+        Self {
+            config: Mutex::new(DynamicConfig::default()),
+            revision: AtomicU64::new(0),
+            entered: AtomicUsize::new(0),
+            first_modify_gate: Arc::new(IoGate::new()),
+            second_entered: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ConfigBackend for OrderedModifyBackend {
+    async fn load_config(&self) -> ConfigStoreResult<VersionedConfig> {
+        let config = self.config.lock().clone();
+        let revision = self.revision.load(Ordering::Acquire);
+        Ok(VersionedConfig::new(config, revision))
+    }
+
+    async fn modify_all(&self, modify: ConfigModify) -> ConfigStoreResult<VersionedConfig> {
+        let call_index = self.entered.fetch_add(1, Ordering::AcqRel) + 1;
+        if call_index == 2 {
+            self.second_entered.notify_one();
+        }
+        let updated = {
+            let mut config = self.config.lock();
+            modify(&mut config).map_err(|error| StoreError::from_anyhow("测试配置修改", error))?;
+            config
+                .validate()
+                .map_err(super::super::map_validation_error)?;
+            let revision = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
+            VersionedConfig::new(config.clone(), revision)
+        };
+        if call_index == 1 {
+            self.first_modify_gate.started.notify_one();
+            self.first_modify_gate.release.notified().await;
+        }
+        Ok(updated)
     }
 }
 
@@ -203,6 +255,138 @@ async fn modify_all_with_mask_emits_declared_mask_and_discovery_diff() {
     );
     assert_eq!(notification.discovery.upserted.len(), 1);
     assert_eq!(notification.discovery.upserted[0].id(), "src-1");
+}
+
+#[tokio::test]
+async fn modify_all_with_mask_empty_falls_back_to_full_diff() {
+    let backend = Arc::new(MemoryStore::default());
+    let source = Arc::new(ManualChangeSource::default());
+    let store = new_store(backend, source).await;
+    let mut rx = store.subscribe().await.expect("订阅事件");
+
+    store
+        .modify_all_with_mask(
+            super::super::ChangeMask::EMPTY,
+            Box::new(|config| {
+                config
+                    .routes
+                    .push(RouteDefinition::new("r-empty-mask", "lb://svc"));
+                Ok(())
+            }),
+        )
+        .await
+        .expect("空掩码写入应按全量 diff 正常提交");
+    let notification = rx.recv().await.expect("写后通知");
+    assert!(notification.mask.contains(super::super::ChangeMask::ROUTES));
+    assert_eq!(store.snapshot().routes.len(), 1);
+    assert_eq!(store.current_local_revision(), 1);
+}
+
+#[tokio::test]
+async fn concurrent_declared_mask_writes_keep_all_dimension_notifications() {
+    let backend = Arc::new(OrderedModifyBackend::new());
+    let source = Arc::new(ManualChangeSource::default());
+    let store = CachedConfigStore::new(backend.clone(), source)
+        .await
+        .expect("构造快照仓库");
+    let mut rx = store.subscribe().await.expect("订阅事件");
+
+    let route_store = store.clone();
+    let route_task = tokio::spawn(async move {
+        route_store
+            .modify_all_with_mask(
+                super::super::ChangeMask::ROUTES,
+                Box::new(|config| {
+                    config
+                        .routes
+                        .push(RouteDefinition::new("route-concurrent", "lb://svc"));
+                    Ok(())
+                }),
+            )
+            .await
+    });
+    backend.first_modify_gate.started.notified().await;
+
+    let service_store = store.clone();
+    let service_task = tokio::spawn(async move {
+        service_store
+            .modify_all_with_mask(
+                super::super::ChangeMask::SERVICES,
+                Box::new(|config| {
+                    config
+                        .services
+                        .insert("svc-concurrent".to_string(), ServiceConfig::default());
+                    Ok(())
+                }),
+            )
+            .await
+    });
+
+    // 若写路径未串行化，后发起的服务写会先进入后端并先完成提交；串行化后其必须等待首笔写完成。
+    let service_entered_first = tokio::time::timeout(
+        Duration::from_millis(100),
+        backend.second_entered.notified(),
+    )
+    .await
+    .is_ok();
+    if service_entered_first {
+        service_task
+            .await
+            .expect("服务写任务不应 panic")
+            .expect("服务写应成功");
+        backend.first_modify_gate.release.notify_one();
+        route_task
+            .await
+            .expect("路由写任务不应 panic")
+            .expect("路由写应成功");
+    } else {
+        backend.first_modify_gate.release.notify_one();
+        route_task
+            .await
+            .expect("路由写任务不应 panic")
+            .expect("路由写应成功");
+        service_task
+            .await
+            .expect("服务写任务不应 panic")
+            .expect("服务写应成功");
+    }
+
+    let mut masks = super::super::ChangeMask::EMPTY;
+    loop {
+        match rx.try_recv() {
+            Ok(notification) => masks |= notification.mask,
+            Err(
+                tokio::sync::broadcast::error::TryRecvError::Empty
+                | tokio::sync::broadcast::error::TryRecvError::Closed,
+            ) => break,
+            Err(tokio::sync::broadcast::error::TryRecvError::Lagged(skipped)) => {
+                panic!("通知通道不应落后，实际落后 {skipped} 批")
+            }
+        }
+    }
+    assert!(
+        masks.contains(super::super::ChangeMask::ROUTES),
+        "并发写后不得遗漏路由维度通知，实际掩码: {}",
+        masks.summary()
+    );
+    assert!(
+        masks.contains(super::super::ChangeMask::SERVICES),
+        "并发写后不得遗漏服务维度通知，实际掩码: {}",
+        masks.summary()
+    );
+    let snapshot = store.snapshot();
+    assert!(
+        snapshot
+            .routes
+            .iter()
+            .any(|route| route.id == "route-concurrent")
+    );
+    assert!(snapshot.services.contains_key("svc-concurrent"));
+    assert_eq!(
+        store.current_local_revision(),
+        2,
+        "两笔本地写应各自产生一次快照提交"
+    );
 }
 
 #[tokio::test]

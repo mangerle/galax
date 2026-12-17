@@ -23,8 +23,10 @@ use watch::{
     run_lb_watch_task,
 };
 
-/// 跨轮次健康检查全局最大并发探测服务数。
+/// 跨轮次主动健康检查全局最大并发探测服务数。
 const MAX_CONCURRENT_HEALTH_CHECKS: usize = 32;
+/// 跨轮次被动健康快照刷新全局最大并发阻塞重编数（与主动探测并发预算隔离）。
+const MAX_CONCURRENT_PASSIVE_REFRESHES: usize = 32;
 
 /// 负载均衡器注册表，负责管理所有微服务的 [`ServiceLoadBalancer`] 实例。
 ///
