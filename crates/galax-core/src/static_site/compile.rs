@@ -47,7 +47,7 @@ impl StaticSiteRuntime {
             cache_control,
             headers,
             not_found: site.not_found.clone(),
-            verify_open_fd_path: detect_fd_path_verification(),
+            verify_open_fd_path: crate::fs_capabilities::linux_fd_path_verification_supported(),
         })
     }
 }
@@ -81,18 +81,6 @@ fn resolve_site_root(site: &StaticSiteConfig) -> Result<PathBuf, StaticSiteCompi
         }));
     }
     Ok(root)
-}
-
-/// 检测当前平台是否支持基于 `/proc/self/fd` 的打开后真实路径复核。
-fn detect_fd_path_verification() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        std::path::Path::new("/proc/self/fd").is_dir()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        false
-    }
 }
 
 /// 编译期校验配置的 `not_found` 文件是否在站点 root 沙箱内存在且为普通文件。

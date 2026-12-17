@@ -104,28 +104,14 @@ fn verify_open_fd_in_sandbox(
     site: &StaticSiteRuntime,
     file: &std::fs::File,
 ) -> std::io::Result<bool> {
-    use std::ffi::OsStr;
-    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::io::AsRawFd;
 
-    let mut fd = file.as_raw_fd();
+    let fd = file.as_raw_fd();
     if fd < 0 {
         return Ok(false);
     }
     let mut buf = [0u8; 32];
-    const PREFIX: &[u8] = b"/proc/self/fd/";
-    let mut idx = buf.len();
-    loop {
-        idx -= 1;
-        buf[idx] = b'0' + (fd % 10) as u8;
-        fd /= 10;
-        if fd == 0 {
-            break;
-        }
-    }
-    let start = idx - PREFIX.len();
-    buf[start..idx].copy_from_slice(PREFIX);
-    let fd_path = Path::new(OsStr::from_bytes(&buf[start..]));
+    let fd_path = crate::fs_capabilities::proc_fd_link_path(&mut buf, fd);
     match std::fs::read_link(fd_path) {
         Ok(actual) => Ok(actual.starts_with(&site.root)),
         Err(error) if is_unavailable_io(error.kind()) => Ok(false),

@@ -3,6 +3,7 @@
 mod control;
 mod engine;
 mod error;
+mod fs_capabilities;
 mod mcp;
 mod metrics;
 mod proxy;
