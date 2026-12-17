@@ -88,8 +88,8 @@ pub(crate) async fn handle_static_request(
         let strip_index = route.and_then(|r| r.strip_index);
         let resolve_path =
             rewrite_static_resolve_path(client_path, alias_segments, strip_prefix, strip_index);
-        let query = req_header.uri.query().map(str::to_string);
-        parse_request_path(resolve_path.as_ref(), client_path.to_string(), query)
+        let query = req_header.uri.query().map(Arc::<str>::from);
+        parse_request_path(resolve_path.as_ref(), client_path, query)
     };
     let hints = NegotiationHints::from_headers_for_method(
         &session.req_header().headers,
@@ -263,7 +263,7 @@ async fn serve_opened_file(
     let mut header_spec = FileResponseHeader {
         site,
         representation: &opened.representation,
-        relative_path: &opened.relative_path,
+        relative_path: opened.relative_path.as_str(),
         validators: &validators,
         status: 200,
         content_length: total_len,

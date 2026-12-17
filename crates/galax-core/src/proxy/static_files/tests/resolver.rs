@@ -30,10 +30,11 @@ fn fast_path_prepares_regular_file_and_precompressed_variant_with_lightweight_st
     let runtime = StaticSiteRuntime::compile(&site).expect("合法站点应编译成功");
 
     let with_br = hints_with_accept_encoding(&runtime, "br");
-    match resolve_and_open_sync(&runtime, "/app.js", false, &with_br).expect("统一解析不应失败")
+    match resolve_and_open_sync(&runtime, &Arc::<str>::from("/app.js"), false, &with_br)
+        .expect("统一解析不应失败")
     {
         TargetDecision::File(opened) => {
-            assert_eq!(opened.relative_path, "app.js");
+            assert_eq!(opened.relative_path.as_str(), "app.js");
             assert_eq!(
                 opened.representation.encoding(),
                 Some(PrecompressedEncoding::Br)
@@ -48,7 +49,8 @@ fn fast_path_prepares_regular_file_and_precompressed_variant_with_lightweight_st
     }
 
     let identity = hints_with_accept_encoding(&runtime, "");
-    match resolve_and_open_sync(&runtime, "/app.js", false, &identity).expect("统一解析不应失败")
+    match resolve_and_open_sync(&runtime, &Arc::<str>::from("/app.js"), false, &identity)
+        .expect("统一解析不应失败")
     {
         TargetDecision::File(opened) => {
             assert_eq!(opened.representation.encoding(), None);
@@ -70,20 +72,23 @@ fn unified_resolve_handles_internal_symlink_and_directory_targets() {
         StaticSiteRuntime::compile(&static_site_config(dir.path())).expect("合法站点应编译成功");
     let hints = hints_with_accept_encoding(&runtime, "");
 
-    match resolve_and_open_sync(&runtime, "/link.txt", false, &hints).expect("符号链接解析不应失败")
+    match resolve_and_open_sync(&runtime, &Arc::<str>::from("/link.txt"), false, &hints)
+        .expect("符号链接解析不应失败")
     {
         TargetDecision::File(opened) => {
             assert!(matches!(
                 opened.representation,
                 Representation::Identity { ref path } if path.ends_with("ok.txt")
             ));
-            assert_eq!(opened.relative_path, "link.txt");
+            assert_eq!(opened.relative_path.as_str(), "link.txt");
         }
         _ => panic!("内部符号链接必须解析为 root 内真实文件"),
     }
 
-    match resolve_and_open_sync(&runtime, "/", true, &hints).expect("目录解析不应失败") {
-        TargetDecision::File(opened) => assert_eq!(opened.relative_path, "index.html"),
+    match resolve_and_open_sync(&runtime, &Arc::<str>::from("/"), true, &hints)
+        .expect("目录解析不应失败")
+    {
+        TargetDecision::File(opened) => assert_eq!(opened.relative_path.as_str(), "index.html"),
         _ => panic!("目录目标必须解析为默认文档"),
     }
 }

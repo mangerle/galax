@@ -6,8 +6,10 @@
 //! 仅跨阻塞线程池调度 1 次即完成全部磁盘 IO；同时统一普通文件、内部符号链接变体与
 //! 自定义 404 的沙箱判定逻辑，彻底消除快慢路径语义分叉。
 
+use std::ffi::OsString;
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::SystemTime;
 
 use bytes::Bytes;
@@ -95,13 +97,49 @@ pub(super) enum FilePayload {
     Stream(std::fs::File),
 }
 
+/// 最终服务文件相对站点 root 的路径（用于 Cache-Control 规则匹配）。
+///
+/// 通过 `Arc<str>` 加起始偏移表示，普通基础文件可直接切片复用已解码请求路径，避免每请求
+/// 额外复制一份相对路径字符串；目录 index 与 SPA 回退等派生路径使用拥有型字符串。
+#[derive(Debug, Clone)]
+pub(super) struct SiteRelativePath {
+    text: Arc<str>,
+    start: usize,
+}
+
+impl SiteRelativePath {
+    /// 从已解码请求路径复用底层字符串并跳过前导斜杠。
+    fn from_decoded(decoded: &Arc<str>) -> Self {
+        let start = decoded
+            .len()
+            .saturating_sub(decoded.trim_start_matches('/').len());
+        Self {
+            text: Arc::clone(decoded),
+            start,
+        }
+    }
+
+    /// 由新构造的派生相对路径创建拥有型表示。
+    fn from_owned(text: String) -> Self {
+        Self {
+            text: Arc::from(text),
+            start: 0,
+        }
+    }
+
+    /// 返回相对路径只读切片。
+    pub(super) fn as_str(&self) -> &str {
+        &self.text[self.start..]
+    }
+}
+
 /// 已通过受限打开并确认为普通文件的句柄/直读载荷与元数据。
 pub(super) struct OpenedFile {
     pub(super) representation: Representation,
     pub(super) payload: FilePayload,
     pub(super) stat: FileStat,
     /// 实际服务文件相对站点 root 的路径（目录 index / SPA 按实际 index 文件计算，用于缓存规则）。
-    pub(super) relative_path: String,
+    pub(super) relative_path: SiteRelativePath,
 }
 
 /// 已通过受限打开的自定义 404 页面句柄/直读载荷。
@@ -133,7 +171,7 @@ struct ResolvedFs {
 enum LocatedBase {
     Found {
         path: PathBuf,
-        relative_path: String,
+        relative_path: SiteRelativePath,
         preopened: Option<(std::fs::File, FileStat)>,
     },
     RedirectTrailingSlash,
@@ -233,7 +271,8 @@ fn prepare_file_payload(
 
 /// 根据已安全校验的解码路径构造候选磁盘路径。
 fn build_candidate_path(site: &StaticSiteRuntime, decoded: &str) -> PathBuf {
-    let mut candidate = site.root().to_path_buf();
+    let mut candidate = PathBuf::with_capacity(site.root().as_os_str().len() + decoded.len());
+    candidate.push(site.root());
     for segment in decoded.split('/') {
         if !segment.is_empty() {
             candidate.push(segment);
@@ -248,11 +287,11 @@ fn build_candidate_path(site: &StaticSiteRuntime, decoded: &str) -> PathBuf {
 /// 白白触发基础文件的 `open` + `/proc/self/fd` `readlink` + `close`。
 fn locate_base_target_sync(
     site: &StaticSiteRuntime,
-    decoded: &str,
+    decoded: &Arc<str>,
     ends_with_slash: bool,
     hints: &NegotiationHints,
 ) -> std::io::Result<LocatedBase> {
-    let candidate = build_candidate_path(site, decoded);
+    let candidate = build_candidate_path(site, decoded.as_ref());
     let relative = decoded.trim_start_matches('/');
     // 带尾斜杠的请求只可能指向目录，跳过目录快速打开尝试并按目录路径解析。
     if !ends_with_slash
@@ -264,7 +303,7 @@ fn locate_base_target_sync(
         if metadata.is_file() {
             return Ok(LocatedBase::Found {
                 path: candidate,
-                relative_path: relative.to_string(),
+                relative_path: SiteRelativePath::from_decoded(decoded),
                 preopened: Some((file, FileStat::from_metadata(&metadata))),
             });
         }
@@ -278,7 +317,7 @@ fn locate_base_target_sync(
             } else {
                 Ok(LocatedBase::Found {
                     path: resolved.path,
-                    relative_path: relative.to_string(),
+                    relative_path: SiteRelativePath::from_decoded(decoded),
                     preopened: None,
                 })
             }
@@ -287,7 +326,7 @@ fn locate_base_target_sync(
             locate_directory_index_sync(site, &resolved.path, ends_with_slash, relative)
         }
         Some(_) => Ok(LocatedBase::NotFound),
-        None => locate_spa_fallback_sync(site, decoded, hints),
+        None => locate_spa_fallback_sync(site, decoded.as_ref(), hints),
     }
 }
 
@@ -307,7 +346,10 @@ fn locate_directory_index_sync(
     }
     Ok(LocatedBase::Found {
         path: index_path,
-        relative_path: join_site_relative(request_relative, site.index()),
+        relative_path: SiteRelativePath::from_owned(join_site_relative(
+            request_relative,
+            site.index(),
+        )),
         preopened: None,
     })
 }
@@ -323,7 +365,7 @@ fn locate_spa_fallback_sync(
         if let Some(index_path) = resolve_file_sync(site.root(), &index_candidate)? {
             return Ok(LocatedBase::Found {
                 path: index_path,
-                relative_path: site.index().to_string(),
+                relative_path: SiteRelativePath::from_owned(site.index().to_string()),
                 preopened: None,
             });
         }
@@ -349,23 +391,17 @@ fn try_open_precompressed_sync(
     site: &StaticSiteRuntime,
     base_path: &Path,
     hints: &NegotiationHints,
-) -> std::io::Result<Option<(Representation, std::fs::File, FileStat)>> {
+) -> std::io::Result<Option<(PrecompressedEncoding, PathBuf, std::fs::File, FileStat)>> {
+    let mut variant_os = OsString::with_capacity(base_path.as_os_str().len() + ".gzip".len());
     for encoding in hints.accepted_encodings() {
-        let mut os = base_path.as_os_str().to_os_string();
-        os.push(encoding.extension());
-        let variant_candidate = PathBuf::from(os);
+        variant_os.clear();
+        variant_os.push(base_path.as_os_str());
+        variant_os.push(encoding.extension());
+        let variant_candidate = Path::new(&variant_os);
         if let Some((variant_path, file, stat)) =
-            open_regular_in_sandbox_sync(site, &variant_candidate)?
+            open_regular_in_sandbox_sync(site, variant_candidate)?
         {
-            return Ok(Some((
-                Representation::Encoded {
-                    base_path: base_path.to_path_buf(),
-                    variant_path,
-                    encoding,
-                },
-                file,
-                stat,
-            )));
+            return Ok(Some((encoding, variant_path, file, stat)));
         }
     }
     Ok(None)
@@ -411,7 +447,7 @@ pub(super) fn open_not_found_sync(
 /// 统一同步解析静态请求目标、受限打开句柄并在条件允许时完成小文件直读（单次 `spawn_blocking`）。
 pub(super) fn resolve_and_open_sync(
     site: &StaticSiteRuntime,
-    decoded: &str,
+    decoded: &Arc<str>,
     ends_with_slash: bool,
     hints: &NegotiationHints,
 ) -> std::io::Result<TargetDecision> {
@@ -426,27 +462,36 @@ pub(super) fn resolve_and_open_sync(
             relative_path,
             preopened,
         } => {
-            let (representation, file, stat) =
-                if let Some((rep, file, stat)) = try_open_precompressed_sync(site, &path, hints)? {
-                    (rep, file, stat)
-                } else if let Some((file, stat)) = preopened {
-                    (Representation::Identity { path }, file, stat)
-                } else if let Some((resolved_path, file, stat)) =
-                    open_regular_in_sandbox_sync(site, &path)?
-                {
-                    (
-                        Representation::Identity {
-                            path: resolved_path,
-                        },
-                        file,
-                        stat,
-                    )
-                } else {
-                    return Ok(TargetDecision::NotFound(open_not_found_sync(
-                        site,
-                        hints.skip_body_preload,
-                    )));
-                };
+            let (representation, file, stat) = if let Some((encoding, variant_path, file, stat)) =
+                try_open_precompressed_sync(site, &path, hints)?
+            {
+                (
+                    Representation::Encoded {
+                        base_path: path,
+                        variant_path,
+                        encoding,
+                    },
+                    file,
+                    stat,
+                )
+            } else if let Some((file, stat)) = preopened {
+                (Representation::Identity { path }, file, stat)
+            } else if let Some((resolved_path, file, stat)) =
+                open_regular_in_sandbox_sync(site, &path)?
+            {
+                (
+                    Representation::Identity {
+                        path: resolved_path,
+                    },
+                    file,
+                    stat,
+                )
+            } else {
+                return Ok(TargetDecision::NotFound(open_not_found_sync(
+                    site,
+                    hints.skip_body_preload,
+                )));
+            };
             let (payload, stat) = prepare_file_payload(file, stat, hints.skip_body_preload)?;
             Ok(TargetDecision::File(OpenedFile {
                 representation,

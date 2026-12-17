@@ -51,6 +51,20 @@ pub fn percent_decode_preserving_plus(value: &str) -> String {
     percent_decode_impl(value, false)
 }
 
+/// 仅解码 `%XX` 的借用优先版本：路径不含可解码 `%XX` 时零分配返回 `Cow::Borrowed`。
+///
+/// 用于请求路径热路径，避免常规干净 URL 也构造一份重复的路径字符串。
+pub fn percent_decode_preserving_plus_cow(value: &str) -> Cow<'_, str> {
+    if !value.contains('%') {
+        return Cow::Borrowed(value);
+    }
+    let mut out = Vec::new();
+    if !percent_decode_bytes_into(value.as_bytes(), false, &mut out) {
+        return Cow::Borrowed(value);
+    }
+    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+}
+
 /// 判断路径是否包含编码后的路径穿越或分隔符绕过。
 ///
 /// 该函数用于路由边界的安全拒绝，不参与生成实际转发路径。它会有限轮次地解码
@@ -316,6 +330,14 @@ mod tests {
         // 非法 % 序列保留原字符
         assert_eq!(percent_decode("a%zz"), "a%zz");
         assert_eq!(percent_decode("100%"), "100%");
+        assert!(matches!(
+            percent_decode_preserving_plus_cow("/plain/path"),
+            Cow::Borrowed("/plain/path")
+        ));
+        assert_eq!(
+            percent_decode_preserving_plus_cow("/a%20b").as_ref(),
+            "/a b"
+        );
 
         let mut buf = Vec::new();
         assert!(!percent_decode_bytes_into(

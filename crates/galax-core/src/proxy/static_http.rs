@@ -46,7 +46,7 @@ impl NegotiationHints {
         hints
     }
 
-    /// 从请求头快照提取预压缩编码列表与 HTML 接受标志（零堆分配）。
+    /// 从请求头快照提取预压缩编码列表与 HTML 接受标志（单次扫描、零堆分配）。
     pub(crate) fn from_headers(
         headers: &HeaderMap,
         configured_encodings: &[PrecompressedEncoding],
@@ -54,10 +54,38 @@ impl NegotiationHints {
     ) -> Self {
         let mut hints = Self::default();
         if !configured_encodings.is_empty() && headers.contains_key(ACCEPT_ENCODING) {
-            for &encoding in configured_encodings {
-                if hints.encoding_len < MAX_PRECOMPRESSED_ENCODINGS
-                    && accepts_encoding_headers(headers, encoding.http_token())
-                {
+            let mut explicit = [None::<f32>; MAX_PRECOMPRESSED_ENCODINGS];
+            let mut wildcard = None::<f32>;
+            for header in headers.get_all(ACCEPT_ENCODING) {
+                let Ok(header_str) = header.to_str() else {
+                    continue;
+                };
+                for item in header_str.split(',') {
+                    let (name, q) = parse_weighted_token(item);
+                    if name.is_empty() {
+                        continue;
+                    }
+                    if name == "*" {
+                        wildcard = Some(q);
+                        continue;
+                    }
+                    for (index, encoding) in configured_encodings
+                        .iter()
+                        .take(MAX_PRECOMPRESSED_ENCODINGS)
+                        .enumerate()
+                    {
+                        if name.eq_ignore_ascii_case(encoding.http_token()) {
+                            explicit[index] = Some(q);
+                        }
+                    }
+                }
+            }
+            for (index, &encoding) in configured_encodings
+                .iter()
+                .take(MAX_PRECOMPRESSED_ENCODINGS)
+                .enumerate()
+            {
+                if explicit[index].or(wildcard).is_some_and(|q| q > 0.0) {
                     hints.encodings[hints.encoding_len] = Some(encoding);
                     hints.encoding_len += 1;
                 }
@@ -93,29 +121,6 @@ pub(crate) fn spa_fallback_allowed_with_hints(
 ) -> bool {
     let last_segment = decoded_path.rsplit('/').next().unwrap_or("");
     !last_segment.contains('.') || hints.accepts_html
-}
-
-/// 直接基于请求头判定客户端是否接受指定内容编码（考虑 q 值与显式 `q=0` 优先于 `*`）。
-pub(crate) fn accepts_encoding_headers(headers: &HeaderMap, token: &str) -> bool {
-    let mut explicit: Option<f32> = None;
-    let mut wildcard: Option<f32> = None;
-    for header in headers.get_all(ACCEPT_ENCODING) {
-        let Ok(header_str) = header.to_str() else {
-            continue;
-        };
-        for item in header_str.split(',') {
-            let (name, q) = parse_weighted_token(item);
-            if name.is_empty() {
-                continue;
-            }
-            if name.eq_ignore_ascii_case(token) {
-                explicit = Some(q);
-            } else if name == "*" {
-                wildcard = Some(q);
-            }
-        }
-    }
-    explicit.or(wildcard).is_some_and(|q| q > 0.0)
 }
 
 /// 判断客户端 `Accept` 是否**显式接受 HTML**（不将 `*/*` 或 `text/*` 视为接受 HTML）。
@@ -435,20 +440,26 @@ mod tests {
 
     #[test]
     fn accepts_encoding_respects_q_and_wildcard() {
+        let configured = [PrecompressedEncoding::Gzip, PrecompressedEncoding::Br];
         let h = headers_with(Some("gzip, br;q=0.8"), None);
-        assert!(accepts_encoding_headers(&h, "gzip"));
-        assert!(accepts_encoding_headers(&h, "br"));
-        assert!(!accepts_encoding_headers(&h, "zstd"));
+        let hints = NegotiationHints::from_headers(&h, &configured, false);
+        assert_eq!(
+            hints.accepted_encodings().collect::<Vec<_>>(),
+            configured.to_vec(),
+            "应按站点声明顺序返回客户端接受的编码"
+        );
 
         let h = headers_with(Some("gzip;q=0, *;q=0.5"), None);
-        assert!(
-            !accepts_encoding_headers(&h, "gzip"),
+        let hints = NegotiationHints::from_headers(&h, &configured, false);
+        assert_eq!(
+            hints.accepted_encodings().collect::<Vec<_>>(),
+            vec![PrecompressedEncoding::Br],
             "显式 q=0 必须覆盖通配符"
         );
-        assert!(accepts_encoding_headers(&h, "br"));
 
         let h = headers_with(None, None);
-        assert!(!accepts_encoding_headers(&h, "gzip"));
+        let hints = NegotiationHints::from_headers(&h, &configured, false);
+        assert!(!hints.has_accepted_encodings());
         assert!(!accepts_html_headers(&h));
     }
 
