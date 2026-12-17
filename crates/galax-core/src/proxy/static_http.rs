@@ -161,10 +161,13 @@ fn parse_weighted_token(raw: &str) -> (&str, f32) {
 }
 
 /// 文件校验器（ETag 与 Last-Modified）。
+///
+/// 校验头在构造阶段一次性解析为 [`HeaderValue`]，响应写回阶段直接克隆复用，
+/// 避免每请求重复进行字符串格式化与响应头合法性解析。
 pub(crate) struct FileValidators {
-    pub(crate) etag: String,
-    pub(crate) last_modified: Option<String>,
-    pub(crate) mtime_secs: Option<u64>,
+    etag: HeaderValue,
+    last_modified: Option<HeaderValue>,
+    mtime_secs: Option<u64>,
 }
 
 impl FileValidators {
@@ -182,23 +185,37 @@ impl FileValidators {
                 .ok()
                 .map(|duration| duration.as_secs())
         });
-        let mut etag = String::with_capacity(44);
+        let mut etag_text = String::with_capacity(44);
         let _ = match encoding {
             Some(enc) => write!(
-                etag,
+                etag_text,
                 "\"{:x}-{:x}-{}\"",
                 mtime_secs.unwrap_or(0),
                 size,
                 enc.http_token()
             ),
-            None => write!(etag, "\"{:x}-{:x}\"", mtime_secs.unwrap_or(0), size),
+            None => write!(etag_text, "\"{:x}-{:x}\"", mtime_secs.unwrap_or(0), size),
         };
-        let last_modified = modified.map(httpdate::fmt_http_date);
+        // ETag 全为十六进制 ASCII，解析失败仅可能是实现不变量被破坏；回退空强 ETag 保持响应可用。
+        let etag =
+            HeaderValue::from_str(&etag_text).unwrap_or_else(|_| HeaderValue::from_static("\"\""));
+        let last_modified =
+            modified.and_then(|time| HeaderValue::from_str(&httpdate::fmt_http_date(time)).ok());
         Self {
             etag,
             last_modified,
             mtime_secs,
         }
+    }
+
+    /// 返回预解析的 ETag 响应头值。
+    pub(crate) fn etag(&self) -> &HeaderValue {
+        &self.etag
+    }
+
+    /// 返回预解析的 Last-Modified 响应头值（文件修改时间不可用时为 `None`）。
+    pub(crate) fn last_modified(&self) -> Option<&HeaderValue> {
+        self.last_modified.as_ref()
     }
 }
 
@@ -273,7 +290,7 @@ fn is_textual_mime(essence: &str) -> bool {
 /// 直接基于请求头评估条件请求（If-None-Match 优先，其次 If-Modified-Since）是否可返回 304。
 pub(crate) fn is_not_modified_headers(headers: &HeaderMap, validators: &FileValidators) -> bool {
     if let Some(header) = headers.get(IF_NONE_MATCH).and_then(|v| v.to_str().ok()) {
-        return if_none_match_matches(header, &validators.etag);
+        return if_none_match_matches(header, validators.etag());
     }
     if let Some(header) = headers.get(IF_MODIFIED_SINCE).and_then(|v| v.to_str().ok()) {
         return if_modified_since_not_modified(header, validators.mtime_secs);
@@ -282,17 +299,13 @@ pub(crate) fn is_not_modified_headers(headers: &HeaderMap, validators: &FileVali
 }
 
 /// 按弱比较语义评估 `If-None-Match` 是否命中当前 ETag（支持 `*` 与逗号列表）。
-pub(crate) fn if_none_match_matches(header_value: &str, current_etag: &str) -> bool {
-    let current = strip_weak_prefix(current_etag.trim());
+pub(crate) fn if_none_match_matches(header_value: &str, current_etag: &HeaderValue) -> bool {
+    let current_bytes = current_etag.as_bytes();
+    let current = current_bytes.strip_prefix(b"W/").unwrap_or(current_bytes);
     header_value.split(',').any(|candidate| {
-        let candidate = candidate.trim();
-        candidate == "*" || strip_weak_prefix(candidate) == current
+        let candidate = candidate.trim().as_bytes();
+        candidate == b"*" || candidate.strip_prefix(b"W/").unwrap_or(candidate) == current
     })
-}
-
-/// 去掉 ETag 的弱校验前缀 `W/`。
-fn strip_weak_prefix(tag: &str) -> &str {
-    tag.strip_prefix("W/").unwrap_or(tag)
 }
 
 /// 评估 `If-Modified-Since`：文件修改时间按秒截断后不大于该时间即视为未修改。
@@ -359,11 +372,11 @@ fn if_range_matches(if_range: &str, validators: &FileValidators) -> bool {
     if value.starts_with("W/") {
         return false;
     }
-    if value == validators.etag {
+    if value.as_bytes() == validators.etag.as_bytes() {
         return true;
     }
-    if let Some(last_modified) = validators.last_modified.as_deref()
-        && value == last_modified
+    if let Some(last_modified) = validators.last_modified()
+        && value.as_bytes() == last_modified.as_bytes()
     {
         return true;
     }
@@ -496,19 +509,34 @@ mod tests {
     fn etag_and_conditional_evaluation() {
         let modified = UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
         let validators = FileValidators::new(Some(modified), 1234, None);
-        assert_eq!(validators.etag, "\"6553f100-4d2\"");
+        assert_eq!(
+            validators.etag().to_str().expect("ETag 头必合法"),
+            "\"6553f100-4d2\""
+        );
         let encoded_validators =
             FileValidators::new(Some(modified), 1234, Some(PrecompressedEncoding::Gzip));
-        assert_eq!(encoded_validators.etag, "\"6553f100-4d2-gzip\"");
-        assert!(if_none_match_matches(&validators.etag, &validators.etag));
+        assert_eq!(
+            encoded_validators.etag().to_str().expect("ETag 头必合法"),
+            "\"6553f100-4d2-gzip\""
+        );
+        assert!(if_none_match_matches(
+            validators.etag().to_str().expect("ETag 头必合法"),
+            validators.etag()
+        ));
         assert!(
-            if_none_match_matches(&format!("W/{}", validators.etag), &validators.etag),
+            if_none_match_matches(
+                &format!("W/{}", validators.etag().to_str().expect("ETag 头必合法")),
+                validators.etag()
+            ),
             "If-None-Match 使用弱比较"
         );
-        assert!(if_none_match_matches("*", &validators.etag));
-        assert!(!if_none_match_matches("\"other\"", &validators.etag));
+        assert!(if_none_match_matches("*", validators.etag()));
+        assert!(!if_none_match_matches("\"other\"", validators.etag()));
 
-        let lm = validators.last_modified.as_deref().unwrap();
+        let lm = validators
+            .last_modified()
+            .and_then(|value| value.to_str().ok())
+            .expect("Last-Modified 头必合法");
         assert!(if_modified_since_not_modified(lm, validators.mtime_secs));
         assert!(!if_modified_since_not_modified(
             "not-a-date",
@@ -567,7 +595,12 @@ mod tests {
             RangeDecision::Full
         );
         assert_eq!(
-            evaluate_range(Some("bytes=0-1"), Some(&validators.etag), &validators, 100),
+            evaluate_range(
+                Some("bytes=0-1"),
+                validators.etag().to_str().ok(),
+                &validators,
+                100,
+            ),
             RangeDecision::Partial { start: 0, end: 1 }
         );
     }

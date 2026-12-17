@@ -187,8 +187,9 @@ request_filter
   启用预压缩且携带匹配 `Accept-Encoding` 时跳过提前打开基础文件 fd，避免命中变体后浪费基础 fd。
 - **请求协商零堆分配**：`NegotiationHints` 直接借用 `&HeaderMap` 在栈上完成
   `Accept-Encoding` / `Accept` 解析与 `Range` / 条件请求判定，不再每请求克隆 6 类头为
-  `String`/`Vec<String>`；常用 MIME 类型使用 `HeaderValue::from_static`，`Content-Length`
-  与 `/proc/self/fd` 路径使用栈上编码缓冲。
+  `String`/`Vec<String>`；ETag/Last-Modified 校验头在 `FileValidators` 构造阶段一次性解析为
+  `HeaderValue` 供响应直接克隆复用，常用 MIME 类型使用 `HeaderValue::from_static`，
+  `Content-Length` 与 `/proc/self/fd` 路径使用栈上编码缓冲。
 - **路径内部映射零污染**：`alias` / `strip_prefix` / `strip_index` 在静态执行器内部通过
   `Cow<'_, str>` 零拷贝计算，不再修改 `Session` 请求 URI，也消除了 `ProxyCtx` 上的双份路径拷贝。
 - **Linux root 目录句柄与 `openat2` 沙箱打开**：站点编译期打开 root 目录句柄，Linux 下优先以

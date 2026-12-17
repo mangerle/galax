@@ -85,19 +85,9 @@ fn append_validator_headers(
     relative_path: &str,
     validators: &FileValidators,
 ) -> pingora::Result<()> {
-    insert_str_header(
-        header,
-        header::ETAG,
-        &validators.etag,
-        "写入 ETag 响应头失败",
-    )?;
-    if let Some(last_modified) = validators.last_modified.as_deref() {
-        insert_str_header(
-            header,
-            header::LAST_MODIFIED,
-            last_modified,
-            "写入 Last-Modified 响应头失败",
-        )?;
+    insert_owned_header(header, header::ETAG, validators.etag().clone())?;
+    if let Some(last_modified) = validators.last_modified() {
+        insert_owned_header(header, header::LAST_MODIFIED, last_modified.clone())?;
     }
     append_site_policy_headers(header, site, relative_path)?;
     if !site.precompressed().is_empty() {
