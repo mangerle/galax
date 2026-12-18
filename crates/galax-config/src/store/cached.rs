@@ -148,9 +148,10 @@ impl CachedConfigStore {
                 };
                 match received {
                     Ok(ConfigChange::Snapshot { config, revision }) => {
-                        store.commit_external_snapshot(config, revision).await;
-                        pending_reload = false;
-                        backoff.reset();
+                        if store.commit_external_snapshot(config, revision).await {
+                            pending_reload = false;
+                            backoff.reset();
+                        }
                     }
                     Ok(ConfigChange::Invalidated) => {
                         pending_reload = true;
@@ -196,8 +197,12 @@ impl CachedConfigStore {
     }
 
     /// 直接提交后端通知已携带的完整快照，消除重复读盘/查库/RPC 与二次解析。
-    async fn commit_external_snapshot(&self, config: Arc<DynamicConfig>, revision: ConfigRevision) {
-        self.commit_snapshot(config, revision, None).await;
+    async fn commit_external_snapshot(
+        &self,
+        config: Arc<DynamicConfig>,
+        revision: ConfigRevision,
+    ) -> bool {
+        self.commit_snapshot(config, revision, None).await
     }
 
     /// 从后端重新加载最新快照并提交（用于 `Invalidated`、Lagged 恢复或失败重试）。
@@ -206,7 +211,8 @@ impl CachedConfigStore {
     /// 更新的本地写入或外部快照安装，本次较旧结果会被直接丢弃。
     async fn reload_pending(&self) -> ConfigStoreResult<()> {
         let loaded = self.backend.load_config().await?;
-        self.commit_snapshot(loaded.config, loaded.revision, None)
+        let _ = self
+            .commit_snapshot(loaded.config, loaded.revision, None)
             .await;
         Ok(())
     }
@@ -219,12 +225,15 @@ impl CachedConfigStore {
     /// - 未声明维度的外部快照在锁外的阻塞线程池执行 [`diff_configs`]，计算完成后在
     ///   `commit_lock` 内复核基础快照指针与修订号；若期间已有新快照提交则重算，
     ///   连续冲突时降级为全量重载标记，保证后端已写入的配置不丢失。
+    ///
+    /// 返回 `true` 表示快照已安装或已是最新（可视为当前加载完成）；返回 `false` 表示
+    /// 该快照因修订号陈旧被丢弃，调用方不得据此清除待重载重试状态。
     async fn commit_snapshot(
         &self,
         config: Arc<DynamicConfig>,
         revision: ConfigRevision,
         declared_mask: Option<ChangeMask>,
-    ) {
+    ) -> bool {
         for attempt in 0..MAX_DIFF_RETRY_ATTEMPTS {
             let base_snapshot = self.snapshot.load_full();
             let (mask, discovery) = match declared_mask {
@@ -252,7 +261,7 @@ impl CachedConfigStore {
                     applied_revision
                 );
                 self.metrics.record_stale();
-                return;
+                return false;
             }
             if !Arc::ptr_eq(&self.snapshot.load_full(), &base_snapshot) {
                 if attempt + 1 < MAX_DIFF_RETRY_ATTEMPTS {
@@ -274,11 +283,12 @@ impl CachedConfigStore {
                     ChangeMask::FULL_RELOAD,
                     DiscoveryDiff::default(),
                 );
-                return;
+                return true;
             }
             self.install_snapshot_locked(config, revision, mask, discovery);
-            return;
+            return true;
         }
+        false
     }
 
     /// 在持 `commit_lock` 时推进修订号并原子安装快照、保序广播通知。
@@ -320,7 +330,8 @@ impl CachedConfigStore {
         let _modify_guard = self.modify_lock.lock().await;
         // 后端写入（可能包含网络/数据库 I/O）在提交锁外执行，完成后按返回修订号提交。
         let updated = self.backend.modify_all(modify).await?;
-        self.commit_snapshot(updated.config.clone(), updated.revision, declared_mask)
+        let _ = self
+            .commit_snapshot(updated.config.clone(), updated.revision, declared_mask)
             .await;
         Ok(updated.config)
     }
