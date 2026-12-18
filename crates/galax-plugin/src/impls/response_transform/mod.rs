@@ -120,8 +120,8 @@ impl GatewayPlugin for ResponseTransformPlugin {
         let capacity_hint = content_length.unwrap_or(0);
         // 移除原始 Content-Length 与 Accept-Ranges；Pingora proxy_h1 仅在调用 response_filter 前
         // 检测是否缺省长度，因此此处移除后必须补齐 Transfer-Encoding: chunked 以免退化为 close-delimited
-        let _ = upstream_response.remove_header(http::header::CONTENT_LENGTH.as_str());
-        let _ = upstream_response.remove_header(http::header::ACCEPT_RANGES.as_str());
+        let _ = upstream_response.remove_header(&http::header::CONTENT_LENGTH);
+        let _ = upstream_response.remove_header(&http::header::ACCEPT_RANGES);
         if !upstream_response
             .headers
             .contains_key(http::header::TRANSFER_ENCODING)

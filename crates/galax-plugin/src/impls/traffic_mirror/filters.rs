@@ -6,7 +6,6 @@ use crate::traits::{
 use http::HeaderMap;
 use pingora::proxy::Session;
 use rand::random_range;
-use std::str::FromStr;
 
 impl GatewayPlugin for TrafficMirrorPlugin {
     fn name(&self) -> &'static str {
@@ -120,7 +119,7 @@ impl TrafficMirrorPlugin {
 
     fn build_mirror_request(&self, session: &Session) -> Option<MirrorRequestPlan> {
         let request = session.req_header();
-        let method = reqwest::Method::from_str(request.method.as_str()).ok()?;
+        let method = request.method.clone();
         let path_and_query = request
             .uri
             .path_and_query()

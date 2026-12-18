@@ -190,12 +190,7 @@ impl TrafficMirrorPlugin {
             {
                 continue;
             }
-            if let (Ok(name), Ok(val)) = (
-                reqwest::header::HeaderName::from_bytes(k_str.as_bytes()),
-                reqwest::header::HeaderValue::from_bytes(v.as_bytes()),
-            ) {
-                dest.append(name, val);
-            }
+            dest.append(k.clone(), v.clone());
         }
         dest.insert(
             reqwest::header::HeaderName::from_static("x-mirror"),

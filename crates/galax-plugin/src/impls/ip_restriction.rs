@@ -3,13 +3,121 @@ use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
 use pingora::proxy::Session;
+use std::net::IpAddr;
 use std::sync::Arc;
 
 pub use galax_plugin_schema::ip_restriction::*;
 
+/// 合并排序后的 IP/CIDR 区间集合，热路径二分判断替代逐条线性匹配。
+#[derive(Default)]
+struct CompiledIpRanges {
+    v4: Vec<(u32, u32)>,
+    v6: Vec<(u128, u128)>,
+}
+
+impl CompiledIpRanges {
+    fn from_patterns(patterns: &[IpPattern]) -> Self {
+        let mut v4 = Vec::new();
+        let mut v6 = Vec::new();
+        for pattern in patterns {
+            match pattern {
+                IpPattern::Single(IpAddr::V4(ip)) => {
+                    let value = u32::from(*ip);
+                    v4.push((value, value));
+                }
+                IpPattern::Single(IpAddr::V6(ip)) => {
+                    let value = u128::from(*ip);
+                    v6.push((value, value));
+                }
+                IpPattern::Cidr {
+                    net_ip: IpAddr::V4(net),
+                    mask,
+                } => {
+                    let shift = 32u32.saturating_sub(*mask as u32);
+                    let start = if shift == 32 {
+                        0
+                    } else {
+                        u32::from(*net) >> shift << shift
+                    };
+                    let end = if shift == 32 {
+                        u32::MAX
+                    } else if shift == 0 {
+                        start
+                    } else {
+                        start | ((1u64 << shift) - 1) as u32
+                    };
+                    v4.push((start, end));
+                }
+                IpPattern::Cidr {
+                    net_ip: IpAddr::V6(net),
+                    mask,
+                } => {
+                    let shift = 128u32.saturating_sub(*mask as u32);
+                    let start = if shift == 128 {
+                        0
+                    } else {
+                        u128::from(*net) >> shift << shift
+                    };
+                    let end = if shift == 128 {
+                        u128::MAX
+                    } else if shift == 0 {
+                        start
+                    } else {
+                        start | ((1u128 << shift) - 1)
+                    };
+                    v6.push((start, end));
+                }
+            }
+        }
+        Self {
+            v4: merge_ranges(v4),
+            v6: merge_ranges(v6),
+        }
+    }
+
+    fn contains(&self, client_ip: &IpAddr) -> bool {
+        let normalized = match client_ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(*client_ip),
+            IpAddr::V4(_) => *client_ip,
+        };
+        match normalized {
+            IpAddr::V4(ip) => range_contains(&self.v4, u32::from(ip)),
+            IpAddr::V6(ip) => range_contains(&self.v6, u128::from(ip)),
+        }
+    }
+}
+
+fn merge_ranges<T: Ord + Copy>(mut ranges: Vec<(T, T)>) -> Vec<(T, T)> {
+    if ranges.is_empty() {
+        return ranges;
+    }
+    ranges.sort_unstable_by_key(|&(start, _)| start);
+    let mut merged: Vec<(T, T)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut()
+            && start <= last.1
+        {
+            if end > last.1 {
+                last.1 = end;
+            }
+            continue;
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+fn range_contains<T: Ord + Copy>(ranges: &[(T, T)], value: T) -> bool {
+    let index = ranges.partition_point(|&(start, _)| start <= value);
+    index > 0 && ranges[index - 1].1 >= value
+}
+
 pub struct IpRestrictionPlugin {
-    allow_list: Option<Vec<IpPattern>>,
     deny_list: Option<Vec<IpPattern>>,
+    /// 预编译合并的白名单区间集合。
+    allow_ranges: Option<CompiledIpRanges>,
+    /// 预编译合并的黑名单区间集合。
+    deny_ranges: Option<CompiledIpRanges>,
     // 原始字符串，用于在日志中回显
     raw_deny_list: Option<Vec<String>>,
     /// 是否信任 `X-Forwarded-For` / `X-Real-IP` 代理头(默认 false)。
@@ -23,9 +131,12 @@ impl IpRestrictionPlugin {
         let (allow_list, deny_list) = parse_ip_lists(&config)?;
         let trusted_proxies =
             parse_trusted_proxies(config.trust_x_forwarded_for, &config.trusted_proxies)?;
+        let allow_ranges = allow_list.as_deref().map(CompiledIpRanges::from_patterns);
+        let deny_ranges = deny_list.as_deref().map(CompiledIpRanges::from_patterns);
         Ok(Self {
-            allow_list,
             deny_list,
+            allow_ranges,
+            deny_ranges,
             raw_deny_list: config.deny_list,
             trust_x_forwarded_for: config.trust_x_forwarded_for,
             trusted_proxies,
@@ -63,50 +174,43 @@ impl GatewayPlugin for IpRestrictionPlugin {
                 }
             };
 
-            // 1. 优先检查黑名单
-            if let Some(deny_list) = &self.deny_list {
-                for (idx, pattern) in deny_list.iter().enumerate() {
-                    if match_ip(&client_ip, pattern) {
-                        let raw_pattern = self
-                            .raw_deny_list
-                            .as_ref()
-                            .and_then(|list| list.get(idx))
-                            .map(|s| s.as_str())
-                            .unwrap_or("");
-                        log::warn!(
-                            "IPRestriction 插件拦截: 客户端 IP [{}] 命中了黑名单段 [{}]",
-                            client_ip,
-                            raw_pattern
-                        );
-                        return Ok(PluginAction::reject(
-                            403,
-                            "Forbidden",
-                            &format!("您的 IP {} 已被限制访问", client_ip),
-                        ));
-                    }
-                }
+            // 1. 优先检查黑名单（区间二分快速判断，仅命中拒绝冷路径回查原始文案用于日志）
+            if let Some(deny_ranges) = &self.deny_ranges
+                && deny_ranges.contains(&client_ip)
+            {
+                let matched_index = self.deny_list.as_ref().and_then(|list| {
+                    list.iter()
+                        .position(|pattern| match_ip(&client_ip, pattern))
+                });
+                let raw_pattern = matched_index
+                    .and_then(|idx| self.raw_deny_list.as_ref().and_then(|list| list.get(idx)))
+                    .map(String::as_str)
+                    .unwrap_or("");
+                log::warn!(
+                    "IPRestriction 插件拦截: 客户端 IP [{}] 命中了黑名单段 [{}]",
+                    client_ip,
+                    raw_pattern
+                );
+                return Ok(PluginAction::reject(
+                    403,
+                    "Forbidden",
+                    &format!("您的 IP {} 已被限制访问", client_ip),
+                ));
             }
 
             // 2. 检查白名单 (如果配置了白名单，只有在白名单内的 IP 才能通过)
-            if let Some(allow_list) = &self.allow_list {
-                let mut allowed = false;
-                for pattern in allow_list {
-                    if match_ip(&client_ip, pattern) {
-                        allowed = true;
-                        break;
-                    }
-                }
-                if !allowed {
-                    log::warn!(
-                        "IPRestriction 插件拦截: 客户端 IP [{}] 未在白名单中",
-                        client_ip
-                    );
-                    return Ok(PluginAction::reject(
-                        403,
-                        "Forbidden",
-                        &format!("您的 IP {} 不在允许的访问列表中", client_ip),
-                    ));
-                }
+            if let Some(allow_ranges) = &self.allow_ranges
+                && !allow_ranges.contains(&client_ip)
+            {
+                log::warn!(
+                    "IPRestriction 插件拦截: 客户端 IP [{}] 未在白名单中",
+                    client_ip
+                );
+                return Ok(PluginAction::reject(
+                    403,
+                    "Forbidden",
+                    &format!("您的 IP {} 不在允许的访问列表中", client_ip),
+                ));
             }
 
             Ok(PluginAction::Continue)
