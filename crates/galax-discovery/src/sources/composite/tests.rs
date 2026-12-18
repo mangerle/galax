@@ -323,7 +323,7 @@ async fn test_watch_initial_fetch_failure_is_backfilled_by_retry() {
     assert!(ids.contains(&"1") && ids.contains(&"2"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn test_retry_result_discarded_after_same_id_replacement() {
     let old = Arc::new(FlakyFetchClient {
         id: "n1".to_string(),

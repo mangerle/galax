@@ -80,9 +80,13 @@ impl SlidingWindowLimiter {
 
 impl SlidingWindowLimiter {
     pub(super) fn try_acquire(&self) -> RateLimitDecision {
-        let p = self.params;
         // 在锁外读取单调时钟，缩短互斥锁临界区。
-        let now = Instant::now();
+        self.try_acquire_at(Instant::now())
+    }
+
+    /// 使用显式时刻执行滑动窗口判定，供热路径注入当前时间与测试使用确定性时钟。
+    fn try_acquire_at(&self, now: Instant) -> RateLimitDecision {
+        let p = self.params;
         let mut state = self.state.lock();
         if state.last_bucket_width_ms != p.bucket_width_ms
             || state.last_effective_buckets != p.effective_buckets
@@ -152,15 +156,21 @@ impl SlidingWindowLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::thread::sleep;
+
+    fn limiter_at(window_ms: u64, max_requests: u32, now: Instant) -> SlidingWindowLimiter {
+        let limiter = SlidingWindowLimiter::new(Duration::from_millis(window_ms), max_requests);
+        limiter.state.lock().start_time = now;
+        limiter
+    }
 
     #[test]
     fn test_allows_up_to_max_within_window() {
         // 窗口内前 max_requests 次应放行
-        let lb = SlidingWindowLimiter::new(Duration::from_millis(200), 3);
+        let now = Instant::now();
+        let lb = limiter_at(200, 3, now);
         for i in 0..3 {
             assert_eq!(
-                lb.try_acquire(),
+                lb.try_acquire_at(now),
                 RateLimitDecision::Allowed,
                 "窗口内第 {} 次应放行",
                 i + 1
@@ -171,21 +181,18 @@ mod tests {
     #[test]
     fn test_denies_beyond_max_within_window() {
         // 超过 max 应拒绝
-        let lb = SlidingWindowLimiter::new(Duration::from_millis(200), 2);
-        lb.try_acquire();
-        lb.try_acquire();
-        match lb.try_acquire() {
+        let now = Instant::now();
+        let lb = limiter_at(200, 2, now);
+        assert_eq!(lb.try_acquire_at(now), RateLimitDecision::Allowed);
+        assert_eq!(lb.try_acquire_at(now), RateLimitDecision::Allowed);
+        match lb.try_acquire_at(now) {
             RateLimitDecision::Denied { retry_after_ms } => {
-                // 最早请求将在窗口后滑出,容忍调度抖动;
-                // ceil 分桶下实际窗口 = effective_buckets × bucket_width(可能略大于配置)
                 let ms = retry_after_ms.expect("拒绝时应给出 retry_after_ms");
                 let params = lb.params;
                 let actual_window = params.effective_buckets as u64 * params.bucket_width_ms;
                 assert!(
-                    ms <= actual_window,
-                    "retry_after_ms 不应超过实际窗口 {},实际 {}",
-                    actual_window,
-                    ms
+                    ms <= actual_window && ms > 0,
+                    "retry_after_ms 应落在 (0, {actual_window}], 实际 {ms}"
                 );
             }
             other => panic!("超过 max 应拒绝,实际 {:?}", other),
@@ -194,13 +201,17 @@ mod tests {
 
     #[test]
     fn test_recovers_after_window_slides() {
-        // 等待整个窗口滑过后应恢复放行
-        let lb = SlidingWindowLimiter::new(Duration::from_millis(80), 1);
-        assert_eq!(lb.try_acquire(), RateLimitDecision::Allowed);
-        assert!(matches!(lb.try_acquire(), RateLimitDecision::Denied { .. }));
-        sleep(Duration::from_millis(100)); // 超过窗口长度
+        // 注入推进时刻超过窗口长度后应恢复放行，避免真实 sleep 抖动
+        let now = Instant::now();
+        let lb = limiter_at(80, 1, now);
+        assert_eq!(lb.try_acquire_at(now), RateLimitDecision::Allowed);
+        assert!(matches!(
+            lb.try_acquire_at(now),
+            RateLimitDecision::Denied { .. }
+        ));
+        let later = now + Duration::from_millis(100);
         assert_eq!(
-            lb.try_acquire(),
+            lb.try_acquire_at(later),
             RateLimitDecision::Allowed,
             "窗口滑过后应恢复放行"
         );
@@ -209,13 +220,13 @@ mod tests {
     #[test]
     fn test_expired_timestamps_evicted() {
         // 间歇请求不应累积旧时间戳导致后续被误拒
-        let lb = SlidingWindowLimiter::new(Duration::from_millis(50), 2);
-        lb.try_acquire();
-        sleep(Duration::from_millis(70)); // 首个时间戳过期
-        lb.try_acquire();
-        // 此时窗口内只有 1 个时间戳,应仍可放行 1 次
+        let now = Instant::now();
+        let lb = limiter_at(50, 2, now);
+        assert_eq!(lb.try_acquire_at(now), RateLimitDecision::Allowed);
+        let later = now + Duration::from_millis(70);
+        assert_eq!(lb.try_acquire_at(later), RateLimitDecision::Allowed);
         assert_eq!(
-            lb.try_acquire(),
+            lb.try_acquire_at(later),
             RateLimitDecision::Allowed,
             "过期时间戳应被清理,不应占用配额"
         );

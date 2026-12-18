@@ -3,14 +3,15 @@ use mini_moka::sync::ConcurrentCacheExt;
 
 #[test]
 fn test_replay_cache_detects_replay_and_expires_by_ttl() {
-    let plugin =
-        ApiSignaturePlugin::with_replay_capacity(1, HashMap::new(), false, BODY_BUFFER_LIMIT, 100);
-    assert!(!plugin.check_and_record_replay("app1", "1700000000", "sig1"));
-    assert!(plugin.check_and_record_replay("app1", "1700000000", "sig1"));
+    // 直接使用毫秒级 TTL 验证过期语义，避免 1 秒以上固定真实 sleep 拖慢并抖动测试套件
+    let guard = ReplayGuard::new(16, Duration::from_millis(5));
+    let key = [7u8; 32];
+    assert!(!guard.check_and_record(key));
+    assert!(guard.check_and_record(key));
 
-    std::thread::sleep(Duration::from_millis(1150));
+    std::thread::sleep(Duration::from_millis(20));
     assert!(
-        !plugin.check_and_record_replay("app1", "1700000000", "sig1"),
+        !guard.check_and_record(key),
         "超过 TTL 后同 key 应已过期淘汰"
     );
 }

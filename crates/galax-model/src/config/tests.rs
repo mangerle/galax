@@ -33,6 +33,23 @@ fn dynamic_config_rejects_unknown_top_level_field() {
 }
 
 #[test]
+fn mcp_service_defaults_match_frontend_form_contract() {
+    let parsed: McpServiceConfig = serde_json::from_str(
+        r#"{"id":"petstore","openapi":{"source":{"type":"remote","url":"https://example.com/openapi.json"}}}"#,
+    )
+    .expect("仅填必填项应可反序列化");
+    assert!(parsed.enabled, "enabled 默认应为 true");
+    assert_eq!(parsed.openapi.include, Vec::<String>::new());
+    assert_eq!(parsed.openapi.exclude, Vec::<String>::new());
+    match parsed.openapi.source {
+        OpenapiLocation::Remote {
+            refresh_interval, ..
+        } => assert_eq!(refresh_interval, 0, "远程刷新间隔默认 0（禁用定时刷新）"),
+        other => panic!("期望 Remote 来源，实际: {other:?}"),
+    }
+}
+
+#[test]
 fn default_mcp_config_is_default_fn() {
     let config = McpGlobalConfig::default();
     assert!(config.is_default());

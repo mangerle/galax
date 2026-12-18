@@ -51,9 +51,13 @@ impl TokenBucketLimiter {
 
 impl TokenBucketLimiter {
     pub(super) fn try_acquire(&self) -> RateLimitDecision {
-        let p = self.params;
         // 在锁外读取单调时钟，缩短互斥锁临界区，避免时钟系统调用放大同 key 串行度。
-        let now = Instant::now();
+        self.try_acquire_at(Instant::now())
+    }
+
+    /// 使用显式时刻执行配额判定，供热路径注入当前时间与测试使用确定性时钟。
+    fn try_acquire_at(&self, now: Instant) -> RateLimitDecision {
+        let p = self.params;
         let mut state = self.state.lock();
 
         // 1. 懒补充:按距上次补充的流逝时间,线性补充令牌,上限不超过最新容量
@@ -86,7 +90,6 @@ impl TokenBucketLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::thread::sleep;
     use std::time::Duration;
 
     #[test]
@@ -105,46 +108,56 @@ mod tests {
 
     #[test]
     fn test_bucket_empty_denies_and_hints_retry() {
-        // 桶耗尽后应拒绝,且 retry_after_ms 合理(约等于补充 1 个令牌的时间)
+        // 桶耗尽后应拒绝，且 retry_after_ms 精确等于补充 1 个令牌的理论耗时
+        let now = Instant::now();
         let lb = TokenBucketLimiter::new(2, 100.0); // 100/s => 10ms/令牌
-        lb.try_acquire();
-        lb.try_acquire();
-        match lb.try_acquire() {
-            RateLimitDecision::Denied { retry_after_ms } => {
-                let ms = retry_after_ms.expect("耗尽时应给出 retry_after_ms");
-                // 理论 10ms,容忍 [1, 50] 的调度抖动
-                assert!(
-                    (1..=50).contains(&ms),
-                    "retry_after_ms 应在合理区间,实际 {}",
-                    ms
-                );
-            }
-            other => panic!("耗尽后应拒绝,实际 {:?}", other),
-        }
-    }
-
-    #[test]
-    fn test_tokens_refill_after_wait() {
-        // 等待补充后,被耗尽的桶应恢复放行能力
-        let lb = TokenBucketLimiter::new(1, 100.0); // 10ms/令牌
-        assert_eq!(lb.try_acquire(), RateLimitDecision::Allowed);
-        assert!(matches!(lb.try_acquire(), RateLimitDecision::Denied { .. }));
-        sleep(Duration::from_millis(30)); // 足够补充 2+ 个,但受容量 1 上限
+        lb.state.lock().last_refill = now;
+        assert_eq!(lb.try_acquire_at(now), RateLimitDecision::Allowed);
+        assert_eq!(lb.try_acquire_at(now), RateLimitDecision::Allowed);
         assert_eq!(
-            lb.try_acquire(),
-            RateLimitDecision::Allowed,
-            "等待补充后应恢复放行"
+            lb.try_acquire_at(now),
+            RateLimitDecision::Denied {
+                retry_after_ms: Some(10)
+            },
+            "耗尽后应给出 10ms 重试提示，无需真实等待"
         );
     }
 
     #[test]
+    fn test_tokens_refill_after_wait() {
+        // 确定性推进注入时刻：等待 30ms 后容量为 1 的桶恢复放行
+        let now = Instant::now();
+        let lb = TokenBucketLimiter::new(1, 100.0); // 10ms/令牌
+        lb.state.lock().last_refill = now;
+        assert_eq!(lb.try_acquire_at(now), RateLimitDecision::Allowed);
+        assert!(matches!(
+            lb.try_acquire_at(now),
+            RateLimitDecision::Denied { .. }
+        ));
+        let later = now + Duration::from_millis(30);
+        assert_eq!(
+            lb.try_acquire_at(later),
+            RateLimitDecision::Allowed,
+            "推进时刻后应恢复放行"
+        );
+        assert!(matches!(
+            lb.try_acquire_at(later),
+            RateLimitDecision::Denied { .. }
+        ));
+    }
+
+    #[test]
     fn test_capacity_caps_refill() {
-        // 长时间不活动后,令牌不会超过容量上限
+        // 长时间不活动后,令牌不会超过容量上限（注入推进 50ms 理论可补 5 个但仅保留 2 个）
+        let now = Instant::now();
         let lb = TokenBucketLimiter::new(2, 100.0);
-        sleep(Duration::from_millis(50)); // 理论可补充 5 个
-        // 但容量上限 2,只能放行 2 次
-        assert_eq!(lb.try_acquire(), RateLimitDecision::Allowed);
-        assert_eq!(lb.try_acquire(), RateLimitDecision::Allowed);
-        assert!(matches!(lb.try_acquire(), RateLimitDecision::Denied { .. }));
+        lb.state.lock().last_refill = now;
+        let later = now + Duration::from_millis(50);
+        assert_eq!(lb.try_acquire_at(later), RateLimitDecision::Allowed);
+        assert_eq!(lb.try_acquire_at(later), RateLimitDecision::Allowed);
+        assert!(matches!(
+            lb.try_acquire_at(later),
+            RateLimitDecision::Denied { .. }
+        ));
     }
 }

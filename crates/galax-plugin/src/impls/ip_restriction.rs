@@ -279,4 +279,51 @@ mod tests {
         let pattern = parse_ip_pattern("::ffff:1.2.3.0/120").unwrap();
         assert!(!match_ip(&ip("::ffff:1.2.3.4"), &pattern));
     }
+
+    #[tokio::test]
+    async fn deny_list_only_blocks_matching_and_allows_others() {
+        use crate::context::PluginCtx;
+        use crate::traits::GatewayPlugin;
+        use std::net::Ipv4Addr;
+
+        let plugin = IpRestrictionPlugin::new(IpRestrictionConfig {
+            allow_list: None,
+            deny_list: Some(vec!["10.0.0.0/8".to_string(), "192.0.2.9".to_string()]),
+            trust_x_forwarded_for: false,
+            trusted_proxies: vec![],
+        })
+        .expect("仅配置 denylist 应构造成功");
+
+        let mut blocked_session = crate::impls::test_support::mock_session(
+            b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        )
+        .await;
+        let mut blocked_ctx = PluginCtx::with_active_slot(0);
+        blocked_ctx.set_direct_client_ip(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)));
+        let blocked = plugin
+            .request_filter(&mut blocked_session, &mut blocked_ctx)
+            .resolve()
+            .await
+            .expect("denylist 拦截应为正常插件结果");
+        assert!(
+            matches!(blocked, PluginAction::ShortCircuit { status: 403, .. }),
+            "命中 deny_list 应返回 403"
+        );
+
+        let mut allowed_session = crate::impls::test_support::mock_session(
+            b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        )
+        .await;
+        let mut allowed_ctx = PluginCtx::with_active_slot(0);
+        allowed_ctx.set_direct_client_ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)));
+        let allowed = plugin
+            .request_filter(&mut allowed_session, &mut allowed_ctx)
+            .resolve()
+            .await
+            .expect("未命中 deny_list 应放行");
+        assert!(
+            matches!(allowed, PluginAction::Continue),
+            "仅配置 deny_list 时未命中 IP 应继续转发"
+        );
+    }
 }

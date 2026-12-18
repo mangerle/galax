@@ -78,3 +78,41 @@ pub async fn get_mcp_service_tools(
         .map_err(|error| map_runtime_error("读取 MCP 工具明细失败", error))?;
     ok_json(tools)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::response::IntoResponse;
+    use galax_model::OpenapiLocation;
+
+    fn current_user(role: crate::models::UserRole) -> CurrentUser {
+        CurrentUser {
+            username: "tester".to_string(),
+            role,
+        }
+    }
+
+    #[test]
+    fn local_openapi_source_is_admin_only() {
+        let local = OpenapiLocation::Local {
+            path: "/etc/passwd".to_string(),
+        };
+        let remote = OpenapiLocation::Remote {
+            url: "https://example.com/openapi.json".to_string(),
+            refresh_interval: 0,
+        };
+        let forbidden =
+            ensure_local_source_allowed(&current_user(crate::models::UserRole::User), &local)
+                .expect_err("普通用户配置本地文件源必须被拒绝");
+        assert_eq!(forbidden.into_response().status(), 403);
+
+        assert!(
+            ensure_local_source_allowed(&current_user(crate::models::UserRole::User), &remote)
+                .is_ok()
+        );
+        assert!(
+            ensure_local_source_allowed(&current_user(crate::models::UserRole::Admin), &local)
+                .is_ok()
+        );
+    }
+}

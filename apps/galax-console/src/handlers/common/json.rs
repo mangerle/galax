@@ -36,3 +36,52 @@ fn map_json_rejection(rejection: JsonRejection) -> Response {
     let message = format!("请求体格式非法: {}", rejection.body_text());
     error_response(status, status.as_u16(), message)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Method, StatusCode, header};
+
+    #[tokio::test]
+    async fn invalid_json_maps_to_unified_api_response_contract() {
+        let request = Request::builder()
+            .method(Method::POST)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{not-json"))
+            .expect("构造测试请求失败");
+        let response = match ApiJson::<serde_json::Value>::from_request(request, &()).await {
+            Ok(_) => panic!("非法 JSON 必须被拒绝"),
+            Err(response) => response,
+        };
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("读取拒绝响应体失败");
+        let value: serde_json::Value =
+            serde_json::from_slice(&body).expect("拒绝响应必须是统一 JSON 契约");
+        assert_eq!(value["code"], 400);
+        assert!(
+            value["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("请求体格式非法"))
+        );
+
+        let missing_type_request = Request::builder()
+            .method(Method::POST)
+            .body(Body::from("{}"))
+            .expect("构造测试请求失败");
+        let response =
+            match ApiJson::<serde_json::Value>::from_request(missing_type_request, &()).await {
+                Ok(_) => panic!("缺少 Content-Type 必须被拒绝"),
+                Err(response) => response,
+            };
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let body = to_bytes(response.into_body(), 64 * 1024)
+            .await
+            .expect("读取拒绝响应体失败");
+        let value: serde_json::Value =
+            serde_json::from_slice(&body).expect("拒绝响应必须是统一 JSON 契约");
+        assert_eq!(value["code"], 415);
+    }
+}
