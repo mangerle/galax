@@ -10,27 +10,30 @@
 use std::sync::{Arc, OnceLock};
 
 use prometheus::{
-    Histogram, HistogramVec, IntCounter, IntCounterVec, IntGauge, Registry,
+    HistogramVec, IntCounter, IntCounterVec, IntGauge, Registry,
     register_histogram_vec_with_registry, register_int_counter_vec_with_registry,
     register_int_counter_with_registry, register_int_gauge_vec_with_registry,
     register_int_gauge_with_registry,
 };
 
 use crate::proxy::metrics_labels::{metric_method_label, metric_status_label};
-use crate::sharded_metrics::{ShardedBoolCounterVec, ShardedIntCounter, ShardedIntGauge};
+use crate::sharded_metrics::{
+    ShardedBoolCounterVec, ShardedCounter, ShardedHistogram, ShardedIntCounter, ShardedIntGauge,
+    ShardedLabeledCounterVec, ShardedLabeledHistogramVec,
+};
 
 /// 单个网关实例的 Prometheus 指标集合。
 pub(crate) struct GatewayMetrics {
     /// 本网关独立注册表，供管理端点完整 gather。
     pub(crate) registry: Registry,
-    /// 请求总数（含短路与代理错误）。
-    pub(crate) requests: IntCounterVec,
-    /// 请求端到端耗时分布（秒）。
-    pub(crate) request_duration: HistogramVec,
+    /// 请求总数（含短路与代理错误）：按标签组合分片计数，抓取期聚合。
+    pub(crate) requests: ShardedLabeledCounterVec,
+    /// 请求端到端耗时分布（秒）：按标签组合分片直方图，抓取期聚合。
+    pub(crate) request_duration: ShardedLabeledHistogramVec,
     /// 上游代理错误计数。
     pub(crate) upstream_errors: IntCounterVec,
-    /// 路由未命中计数。
-    pub(crate) route_match_failures: IntCounter,
+    /// 路由未命中计数（分片无锁计数器）。
+    pub(crate) route_match_failures: ShardedCounter,
     /// 插件短路计数。
     pub(crate) plugin_short_circuits: IntCounterVec,
     /// 当前并发请求数（128B 缓存行对齐分片 Gauge，消除多核热路径伪共享）。
@@ -66,32 +69,27 @@ impl GatewayMetrics {
     /// 指标名称、帮助文本或标签定义非法，或同一注册表内出现重名指标时返回错误。
     pub(crate) fn new() -> Result<Self, prometheus::Error> {
         let registry = Registry::new();
-        let requests = register_int_counter_vec_with_registry!(
+        let requests = ShardedLabeledCounterVec::new(
             "galax_requests_total",
             "网关处理的请求总数(含短路与代理错误)",
             &["route", "method", "status"],
-            &registry
         )?;
-        let request_duration = register_histogram_vec_with_registry!(
+        registry.register(Box::new(requests.clone()))?;
+        let request_duration = ShardedLabeledHistogramVec::new(
             "galax_request_duration_seconds",
             "请求端到端耗时分布(秒)",
             &["route", "method"],
-            vec![
-                0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0
-            ],
-            &registry
         )?;
+        registry.register(Box::new(request_duration.clone()))?;
         let upstream_errors = register_int_counter_vec_with_registry!(
             "galax_upstream_errors_total",
             "上游代理错误总数(连接失败/无实例/内部错误)",
             &["route", "error_type"],
             &registry
         )?;
-        let route_match_failures = register_int_counter_with_registry!(
-            "galax_route_match_failures_total",
-            "路由匹配失败(404)总数",
-            &registry
-        )?;
+        let route_match_failures =
+            ShardedCounter::new("galax_route_match_failures_total", "路由匹配失败(404)总数")?;
+        registry.register(Box::new(route_match_failures.clone()))?;
         let plugin_short_circuits = register_int_counter_vec_with_registry!(
             "galax_plugin_short_circuits_total",
             "插件短路拦截请求数",
@@ -187,6 +185,28 @@ impl GatewayMetrics {
             .set(i64::try_from(local_revision).unwrap_or(i64::MAX));
     }
 
+    /// 获取指定 request 标签组合的分片请求计数器句柄（缓存于路由指标槽位）。
+    #[inline]
+    pub(crate) fn request_counter(
+        &self,
+        route: &str,
+        method_label: &str,
+        status_label: &str,
+    ) -> Arc<ShardedIntCounter> {
+        self.requests
+            .counter_for(&[route, method_label, status_label])
+    }
+
+    /// 获取指定 request_duration 标签组合的分片直方图句柄（缓存于路由指标槽位）。
+    #[inline]
+    pub(crate) fn request_histogram(
+        &self,
+        route: &str,
+        method_label: &str,
+    ) -> Arc<ShardedHistogram> {
+        self.request_duration.histogram_for(&[route, method_label])
+    }
+
     /// 获取预绑定的上游连接复用/新建分片计数器，热路径零锁、零哈希、零伪共享。
     #[inline]
     pub(crate) fn upstream_connections_counter(&self, reused: bool) -> &ShardedIntCounter {
@@ -194,8 +214,8 @@ impl GatewayMetrics {
     }
 }
 
-/// 路由级高频状态码静态槽位数量。
-const COMMON_STATUS_COUNT: usize = 13;
+/// 路由级高频状态码静态槽位数量（覆盖常见重定向/Range/校验类状态码）。
+const COMMON_STATUS_COUNT: usize = 25;
 /// 路由级 HTTP 方法静态槽位数量（9 个标准方法 + 1 个 `other` 兜底）。
 const METHOD_SLOT_COUNT: usize = 10;
 /// 上游错误类型静态槽位数量。
@@ -226,17 +246,29 @@ fn common_status_slot(status: u16) -> Option<(usize, &'static str)> {
     match status {
         200 => Some((0, "200")),
         201 => Some((1, "201")),
-        204 => Some((2, "204")),
-        304 => Some((3, "304")),
-        400 => Some((4, "400")),
-        401 => Some((5, "401")),
-        403 => Some((6, "403")),
-        404 => Some((7, "404")),
-        429 => Some((8, "429")),
-        500 => Some((9, "500")),
-        502 => Some((10, "502")),
-        503 => Some((11, "503")),
-        504 => Some((12, "504")),
+        202 => Some((2, "202")),
+        204 => Some((3, "204")),
+        206 => Some((4, "206")),
+        301 => Some((5, "301")),
+        302 => Some((6, "302")),
+        304 => Some((7, "304")),
+        307 => Some((8, "307")),
+        308 => Some((9, "308")),
+        400 => Some((10, "400")),
+        401 => Some((11, "401")),
+        403 => Some((12, "403")),
+        404 => Some((13, "404")),
+        405 => Some((14, "405")),
+        409 => Some((15, "409")),
+        410 => Some((16, "410")),
+        415 => Some((17, "415")),
+        422 => Some((18, "422")),
+        429 => Some((19, "429")),
+        499 => Some((20, "499")),
+        500 => Some((21, "500")),
+        502 => Some((22, "502")),
+        503 => Some((23, "503")),
+        504 => Some((24, "504")),
         _ => None,
     }
 }
@@ -286,8 +318,8 @@ fn short_circuit_slot(source: &str, status: u16) -> Option<(usize, &'static str,
 
 /// 单个 HTTP 方法下的预绑定指标槽位（仅方法实际命中时按需分配）。
 struct MethodMetricSlot {
-    duration: OnceLock<Histogram>,
-    statuses: [OnceLock<IntCounter>; COMMON_STATUS_COUNT],
+    duration: OnceLock<Arc<ShardedHistogram>>,
+    statuses: [OnceLock<Arc<ShardedIntCounter>>; COMMON_STATUS_COUNT],
 }
 
 impl Default for MethodMetricSlot {
@@ -342,7 +374,7 @@ pub struct RouteMetricCache {
 }
 
 impl RouteMetricCache {
-    /// 记录一次路由请求计数（高频组合走无锁预绑定槽位，冷门状态码回退到动态查找）。
+    /// 记录一次路由请求计数（高频组合走无锁预绑定槽位，冷门状态码回退到动态分片查找）。
     #[inline]
     pub(crate) fn record_request(
         &self,
@@ -354,22 +386,18 @@ impl RouteMetricCache {
         let (method_idx, method_label) = method_slot_index(method);
         if let Some((status_idx, status_label)) = common_status_slot(status) {
             let slots = self.slots.get_or_init(Box::default);
-            let counter = slots.method_slot(method_idx).statuses[status_idx].get_or_init(|| {
-                metrics
-                    .requests
-                    .with_label_values(&[route, method_label, status_label])
-            });
+            let counter = slots.method_slot(method_idx).statuses[status_idx]
+                .get_or_init(|| metrics.request_counter(route, method_label, status_label));
             counter.inc();
         } else {
             let status_label = metric_status_label(status);
             metrics
-                .requests
-                .with_label_values(&[route, metric_method_label(method), status_label])
+                .request_counter(route, metric_method_label(method), status_label)
                 .inc();
         }
     }
 
-    /// 记录一次路由请求耗时分布（按方法缓存 `Histogram` 句柄）。
+    /// 记录一次路由请求耗时分布（按方法缓存分片直方图句柄，观测零锁）。
     #[inline]
     pub(crate) fn observe_duration(
         &self,
@@ -380,11 +408,10 @@ impl RouteMetricCache {
     ) {
         let (method_idx, method_label) = method_slot_index(method);
         let slots = self.slots.get_or_init(Box::default);
-        let histogram = slots.method_slot(method_idx).duration.get_or_init(|| {
-            metrics
-                .request_duration
-                .with_label_values(&[route, method_label])
-        });
+        let histogram = slots
+            .method_slot(method_idx)
+            .duration
+            .get_or_init(|| metrics.request_histogram(route, method_label));
         histogram.observe(elapsed);
     }
 
@@ -455,18 +482,9 @@ mod tests {
     fn metrics_registries_are_instance_scoped() {
         let first = GatewayMetrics::new().expect("指标应创建成功");
         let second = GatewayMetrics::new().expect("指标应创建成功");
-        first.requests.with_label_values(&["r", "GET", "200"]).inc();
-        assert_eq!(
-            first.requests.with_label_values(&["r", "GET", "200"]).get(),
-            1
-        );
-        assert_eq!(
-            second
-                .requests
-                .with_label_values(&["r", "GET", "200"])
-                .get(),
-            0
-        );
+        first.request_counter("r", "GET", "200").inc();
+        assert_eq!(first.requests.get_value(&["r", "GET", "200"]), 1);
+        assert_eq!(second.requests.get_value(&["r", "GET", "200"]), 0);
     }
 
     #[test]
@@ -491,25 +509,10 @@ mod tests {
             .unmatched_metrics
             .record_request(&metrics, "unmatched", "GET", 404);
 
+        assert_eq!(metrics.requests.get_value(&["route-a", "GET", "200"]), 2);
+        assert_eq!(metrics.requests.get_value(&["route-a", "POST", "4xx"]), 1);
         assert_eq!(
-            metrics
-                .requests
-                .with_label_values(&["route-a", "GET", "200"])
-                .get(),
-            2
-        );
-        assert_eq!(
-            metrics
-                .requests
-                .with_label_values(&["route-a", "POST", "4xx"])
-                .get(),
-            1
-        );
-        assert_eq!(
-            metrics
-                .request_duration
-                .with_label_values(&["route-a", "GET"])
-                .get_sample_count(),
+            metrics.request_duration.sample_count(&["route-a", "GET"]),
             1
         );
         assert_eq!(
@@ -533,13 +536,7 @@ mod tests {
                 .get(),
             1
         );
-        assert_eq!(
-            metrics
-                .requests
-                .with_label_values(&["unmatched", "GET", "404"])
-                .get(),
-            1
-        );
+        assert_eq!(metrics.requests.get_value(&["unmatched", "GET", "404"]), 1);
     }
 
     #[test]
