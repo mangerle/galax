@@ -91,6 +91,10 @@ impl DomainApplication {
                             hosts
                                 .iter()
                                 .any(|item| item.eq_ignore_ascii_case(&target_host))
+                        }) || route.predicates.header.as_ref().is_some_and(|headers| {
+                            headers.iter().any(|(name, rule)| {
+                                name.eq_ignore_ascii_case("host") && rule.matches(&target_host)
+                            })
                         })
                     }) {
                         return Err(StoreError::Conflict(format!(
@@ -144,6 +148,7 @@ fn ensure_certificate_exists(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::fs;
 
     use crate::test_support::cached_file_store;
@@ -224,6 +229,25 @@ mod tests {
             }))
             .await
             .expect("预置引用路由应成功");
+        assert!(matches!(
+            app.delete("api.example.com").await,
+            Err(StoreError::Conflict(_))
+        ));
+
+        // 历史 header.Host 写法同样必须触发引用保护
+        store
+            .modify_all(Box::new(|cfg| {
+                cfg.routes.clear();
+                let mut route = RouteDefinition::new("r-legacy-host", "lb://svc");
+                route.predicates.header = Some(HashMap::from([(
+                    "Host".to_string(),
+                    galax_model::HeaderMatch::Exact("api.example.com".to_string()),
+                )]));
+                cfg.routes.push(route);
+                Ok(())
+            }))
+            .await
+            .expect("预置历史 Host 引用路由应成功");
         assert!(matches!(
             app.delete("api.example.com").await,
             Err(StoreError::Conflict(_))

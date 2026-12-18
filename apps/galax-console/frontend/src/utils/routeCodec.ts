@@ -26,6 +26,8 @@ export interface RoutePredicates {
   path?: string[];
   method?: string[];
   header?: Record<string, RouteHeaderMatch>;
+  /** 后端原生域名断言（支持精确域名与 *.example.com 通配），与 header.Host 分离存储 */
+  host?: string[];
   query?: Record<string, RouteHeaderMatch>;
 }
 
@@ -164,11 +166,18 @@ export function routeDefToView(def: RouteDefinitionDto): RouteView {
   const headers: UiMatchItem[] = [];
   const queries: UiMatchItem[] = [];
 
+  for (const host of def.predicates?.host ?? []) {
+    const trimmed = host.trim();
+    if (trimmed.length > 0) domains.push(trimmed);
+  }
+
   const headerMap = def.predicates?.header ?? {};
   for (const [key, rule] of Object.entries(headerMap)) {
     if (key.toLowerCase() === 'host') {
       if (rule.match === 'exact') {
-        domains.push(rule.value);
+        if (!domains.some((item) => item.toLowerCase() === rule.value.toLowerCase())) {
+          domains.push(rule.value);
+        }
       } else if (rule.match === 'prefix') {
         hostMatcher = { type: 'Prefix', value: rule.value };
       } else {
@@ -264,9 +273,7 @@ export function routeFormToDef(input: RouteFormPayloadInput): RouteDefinitionDto
   const cleanDomains = Array.from(
     new Set(input.domains.map((d) => d.trim()).filter((d) => d.length > 0))
   );
-  if (cleanDomains.length === 1 && !input.hostMatcher) {
-    header['Host'] = { match: 'exact', value: cleanDomains[0] };
-  } else if (cleanDomains.length > 0 && input.hostMatcher) {
+  if (cleanDomains.length > 0 && input.hostMatcher) {
     // 原路由含非简单域名 Host 匹配器且用户又新增了普通域名时，将两者合并为复合正则，避免丢弃原始匹配器
     const escaped = cleanDomains.map(escapeRegexLiteral);
     const domainsPattern = `(?i:^(?:${escaped.join('|')})(?::\\d{1,5})?$)`;
@@ -277,12 +284,6 @@ export function routeFormToDef(input: RouteFormPayloadInput): RouteDefinitionDto
     header['Host'] = {
       match: 'regex',
       value: `(?:${basePattern})|${domainsPattern}`,
-    };
-  } else if (cleanDomains.length > 0) {
-    const escaped = cleanDomains.map(escapeRegexLiteral);
-    header['Host'] = {
-      match: 'regex',
-      value: `(?i)^(${escaped.join('|')})(?::\\d{1,5})?$`,
     };
   } else if (input.hostMatcher) {
     if (input.hostMatcher.type === 'Prefix') {
@@ -315,6 +316,7 @@ export function routeFormToDef(input: RouteFormPayloadInput): RouteDefinitionDto
   const cleanPaths = input.paths.map((p) => p.trim()).filter((p) => p.length > 0);
   if (cleanPaths.length > 0) predicates.path = cleanPaths;
   if (input.methods.length > 0) predicates.method = [...input.methods];
+  if (cleanDomains.length > 0 && !input.hostMatcher) predicates.host = cleanDomains;
   if (Object.keys(header).length > 0) predicates.header = header;
   if (Object.keys(query).length > 0) predicates.query = query;
 

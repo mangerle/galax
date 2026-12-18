@@ -59,10 +59,46 @@ describe('routeCodec 编解码契约测试', () => {
     assert.equal(rebuilt.id, 'orders-h2');
     assert.equal(rebuilt.uri, 'lb:h2://order-service');
     assert.equal(rebuilt.strip_prefix, 1);
-    assert.equal(rebuilt.predicates?.header?.Host?.match, 'exact');
-    assert.equal(rebuilt.predicates?.header?.Host?.value, 'api.example.com');
+    assert.deepEqual(rebuilt.predicates?.host, ['api.example.com']);
+    assert.equal(rebuilt.predicates?.header?.Host, undefined);
     assert.equal(rebuilt.predicates?.header?.['X-Tenant']?.match, 'prefix');
     assert.equal(rebuilt.predicates?.query?.version?.match, 'regex');
+  });
+
+
+  it('原生 predicates.host 往返无损且不再降级为 header.Host', () => {
+    const dto: RouteDefinitionDto = {
+      id: 'native-host',
+      uri: 'http://127.0.0.1:8080',
+      predicates: {
+        path: ['/api/**'],
+        host: ['api.example.com', '*.example.org'],
+      },
+    };
+    const view = routeDefToView(dto);
+    assert.deepEqual(view.domains, ['api.example.com', '*.example.org']);
+    assert.equal(view.hostMatcher, null);
+
+    const rebuilt = routeFormToDef({
+      name: view.name,
+      order: view.order,
+      domains: view.domains,
+      hostMatcher: view.hostMatcher,
+      paths: view.paths,
+      methods: view.methods,
+      headers: view.headers,
+      queries: view.queries,
+      stripPrefix: view.stripPrefix,
+      stripIndex: view.stripIndex,
+      timeout: view.timeout,
+      upstreamType: view.upstreamType,
+      serviceName: view.serviceName,
+      directHostVal: view.directHost,
+      scheme: view.scheme,
+      tls: view.tls,
+    });
+    assert.deepEqual(rebuilt.predicates?.host, ['api.example.com', '*.example.org']);
+    assert.equal(rebuilt.predicates?.header?.Host, undefined);
   });
 
   it('编辑包含原始 hostMatcher 的路由并新增域名时合并保留而非丢弃', () => {
