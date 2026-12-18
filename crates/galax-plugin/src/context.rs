@@ -2,9 +2,10 @@ use crate::body_collector::{BodyCollectStep, SharedRequestBody};
 use crate::runtime::BodyMemoryBudget;
 use bytes::Bytes;
 use galax_model::ServiceInstance;
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::borrow::Cow;
 use std::cell::RefCell;
+use std::mem::MaybeUninit;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -164,11 +165,129 @@ const SLOT_STATE_POOL_BUDGET: usize = 512;
 /// 每线程最多缓存的槽位状态缓冲数量。
 const SLOT_STATE_POOL_MAX_BUFFERS: usize = 32;
 
-/// 类型擦除的插件状态槽位载荷（按槽位隔离，框架不依赖具体插件状态类型）。
+/// 内联状态槽位可容纳的最大字节数。
+const INLINE_SLOT_STATE_CAPACITY: usize = 32;
+/// 内联状态槽位最大对齐（与内联存储 `#[repr(C, align(8))]` 保持一致）。
+const INLINE_SLOT_STATE_ALIGN: usize = 8;
+
+/// 对齐的栈内联存储容器，避免小状态对象每请求堆分配。
+#[repr(C, align(8))]
+struct InlineSlotStorage {
+    bytes: MaybeUninit<[u8; INLINE_SLOT_STATE_CAPACITY]>,
+}
+
+impl InlineSlotStorage {
+    fn uninit() -> Self {
+        Self {
+            bytes: MaybeUninit::uninit(),
+        }
+    }
+
+    #[inline]
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.bytes.as_mut_ptr().cast::<u8>()
+    }
+
+    #[inline]
+    fn as_ptr(&self) -> *const u8 {
+        self.bytes.as_ptr().cast::<u8>()
+    }
+}
+
+/// 内联存放的小型状态对象，析构时按保存的函数指针原位调用 `drop_in_place`。
+struct InlineSlotState {
+    type_id: TypeId,
+    drop_fn: Option<unsafe fn(*mut u8)>,
+    storage: InlineSlotStorage,
+}
+
+impl Drop for InlineSlotState {
+    fn drop(&mut self) {
+        if let Some(drop_fn) = self.drop_fn.take() {
+            // SAFETY: storage 仅在该槽位类型匹配时写入有效 T，且仅在 Drop 或
+            // take 成功读走（此时将 drop_fn 置 None）之外调用一次；指针按 T 对齐。
+            unsafe { drop_fn(self.storage.as_mut_ptr()) }
+        }
+    }
+}
+
+/// 类型擦除调用 `T::drop_in_place` 的辅助函数。
 ///
-/// 有状态插件写入统一装箱为 `Box<dyn Any + Send + Sync>`：单次堆分配换取框架与内置
-/// 插件实现解耦；线程本地缓冲池仅复用外层 `Vec` 容量，不复用状态对象自身的装箱。
-type BoxedSlotState = Box<dyn Any + Send + Sync>;
+/// # Safety
+/// `ptr` 必须指向已初始化且对齐的 `T`，调用后该内存视为未初始化。
+unsafe fn drop_inline_state<T>(ptr: *mut u8) {
+    // SAFETY: 调用方契约保证指针有效且对齐。
+    unsafe { ptr.cast::<T>().drop_in_place() }
+}
+
+/// 类型擦除的插件状态槽位载荷：小尺寸状态内联存储（零堆分配），大尺寸状态退化为
+/// `Box<dyn Any + Send + Sync>`。插件框架仍不依赖任何具体插件状态类型。
+enum BoxedSlotState {
+    Inline(InlineSlotState),
+    Heap(Box<dyn Any + Send + Sync>),
+}
+
+impl BoxedSlotState {
+    #[inline]
+    fn new<T: Any + Send + Sync>(state: T) -> Self {
+        if std::mem::size_of::<T>() <= INLINE_SLOT_STATE_CAPACITY
+            && std::mem::align_of::<T>() <= INLINE_SLOT_STATE_ALIGN
+        {
+            let mut storage = InlineSlotStorage::uninit();
+            // SAFETY: T 尺寸与对齐均不超过内联存储容量，写入唯一一次并由
+            // InlineSlotState::drop 或 take 成功时回收。
+            unsafe { std::ptr::write(storage.as_mut_ptr().cast::<T>(), state) };
+            Self::Inline(InlineSlotState {
+                type_id: TypeId::of::<T>(),
+                drop_fn: Some(drop_inline_state::<T>),
+                storage,
+            })
+        } else {
+            Self::Heap(Box::new(state))
+        }
+    }
+
+    #[inline]
+    fn downcast_ref<T: Any>(&self) -> Option<&T> {
+        match self {
+            Self::Inline(inline) if inline.type_id == TypeId::of::<T>() => {
+                // SAFETY: 类型匹配保证存储内是已初始化的 T，生命周期受 &self 约束。
+                Some(unsafe { &*inline.storage.as_ptr().cast::<T>() })
+            }
+            Self::Inline(_) => None,
+            Self::Heap(boxed) => boxed.downcast_ref::<T>(),
+        }
+    }
+
+    #[inline]
+    fn downcast_mut<T: Any>(&mut self) -> Option<&mut T> {
+        match self {
+            Self::Inline(inline) if inline.type_id == TypeId::of::<T>() => {
+                // SAFETY: 类型匹配保证存储内是已初始化的 T，生命周期受 &mut self 约束。
+                Some(unsafe { &mut *inline.storage.as_mut_ptr().cast::<T>() })
+            }
+            Self::Inline(_) => None,
+            Self::Heap(boxed) => boxed.downcast_mut::<T>(),
+        }
+    }
+
+    #[inline]
+    fn into_typed<T: Any>(self) -> Option<T> {
+        match self {
+            Self::Heap(boxed) => boxed.downcast::<T>().ok().map(|boxed| *boxed),
+            Self::Inline(mut inline) => {
+                if inline.type_id != TypeId::of::<T>() {
+                    return None;
+                }
+                // SAFETY: 类型匹配且存储已初始化；读出所有权后清除 drop_fn 防止重复析构。
+                let value = unsafe { std::ptr::read(inline.storage.as_ptr().cast::<T>()) };
+                inline.drop_fn = None;
+                Some(value)
+            }
+        }
+    }
+}
+
 /// 请求级槽位状态缓冲。
 type SlotStateBuffer = Vec<Option<BoxedSlotState>>;
 
@@ -504,14 +623,14 @@ impl PluginCtx {
         if self.slot_states.len() <= slot {
             self.slot_states.resize_with(slot + 1, || None);
         }
-        self.slot_states[slot] = Some(Box::new(state));
+        self.slot_states[slot] = Some(BoxedSlotState::new(state));
         true
     }
 
     /// 获取当前插件槽位扩展状态的不可变引用；未设置活跃槽位时返回 `None`。
     pub(crate) fn get_state<T: Any>(&self) -> Option<&T> {
         let slot = self.current_slot?;
-        self.slot_states.get(slot)?.as_deref()?.downcast_ref::<T>()
+        self.slot_states.get(slot)?.as_ref()?.downcast_ref::<T>()
     }
 
     /// 获取当前插件槽位扩展状态的可变引用；未设置活跃槽位时返回 `None`。
@@ -519,7 +638,7 @@ impl PluginCtx {
         let slot = self.current_slot?;
         self.slot_states
             .get_mut(slot)?
-            .as_deref_mut()?
+            .as_mut()?
             .downcast_mut::<T>()
     }
 
@@ -527,7 +646,7 @@ impl PluginCtx {
     pub(crate) fn take_state<T: Any>(&mut self) -> Option<T> {
         let slot = self.current_slot?;
         let entry = self.slot_states.get_mut(slot)?.take()?;
-        entry.downcast::<T>().ok().map(|boxed| *boxed)
+        entry.into_typed::<T>()
     }
 
     /// 检查当前插件槽位是否存在指定类型的扩展状态。
@@ -774,10 +893,33 @@ mod tests {
     #[test]
     fn test_boxed_slot_state_handle_stays_compact() {
         assert!(
-            std::mem::size_of::<Option<BoxedSlotState>>() <= 16,
-            "类型擦除槽位句柄应保持单指针体积，实际为 {} 字节",
+            std::mem::size_of::<Option<BoxedSlotState>>() <= 64,
+            "内联类型擦除槽位句柄应保持紧凑体积，实际为 {} 字节",
             std::mem::size_of::<Option<BoxedSlotState>>()
         );
+    }
+
+    #[test]
+    fn test_inline_and_heap_slot_state_drop_once_and_take() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static DROPS: AtomicUsize = AtomicUsize::new(0);
+        struct SmallDropGuard;
+        impl Drop for SmallDropGuard {
+            fn drop(&mut self) {
+                DROPS.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let mut ctx = PluginCtx::with_active_slot(0);
+        assert!(ctx.set_state(SmallDropGuard));
+        assert!(ctx.get_state::<SmallDropGuard>().is_some());
+        let taken = ctx.take_state::<SmallDropGuard>();
+        assert!(taken.is_some());
+        assert_eq!(DROPS.load(Ordering::SeqCst), 0);
+        drop(taken);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 1);
+        assert!(ctx.set_state(SmallDropGuard));
+        drop(ctx);
+        assert_eq!(DROPS.load(Ordering::SeqCst), 2);
     }
 
     #[test]
