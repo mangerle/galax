@@ -133,6 +133,19 @@ pub fn all_plugin_metas() -> &'static [PluginMeta] {
     })
 }
 
+/// 校验一组插件定义（全局插件、路由插件或 MCP 全局插件）。
+///
+/// # Errors
+/// 任一插件未注册或其配置未通过对应 schema 校验时返回 [`PluginValidationError`]。
+pub fn validate_plugin_definitions(
+    plugins: &[galax_model::PluginDefinition],
+) -> Result<(), PluginValidationError> {
+    for plugin in plugins {
+        validate_plugin_config(&plugin.name, plugin.args.as_ref())?;
+    }
+    Ok(())
+}
+
 /// 按插件名在预排序缓存中二分查找 schema 注册项。
 pub fn find_plugin_schema(name: &str) -> Option<&'static PluginSchema> {
     let schemas = all_plugin_schemas();

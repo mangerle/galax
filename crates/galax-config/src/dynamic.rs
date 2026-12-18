@@ -1,6 +1,6 @@
 use galax_model::DynamicConfig;
 
-use crate::store::contracts::{ConfigStoreResult, StoreError, map_validation_error};
+use crate::store::contracts::{ConfigStoreResult, StoreError, validate_dynamic_config};
 
 /// 从 YAML 文本解析并校验动态配置。
 ///
@@ -16,8 +16,8 @@ use crate::store::contracts::{ConfigStoreResult, StoreError, map_validation_erro
 /// YAML 语法非法返回 [`StoreError::Backend`]；配置未通过全量语义校验返回
 /// [`StoreError::Validation`]。
 pub fn parse_dynamic_config(content: &str) -> ConfigStoreResult<DynamicConfig> {
-    let config = deserialize_dynamic_config(content)?;
-    config.validate().map_err(map_validation_error)?;
+    let mut config = deserialize_dynamic_config(content)?;
+    validate_dynamic_config(&mut config)?;
     Ok(config)
 }
 

@@ -35,5 +35,20 @@ pub fn map_validation_error(error: ConfigValidationError) -> StoreError {
 /// 该入口，避免控制台新增发现源后因 ID 缺失而出现后端行为分叉。
 pub fn validate_dynamic_config(config: &mut DynamicConfig) -> ConfigStoreResult<()> {
     normalize_dynamic_config_ids(config);
-    config.validate().map_err(map_validation_error)
+    config.validate().map_err(map_validation_error)?;
+    validate_config_plugins(config)
+}
+
+/// 校验配置中全部内嵌插件参数（全局插件、路由插件、MCP 全局插件）。
+fn validate_config_plugins(config: &DynamicConfig) -> ConfigStoreResult<()> {
+    let validate_scope = |scope: &str, plugins: &[galax_model::PluginDefinition]| {
+        galax_plugin_schema::validate_plugin_definitions(plugins)
+            .map_err(|error| StoreError::Validation(format!("{scope}插件配置无效: {error}")))
+    };
+    validate_scope("全局", &config.global_plugins)?;
+    for route in &config.routes {
+        validate_scope(&format!("路由 [{}] ", route.id), &route.plugins)?;
+    }
+    validate_scope("MCP 全局", &config.mcp.plugins)?;
+    Ok(())
 }

@@ -281,3 +281,46 @@ mod tests {
         assert_eq!(format!("{restored:?}"), format!("{config:?}"));
     }
 }
+
+#[cfg(test)]
+mod embedded_plugin_validation_tests {
+    use crate::parse_dynamic_config;
+
+    #[test]
+    fn embedded_invalid_plugin_configs_are_rejected_at_persist_boundary() {
+        let cases = [
+            r#"
+routes:
+  - id: r1
+    uri: "lb://svc"
+    predicates:
+      path: ["/**"]
+    plugins:
+      - name: Jwt
+        args: {}
+"#,
+            r#"
+global_plugins:
+  - name: Cors
+    args: null
+"#,
+            r#"
+mcp:
+  plugins:
+    - name: RequestValidator
+      args:
+        schema:
+          type: object
+        max_body_size: 0
+"#,
+        ];
+        for yaml in cases {
+            let err = parse_dynamic_config(yaml)
+                .expect_err("路由/全局/MCP 内嵌非法插件配置必须在持久化边界被拒绝");
+            assert!(
+                format!("{err:?}").contains("插件配置"),
+                "错误应指明插件配置无效，实际: {err:?}"
+            );
+        }
+    }
+}
