@@ -113,6 +113,12 @@ pub fn validate_traffic_mirror_config(config: &TrafficMirrorConfig) -> anyhow::R
     if config.body_limit == 0 {
         anyhow::bail!("body_limit 不能为 0");
     }
+    if config.timeout_secs == 0 {
+        anyhow::bail!("timeout_secs 不能为 0");
+    }
+    if config.max_concurrent_mirrors == 0 {
+        anyhow::bail!("max_concurrent_mirrors 不能为 0");
+    }
     Ok(())
 }
 
