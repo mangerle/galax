@@ -63,10 +63,16 @@ fn read_bounded<R: Read>(
     let mut buf = [0u8; 8192];
     let mut total_read: usize = 0;
     let ratio_limit = input_len.saturating_mul(limits.max_decompression_ratio);
+    // 批量预留全局预算，减少每个 8 KiB 读取块的全局原子 CAS；预算不足时回退到
+    // 精确按需预留，避免小响应因批量粒度被误判超限。返回前收缩到实际解压字节数。
+    const BUDGET_BATCH_BYTES: usize = 32 * 1024;
 
     loop {
         match reader.read(&mut buf) {
-            Ok(0) => return Ok((output, reservation)),
+            Ok(0) => {
+                reservation.shrink_to(total_read);
+                return Ok((output, reservation));
+            }
             Ok(n) => {
                 total_read = total_read.saturating_add(n);
                 if total_read > limits.max_decompressed_size {
@@ -79,8 +85,12 @@ fn read_bounded<R: Read>(
                         "解压膨胀比例超出 max_decompression_ratio 限制 (Zip Bomb 防御)",
                     ));
                 }
-                if !reservation.try_grow(n) {
-                    return Err(DecompressError::BudgetExceeded);
+                if total_read > reservation.bytes() {
+                    let needed = total_read - reservation.bytes();
+                    let batch = needed.max(BUDGET_BATCH_BYTES);
+                    if !reservation.try_grow(batch) && !reservation.try_grow(needed) {
+                        return Err(DecompressError::BudgetExceeded);
+                    }
                 }
                 output.extend_from_slice(&buf[..n]);
             }

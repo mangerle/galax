@@ -17,9 +17,9 @@ use std::sync::Arc;
 
 pub use galax_plugin_schema::request_validator::*;
 
-/// 超过此阈值 (16KB) 的 JSON 请求体卸载到阻塞线程池执行反序列化与 Schema 校验，
-/// 避免阻塞 Pingora Tokio 事件循环工作线程。
-const VALIDATE_OFFLOAD_THRESHOLD: usize = 16 * 1024;
+/// 超过此阈值 (4 KiB) 的 JSON 请求体卸载到阻塞线程池执行反序列化与 Schema 校验，
+/// 降低复杂 Schema 正则/嵌套约束同步占用 Pingora Tokio 事件循环工作线程的风险。
+const VALIDATE_OFFLOAD_THRESHOLD: usize = 4 * 1024;
 
 /// 暂存在 PluginCtx 中的请求体校验激活标记（零大小零堆分配）
 pub(crate) struct ValidatorState;

@@ -143,6 +143,28 @@ impl BodyMemoryReservation {
         self.bytes = 0;
     }
 
+    /// 将租约额度收缩到指定字节数，归还超出部分（用于批量预留后在结果确定时校准实际占用）。
+    pub fn shrink_to(&mut self, target: usize) {
+        if target >= self.bytes {
+            return;
+        }
+        let release = self.bytes - target;
+        let mut current = self.budget.inner.used.load(Ordering::Relaxed);
+        loop {
+            let next = current.saturating_sub(release);
+            match self.budget.inner.used.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+        self.bytes = target;
+    }
+
     /// 追加预留额度，失败时保持原租约不变。
     pub fn try_grow(&mut self, additional: usize) -> bool {
         if additional == 0 {
