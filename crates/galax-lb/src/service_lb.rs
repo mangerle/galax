@@ -436,12 +436,26 @@ impl ServiceLoadBalancer {
     }
 
     /// 原位热更新负载均衡策略。
+    ///
+    /// # 设计原理（Why）
+    /// 策略切换后仍有在途代际请求按旧策略选点。直接把旧基准编译快照按旧策略放入
+    /// `policy_views` 缓存，使这些请求零编译命中过渡视图，避免在 Pingora worker
+    /// 热路径上同步加锁重新编译；新基准策略由 `compiled` 直接服务，不保留重复副本。
     pub fn reconfigure_policy(&self, policy: LbPolicy) -> bool {
         let _write_guard = self.write_lock.lock();
-        let current = self.compiled.load();
+        let current = self.compiled.load_full();
         if current.policy == policy {
             return false;
         }
+        let old_policy = current.policy;
+        let now_secs = self.elapsed_secs();
+        self.policy_views.insert(
+            old_policy,
+            PolicyViewEntry {
+                view: current.clone(),
+                last_access_secs: AtomicU64::new(now_secs),
+            },
+        );
         let nodes = current.nodes.to_vec();
         drop(current);
         self.compiled
@@ -611,6 +625,10 @@ mod tests {
 
         let first = old_view.nodes[0].acquire_in_flight();
         assert!(lb.reconfigure_policy(LbPolicy::Random));
+        assert!(
+            lb.policy_views.contains_key(&LbPolicy::RoundRobin),
+            "切换基准策略后应保留旧策略的已编译视图供在途代际请求命中"
+        );
 
         let (picked, _) = lb
             .select_primary_with_policy(LbPolicy::LeastConnections, None)
