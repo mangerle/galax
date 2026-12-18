@@ -5,31 +5,32 @@ use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PeerCandidates, PluginAction, PluginPhases,
 };
 use galax_model::ServiceInstance;
-use matchers::{ParsedRequestContext, matches_with_ctx};
+use matchers::{CompiledRoutingRule, ParsedRequestContext, matches_with_ctx};
 use pingora::proxy::Session;
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::sync::Arc;
 
 pub use galax_plugin_schema::traffic_routing::*;
 
-/// 运行时流量路由上下文状态。
+/// 运行时流量路由上下文状态：共享标签字符串，避免规则命中路径重复克隆。
 #[derive(Debug, Clone)]
 pub(crate) struct TrafficRoutingState {
-    pub(crate) active_tag: String,
+    pub(crate) active_tag: Arc<str>,
 }
 
 /// 统一全链路流量路由与染色插件（TrafficRouting）。
 pub struct TrafficRoutingPlugin {
     meta_key: String,
-    rules: Vec<RoutingRule>,
-    default_tag: Option<String>,
+    rules: Vec<CompiledRoutingRule>,
+    default_tag: Option<Arc<str>>,
+    empty_tag: Arc<str>,
     fallback_chains: HashMap<String, Vec<String>>,
     default_fallback_chain: Vec<String>,
     inject_headers: bool,
     routing_headers: Vec<http::header::HeaderName>,
     primary_inject_header: http::header::HeaderName,
+    baggage_header: http::header::HeaderName,
     auto_fallback: bool,
 }
 
@@ -47,22 +48,28 @@ impl TrafficRoutingPlugin {
             .unwrap_or_else(|| http::header::HeaderName::from_static("x-traffic-lane"));
 
         config.rules.sort_by_key(|r| r.order);
+        let mut compiled_rules = Vec::with_capacity(config.rules.len());
+        for rule in config.rules {
+            compiled_rules.push(CompiledRoutingRule::compile(rule)?);
+        }
 
         Ok(Self {
             meta_key: config.meta_key,
-            rules: config.rules,
-            default_tag: config.default_tag,
+            rules: compiled_rules,
+            default_tag: config.default_tag.map(Arc::from),
+            empty_tag: Arc::from(""),
             fallback_chains: config.fallback_chains,
             default_fallback_chain: config.default_fallback_chain,
             inject_headers: config.inject_headers,
             routing_headers: parsed_headers,
             primary_inject_header,
+            baggage_header: http::header::HeaderName::from_static("baggage"),
             auto_fallback: config.auto_fallback,
         })
     }
 
-    /// 从上游或外部请求头中提取已存在的流量路由标签。
-    fn extract_incoming_tag(&self, session: &Session) -> Option<String> {
+    /// 从上游或外部请求头中提取已存在的流量路由标签（借用请求头切片，避免提前分配）。
+    fn extract_incoming_tag<'a>(&self, session: &'a Session) -> Option<&'a str> {
         let headers = &session.req_header().headers;
         for h in &self.routing_headers {
             if let Some(val) = headers.get(h).and_then(|v| v.to_str().ok()) {
@@ -77,32 +84,33 @@ impl TrafficRoutingPlugin {
                         {
                             let v_trimmed = v.trim();
                             if !v_trimmed.is_empty() {
-                                return Some(v_trimmed.to_string());
+                                return Some(v_trimmed);
                             }
                         }
                     }
                 } else {
-                    return Some(trimmed.to_string());
+                    return Some(trimmed);
                 }
             }
         }
         None
     }
 
-    /// 判定当前请求的最终目标流量标签（尽量返回借用，减少头部无改写场景分配）。
-    fn determine_tag(&self, session: &Session) -> Cow<'_, str> {
+    /// 判定当前请求的最终目标流量标签：规则与默认标签直接共享预编译字符串，仅在请求头携带标签时分配一次。
+    fn determine_tag(&self, session: &Session) -> Arc<str> {
         if let Some(existing) = self.extract_incoming_tag(session) {
-            return Cow::Owned(existing);
+            return Arc::from(existing);
         }
-        let mut parsed = ParsedRequestContext::new();
+        let header = session.req_header();
+        let mut parsed = ParsedRequestContext::new(header);
         for rule in &self.rules {
-            if matches_with_ctx(rule, session, &mut parsed) {
-                return Cow::Borrowed(rule.target_tag.as_str());
+            if matches_with_ctx(rule, &mut parsed) {
+                return Arc::clone(&rule.target_tag);
             }
         }
         match &self.default_tag {
-            Some(tag) => Cow::Borrowed(tag.as_str()),
-            None => Cow::Borrowed(""),
+            Some(tag) => Arc::clone(tag),
+            None => Arc::clone(&self.empty_tag),
         }
     }
 
@@ -119,7 +127,7 @@ impl TrafficRoutingPlugin {
             );
         }
 
-        let baggage_name = http::header::HeaderName::from_static("baggage");
+        let baggage_name = self.baggage_header.clone();
         let combined_baggage = if let Some(old_val) = req_header
             .headers
             .get(&baggage_name)
@@ -143,7 +151,10 @@ impl TrafficRoutingPlugin {
             let _ = write!(&mut out, "lane={active_tag}");
             out
         } else {
-            format!("lane={active_tag}")
+            let mut out = String::with_capacity(5 + active_tag.len());
+            out.push_str("lane=");
+            out.push_str(active_tag);
+            out
         };
 
         if let Ok(bag_val) = http::HeaderValue::from_str(&combined_baggage)
@@ -190,7 +201,7 @@ impl GatewayPlugin for TrafficRoutingPlugin {
         session: &'a mut Session,
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        let determined_tag = self.determine_tag(session).into_owned();
+        let determined_tag = self.determine_tag(session);
         if self.inject_headers && !determined_tag.is_empty() {
             self.inject_propagation_headers(session, &determined_tag);
         }
@@ -208,7 +219,7 @@ impl GatewayPlugin for TrafficRoutingPlugin {
     ) -> crate::PluginResult<()> {
         let active_tag = ctx
             .get_state::<TrafficRoutingState>()
-            .map(|s| s.active_tag.as_str())
+            .map(|s| s.active_tag.as_ref())
             .unwrap_or("");
         let candidates_chain = self.build_candidates(active_tag);
 

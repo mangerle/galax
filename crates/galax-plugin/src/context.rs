@@ -749,7 +749,7 @@ mod tests {
         assert!(!ctx.has_state::<TrafficRoutingState>());
         assert!(
             !ctx.set_state(TrafficRoutingState {
-                active_tag: "orphan".to_string(),
+                active_tag: std::sync::Arc::from("orphan"),
             }),
             "未设置活跃槽位时必须拒绝状态写入，避免静默落入槽位 0"
         );
@@ -760,11 +760,11 @@ mod tests {
 
         ctx.set_active_slot(0);
         assert!(ctx.set_state(TrafficRoutingState {
-            active_tag: "slot0".to_string(),
+            active_tag: std::sync::Arc::from("slot0"),
         }));
         assert_eq!(
             ctx.get_state::<TrafficRoutingState>()
-                .map(|state| state.active_tag.as_str()),
+                .map(|state| state.active_tag.as_ref()),
             Some("slot0")
         );
         ctx.clear_active_slot();
@@ -785,7 +785,7 @@ mod tests {
         let mut ctx = PluginCtx::with_active_slot(0);
         ctx.set_active_slot(0);
         ctx.set_state(TrafficRoutingState {
-            active_tag: "global".to_string(),
+            active_tag: std::sync::Arc::from("global"),
         });
 
         ctx.set_active_slot(1);
@@ -794,19 +794,19 @@ mod tests {
             "不同槽位的同类插件状态必须完全隔离"
         );
         ctx.set_state(TrafficRoutingState {
-            active_tag: "route".to_string(),
+            active_tag: std::sync::Arc::from("route"),
         });
 
         ctx.set_active_slot(0);
         assert_eq!(
             ctx.get_state::<TrafficRoutingState>()
-                .map(|s| s.active_tag.as_str()),
+                .map(|s| s.active_tag.as_ref()),
             Some("global")
         );
         ctx.set_active_slot(1);
         assert_eq!(
             ctx.get_state::<TrafficRoutingState>()
-                .map(|s| s.active_tag.as_str()),
+                .map(|s| s.active_tag.as_ref()),
             Some("route")
         );
     }
@@ -869,7 +869,7 @@ mod tests {
         });
         let mut first = PluginCtx::with_active_slot(0);
         assert!(first.set_state(TrafficRoutingState {
-            active_tag: "first".to_string(),
+            active_tag: std::sync::Arc::from("first"),
         }));
         let pointer = first.slot_states.as_ptr();
         let capacity = first.slot_states.capacity();
@@ -878,7 +878,7 @@ mod tests {
 
         let mut second = PluginCtx::with_active_slot(0);
         assert!(second.set_state(TrafficRoutingState {
-            active_tag: "second".to_string(),
+            active_tag: std::sync::Arc::from("second"),
         }));
         assert_eq!(
             second.slot_states.as_ptr(),
@@ -896,7 +896,7 @@ mod tests {
         for idx in 0..(SLOT_STATE_POOL_MAX_BUFFERS + 8) {
             let mut ctx = PluginCtx::with_active_slot(0);
             assert!(ctx.set_state(TrafficRoutingState {
-                active_tag: format!("ctx-{idx}"),
+                active_tag: std::sync::Arc::from(format!("ctx-{idx}")),
             }));
         }
         SLOT_STATE_POOL.with(|pool| {

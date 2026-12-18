@@ -148,7 +148,7 @@ async fn test_rule_matching_and_baggage_injection() {
         .await;
 
     let state = ctx.get_state::<TrafficRoutingState>().unwrap();
-    assert_eq!(state.active_tag, "vip-canary");
+    assert_eq!(state.active_tag.as_ref(), "vip-canary");
     assert_eq!(
         session
             .req_header()
