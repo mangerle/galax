@@ -296,7 +296,6 @@ fn locate_base_target_sync(
     // 带尾斜杠的请求只可能指向目录，跳过目录快速打开尝试并按目录路径解析。
     if !ends_with_slash
         && supports_direct_open_fast_path(site)
-        && !hints.has_accepted_encodings()
         && let OpenAttempt::File(file) = try_open_restricted_sync(site, &candidate)?
     {
         let metadata = file.metadata()?;
@@ -395,6 +394,9 @@ fn try_open_precompressed_sync(
     base_path: &Path,
     hints: &NegotiationHints,
 ) -> std::io::Result<Option<(PrecompressedEncoding, PathBuf, std::fs::File, FileStat)>> {
+    if !hints.has_accepted_encodings() {
+        return Ok(None);
+    }
     let mut variant_os = OsString::with_capacity(base_path.as_os_str().len() + ".gzip".len());
     for encoding in hints.accepted_encodings() {
         variant_os.clear();

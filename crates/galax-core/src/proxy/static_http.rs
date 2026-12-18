@@ -7,6 +7,7 @@
 
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use galax_model::PrecompressedEncoding;
@@ -170,6 +171,59 @@ pub(crate) struct FileValidators {
     mtime_secs: Option<u64>,
 }
 
+/// 校验器缓存键：仅包含影响 ETag 与 Last-Modified 输出的秒级修改时间、长度与编码。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct ValidatorCacheKey {
+    mtime_secs: Option<u64>,
+    size: u64,
+    encoding: Option<PrecompressedEncoding>,
+}
+
+/// 预格式化的校验头结果，缓存命中时直接克隆 [`HeaderValue`] 避免重复格式化与合法性解析。
+#[derive(Debug, Clone)]
+struct CachedValidators {
+    etag: HeaderValue,
+    last_modified: Option<HeaderValue>,
+}
+
+/// 全局校验器缓存：静态资源同一文件的大量请求共享毫秒级格式化结果，并限制条目上限
+/// 防止长尾文件导致内存无界增长；[`SystemTime`] 秒级相同的修改时间可安全复用。
+fn validator_cache() -> &'static mini_moka::sync::Cache<ValidatorCacheKey, CachedValidators> {
+    static CACHE: OnceLock<mini_moka::sync::Cache<ValidatorCacheKey, CachedValidators>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| {
+        mini_moka::sync::Cache::builder()
+            .max_capacity(4_096)
+            .build()
+    })
+}
+
+/// 格式化 ETag 与 Last-Modified 响应头值；仅缓存未命中或纪元前时间才会调用。
+fn format_validators(
+    modified: Option<SystemTime>,
+    mtime_secs: Option<u64>,
+    size: u64,
+    encoding: Option<PrecompressedEncoding>,
+) -> (HeaderValue, Option<HeaderValue>) {
+    let mut etag_text = String::with_capacity(44);
+    let _ = match encoding {
+        Some(enc) => write!(
+            etag_text,
+            "\"{:x}-{:x}-{}\"",
+            mtime_secs.unwrap_or(0),
+            size,
+            enc.http_token()
+        ),
+        None => write!(etag_text, "\"{:x}-{:x}\"", mtime_secs.unwrap_or(0), size),
+    };
+    // ETag 全为十六进制 ASCII，解析失败仅可能是实现不变量被破坏；回退空强 ETag 保持响应可用。
+    let etag =
+        HeaderValue::from_str(&etag_text).unwrap_or_else(|_| HeaderValue::from_static("\"\""));
+    let last_modified =
+        modified.and_then(|time| HeaderValue::from_str(&httpdate::fmt_http_date(time)).ok());
+    (etag, last_modified)
+}
+
 impl FileValidators {
     /// 基于文件修改时间、字节大小与可选编码变体构造校验器。
     ///
@@ -185,22 +239,35 @@ impl FileValidators {
                 .ok()
                 .map(|duration| duration.as_secs())
         });
-        let mut etag_text = String::with_capacity(44);
-        let _ = match encoding {
-            Some(enc) => write!(
-                etag_text,
-                "\"{:x}-{:x}-{}\"",
-                mtime_secs.unwrap_or(0),
-                size,
-                enc.http_token()
-            ),
-            None => write!(etag_text, "\"{:x}-{:x}\"", mtime_secs.unwrap_or(0), size),
+        // 早于 Unix 纪元的时间无法映射为秒数，极罕见，直接走无缓存格式化以免缓存键冲突。
+        if modified.is_some() && mtime_secs.is_none() {
+            let (etag, last_modified) = format_validators(modified, mtime_secs, size, encoding);
+            return Self {
+                etag,
+                last_modified,
+                mtime_secs,
+            };
+        }
+        let key = ValidatorCacheKey {
+            mtime_secs,
+            size,
+            encoding,
         };
-        // ETag 全为十六进制 ASCII，解析失败仅可能是实现不变量被破坏；回退空强 ETag 保持响应可用。
-        let etag =
-            HeaderValue::from_str(&etag_text).unwrap_or_else(|_| HeaderValue::from_static("\"\""));
-        let last_modified =
-            modified.and_then(|time| HeaderValue::from_str(&httpdate::fmt_http_date(time)).ok());
+        if let Some(cached) = validator_cache().get(&key) {
+            return Self {
+                etag: cached.etag.clone(),
+                last_modified: cached.last_modified.clone(),
+                mtime_secs,
+            };
+        }
+        let (etag, last_modified) = format_validators(modified, mtime_secs, size, encoding);
+        validator_cache().insert(
+            key,
+            CachedValidators {
+                etag: etag.clone(),
+                last_modified: last_modified.clone(),
+            },
+        );
         Self {
             etag,
             last_modified,

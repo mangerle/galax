@@ -87,8 +87,7 @@ pub(crate) async fn handle_static_request(
         let strip_index = route.and_then(|r| r.strip_index);
         let resolve_path =
             rewrite_static_resolve_path(client_path, alias_segments, strip_prefix, strip_index);
-        let query = req_header.uri.query().map(Arc::<str>::from);
-        parse_request_path(resolve_path.as_ref(), client_path, query)
+        parse_request_path(resolve_path.as_ref())
     };
     let hints = NegotiationHints::from_headers_for_method(
         &session.req_header().headers,
@@ -148,8 +147,6 @@ async fn serve_parsed_request(
 ) -> pingora::Result<()> {
     let site_cloned = Arc::clone(site);
     let ParsedRequestPath {
-        raw_path,
-        query,
         decoded,
         ends_with_slash,
     } = parsed;
@@ -161,7 +158,7 @@ async fn serve_parsed_request(
     match decision {
         Ok(Ok(TargetDecision::File(opened))) => serve_opened_file(session, ctx, site, opened).await,
         Ok(Ok(TargetDecision::RedirectTrailingSlash)) => {
-            respond_directory_redirect(session, ctx, site, &raw_path, query.as_deref()).await
+            respond_directory_redirect(session, ctx, site).await
         }
         Ok(Ok(TargetDecision::NotFound(custom))) => {
             respond_not_found_outcome(session, ctx, site, custom).await
@@ -170,7 +167,7 @@ async fn serve_parsed_request(
             warn!(
                 "静态站点 [{}] 解析并打开请求路径 [{}] 失败: {}",
                 site.id(),
-                raw_path,
+                session.req_header().uri.path(),
                 error
             );
             respond_internal_error(session, ctx).await
@@ -179,7 +176,7 @@ async fn serve_parsed_request(
             warn!(
                 "静态站点 [{}] 阻塞文件解析任务异常 [{}]: {}",
                 site.id(),
-                raw_path,
+                session.req_header().uri.path(),
                 join_error
             );
             respond_internal_error(session, ctx).await
@@ -192,10 +189,11 @@ async fn respond_directory_redirect(
     session: &mut Session,
     ctx: &mut ProxyCtx,
     site: &StaticSiteRuntime,
-    raw_path: &str,
-    query: Option<&str>,
 ) -> pingora::Result<()> {
-    let location = build_redirect_location(raw_path, query);
+    let location = {
+        let uri = &session.req_header().uri;
+        build_redirect_location(uri.path(), uri.query())
+    };
     match HeaderValue::from_str(&location) {
         Ok(value) => write_redirect(session, ctx, value).await,
         Err(error) => {
