@@ -32,13 +32,22 @@ impl McpApplication {
         selector: &NodeSelector,
     ) -> anyhow::Result<Vec<McpServiceSummary>> {
         let config = load_config_snapshot(self.store.as_ref());
-        let runtime_services: HashMap<String, McpRuntimeStatus> = self
-            .runtime_client
-            .mcp_runtime_statuses(selector)
-            .await?
-            .into_iter()
-            .map(|status| (status.service_id.clone(), status))
-            .collect();
+        let (runtime_services, runtime_unavailable): (HashMap<String, McpRuntimeStatus>, bool) =
+            match self.runtime_client.mcp_runtime_statuses(selector).await {
+                Ok(statuses) => (
+                    statuses
+                        .into_iter()
+                        .map(|status| (status.service_id.clone(), status))
+                        .collect(),
+                    false,
+                ),
+                Err(error) => {
+                    log::warn!(
+                        "查询 MCP 服务运行态状态失败，降级展示已持久化配置（healthy 全部标记为 false）: {error}"
+                    );
+                    (HashMap::new(), true)
+                }
+            };
         let prefix = config.mcp.path_prefix.trim_end_matches('/');
         Ok(config
             .mcp_services
@@ -53,6 +62,8 @@ impl McpApplication {
                         (runtime.tool_count, runtime.enabled, None)
                     } else if !service.enabled {
                         (0, false, Some("服务已禁用".to_string()))
+                    } else if runtime_unavailable {
+                        (0, false, Some("网关节点离线或运行态不可用".to_string()))
                     } else {
                         (0, false, Some("未就绪或解析规范文件失败".to_string()))
                     };
@@ -154,4 +165,60 @@ impl McpApplication {
 fn validate_mcp(service: &McpServiceConfig, path_prefix: &str) -> ConfigStoreResult<()> {
     validate_mcp_entity(service, path_prefix)
         .map_err(|error| StoreError::Validation(error.message().to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::admin::{NodeRegistryStore, memory::MemoryAdminStore};
+    use galax_model::{McpServiceConfig, OpenapiConfig, OpenapiLocation};
+
+    #[tokio::test]
+    async fn list_degrades_when_no_gateway_node_online() {
+        let dir = tempdir().expect("临时目录应创建成功");
+        let path = dir.path().join("gateway-dynamic.yaml");
+        std::fs::write(&path, "{}\n").expect("测试配置写入成功");
+        let store = crate::test_support::cached_file_store(&path).await;
+        store
+            .modify_all(Box::new(|config| {
+                config.mcp_services.push(McpServiceConfig {
+                    id: "demo".to_string(),
+                    enabled: true,
+                    description: None,
+                    base_path: None,
+                    upstream: None,
+                    openapi: OpenapiConfig {
+                        source: OpenapiLocation::Inline {
+                            content: "{}".to_string(),
+                        },
+                        include: Vec::new(),
+                        exclude: Vec::new(),
+                    },
+                });
+                Ok(())
+            }))
+            .await
+            .expect("预置 MCP 服务成功");
+        let admin: Arc<dyn NodeRegistryStore> = Arc::new(MemoryAdminStore::new());
+        let runtime_client =
+            Arc::new(NodeRuntimeClient::new(admin, "node-token".to_string().into()).unwrap());
+        let app = McpApplication::new(runtime_client, store);
+
+        let services = app
+            .list(&NodeSelector::Latest)
+            .await
+            .expect("无在线节点时也应降级返回 MCP 配置列表");
+        assert_eq!(services.len(), 1);
+        assert!(!services[0].healthy);
+        assert!(
+            services[0]
+                .error_msg
+                .as_deref()
+                .is_some_and(|msg| msg.contains("离线") || msg.contains("运行态"))
+        );
+    }
 }

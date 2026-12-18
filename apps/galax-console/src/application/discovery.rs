@@ -48,8 +48,19 @@ impl DiscoveryApplication {
         selector: &NodeSelector,
     ) -> anyhow::Result<Vec<DiscoverySourceSummary>> {
         let config = load_config_snapshot(self.store.as_ref());
-        let active_ids: HashSet<String> =
-            self.runtime_client.discovery_active_ids(selector).await?;
+        let active_ids: HashSet<String> = match self
+            .runtime_client
+            .discovery_active_ids(selector)
+            .await
+        {
+            Ok(ids) => ids,
+            Err(error) => {
+                log::warn!(
+                    "查询运行态发现源生效状态失败，降级展示已持久化配置（active 全部标记为 false）: {error}"
+                );
+                HashSet::new()
+            }
+        };
         Ok(config
             .discovery_sources
             .iter()
@@ -283,5 +294,58 @@ mod tests {
             }
             _ => unreachable!(),
         }
+    }
+}
+
+#[cfg(test)]
+mod list_degrade_tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::admin::{NodeRegistryStore, memory::MemoryAdminStore};
+
+    #[tokio::test]
+    async fn list_degrades_when_no_gateway_node_online() {
+        let dir = tempdir().expect("临时目录应创建成功");
+        let path = dir.path().join("gateway-dynamic.yaml");
+        std::fs::write(&path, "{}\n").expect("测试配置写入成功");
+        let store = crate::test_support::cached_file_store(&path).await;
+        store
+            .modify_all(Box::new(|config| {
+                config.discovery_sources.push(DiscoveryConfig::Static {
+                    id: "static-demo".to_string(),
+                    enabled: true,
+                    services: HashMap::from([(
+                        "svc".to_string(),
+                        vec![galax_model::ServiceInstance {
+                            instance_id: "inst-1".to_string(),
+                            service_name: "svc".to_string(),
+                            ip: "127.0.0.1".to_string(),
+                            port: 8080,
+                            metadata: HashMap::new(),
+                            weight: 1,
+                            sni_host: None,
+                        }],
+                    )]),
+                });
+                Ok(())
+            }))
+            .await
+            .expect("预置发现源成功");
+        let admin: Arc<dyn NodeRegistryStore> = Arc::new(MemoryAdminStore::new());
+        let runtime_client =
+            Arc::new(NodeRuntimeClient::new(admin, "node-token".to_string().into()).unwrap());
+        let app = DiscoveryApplication::new(runtime_client, store);
+
+        let sources = app
+            .list(&NodeSelector::Latest)
+            .await
+            .expect("无在线节点时也应降级返回发现源配置列表");
+        assert_eq!(sources.len(), 1);
+        assert!(!sources[0].active);
+        assert_eq!(sources[0].id, "static-demo");
     }
 }
