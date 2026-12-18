@@ -10,12 +10,38 @@ use crate::traits::{
 };
 use bytes::Bytes;
 use http::HeaderValue;
-use http::header::{AGE, ETAG, HeaderName, LAST_MODIFIED};
+use http::header::{AGE, CONTENT_LENGTH, ETAG, HeaderName, LAST_MODIFIED};
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::proxy::Session;
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
+
+/// 过期条目扫描节流间隔上限：仅在缓存请求上周期性触发，避免每次请求全量遍历。
+const EXPIRED_SWEEP_INTERVAL_MS: u64 = 30_000;
+
+/// 周期性扫描并主动清理已过期缓存条目：全局节流且单线程抢占执行，避免请求热路径重复扫描。
+fn maybe_sweep_expired_entries(cache: &mini_moka::sync::Cache<ResponseCacheKey, Arc<CacheEntry>>) {
+    static PROCESS_START: OnceLock<Instant> = OnceLock::new();
+    static LAST_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
+    let now = Instant::now();
+    let elapsed_ms = PROCESS_START
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64;
+    let last = LAST_SWEEP_MS.load(Ordering::Relaxed);
+    if elapsed_ms.saturating_sub(last) < EXPIRED_SWEEP_INTERVAL_MS {
+        return;
+    }
+    if LAST_SWEEP_MS
+        .compare_exchange(last, elapsed_ms, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok()
+    {
+        config::sweep_expired_entries(cache, now);
+    }
+}
 
 impl GatewayPlugin for ResponseCachePlugin {
     fn name(&self) -> &'static str {
@@ -207,13 +233,14 @@ impl ResponseCachePlugin {
         cache_key: &ResponseCacheKey,
         auth_policy: AuthCachePolicy,
     ) -> Option<PluginAction> {
-        let entry = self.cache.get().get(cache_key)?;
-        if entry.created_at.elapsed() > entry.ttl
-            || !authenticated_cache_entry_can_serve(&entry, auth_policy)
-        {
+        let cache = self.cache.get();
+        maybe_sweep_expired_entries(cache);
+        let entry = cache.get(cache_key)?;
+        let now = Instant::now();
+        if entry.is_expired(now) || !authenticated_cache_entry_can_serve(&entry, auth_policy) {
             return None;
         }
-        let age_secs = entry.created_at.elapsed().as_secs();
+        let age_secs = now.saturating_duration_since(entry.created_at).as_secs();
         log::debug!(
             "ResponseCache: 命中缓存 Key [{}] (Age: {}s)",
             cache_key,
@@ -261,15 +288,22 @@ impl ResponseCachePlugin {
             .filter(|(name, _)| !is_hop_by_hop_cache_header(name.as_str()))
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect();
+        let content_length_hint = upstream_response
+            .headers
+            .get(CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(0);
         state.response = Some(PendingCacheResponse {
             status,
             headers: Arc::from(headers),
             etag,
             last_modified,
             ttl,
-            collector: BodyBufferCollector::with_budget(
+            collector: BodyBufferCollector::with_budget_and_capacity(
                 self.runtime.max_body_size,
                 self.body_budget.get(),
+                content_length_hint,
             ),
         });
     }

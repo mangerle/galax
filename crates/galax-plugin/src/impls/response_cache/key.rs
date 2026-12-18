@@ -42,10 +42,14 @@ impl ResponseCacheKey {
             headers,
             scope,
         } = input;
-        let query_len = query.map_or(0, str::len);
+        let query_len = if runtime.vary_query {
+            query.map_or(0, str::len)
+        } else {
+            0
+        };
         let vary_name_len: usize = runtime.vary_headers.iter().map(|h| h.as_str().len()).sum();
-        let capacity = 64usize
-            .saturating_add(runtime.namespace.len())
+        let capacity = 48usize
+            .saturating_add(runtime.config_prefix.len())
             .saturating_add(host.map_or(0, str::len))
             .saturating_add(method.len())
             .saturating_add(path.len())
@@ -57,7 +61,7 @@ impl ResponseCacheKey {
             // 默认响应缓存是进程级共享池。路由 ID 必须进入 Key，否则同 Host/Path
             // 但由不同谓词命中的两个路由可能互相复用响应。
             push_len_prefixed(&mut key, "scope", scope);
-            push_len_prefixed(&mut key, "config", &runtime.namespace);
+            key.push_str(&runtime.config_prefix);
         }
         if let Some(host) = host {
             key.extend(host.chars().map(|ch| ch.to_ascii_lowercase()));
@@ -95,6 +99,12 @@ impl ResponseCacheKey {
         let Some(query) = query.filter(|query| !query.is_empty()) else {
             return Self(key.into_boxed_str());
         };
+        // 单个查询参数无需构建并排序临时数组，直接追加进入 Key 缓冲。
+        if !query.contains('&') {
+            key.push('?');
+            key.push_str(query);
+            return Self(key.into_boxed_str());
+        }
         let mut pairs = Vec::with_capacity(query.matches('&').count().saturating_add(1));
         pairs.extend(query.split('&').filter(|pair| !pair.is_empty()));
         if pairs.is_empty() {

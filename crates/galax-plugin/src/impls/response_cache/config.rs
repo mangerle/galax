@@ -22,6 +22,13 @@ pub struct CacheEntry {
     pub ttl: Duration,
 }
 
+impl CacheEntry {
+    /// 判断条目是否已超过自身 TTL；采用单调时钟饱和差值避免系统时间调整影响。
+    pub(super) fn is_expired(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.created_at) > self.ttl
+    }
+}
+
 /// 确认上游响应可缓存后才按需构造的响应捕获状态。
 pub(super) struct PendingCacheResponse {
     pub(super) status: u16,
@@ -75,6 +82,21 @@ impl ResponseCachePool {
     /// 返回底层缓存句柄的克隆。
     pub fn cache(&self) -> Cache<ResponseCacheKey, Arc<CacheEntry>> {
         self.cache.clone()
+    }
+}
+
+/// 扫描缓存并主动摘除已超过自身 TTL 的条目，避免过期条目长期占用容量与内存直到空闲淘汰。
+pub(super) fn sweep_expired_entries(
+    cache: &Cache<ResponseCacheKey, Arc<CacheEntry>>,
+    now: Instant,
+) {
+    let expired_keys: Vec<ResponseCacheKey> = cache
+        .iter()
+        .filter(|entry| entry.value().is_expired(now))
+        .map(|entry| entry.key().clone())
+        .collect();
+    for key in expired_keys {
+        cache.invalidate(&key);
     }
 }
 

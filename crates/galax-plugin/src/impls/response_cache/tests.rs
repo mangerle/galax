@@ -1,7 +1,9 @@
 use super::*;
 use crate::context::PluginCtx;
 use crate::traits::GatewayPlugin;
+use bytes::Bytes;
 use pingora::http::ResponseHeader;
+use std::time::Instant;
 
 #[test]
 fn test_response_cache_config_deserialization() {
@@ -340,7 +342,7 @@ fn test_fork_keeps_old_generation_unchanged_and_bound_change_requires_new_instan
         ..Default::default()
     })
     .expect("构造响应缓存插件");
-    let namespace_before = plugin.runtime.namespace.clone();
+    let namespace_before = plugin.runtime.config_prefix.clone();
     assert!(
         plugin
             .fork_with_config(Some(&serde_json::json!({ "default_ttl_secs": 600 })))
@@ -350,7 +352,7 @@ fn test_fork_keeps_old_generation_unchanged_and_bound_change_requires_new_instan
     );
     assert_eq!(plugin.runtime.default_ttl_secs, 300);
     assert_eq!(
-        plugin.runtime.namespace, namespace_before,
+        plugin.runtime.config_prefix, namespace_before,
         "派生新代际不得修改旧实例命名空间"
     );
 
@@ -459,4 +461,33 @@ fn test_auth_cache_policy_blocks_mismatched_and_custom_auth_credentials() {
         AuthCachePolicy::NeverCache,
         "非标准/已剥离认证凭据必须 Fail-Closed 禁止共享缓存"
     );
+}
+
+#[test]
+fn test_sweep_expired_entries_proactively_evicts_only_expired() {
+    let cache = config::build_bounded_cache(1024 * 1024, 16);
+    let now = Instant::now();
+    let expired = Arc::new(CacheEntry {
+        status: 200,
+        headers: Arc::from([]),
+        body: Bytes::new(),
+        etag: None,
+        last_modified: None,
+        created_at: now - Duration::from_secs(10),
+        ttl: Duration::from_secs(1),
+    });
+    let live = Arc::new(CacheEntry {
+        status: 200,
+        headers: Arc::from([]),
+        body: Bytes::new(),
+        etag: None,
+        last_modified: None,
+        created_at: now,
+        ttl: Duration::from_secs(60),
+    });
+    cache.insert("expired".into(), expired);
+    cache.insert("live".into(), live);
+    config::sweep_expired_entries(&cache, now);
+    assert!(cache.get(&ResponseCacheKey::from("expired")).is_none());
+    assert!(cache.get(&ResponseCacheKey::from("live")).is_some());
 }
