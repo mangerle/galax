@@ -55,6 +55,67 @@ fn test_mcp_route_generation_and_plugins() {
 }
 
 #[tokio::test]
+async fn test_mcp_route_executes_request_body_plugins() {
+    use galax_plugin::{OutcomeInfo, UpstreamInfo};
+    use tokio::io::AsyncWriteExt;
+
+    let mut config = RuntimeConfig::default();
+    config.mcp.path_prefix = "/mcp-servers".to_string();
+    config.mcp.plugins = vec![PluginDefinition {
+        name: "RequestValidator".to_string(),
+        order: 1,
+        args: Some(serde_json::json!({
+            "schema": {
+                "type": "object",
+                "required": ["x_validate_probe"]
+            }
+        })),
+    }];
+    config.mcp_services.push(McpServiceConfig {
+        id: "petstore".to_string(),
+        description: None,
+        enabled: true,
+        base_path: None,
+        upstream: Some("http://petstore-backend:8080".to_string()),
+        openapi: OpenapiConfig {
+            source: OpenapiLocation::Inline {
+                content: "{}".to_string(),
+            },
+            include: vec![],
+            exclude: vec![],
+        },
+    });
+    let gateway = Gateway::new(config, TimeoutConfig::default(), None).expect("构造网关");
+    gateway.mark_ready();
+    let engine = gateway.proxy_engine();
+
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+    let request = format!(
+        "POST /mcp-servers/petstore HTTP/1.1\r\nHost: test.local\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let (mut client, server) = tokio::io::duplex(64 * 1024);
+    let stream: pingora::protocols::Stream = Box::new(server);
+    let mut session = pingora::proxy::Session::new_h1(stream);
+    client
+        .write_all(request.as_bytes())
+        .await
+        .expect("写入 MCP 测试请求失败");
+    session.read_request().await.expect("读取测试请求失败");
+
+    let mut ctx = crate::ProxyCtx::default();
+    let result = engine.handle_request_filter(&mut session, &mut ctx).await;
+    assert!(
+        result.is_err(),
+        "请求体插件短路后应终止后续转发并保留已写回响应"
+    );
+    assert_eq!(ctx.plugin.upstream_status(), Some(400));
+    assert!(ctx.plugin.is_short_circuited());
+    assert_eq!(ctx.plugin.short_circuit_plugin(), Some("RequestValidator"));
+}
+
+#[tokio::test]
 async fn test_service_change_refreshes_mcp_upstream_transport_snapshot() {
     let mut config = RuntimeConfig::default();
     config.services.insert(

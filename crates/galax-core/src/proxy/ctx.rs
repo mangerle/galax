@@ -48,6 +48,9 @@ pub struct ProxyCtx {
     pub(crate) local_response_written: bool,
     /// 本地静态响应头已写出后，响应体流式传输是否发生读文件截断或写回异常
     pub(crate) local_response_stream_failed: bool,
+    /// 请求体插件链是否已在控制面预读阶段对客户端原始请求体执行过。
+    /// 用于避免 MCP `tools/call` 进入转发阶段后对转换后的上游请求体重复执行。
+    request_body_filters_applied: bool,
     /// 本请求已解析的负载均衡器句柄（供重试、被动健康检查与日志阶段复用）
     resolved_lb: Option<Arc<ServiceLoadBalancer>>,
     /// 冷路径/MCP 按需扩展上下文
@@ -73,6 +76,7 @@ impl ProxyCtx {
             has_incremented_ws_active: false,
             local_response_written: false,
             local_response_stream_failed: false,
+            request_body_filters_applied: false,
             resolved_lb: None,
             cold: None,
         }
@@ -92,6 +96,18 @@ impl ProxyCtx {
     #[inline]
     pub fn route(&self) -> Option<&Arc<Route>> {
         self.matched_entry.as_ref().map(|e| &e.route)
+    }
+
+    /// 返回请求体插件链是否已执行。
+    #[inline]
+    pub(crate) fn request_body_filters_applied(&self) -> bool {
+        self.request_body_filters_applied
+    }
+
+    /// 将请求体插件链标记为已执行，防止转发阶段重复运行。
+    #[inline]
+    pub(crate) fn mark_request_body_filters_applied(&mut self) {
+        self.request_body_filters_applied = true;
     }
 
     #[inline]

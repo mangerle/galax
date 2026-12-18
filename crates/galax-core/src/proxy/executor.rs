@@ -107,6 +107,10 @@ impl RouteExecutor {
                 HttpExecutor::request_body_filter(session, body, end_of_stream, ctx).await
             }
             Self::Mcp => {
+                // 控制面预读阶段已执行过插件链时此处直接跳过，避免对转换后的上游请求体重复执行；
+                // 若未执行则作为兜底在同一阶段运行，随后由协议层完成上游体替换。
+                super::request_body::run_request_body_stage(session, body, end_of_stream, ctx)
+                    .await?;
                 McpSessionHandler::on_request_body_filter(ctx, body);
                 Ok(())
             }

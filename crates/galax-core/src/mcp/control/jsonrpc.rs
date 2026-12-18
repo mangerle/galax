@@ -327,6 +327,18 @@ impl McpControlPlane {
             raw_body.extend_from_slice(&chunk);
         }
 
+        // 与普通 HTTP 路由共用请求体插件链，对客户端原始 JSON-RPC 负载执行安全校验/改写。
+        // 必须在解析前执行，保证 WAF、Schema 校验、请求体摘要验签、大小限制等插件对 MCP
+        // 路由同样生效；插件短路或 Fail-Closed 时响应已写出，ReadError 用于终止后续转发。
+        let mut filtered_body = Some(bytes::Bytes::from(raw_body));
+        crate::proxy::request_body::run_request_body_stage(session, &mut filtered_body, true, ctx)
+            .await?;
+        let raw_body = filtered_body.map(|body| body.to_vec()).unwrap_or_default();
+        if raw_body.len() > max_body_size {
+            Self::reject_payload_too_large(session, ctx).await?;
+            return Ok(None);
+        }
+
         if raw_body.is_empty() {
             let err_resp = galax_mcp::JsonRpcError::new(
                 None,

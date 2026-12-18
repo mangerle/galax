@@ -10,6 +10,7 @@ pub(crate) mod metrics_labels;
 pub(crate) mod path;
 pub(crate) mod peer;
 pub(crate) mod plugin_runner;
+pub(crate) mod request_body;
 pub(crate) mod short_circuit;
 pub(crate) mod static_files;
 pub(crate) mod static_http;
