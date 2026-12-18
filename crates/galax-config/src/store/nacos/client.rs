@@ -168,12 +168,16 @@ impl NacosConfigClient for NacosSdkClient {
         group: &str,
         listener_id: u64,
     ) -> std::result::Result<(), String> {
-        let Some(adapter) = self.listeners.lock().remove(&listener_id) else {
+        // 先克隆适配器引用并调用 SDK，仅在 SDK 注销成功后才从本地表移除；
+        // 失败或超时时保留句柄以支持后续重试，避免本地记录丢失导致 SDK 监听器无法再注销。
+        let Some(adapter) = self.listeners.lock().get(&listener_id).cloned() else {
             return Ok(());
         };
         self.config_service
             .remove_listener(data_id.to_string(), group.to_string(), adapter)
             .await
-            .map_err(|error| format!("{error:?}"))
+            .map_err(|error| format!("{error:?}"))?;
+        self.listeners.lock().remove(&listener_id);
+        Ok(())
     }
 }

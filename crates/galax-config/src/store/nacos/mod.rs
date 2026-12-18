@@ -336,11 +336,80 @@ impl ConfigChangeSource for NacosChangeSource {
 }
 
 /// Nacos 监听器停机退订上下文。
+#[derive(Clone)]
 struct NacosListenerCleanup {
     client: Arc<dyn NacosConfigClient>,
     data_id: String,
     group: String,
     listener_id: u64,
+}
+
+impl NacosListenerCleanup {
+    async fn remove_once(&self) -> Result<(), String> {
+        tokio::time::timeout(
+            NACOS_OP_TIMEOUT,
+            self.client
+                .remove_listener(&self.data_id, &self.group, self.listener_id),
+        )
+        .await
+        .map_err(|_| format!("注销 Nacos 配置监听器超时({:?})", NACOS_OP_TIMEOUT))?
+    }
+}
+
+/// 消费任务退订守卫：正常退出时显式等待清理；任务被取消或 abort 时由 Drop 派发后台补删，
+/// 防止退出尾部清理被跳过导致 SDK 监听器泄漏。
+struct NacosCleanupGuard {
+    cleanup: Arc<parking_lot::Mutex<Option<NacosListenerCleanup>>>,
+}
+
+impl NacosCleanupGuard {
+    fn new(cleanup: Option<NacosListenerCleanup>) -> Self {
+        Self {
+            cleanup: Arc::new(parking_lot::Mutex::new(cleanup)),
+        }
+    }
+
+    async fn finish(&self) {
+        let cleanup = self.cleanup.lock().clone();
+        let Some(cleanup) = cleanup else {
+            return;
+        };
+        match cleanup.remove_once().await {
+            Ok(()) => {
+                self.cleanup.lock().take();
+                log::debug!(
+                    "已注销 Nacos 配置监听器 [data_id={}, group={}, listener_id={}]",
+                    cleanup.data_id,
+                    cleanup.group,
+                    cleanup.listener_id
+                );
+            }
+            Err(error) => log::warn!(
+                "注销 Nacos 配置监听器失败，保留句柄待后台重试 [data_id={}, group={}]: {error}",
+                cleanup.data_id,
+                cleanup.group
+            ),
+        }
+    }
+}
+
+impl Drop for NacosCleanupGuard {
+    fn drop(&mut self) {
+        let Some(cleanup) = self.cleanup.lock().take() else {
+            return;
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                if let Err(error) = cleanup.remove_once().await {
+                    log::warn!(
+                        "后台补删 Nacos 配置监听器失败 [data_id={}, group={}]: {error}",
+                        cleanup.data_id,
+                        cleanup.group
+                    );
+                }
+            });
+        }
+    }
 }
 
 /// 启动 Nacos 推送消费任务：串行消费合并邮箱，去重、解析并广播带修订号快照；
@@ -353,6 +422,7 @@ fn spawn_nacos_consumer(
     cleanup: Option<NacosListenerCleanup>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let cleanup_guard = NacosCleanupGuard::new(cleanup);
         loop {
             let notified = wake.notified();
             let pending_push = pending.lock().take();
@@ -391,35 +461,7 @@ fn spawn_nacos_consumer(
                 log::error!("Nacos 配置解析任务执行失败: {error}");
             }
         }
-        if let Some(cleanup) = cleanup {
-            match tokio::time::timeout(
-                NACOS_OP_TIMEOUT,
-                cleanup.client.remove_listener(
-                    &cleanup.data_id,
-                    &cleanup.group,
-                    cleanup.listener_id,
-                ),
-            )
-            .await
-            {
-                Ok(Ok(())) => log::debug!(
-                    "已注销 Nacos 配置监听器 [data_id={}, group={}, listener_id={}]",
-                    cleanup.data_id,
-                    cleanup.group,
-                    cleanup.listener_id
-                ),
-                Ok(Err(error)) => log::warn!(
-                    "注销 Nacos 配置监听器失败 [data_id={}, group={}]: {error}",
-                    cleanup.data_id,
-                    cleanup.group
-                ),
-                Err(_) => log::warn!(
-                    "注销 Nacos 配置监听器超时(5s) [data_id={}, group={}]",
-                    cleanup.data_id,
-                    cleanup.group
-                ),
-            }
-        }
+        cleanup_guard.finish().await;
     })
 }
 
