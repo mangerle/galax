@@ -371,3 +371,52 @@ fn test_plugin_instance_cache_isolated_between_gateways() {
         "gw2 的 GC 不得误删 gw1 的插件实例"
     );
 }
+
+#[tokio::test]
+async fn test_duplicate_host_header_is_rejected_before_route_match() {
+    use tokio::io::AsyncWriteExt;
+
+    let mut config = RuntimeConfig::default();
+    config.routes.push(RouteDefinition {
+        id: "host-route".to_string(),
+        uri: "http://127.0.0.1:8080".to_string(),
+        order: 0,
+        predicates: Predicates {
+            host: Some(vec!["a.example.com".to_string()]),
+            path: Some(vec!["/**".to_string()]),
+            ..Default::default()
+        },
+        plugins: vec![],
+        strip_prefix: None,
+        strip_index: None,
+        timeout: None,
+        static_mount: None,
+    });
+    let gateway = Gateway::new(config, TimeoutConfig::default(), None).unwrap();
+    gateway.mark_ready();
+    let engine = gateway.proxy_engine();
+
+    let (mut client, server) = tokio::io::duplex(4096);
+    let stream: pingora::protocols::Stream = Box::new(server);
+    let mut session = Session::new_h1(stream);
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: a.example.com\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("写入测试请求失败");
+    session.read_request().await.expect("读取测试请求失败");
+    session
+        .req_header_mut()
+        .append_header(
+            http::header::HOST,
+            http::HeaderValue::from_static("b.example.com"),
+        )
+        .expect("追加重复 Host 头应成功");
+
+    let mut ctx = crate::ProxyCtx::default();
+    let handled = engine
+        .handle_request_filter(&mut session, &mut ctx)
+        .await
+        .expect("重复 Host 请求应被安全短路");
+    assert!(handled, "重复 Host 必须在前置阶段短路拒绝");
+    assert_eq!(ctx.plugin.upstream_status(), Some(400));
+}

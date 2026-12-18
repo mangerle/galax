@@ -14,11 +14,13 @@ use pingora::proxy::Session;
 use galax_model::url_util::{contains_encoded_path_traversal, is_clean_path, normalize_path};
 use galax_plugin::headers::{X_FORWARDED_FOR, X_REQUEST_ID, X_TRACE_ID};
 use galax_router::{Route, RouteEntry};
+use std::borrow::Cow;
 
 use super::path::{rebuild_uri_with_path, rewrite_path};
 use super::plugin_runner::{RequestPluginOutcome, run_request_filters};
 use crate::ProxyCtx;
 use crate::engine::{CompiledRoute, LifecycleState, ProxyEngine, RouteExecutor};
+use crate::error::{GatewayErrorResponse, respond_short_circuit};
 
 /// 读取请求头供路由谓词匹配，并对 HTTP/2 缺失 `Host` 头时回退读取 `:authority` 伪头主机名。
 fn lookup_route_header<'a>(
@@ -114,6 +116,9 @@ impl ProxyEngine {
         if self.normalize_and_guard_request_uri(session, ctx).await? {
             return Ok(true);
         }
+        if self.reject_ambiguous_host_header(session, ctx).await? {
+            return Ok(true);
+        }
         let Some(entry) = self.match_route_and_anchor_generation(session, ctx) else {
             return self.respond_route_not_found(session, ctx).await;
         };
@@ -151,6 +156,34 @@ impl ProxyEngine {
         ctx.route_executor()
             .post_request_filter(self, session, ctx)
             .await
+    }
+
+    /// 拒绝携带多个 Host 头的请求，避免 Host 谓词 OR 匹配语义被歧义 Host 绕过。
+    async fn reject_ambiguous_host_header(
+        &self,
+        session: &mut Session,
+        ctx: &mut ProxyCtx,
+    ) -> pingora::Result<bool> {
+        if session
+            .req_header()
+            .headers
+            .get_all(http::header::HOST)
+            .iter()
+            .count()
+            <= 1
+        {
+            return Ok(false);
+        }
+        error!("请求包含多个 Host 请求头，已按非法请求拒绝");
+        ctx.plugin.mark_short_circuit(
+            400,
+            Some("Router"),
+            Some(Cow::Borrowed("请求包含多个 Host 请求头")),
+        );
+        let body = GatewayErrorResponse::new_json(None, "Bad Request", "请求包含多个 Host 请求头");
+        respond_short_circuit(session, 400, body, None).await?;
+        super::short_circuit::record_short_circuit(ctx, session, "Router", 400);
+        Ok(true)
     }
 
     /// 校验网关生命周期状态；未就绪或停机时直接拒绝请求。
