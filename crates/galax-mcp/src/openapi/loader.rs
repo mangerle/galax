@@ -405,6 +405,8 @@ pub fn is_private_or_restricted_ip(ip: IpAddr) -> bool {
                 || ipv4.is_broadcast()
                 || (octets[0] == 198 && (octets[1] & 0xfe) == 18)
                 || (octets[0] == 192 && octets[1] == 0 && octets[2] == 0)
+                // RFC 7526 6to4 中继任播 192.88.99.0/24
+                || (octets[0] == 192 && octets[1] == 88 && octets[2] == 99)
                 // RFC 5737 文档保留段: 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24
                 || (octets[0] == 192 && octets[1] == 0 && octets[2] == 2)
                 || (octets[0] == 198 && octets[1] == 51 && octets[2] == 100)
@@ -416,9 +418,18 @@ pub fn is_private_or_restricted_ip(ip: IpAddr) -> bool {
             if let Some(ipv4) = ipv6.to_ipv4_mapped() {
                 return is_private_or_restricted_ip(IpAddr::V4(ipv4));
             }
+            let segments = ipv6.segments();
             ipv6.is_loopback()
                 || ipv6.is_unspecified()
                 || ipv6.is_multicast()
+                // IPv4-compatible ::/96 可嵌入 IPv4 地址（如 ::127.0.0.1），禁止以防绕过
+                || segments[..6].iter().all(|segment| *segment == 0)
+                // NAT64 知名前缀 64:ff9b::/96 与本地使用前缀 64:ff9b:1::/48
+                || (segments[0] == 0x0064
+                    && segments[1] == 0xff9b
+                    && (segments[2..4] == [0, 0] || segments[2] == 0x0001))
+                // IPv4-mapped IPv6 已在上方归一化；额外禁止 IPv4-translated ::ffff:0:0:0/96
+                || segments[..5] == [0, 0, 0, 0, 0xffff]
                 // 唯一本地地址 fc00::/7
                 || (octets[0] & 0xfe) == 0xfc
                 // 链路本地单播 fe80::/10
@@ -454,6 +465,11 @@ mod tests {
             "http://192.0.0.8/api.json",
             "http://240.0.0.1/api.json",
             "http://255.255.255.254/api.json",
+            "http://192.88.99.1/api.json",
+            "http://[64:ff9b::a9fe:a9fe]/api.json",
+            "http://[64:ff9b:1::a9fe:a9fe]/api.json",
+            "http://[::7f00:1]/api.json",
+            "http://[::ffff:127.0.0.1]/api.json",
         ] {
             assert!(validate_remote_url_ssrf(url).is_err(), "应拒绝 {url}");
         }
