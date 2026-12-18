@@ -9,13 +9,56 @@ use std::borrow::Cow;
 use log::{debug, error};
 use pingora::proxy::Session;
 
-use galax_plugin::{GatewayPlugin, PluginPhase};
+use galax_plugin::{GatewayPlugin, PluginPhase, ShortCircuitHeader};
 
-use super::plugin_runner::RequestPluginShortCircuit;
+use super::plugin_runner::{RequestPluginShortCircuit, run_local_response_filters};
 use super::proxy_err;
 use crate::ProxyCtx;
 use crate::engine::ProxyEngine;
-use crate::error::{GatewayErrorResponse, respond_short_circuit};
+use crate::error::{
+    GatewayErrorResponse, build_short_circuit_response_header, respond_short_circuit,
+    write_short_circuit_response_with_header,
+};
+
+/// 写出经过本地响应插件（如 Cors、Header、RequestId）装饰的短路响应。
+///
+/// 设计原理：MCP 控制面、认证插件短路等响应不经过上游 `response_filter`，
+/// 若直接写回会绕过路由配置的 CORS 白名单。统一通过本地响应插件链装饰后写出，
+/// 使短路响应与普通/静态响应共享同一套 CORS 决策，不再硬编码通配符 `*`。
+pub(crate) async fn respond_decorated_short_circuit(
+    session: &mut Session,
+    ctx: &mut ProxyCtx,
+    status: u16,
+    body: impl Into<bytes::Bytes>,
+    headers: Option<&[ShortCircuitHeader]>,
+) -> pingora::Result<()> {
+    let body = body.into();
+    let mut header =
+        build_short_circuit_response_header(status, &body, headers).map_err(|error| {
+            pingora::Error::because(
+                pingora::ErrorType::InternalError,
+                "构建网关短路响应失败",
+                error,
+            )
+        })?;
+    let ProxyCtx {
+        matched_entry,
+        plugin,
+        ..
+    } = ctx;
+    if let Some(matched) = matched_entry.as_ref() {
+        run_local_response_filters(session, &mut header, &matched.payload.plugins, plugin)?;
+    }
+    write_short_circuit_response_with_header(session, header, body)
+        .await
+        .map_err(|error| {
+            pingora::Error::because(
+                pingora::ErrorType::InternalError,
+                "写入网关短路响应失败",
+                error,
+            )
+        })
+}
 
 /// 统一记录一次成功写出的网关短路响应。
 ///
@@ -147,14 +190,12 @@ impl ProxyEngine {
             Some(plugin.name()),
             short_circuit.reason,
         );
-        let headers = ctx
-            .route_executor()
-            .decorate_short_circuit_headers(short_circuit.headers);
-        respond_short_circuit(
+        respond_decorated_short_circuit(
             session,
+            ctx,
             short_circuit.status,
             short_circuit.body,
-            headers.as_deref(),
+            short_circuit.headers.as_deref(),
         )
         .await?;
         record_plugin_short_circuit(ctx, session, plugin.as_ref(), short_circuit.status);
@@ -194,8 +235,7 @@ impl ProxyEngine {
         );
         let error_body =
             GatewayErrorResponse::new_json(None, "Internal Server Error", "网关内部插件执行失败");
-        let headers = ctx.route_executor().decorate_short_circuit_headers(None);
-        respond_short_circuit(session, 500, error_body, headers.as_deref()).await?;
+        respond_decorated_short_circuit(session, ctx, 500, error_body, None).await?;
         record_short_circuit(ctx, session, plugin.name(), 500);
         Ok(true)
     }

@@ -5,13 +5,11 @@ mod sse;
 
 use crate::ProxyCtx;
 use crate::proxy::metrics_labels::record_request;
+use crate::proxy::short_circuit::respond_decorated_short_circuit;
 use galax_mcp::{McpGatewaySnapshot, McpRegistry, SessionRegistry};
-use galax_plugin::{ShortCircuitHeader, ShortCircuitHeaders};
+use galax_plugin::ShortCircuitHeaders;
 use http::HeaderValue;
-use http::header::{
-    ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
-    ACCESS_CONTROL_MAX_AGE, ALLOW, VARY,
-};
+use http::header::ALLOW;
 use pingora::Result;
 use pingora::proxy::Session;
 use std::sync::{Arc, OnceLock};
@@ -60,42 +58,11 @@ pub(super) fn session_id_from_query(session: &Session) -> Option<String> {
     })
 }
 
-/// MCP 响应的 CORS 头(合并进既有自定义头)。
+/// MCP 控制面短路统一入口：交由路由本地响应插件（如 Cors）统一装饰后写出。
 ///
-/// 浏览器跨域 MCP 客户端(Streamable HTTP over fetch/SSE)要求响应携带
-/// `Access-Control-Allow-Origin`,否则整个响应(包括错误体)被浏览器拦截。
-/// 短路路径不经 response_filter,CorsPlugin 的响应逻辑执行不到,必须在
-/// MCP 相关路径直接附加。无凭证场景用 `*` + `Vary: Origin` 即可。
-pub(crate) fn mcp_cors_headers(existing: Option<&[ShortCircuitHeader]>) -> ShortCircuitHeaders {
-    static DEFAULT_MCP_CORS: OnceLock<ShortCircuitHeaders> = OnceLock::new();
-    match existing {
-        None | Some([]) => DEFAULT_MCP_CORS
-            .get_or_init(|| {
-                vec![
-                    (ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*")),
-                    (VARY, HeaderValue::from_static("Origin")),
-                ]
-                .into()
-            })
-            .clone(),
-        Some(slice) => {
-            let mut headers = Vec::with_capacity(slice.len() + 2);
-            headers.extend(slice.iter().cloned());
-            if !headers
-                .iter()
-                .any(|(k, _)| *k == ACCESS_CONTROL_ALLOW_ORIGIN)
-            {
-                headers.push((ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*")));
-            }
-            if !headers.iter().any(|(k, _)| *k == VARY) {
-                headers.push((VARY, HeaderValue::from_static("Origin")));
-            }
-            headers.into()
-        }
-    }
-}
-
-/// MCP 控制面短路统一入口:附加 CORS 头后走共享短路路径。
+/// 设计原理：控制面响应不走上游 `response_filter`，但也不能绕过路由配置的
+/// CORS 白名单硬编码 `*`。复用共享本地响应装饰链路，使跨域策略完全由路由
+/// 挂载的 `Cors` 插件决定。
 ///
 /// 顺带补记 REQUESTS 指标:short_circuited 使 handle_logging 跳过计数,
 /// 短路点不自记则 MCP 控制面流量(404/406/413/405/503/控制面响应)在
@@ -108,12 +75,11 @@ pub(super) async fn respond_mcp_short_circuit(
     body: impl Into<bytes::Bytes>,
     headers: Option<ShortCircuitHeaders>,
 ) -> Result<bool> {
-    let headers = mcp_cors_headers(headers.as_deref());
     ctx.plugin.mark_short_circuit(status, Some("MCP"), None);
     // 控制面请求在 request_filter 阶段短路,此时 method 未改写,直接取原始值
     let method = session.req_header().method.as_str();
     record_request(&ctx.metrics, ctx.route_id(), method, status);
-    crate::respond_short_circuit(session, status, body, Some(&headers)).await?;
+    respond_decorated_short_circuit(session, ctx, status, body, headers.as_deref()).await?;
     Ok(true)
 }
 
@@ -203,27 +169,12 @@ impl McpControlPlane {
                 Self::handle_sse_post(session, ctx, dispatch).await
             }
             (http::Method::OPTIONS, _) => {
-                // CORS 预检:405 分支广告的 Allow 头含 OPTIONS,若 OPTIONS 本身
-                // 返回 405,浏览器端 MCP 客户端(fetch/SSE)的预检必然失败,
-                // 网关对浏览器生态不可用。返回 200 + CORS 头(与共享短路路径
-                // 一致;规范的 204 需绕过 respond_short_circuit 的 body 写入)。
-                static PREFLIGHT_HEADERS: OnceLock<ShortCircuitHeaders> = OnceLock::new();
-                let headers = PREFLIGHT_HEADERS
-                    .get_or_init(|| {
-                        vec![
-                            (ALLOW, HeaderValue::from_static("POST, OPTIONS")),
-                            (
-                                ACCESS_CONTROL_ALLOW_METHODS,
-                                HeaderValue::from_static("POST, OPTIONS"),
-                            ),
-                            (
-                                ACCESS_CONTROL_ALLOW_HEADERS,
-                                HeaderValue::from_static("mcp-session-id, accept, content-type"),
-                            ),
-                            (ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("86400")),
-                        ]
-                        .into()
-                    })
+                // 路由挂载 Cors 插件时，带 Access-Control-Request-Method 的预检
+                // 已在 request_filter 阶段由 Cors 插件短路；此处仅处理不带预检语义的
+                // OPTIONS，返回允许方法并交由本地响应插件统一决定跨域头。
+                static OPTIONS_HEADERS: OnceLock<ShortCircuitHeaders> = OnceLock::new();
+                let headers = OPTIONS_HEADERS
+                    .get_or_init(|| vec![(ALLOW, HeaderValue::from_static("POST, OPTIONS"))].into())
                     .clone();
                 respond_mcp_short_circuit(session, ctx, 200, bytes::Bytes::new(), Some(headers))
                     .await

@@ -75,18 +75,20 @@ pub async fn respond_short_circuit(
     body: impl Into<Bytes>,
     headers: Option<&[ShortCircuitHeader]>,
 ) -> pingora::Result<()> {
-    write_short_circuit_response(session, status, body.into(), headers)
+    let body = body.into();
+    let resp = build_short_circuit_response_header(status, &body, headers)
+        .map_err(|error| Error::because(ErrorType::InternalError, "构建网关短路响应失败", error))?;
+    write_short_circuit_response_with_header(session, resp, body)
         .await
         .map_err(|error| Error::because(ErrorType::InternalError, "写入网关短路响应失败", error))
 }
 
-/// 在 Pingora 错误边界内执行短路响应的具体写回。
-async fn write_short_circuit_response(
-    session: &mut Session,
+/// 构造短路响应头（供本地响应插件在写出前统一装饰 CORS 等响应头）。
+pub(crate) fn build_short_circuit_response_header(
     status: u16,
-    body: Bytes,
+    body: &Bytes,
     headers: Option<&[ShortCircuitHeader]>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<ResponseHeader> {
     let mut resp = ResponseHeader::build(status, None)
         .map_err(|e| anyhow::anyhow!("构建响应头失败: {:?}", e))?;
 
@@ -127,6 +129,17 @@ async fn write_short_circuit_response(
             .map_err(|e| anyhow::anyhow!("插入 Content-Length 失败: {:?}", e))?;
     }
 
+    Ok(resp)
+}
+
+/// 按已构造并装饰完成的响应头写回短路响应。
+pub(crate) async fn write_short_circuit_response_with_header(
+    session: &mut Session,
+    resp: ResponseHeader,
+    body: Bytes,
+) -> anyhow::Result<()> {
+    let status = resp.status.as_u16();
+    let is_no_body_status = status == 204 || status == 304 || (100..200).contains(&status);
     if is_no_body_status || body.is_empty() {
         session
             .write_response_header(Box::new(resp), true)

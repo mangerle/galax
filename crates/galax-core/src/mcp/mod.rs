@@ -12,8 +12,8 @@ pub mod session;
 
 use crate::ProxyCtx;
 use crate::engine::{CompiledRoute, GatewayGeneration, MCP_ROUTE_ID};
-use crate::error::respond_short_circuit;
 use crate::proxy::proxy_err;
+use crate::proxy::short_circuit::respond_decorated_short_circuit;
 use crate::proxy::timeout::PrecomputedPeerPolicy;
 use bytes::Bytes;
 pub use galax_mcp::{McpCtx, McpUpstreamTarget, TransportMode, parse_mcp_upstream};
@@ -37,14 +37,14 @@ fn push_sse_and_count_drop<T: serde::Serialize>(
     }
 }
 
-/// 写回附带 MCP CORS 头的短路响应。
+/// 写回经路由本地响应插件装饰的 MCP 短路响应。
 async fn write_mcp_short_circuit(
     session: &mut Session,
+    ctx: &mut ProxyCtx,
     status: u16,
     body: impl Into<Bytes>,
 ) -> Result<()> {
-    let headers = control::mcp_cors_headers(None);
-    respond_short_circuit(session, status, body.into(), Some(&headers)).await
+    respond_decorated_short_circuit(session, ctx, status, body, None).await
 }
 
 /// 在上游响应结束时记录工具调用次数与耗时指标。
@@ -267,41 +267,50 @@ impl McpSessionHandler {
         err_msg: &str,
         responded: bool,
     ) -> Result<bool> {
-        let Some(state) = ctx.mcp_ctx_mut() else {
-            return Ok(false);
-        };
-        if responded {
-            if state.transport_mode == TransportMode::Sse {
-                let err = galax_mcp::JsonRpcError::new(
-                    state.request_id.clone(),
-                    galax_mcp::jsonrpc::error_code::INTERNAL_ERROR,
-                    err_msg.to_string(),
-                );
-                push_sse_and_count_drop(gateway, state, &err);
+        let (transport_mode, is_notification, request_id) = {
+            let Some(state) = ctx.mcp_ctx_mut() else {
+                return Ok(false);
+            };
+            if responded {
+                if state.transport_mode == TransportMode::Sse {
+                    let err = galax_mcp::JsonRpcError::new(
+                        state.request_id.clone(),
+                        galax_mcp::jsonrpc::error_code::INTERNAL_ERROR,
+                        err_msg.to_string(),
+                    );
+                    push_sse_and_count_drop(gateway, state, &err);
+                }
+                return Ok(true);
             }
-            return Ok(true);
-        }
+            (
+                state.transport_mode,
+                state.is_notification,
+                state.request_id.clone(),
+            )
+        };
 
-        if state.is_notification {
+        if is_notification {
             log::warn!(
                 "MCP 通知类请求 [{:?}] 转发上游失败,按规范不回发错误响应: {err_msg}",
-                state.request_id
+                request_id
             );
-            write_mcp_short_circuit(session, 202, Bytes::new()).await?;
+            write_mcp_short_circuit(session, ctx, 202, Bytes::new()).await?;
             return Ok(true);
         }
 
         let err = galax_mcp::JsonRpcError::new(
-            state.request_id.clone(),
+            request_id,
             galax_mcp::jsonrpc::error_code::INTERNAL_ERROR,
             err_msg.to_string(),
         );
-        if state.transport_mode == TransportMode::Sse {
-            push_sse_and_count_drop(gateway, state, &err);
-            write_mcp_short_circuit(session, 202, Bytes::new()).await?;
+        if transport_mode == TransportMode::Sse {
+            if let Some(state) = ctx.mcp_ctx() {
+                push_sse_and_count_drop(gateway, state, &err);
+            }
+            write_mcp_short_circuit(session, ctx, 202, Bytes::new()).await?;
         } else {
             let err_body = serde_json::to_vec(&err).unwrap_or_default();
-            write_mcp_short_circuit(session, 200, err_body).await?;
+            write_mcp_short_circuit(session, ctx, 200, err_body).await?;
         }
         Ok(true)
     }

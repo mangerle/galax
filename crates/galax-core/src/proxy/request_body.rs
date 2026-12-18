@@ -5,7 +5,7 @@
 //! HTTP 转发按下游分块流式驱动，MCP 因子在解析 JSON-RPC 前必须拿到完整请求体，
 //! 因此在控制面预读阶段以单个 `end_of_stream=true` 块驱动同一条插件链。
 //! 将执行与短路/Fail-Closed 响应写回收敛到本模块，保证两种协议共享完全一致的
-//! 插件错误策略、指标记账与 CORS 头装饰，避免 MCP 路由静默跳过安全插件。
+//! 插件错误策略、指标记账与本地响应插件装饰，避免 MCP 路由静默跳过安全插件。
 //!
 //! 协议分发层通过 [`ProxyCtx::mark_request_body_filters_applied`] 标记预执行结果：
 //! MCP `tools/call` 进入转发阶段后不再对转换后的上游请求体重复执行插件链，
@@ -21,9 +21,11 @@ use super::plugin_runner::{
     RequestPluginOutcome, RequestPluginShortCircuit, run_request_body_filters,
 };
 use super::proxy_err;
-use super::short_circuit::{record_plugin_short_circuit, record_short_circuit};
+use super::short_circuit::{
+    record_plugin_short_circuit, record_short_circuit, respond_decorated_short_circuit,
+};
 use crate::ProxyCtx;
-use crate::error::{GatewayErrorResponse, respond_short_circuit};
+use crate::error::GatewayErrorResponse;
 
 /// 执行 `request_body_filter` 插件链并统一处理短路/Fail-Closed 结果。
 ///
@@ -92,14 +94,12 @@ async fn respond_request_body_short_circuit(
         Some(plugin.name()),
         short_circuit.reason,
     );
-    let headers = ctx
-        .route_executor()
-        .decorate_short_circuit_headers(short_circuit.headers);
-    respond_short_circuit(
+    respond_decorated_short_circuit(
         session,
+        ctx,
         short_circuit.status,
         short_circuit.body,
-        headers.as_deref(),
+        short_circuit.headers.as_deref(),
     )
     .await?;
     record_plugin_short_circuit(ctx, session, plugin.as_ref(), short_circuit.status);
@@ -147,8 +147,7 @@ async fn respond_request_body_failure(
     );
     let error_body =
         GatewayErrorResponse::new_json(None, "Internal Server Error", "网关内部插件请求体处理失败");
-    let headers = ctx.route_executor().decorate_short_circuit_headers(None);
-    respond_short_circuit(session, 500, error_body, headers.as_deref()).await?;
+    respond_decorated_short_circuit(session, ctx, 500, error_body, None).await?;
     record_short_circuit(ctx, session, plugin.name(), 500);
     *body = None;
     Err(pingora::Error::new(pingora::ErrorType::ReadError))

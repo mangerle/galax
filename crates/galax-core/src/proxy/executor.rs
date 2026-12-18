@@ -82,18 +82,6 @@ impl RouteExecutor {
         }
     }
 
-    /// 短路响应头装饰（例如 MCP 路由自动附加 CORS 头）。
-    #[inline]
-    pub(crate) fn decorate_short_circuit_headers(
-        self,
-        headers: Option<galax_plugin::ShortCircuitHeaders>,
-    ) -> Option<galax_plugin::ShortCircuitHeaders> {
-        match self {
-            Self::Http | Self::Static => headers,
-            Self::Mcp => Some(crate::mcp::control::mcp_cors_headers(headers.as_deref())),
-        }
-    }
-
     /// 下游请求体流式过滤阶段。
     pub(crate) async fn request_body_filter(
         self,

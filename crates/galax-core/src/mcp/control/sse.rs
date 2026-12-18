@@ -5,6 +5,7 @@ use super::{
 use crate::ProxyCtx;
 use crate::mcp::SseSessionGuard;
 use crate::proxy::metrics_labels::record_request;
+use crate::proxy::plugin_runner::run_local_response_filters;
 use bytes::Bytes;
 use galax_mcp::{SseEndpointMode, SseEvent};
 use pingora::Result;
@@ -14,6 +15,7 @@ use std::time::{Duration, Instant};
 /// 发送 SSE 长连接响应头并在首次建连时下发 `endpoint` 控制事件。
 async fn write_sse_stream_handshake(
     session: &mut Session,
+    ctx: &mut ProxyCtx,
     prefix: &str,
     mode: SseEndpointMode,
     service_name: Option<&str>,
@@ -26,9 +28,15 @@ async fn write_sse_stream_handshake(
     header.insert_header("Cache-Control", "no-cache")?;
     header.insert_header("Connection", "keep-alive")?;
     header.insert_header("X-Accel-Buffering", "no")?;
-    // 跨域 SSE 客户端要求响应带 ACAO，否则浏览器拦截事件流
-    header.insert_header("Access-Control-Allow-Origin", "*")?;
-    header.insert_header("Vary", "Origin")?;
+    // 跨域头完全由路由挂载的 Cors 等本地响应插件决定，不再硬编码通配符 `*`
+    let ProxyCtx {
+        matched_entry,
+        plugin,
+        ..
+    } = ctx;
+    if let Some(matched) = matched_entry.as_ref() {
+        run_local_response_filters(session, &mut header, &matched.payload.plugins, plugin)?;
+    }
     session
         .write_response_header(Box::new(header), false)
         .await?;
@@ -101,6 +109,7 @@ impl McpControlPlane {
 
         write_sse_stream_handshake(
             session,
+            ctx,
             mcp.path_prefix(),
             mcp.sse_endpoint_mode(),
             service_name.as_deref(),

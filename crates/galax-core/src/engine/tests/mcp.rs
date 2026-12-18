@@ -116,6 +116,107 @@ async fn test_mcp_route_executes_request_body_plugins() {
 }
 
 #[tokio::test]
+async fn test_mcp_control_responses_use_route_cors_policy() {
+    use galax_plugin::UpstreamInfo;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut config = RuntimeConfig::default();
+    config.mcp.path_prefix = "/mcp-servers".to_string();
+    config.mcp.plugins = vec![PluginDefinition {
+        name: "Cors".to_string(),
+        order: 1,
+        args: Some(serde_json::json!({
+            "allow_origins": ["https://allowed.example"],
+            "allow_methods": ["POST", "OPTIONS"],
+            "allow_headers": ["content-type", "accept", "mcp-session-id"]
+        })),
+    }];
+    config.mcp_services.push(McpServiceConfig {
+        id: "petstore".to_string(),
+        description: None,
+        enabled: true,
+        base_path: None,
+        upstream: Some("http://petstore-backend:8080".to_string()),
+        openapi: OpenapiConfig {
+            source: OpenapiLocation::Inline {
+                content: "{}".to_string(),
+            },
+            include: vec![],
+            exclude: vec![],
+        },
+    });
+    let gateway = Gateway::new(config, TimeoutConfig::default(), None).expect("构造网关");
+    gateway.mark_ready();
+    let engine = gateway.proxy_engine();
+
+    async fn send(
+        engine: &crate::engine::ProxyEngine,
+        request: &str,
+    ) -> (pingora::Result<bool>, crate::ProxyCtx, String) {
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let stream: pingora::protocols::Stream = Box::new(server);
+        let mut session = pingora::proxy::Session::new_h1(stream);
+        client
+            .write_all(request.as_bytes())
+            .await
+            .expect("写入 MCP 测试请求失败");
+        session.read_request().await.expect("读取测试请求失败");
+        let mut ctx = crate::ProxyCtx::default();
+        let result = engine.handle_request_filter(&mut session, &mut ctx).await;
+        drop(session);
+        let mut response = Vec::new();
+        client
+            .read_to_end(&mut response)
+            .await
+            .expect("读取 MCP 响应失败");
+        (result, ctx, String::from_utf8_lossy(&response).to_string())
+    }
+
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+    let allowed_request = format!(
+        "POST /mcp-servers/petstore HTTP/1.1\r\nHost: test.local\r\nOrigin: https://allowed.example\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let (result, ctx, response) = send(&engine, &allowed_request).await;
+    assert!(result.expect("允许来源请求不应返回内部错误"));
+    assert_eq!(ctx.plugin.upstream_status(), Some(200));
+    let lower = response.to_ascii_lowercase();
+    assert!(
+        lower.contains("access-control-allow-origin: https://allowed.example"),
+        "MCP 响应必须遵循路由 CORS 白名单，实际响应: {response}"
+    );
+    assert!(
+        !lower.contains("access-control-allow-origin: *"),
+        "MCP 响应不得硬编码通配符跨域头"
+    );
+
+    let denied_request = format!(
+        "POST /mcp-servers/petstore HTTP/1.1\r\nHost: test.local\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let (_, _, denied_response) = send(&engine, &denied_request).await;
+    assert!(
+        !denied_response
+            .to_ascii_lowercase()
+            .contains("access-control-allow-origin"),
+        "非白名单来源不得获得跨域许可，实际响应: {denied_response}"
+    );
+
+    let preflight = "OPTIONS /mcp-servers/petstore HTTP/1.1\r\nHost: test.local\r\nOrigin: https://allowed.example\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: content-type\r\nConnection: close\r\n\r\n";
+    let (result, _, preflight_response) = send(&engine, preflight).await;
+    assert!(result.expect("预检请求不应返回内部错误"));
+    let lower = preflight_response.to_ascii_lowercase();
+    assert!(
+        lower.starts_with("http/1.1 204"),
+        "CORS 预检应由 Cors 插件短路为 204"
+    );
+    assert!(lower.contains("access-control-allow-origin: https://allowed.example"));
+    assert!(lower.contains("access-control-allow-methods: post, options"));
+}
+
+#[tokio::test]
 async fn test_service_change_refreshes_mcp_upstream_transport_snapshot() {
     let mut config = RuntimeConfig::default();
     config.services.insert(
