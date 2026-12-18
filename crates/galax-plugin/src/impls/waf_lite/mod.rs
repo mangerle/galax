@@ -17,7 +17,8 @@ use scanner::{CompiledWafRules, DecodeMode};
 /// 拦截日志回显片段的最大字节长度，防止超长载荷打爆日志存储。
 const MAX_LOG_SNIPPET_BYTES: usize = 128;
 /// 请求体大于该阈值时将多轮解码与门控正则扫描卸载到 `spawn_blocking`，避免阻塞 Tokio Worker。
-const WAF_BODY_OFFLOAD_THRESHOLD: usize = 8 * 1024;
+/// 下调至 1 KiB：含编码/转义的正则与多轮扫描 CPU 开销明显，避免中等请求体占据异步事件循环。
+const WAF_BODY_OFFLOAD_THRESHOLD: usize = 1024;
 
 /// 按 UTF-8 字符边界安全截断日志片段，防止超长载荷写满日志。
 fn redact_for_log(value: &str) -> Cow<'_, str> {

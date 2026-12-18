@@ -142,8 +142,11 @@ impl CompiledWafRules {
                     return Some(rule);
                 }
                 let first_bs = summary.first_backslash?;
-                let mut buf = Vec::new();
-                if decode_json_escapes_from(bytes, first_bs, &mut buf) {
+                // 先无分配扫描确认存在可解码转义并计算精确输出长度，避免仅含非法反斜杠时
+                // 分配整包缓冲或二次扫描；存在可解码转义时按精确容量一次性构造。
+                let (first_decodable, decoded_len) = scan_json_escapes(bytes, first_bs)?;
+                let mut buf = Vec::with_capacity(decoded_len);
+                if decode_json_escapes_from(bytes, first_decodable, &mut buf) {
                     return self.inspect_bytes(&buf);
                 }
                 None
@@ -166,6 +169,7 @@ impl CompiledWafRules {
                     return Some(rule);
                 }
 
+                // 多轮解码复用两块缓冲，避免每轮新建 Vec 分配。
                 let mut buf_b = Vec::new();
                 for _ in 1..MAX_DECODE_ROUNDS {
                     if !percent_decode_bytes_into(&buf_a, decode_plus, &mut buf_b) {
@@ -341,10 +345,42 @@ fn scan_fast<const TRACK_URL: bool>(bytes: &[u8]) -> ScanSummary {
     summary
 }
 
+/// 无分配预扫描 JSON 转义：返回首个可解码转义偏移与解码后的精确字节长度。
+///
+/// 仅当存在可实际缩减长度或改变内容的合法转义（`/` `"` `\` `n` `r` `t` `\u00XX`）
+/// 时才返回 `Some`，从而避免对普通非法反斜杠分配整包缓冲。
+fn scan_json_escapes(bytes: &[u8], first_bs: usize) -> Option<(usize, usize)> {
+    let mut i = first_bs;
+    let mut savings = 0usize;
+    let mut first_decodable = None;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            let advance: Option<usize> = match bytes[i + 1] {
+                b'/' | b'"' | b'\\' | b'n' | b'r' | b't' => Some(2),
+                b'u' if i + 5 < bytes.len() && bytes[i + 2] == b'0' && bytes[i + 3] == b'0' => {
+                    match (hex_val(bytes[i + 4]), hex_val(bytes[i + 5])) {
+                        (Some(_), Some(_)) => Some(6),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some(advance) = advance {
+                first_decodable.get_or_insert(i);
+                savings = savings.saturating_add(advance.saturating_sub(1));
+                i += advance;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    first_decodable.map(|first| (first, bytes.len().saturating_sub(savings)))
+}
+
 /// 从单遍扫描已知的首个 `\` 偏移 `first_bs` 起解码 JSON 转义逃逸，消除重复的 `position('\\')` 扫描。
 fn decode_json_escapes_from(bytes: &[u8], first_bs: usize, out: &mut Vec<u8>) -> bool {
     out.clear();
-    out.reserve(bytes.len());
+    out.reserve(bytes.len().saturating_sub(first_bs));
     out.extend_from_slice(&bytes[..first_bs]);
 
     let mut changed = false;
