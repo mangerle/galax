@@ -34,6 +34,15 @@
     "src/views/route/components/routeFormState.ts",
     "src/views/discovery/components/discoveryFormTypes.ts",
     "src/utils/runtimeErrors.ts",
-    "src/utils/queryParams.ts"
+    "src/utils/queryParams.ts",
+    "src/utils/pluginTitle.ts",
+    "src/utils/tableOptions.ts",
+    "src/utils/sensitiveMask.ts",
+    "src/utils/routeSummary.ts",
+    "src/utils/serviceSummary.ts",
+    "src/utils/certificateValidity.ts",
+    "src/utils/mcpSource.ts",
+    "src/composables/useDetailDrawer.ts",
+    "src/types/console.ts"
   ]
 }

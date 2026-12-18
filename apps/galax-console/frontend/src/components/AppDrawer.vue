@@ -45,13 +45,14 @@
 import { computed, onBeforeUnmount, onMounted, useSlots } from 'vue';
 import { Modal } from 'ant-design-vue';
 
-/** 抽屉宽度档位：sm 用于紧凑表单，md 为标准编辑抽屉，lg 用于复杂规则配置。 */
-export type DrawerSize = 'sm' | 'md' | 'lg';
+/** 抽屉宽度档位：sm 用于紧凑表单，md 为标准编辑抽屉，lg 用于复杂规则配置与常规详情，xl 用于含嵌套表格的重型详情。 */
+export type DrawerSize = 'sm' | 'md' | 'lg' | 'xl';
 
 const DRAWER_WIDTH_MAP: Record<DrawerSize, number> = {
   sm: 480,
   md: 640,
   lg: 760,
+  xl: 880,
 };
 
 const props = withDefaults(

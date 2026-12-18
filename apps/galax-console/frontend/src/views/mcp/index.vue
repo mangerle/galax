@@ -2,7 +2,12 @@
   <div>
     <PageHeader title="MCP 管理">
       <template #extra>
-        <a-button type="primary" @click="showAddDrawer">添加 MCP 服务</a-button>
+        <ActionIconButton
+          type="primary"
+          :icon="PlusOutlined"
+          tooltip="添加 MCP 服务"
+          @click="showAddDrawer"
+        />
       </template>
     </PageHeader>
 
@@ -70,7 +75,7 @@
         :columns="columns"
         rowKey="id"
         size="middle"
-        :scroll="{ x: 960 }"
+        table-layout="fixed"
         bordered
         :pagination="pagination"
       >
@@ -83,17 +88,31 @@
         />
       </template>
 
-      <template #bodyCell="{ column, record }">
-        <template v-if="column.key === 'id'">
-          <a-button
-            type="link"
-            size="small"
-            class="service-link mono-text"
+      <template #bodyCell="{ column, record, index }">
+        <template v-if="column.key === 'seq'">
+          <span class="numeric-text">{{ resolveRowNumber(pagination, index) }}</span>
+        </template>
+        <template v-else-if="column.key === 'id'">
+          <button
+            type="button"
+            class="cell-link mono-text"
             :title="record.id"
-            @click="goDetail(record.id)"
+            @click="openDetail(record as McpServiceSummary)"
           >
             {{ record.id }}
-          </a-button>
+          </button>
+        </template>
+
+        <template v-else-if="column.key === 'health'">
+          <a-tooltip :title="record.healthy ? '服务健康检查正常' : record.errorMsg || '服务当前不健康'">
+            <StatusTag :tone="record.healthy ? 'success' : 'danger'" dot>
+              {{ record.healthy ? '健康' : '异常' }}
+            </StatusTag>
+          </a-tooltip>
+        </template>
+
+        <template v-else-if="column.key === 'toolCount'">
+          <span class="numeric-text">{{ record.toolCount ?? 0 }}</span>
         </template>
 
         <template v-else-if="column.key === 'enabled'">
@@ -111,14 +130,11 @@
         </template>
 
         <template v-else-if="column.key === 'source'">
-          <EllipsisText :text="formatSource(record.openapi?.source)" />
+          <EllipsisText :text="formatOpenapiSource(record.openapi?.source)" mono />
         </template>
 
         <template v-else-if="column.key === 'action'">
           <a-space size="small">
-            <a-button type="link" size="small" class="action-link" @click="goDetail(record.id)">
-              详情
-            </a-button>
             <a-button
               type="link"
               size="small"
@@ -141,6 +157,12 @@
       </a-table>
     </template>
 
+    <McpDetailDrawer
+      :open="detailOpen"
+      :service="detailRecord"
+      @close="closeDetail"
+    />
+
     <McpFormDrawer
       :open="drawerVisible"
       :mode="drawerMode"
@@ -153,32 +175,36 @@
 </template>
 
 <script setup lang="ts">
+import { PlusOutlined } from '@ant-design/icons-vue';
 import { computed, onMounted, ref } from 'vue';
-import { useRouter } from 'vue-router';
 import { message } from 'ant-design-vue';
 import { mcpApi } from '../../api/console';
 import { getErrorMessage } from '../../utils/request';
+import { formatOpenapiSource } from '../../utils/mcpSource';
+import { TABLE_SEQ_COLUMN, resolveRowNumber } from '../../utils/tableOptions';
 import { useConfigStatusStore } from '../../stores/configStatus';
 import type {
   McpServicePayload,
   McpServiceSummary,
-  OpenapiLocation,
 } from '../../types/console';
 import { readQueryBoolean, readQueryString } from '../../utils/queryParams';
+import { useDetailDrawer } from '../../composables/useDetailDrawer';
 import { useSyncedListFilter } from '../../composables/useSyncedListFilter';
 import { useMutationFeedback } from '../../composables/useMutationFeedback';
 import { useResourceList } from '../../composables/useResourceList';
+import McpDetailDrawer from './components/McpDetailDrawer.vue';
 import McpFormDrawer from './components/McpFormDrawer.vue';
+import ActionIconButton from '../../components/ActionIconButton.vue';
 import PageHeader from '../../components/PageHeader.vue';
 import FilterBar from '../../components/FilterBar.vue';
 import LoadFailure from '../../components/LoadFailure.vue';
 import EllipsisText from '../../components/EllipsisText.vue';
 import ListSummaryBar from '../../components/ListSummaryBar.vue';
 import NoOnlineNodeState from '../../components/NoOnlineNodeState.vue';
+import StatusTag from '../../components/StatusTag.vue';
 import TableEmptyState from '../../components/TableEmptyState.vue';
 import TableSkeleton from '../../components/TableSkeleton.vue';
 
-const router = useRouter();
 const configStatusStore = useConfigStatusStore();
 
 interface McpListFilter {
@@ -229,13 +255,18 @@ const togglingIds = ref<Set<string>>(new Set());
 const drawerVisible = ref(false);
 const drawerMode = ref<'create' | 'edit'>('create');
 const editingRecord = ref<McpServiceSummary | null>(null);
+const { detailOpen, detailRecord, openDetail, closeDetail } =
+  useDetailDrawer<McpServiceSummary>();
 
 const columns = [
-  { title: '服务 ID', dataIndex: 'id', key: 'id', width: 220, ellipsis: true },
-  { title: '上游服务', dataIndex: 'upstream', key: 'upstream', width: 220, ellipsis: true },
-  { title: '规范来源', key: 'source', ellipsis: true },
-  { title: '启用', dataIndex: 'enabled', key: 'enabled', width: 100, align: 'center' },
-  { title: '操作', key: 'action', width: 220, align: 'center', fixed: 'right' },
+  { ...TABLE_SEQ_COLUMN },
+  { title: '服务 ID', dataIndex: 'id', key: 'id', width: '18%', ellipsis: true },
+  { title: '健康', key: 'health', width: '10%' },
+  { title: '上游服务', dataIndex: 'upstream', key: 'upstream', width: '16%', ellipsis: true },
+  { title: '规范来源', key: 'source', width: '19%', ellipsis: true },
+  { title: '工具数', dataIndex: 'toolCount', key: 'toolCount', width: '9%', align: 'right' },
+  { title: '启用', dataIndex: 'enabled', key: 'enabled', width: '9%', align: 'center' },
+  { title: '操作', key: 'action', width: '13%' },
 ];
 
 const activeFilters = computed(() => {
@@ -274,13 +305,6 @@ const filteredDataSource = computed(() => {
     return true;
   });
 });
-
-function formatSource(source?: OpenapiLocation): string {
-  if (!source) return '-';
-  if (source.type === 'local') return `本地: ${source.path}`;
-  if (source.type === 'remote') return `远程: ${source.url}`;
-  return `内联文本 (${source.content.length} 字符)`;
-}
 
 function buildPayloadFromRecord(
   record: McpServiceSummary,
@@ -363,24 +387,7 @@ async function handleDelete(id: string): Promise<void> {
   });
 }
 
-const goDetail = (id: string) => {
-  router.push({ path: '/mcp/detail', query: { id } });
-};
-
 onMounted(() => {
   void fetchMcpServices();
 });
 </script>
-
-<style scoped>
-.service-link {
-  display: inline-block;
-  max-width: 100%;
-  padding: 0;
-  overflow: hidden;
-  font-weight: 600;
-  text-overflow: ellipsis;
-  vertical-align: bottom;
-  white-space: nowrap;
-}
-</style>

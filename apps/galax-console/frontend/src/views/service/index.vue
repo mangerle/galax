@@ -55,7 +55,7 @@
         :columns="columns"
         :pagination="pagination"
         row-key="name"
-        :scroll="{ x: 1000 }"
+        table-layout="fixed"
         size="middle"
         bordered
       >
@@ -68,49 +68,19 @@
         />
       </template>
 
-      <template #expandedRowRender="{ record }">
-        <div class="nested-table-panel">
-          <h5 class="nested-table-title">服务实例列表</h5>
-          <a-table
-            :dataSource="record.instances || []"
-            :columns="instanceColumns"
-            :pagination="false"
-            :scroll="{ x: 800 }"
-            size="small"
-            bordered
+      <template #bodyCell="{ column, record, index }">
+        <template v-if="column.key === 'seq'">
+          <span class="numeric-text">{{ resolveRowNumber(pagination, index) }}</span>
+        </template>
+        <template v-else-if="column.key === 'name'">
+          <button
+            type="button"
+            class="cell-link mono-text"
+            :title="record.name"
+            @click="openDetail(record as ServiceSummary)"
           >
-            <template #bodyCell="{ column, record: instRecord }">
-              <template v-if="column.key === 'ip'">
-                <span class="mono-text">{{ instRecord.ip }}</span>
-              </template>
-              <template v-else-if="column.key === 'port' || column.key === 'weight'">
-                <span class="numeric-text">{{ instRecord[column.key] }}</span>
-              </template>
-              <template v-else-if="column.key === 'healthy'">
-                <StatusTag v-if="instRecord.healthy" tone="success" dot>Healthy</StatusTag>
-                <StatusTag v-else tone="danger" dot>Unhealthy</StatusTag>
-              </template>
-              <template v-else-if="column.key === 'metadata'">
-                <a-space v-if="instRecord.metadata && Object.keys(instRecord.metadata).length" wrap>
-                  <StatusTag
-                    v-for="(v, k) in instRecord.metadata"
-                    :key="k"
-                    tone="info"
-                    class="mono-text"
-                  >
-                    {{ k }}: {{ v }}
-                  </StatusTag>
-                </a-space>
-                <span v-else class="muted-text">-</span>
-              </template>
-            </template>
-          </a-table>
-        </div>
-      </template>
-
-      <template #bodyCell="{ column, record }">
-        <template v-if="column.key === 'name'">
-          <EllipsisText :text="record.name" mono />
+            {{ record.name }}
+          </button>
         </template>
         <template v-else-if="column.key === 'port'">
           <span class="numeric-text">{{ record.port ?? '-' }}</span>
@@ -121,28 +91,49 @@
           </StatusTag>
         </template>
         <template v-else-if="column.key === 'lb_policy'">
-          <a-badge status="processing" class="mono-badge">
-            {{ record.lb_policy || 'round_robin' }}
-          </a-badge>
+          <EllipsisText :text="record.lb_policy || 'round_robin'" mono />
         </template>
         <template v-else-if="column.key === 'protocol'">
-          <StatusTag :tone="record.tls ? 'violet' : 'primary'">
-            {{ (record.protocol || 'http').toUpperCase() }}{{ record.tls ? ' (TLS)' : ' (明文)' }}
+          <StatusTag
+            :tone="record.tls ? 'violet' : 'primary'"
+            truncate
+            :title="serviceProtocolLabel(record as ServiceSummary)"
+          >
+            {{ serviceProtocolLabel(record as ServiceSummary) }}
+          </StatusTag>
+        </template>
+        <template v-else-if="column.key === 'health'">
+          <StatusTag
+            :tone="instanceHealth(record).tone"
+            :dot="instanceHealth(record).tone !== 'neutral'"
+          >
+            {{ instanceHealth(record).text }}
           </StatusTag>
         </template>
         <template v-else-if="column.key === 'action'">
-          <a-button
-            type="link"
-            size="small"
-            class="action-link"
-            @click="showEditDrawer(record as ServiceSummary)"
-          >
-            编辑
-          </a-button>
+          <a-space size="small">
+            <a-button
+              type="link"
+              size="small"
+              class="action-link"
+              @click="showEditDrawer(record as ServiceSummary)"
+            >
+              编辑
+            </a-button>
+          </a-space>
         </template>
       </template>
       </a-table>
     </template>
+
+    <AppDrawer
+      :open="detailOpen"
+      :title="detailTitle"
+      size="xl"
+      @close="closeDetail"
+    >
+      <ServiceDetailPanel v-if="detailRecord" :record="detailRecord" />
+    </AppDrawer>
 
     <ServiceConfigDrawer
       :open="drawerVisible"
@@ -158,9 +149,14 @@ import { computed, onMounted, ref } from 'vue';
 import { serviceApi } from '../../api/console';
 import type { ServiceSummary } from '../../types/console';
 import { readQueryOptionalString, readQueryString } from '../../utils/queryParams';
+import { summarizeInstanceHealth, type InstanceHealthSummary } from '../../utils/serviceSummary';
+import { TABLE_SEQ_COLUMN, resolveRowNumber } from '../../utils/tableOptions';
+import { useDetailDrawer } from '../../composables/useDetailDrawer';
 import { useSyncedListFilter } from '../../composables/useSyncedListFilter';
 import { useResourceList } from '../../composables/useResourceList';
 import ServiceConfigDrawer from './components/ServiceConfigDrawer.vue';
+import ServiceDetailPanel from './components/ServiceDetailPanel.vue';
+import AppDrawer from '../../components/AppDrawer.vue';
 import PageHeader from '../../components/PageHeader.vue';
 import FilterBar from '../../components/FilterBar.vue';
 import LoadFailure from '../../components/LoadFailure.vue';
@@ -219,25 +215,30 @@ const typeOptions = [
 ];
 
 const columns = [
-  { title: '服务名称', dataIndex: 'name', key: 'name', width: 260, ellipsis: true },
-  { title: '服务类型', dataIndex: 'serviceType', key: 'serviceType', width: 150 },
-  { title: '服务端口', dataIndex: 'port', key: 'port', width: 100, align: 'right' },
-  { title: '负载均衡算法', dataIndex: 'lb_policy', key: 'lb_policy', width: 200 },
-  { title: '兜底路由协议', dataIndex: 'protocol', key: 'protocol', width: 180 },
-  { title: '操作', key: 'action', width: 150, align: 'center', fixed: 'right' },
+  { ...TABLE_SEQ_COLUMN },
+  { title: '服务名称', dataIndex: 'name', key: 'name', width: '21%', ellipsis: true },
+  { title: '服务类型', dataIndex: 'serviceType', key: 'serviceType', width: '11%' },
+  { title: '服务端口', dataIndex: 'port', key: 'port', width: '10%', align: 'right' },
+  { title: '负载均衡算法', dataIndex: 'lb_policy', key: 'lb_policy', width: '15%', ellipsis: true },
+  { title: '兜底协议', key: 'protocol', width: '14%' },
+  { title: '实例健康', key: 'health', width: '14%' },
+  { title: '操作', key: 'action', width: '9%' },
 ];
 
-const instanceColumns = [
-  { title: '实例 IP', dataIndex: 'ip', key: 'ip' },
-  { title: '端口', dataIndex: 'port', key: 'port', width: 90, align: 'right' },
-  { title: '权重', dataIndex: 'weight', key: 'weight', width: 90, align: 'right' },
-  { title: '健康状态', dataIndex: 'healthy', key: 'healthy', width: 110 },
-  { title: '协议', dataIndex: 'protocol', key: 'protocol', width: 100 },
-  { title: '元数据', dataIndex: 'metadata', key: 'metadata' },
-];
+function serviceProtocolLabel(record: ServiceSummary): string {
+  return `${(record.protocol || 'http').toUpperCase()}${record.tls ? ' (TLS)' : ''}`;
+}
 
 const drawerVisible = ref(false);
 const editingService = ref<ServiceSummary | null>(null);
+const { detailOpen, detailRecord, openDetail, closeDetail } = useDetailDrawer<ServiceSummary>();
+const detailTitle = computed(() =>
+  detailRecord.value ? `服务详情：${detailRecord.value.name}` : '服务详情'
+);
+
+function instanceHealth(record: ServiceSummary): InstanceHealthSummary {
+  return summarizeInstanceHealth(record.instances);
+}
 
 const activeFilters = computed(() => {
   const filter = appliedFilter.value;

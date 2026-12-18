@@ -2,10 +2,42 @@
   <div>
     <PageHeader title="证书管理">
       <template #extra>
-        <a-button type="primary" @click="showCreateDrawer">创建证书</a-button>
-        <RefreshButton :loading="loading" @click="fetchCerts" />
+        <ActionIconButton
+          type="primary"
+          :icon="PlusOutlined"
+          tooltip="创建证书"
+          @click="showCreateDrawer"
+        />
       </template>
     </PageHeader>
+
+    <FilterBar
+      :show-search="false"
+      :refresh-loading="loading"
+      @reset="handleReset"
+      @refresh="fetchCerts"
+    >
+      <a-form :model="filterState" layout="inline" @submit.prevent="applyFilter">
+        <a-form-item label="证书名称">
+          <a-input
+            v-model:value="filterState.name"
+            placeholder="搜索证书名称"
+            allow-clear
+            @change="scheduleApply"
+            @pressEnter="applyFilter"
+          />
+        </a-form-item>
+        <a-form-item label="关联域名">
+          <a-input
+            v-model:value="filterState.domain"
+            placeholder="搜索关联域名"
+            allow-clear
+            @change="scheduleApply"
+            @pressEnter="applyFilter"
+          />
+        </a-form-item>
+      </a-form>
+    </FilterBar>
 
     <LoadFailure v-if="loadError" :message="loadError" @retry="fetchCerts" />
     <TableSkeleton
@@ -14,38 +46,66 @@
       :rows="5"
     />
     <template v-else>
-      <ListSummaryBar :count="dataSource.length" />
+      <ListSummaryBar
+        :count="filteredDataSource.length"
+        :filters="activeFilters"
+        @remove="handleRemoveFilter"
+        @clear="handleReset"
+      />
       <a-table
         :loading="loading"
-        :dataSource="dataSource"
+        :dataSource="filteredDataSource"
         :columns="columns"
         rowKey="id"
         size="middle"
-        :scroll="{ x: 980 }"
+        table-layout="fixed"
         :pagination="pagination"
         bordered
       >
       <template #emptyText>
         <TableEmptyState
-          title="暂无 TLS 证书"
-          description="创建证书并填写 PEM 公钥与私钥后，可在域名管理中绑定使用。"
-          action-text="创建证书"
-          @action="showCreateDrawer"
+          :title="emptyTitle"
+          :description="emptyDescription"
+          :action-text="activeFilters.length > 0 ? '重置筛选' : '创建证书'"
+          @action="handleEmptyAction"
         />
       </template>
 
-      <template #bodyCell="{ column, record }">
-        <template v-if="column.key === 'id'">
-          <div class="copy-cell">
-            <EllipsisText :text="record.id" mono />
+      <template #bodyCell="{ column, record, index }">
+        <template v-if="column.key === 'seq'">
+          <span class="numeric-text">{{ resolveRowNumber(pagination, index) }}</span>
+        </template>
+        <template v-else-if="column.key === 'id'">
+          <div class="cell-inline">
+            <button
+              type="button"
+              class="cell-link mono-text"
+              :title="record.id"
+              @click="openDetail(record as CertificateSummary)"
+            >
+              {{ record.id }}
+            </button>
             <CopyButton :text="record.id" icon-only label="复制证书 ID" />
           </div>
         </template>
         <template v-else-if="column.key === 'domains'">
-          <EllipsisText :text="record.domains" />
+          <EllipsisText :text="record.domains.join(', ')" mono fallback="-" />
         </template>
-        <template v-else-if="column.key === 'validityStart' || column.key === 'validityEnd'">
-          <span class="numeric-text">{{ record[column.key] || '-' }}</span>
+        <template v-else-if="column.key === 'validityStart'">
+          <EllipsisText :text="certificateValidity(record).startText" mono />
+        </template>
+        <template v-else-if="column.key === 'validityEnd'">
+          <EllipsisText :text="certificateValidity(record).endText" mono />
+        </template>
+        <template v-else-if="column.key === 'status'">
+          <StatusTag
+            :tone="certificateValidity(record).tone"
+            :dot="certificateValidity(record).tone !== 'neutral'"
+            truncate
+            :title="certificateValidity(record).statusText"
+          >
+            {{ certificateValidity(record).statusText }}
+          </StatusTag>
         </template>
         <template v-else-if="column.key === 'action'">
           <a-space size="small">
@@ -65,6 +125,15 @@
       </template>
       </a-table>
     </template>
+
+    <AppDrawer
+      :open="detailOpen"
+      :title="detailTitle"
+      size="lg"
+      @close="closeDetail"
+    >
+      <CertificateDetailPanel v-if="detailRecord" :record="detailRecord" />
+    </AppDrawer>
 
     <AppDrawer
       :title="drawerState.isEdit ? '编辑证书' : '创建证书'"
@@ -132,39 +201,70 @@
 </template>
 
 <script lang="ts" setup>
+import { PlusOutlined } from '@ant-design/icons-vue';
 import { message } from 'ant-design-vue';
-import { onMounted, reactive, ref } from 'vue';
+import { computed, onMounted, reactive, ref } from 'vue';
 import AppDrawer from '../../components/AppDrawer.vue';
 import { useFormDirty } from '../../composables/useFormDirty';
 import { useMutationFeedback } from '../../composables/useMutationFeedback';
 import { useResourceList } from '../../composables/useResourceList';
-import { useTablePaginationQuery } from '../../composables/useTablePaginationQuery';
+import { useDetailDrawer } from '../../composables/useDetailDrawer';
+import { useSyncedListFilter } from '../../composables/useSyncedListFilter';
+import { readQueryString } from '../../utils/queryParams';
+import {
+  summarizeCertificateValidity,
+  type CertificateValiditySummary,
+} from '../../utils/certificateValidity';
+import { TABLE_SEQ_COLUMN, resolveRowNumber } from '../../utils/tableOptions';
 import { certificateApi } from '../../api/console';
 import type { CertificateSummary } from '../../types/console';
+import CertificateDetailPanel from './components/CertificateDetailPanel.vue';
+import ActionIconButton from '../../components/ActionIconButton.vue';
 import PageHeader from '../../components/PageHeader.vue';
-import RefreshButton from '../../components/RefreshButton.vue';
 import CopyButton from '../../components/CopyButton.vue';
+import FilterBar from '../../components/FilterBar.vue';
 import EllipsisText from '../../components/EllipsisText.vue';
 import ListSummaryBar from '../../components/ListSummaryBar.vue';
 import LoadFailure from '../../components/LoadFailure.vue';
 import TableEmptyState from '../../components/TableEmptyState.vue';
 import TableSkeleton from '../../components/TableSkeleton.vue';
 
-type CertificateRow = Omit<CertificateSummary, 'domains'> & { domains: string };
+interface CertificateListFilter {
+  name: string;
+  domain: string;
+}
 
-const { pagination } = useTablePaginationQuery();
+const {
+  draft: filterState,
+  applied: appliedFilter,
+  apply: applyFilter,
+  scheduleApply,
+  reset: handleReset,
+  patchApplied,
+  pagination,
+} = useSyncedListFilter<CertificateListFilter>({
+  initial: { name: '', domain: '' },
+  codec: {
+    decode: (query) => ({
+      name: readQueryString(query, 'name'),
+      domain: readQueryString(query, 'domain'),
+    }),
+    encode: (filter) => ({ name: filter.name, domain: filter.domain }),
+    keys: ['name', 'domain'],
+  },
+});
 
 const {
   loading,
   loadError,
   items: dataSource,
   load: fetchCerts,
-} = useResourceList<CertificateRow>({
+} = useResourceList<CertificateSummary>({
   fetchList: async () => {
     const list = (await certificateApi.list()) || [];
     return list.map((cert) => ({
       ...cert,
-      domains: Array.isArray(cert.domains) ? cert.domains.join(', ') : String(cert.domains || ''),
+      domains: Array.isArray(cert.domains) ? cert.domains : [],
       validityStart: cert.validityStart || '',
       validityEnd: cert.validityEnd || '',
     }));
@@ -174,13 +274,78 @@ const {
 
 const { submitting, runAction } = useMutationFeedback();
 
+const filteredDataSource = computed(() => {
+  const filter = appliedFilter.value;
+  const name = filter.name.trim().toLowerCase();
+  const domain = filter.domain.trim().toLowerCase();
+  return dataSource.value.filter((record) => {
+    if (name && !record.id.toLowerCase().includes(name)) {
+      return false;
+    }
+    if (domain && !record.domains.some((item) => item.toLowerCase().includes(domain))) {
+      return false;
+    }
+    return true;
+  });
+});
+
+const activeFilters = computed(() => {
+  const filter = appliedFilter.value;
+  const list: Array<{ id: string; label: string; value: string }> = [];
+  if (filter.name.trim()) {
+    list.push({ id: 'name', label: '证书名称', value: filter.name.trim() });
+  }
+  if (filter.domain.trim()) {
+    list.push({ id: 'domain', label: '关联域名', value: filter.domain.trim() });
+  }
+  return list;
+});
+
+const emptyTitle = computed(() =>
+  dataSource.value.length === 0 ? '暂无 TLS 证书' : '没有匹配的证书'
+);
+
+const emptyDescription = computed(() =>
+  dataSource.value.length === 0
+    ? '创建证书并填写 PEM 公钥与私钥后，可在域名管理中绑定使用。'
+    : '调整筛选条件后重试。'
+);
+
+function handleRemoveFilter(id: string): void {
+  if (id === 'name') {
+    patchApplied({ name: '' });
+  } else if (id === 'domain') {
+    patchApplied({ domain: '' });
+  }
+}
+
+function handleEmptyAction(): void {
+  if (activeFilters.value.length > 0) {
+    handleReset();
+  } else {
+    showCreateDrawer();
+  }
+}
+
 const columns = [
-  { title: '证书名称', dataIndex: 'id', key: 'id', width: 220, ellipsis: true },
-  { title: '关联域名', dataIndex: 'domains', key: 'domains' },
-  { title: '有效期开始', dataIndex: 'validityStart', key: 'validityStart', width: 180 },
-  { title: '有效期结束', dataIndex: 'validityEnd', key: 'validityEnd', width: 180 },
-  { title: '操作', key: 'action', width: 120, fixed: 'right' },
+  { ...TABLE_SEQ_COLUMN },
+  { title: '证书名称', dataIndex: 'id', key: 'id', width: '15%', ellipsis: true },
+  { title: '关联域名', key: 'domains', width: '19%', ellipsis: true },
+  { title: '有效期开始', key: 'validityStart', width: '17%', ellipsis: true },
+  { title: '有效期结束', key: 'validityEnd', width: '17%', ellipsis: true },
+  { title: '状态', key: 'status', width: '13%' },
+  { title: '操作', key: 'action', width: '13%' },
 ];
+
+const { detailOpen, detailRecord, openDetail, closeDetail } =
+  useDetailDrawer<CertificateSummary>();
+const detailTitle = computed(() =>
+  detailRecord.value ? `证书详情：${detailRecord.value.id}` : '证书详情'
+);
+
+function certificateValidity(record: CertificateSummary): CertificateValiditySummary {
+  return summarizeCertificateValidity(record.validityStart, record.validityEnd);
+}
 
 const drawerState = reactive({
   visible: false,
@@ -218,7 +383,7 @@ const showCreateDrawer = () => {
   resetBaseline();
 };
 
-const showEditDrawer = (record: CertificateRow) => {
+const showEditDrawer = (record: CertificateSummary) => {
   drawerState.visible = true;
   drawerState.isEdit = true;
   drawerState.editName = record.id;

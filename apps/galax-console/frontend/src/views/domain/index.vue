@@ -2,10 +2,42 @@
   <div>
     <PageHeader title="域名管理">
       <template #extra>
-        <a-button type="primary" @click="showCreateDrawer">创建域名</a-button>
-        <RefreshButton :loading="loading" @click="refreshAll" />
+        <ActionIconButton
+          type="primary"
+          :icon="PlusOutlined"
+          tooltip="创建域名"
+          @click="showCreateDrawer"
+        />
       </template>
     </PageHeader>
+
+    <FilterBar
+      :show-search="false"
+      :refresh-loading="loading"
+      @reset="handleReset"
+      @refresh="refreshAll"
+    >
+      <a-form :model="filterState" layout="inline" @submit.prevent="applyFilter">
+        <a-form-item label="关键字">
+          <a-input
+            v-model:value="filterState.keyword"
+            placeholder="搜索域名或证书 ID"
+            allow-clear
+            @change="scheduleApply"
+            @pressEnter="applyFilter"
+          />
+        </a-form-item>
+        <a-form-item label="HTTPS 模式">
+          <a-select
+            v-model:value="filterState.mode"
+            placeholder="全部模式"
+            allow-clear
+            :options="httpsModeOptions"
+            @change="applyFilter"
+          />
+        </a-form-item>
+      </a-form>
+    </FilterBar>
 
     <LoadFailure v-if="loadError" :message="loadError" @retry="refreshAll" />
     <TableSkeleton
@@ -14,43 +46,57 @@
       :rows="5"
     />
     <template v-else>
-      <ListSummaryBar :count="dataSource.length" />
+      <ListSummaryBar
+        :count="filteredDataSource.length"
+        :filters="activeFilters"
+        @remove="handleRemoveFilter"
+        @clear="handleReset"
+      />
       <a-table
         :loading="loading"
-        :dataSource="dataSource"
+        :dataSource="filteredDataSource"
         :columns="columns"
         rowKey="host"
         size="middle"
-        :scroll="{ x: 880 }"
+        table-layout="fixed"
         :pagination="pagination"
         bordered
       >
       <template #emptyText>
         <TableEmptyState
-          title="暂无域名配置"
-          description="创建域名并绑定证书后，可为网关开启 HTTPS 或强制 HTTPS 跳转。"
-          action-text="创建域名"
-          @action="showCreateDrawer"
+          :title="emptyTitle"
+          :description="emptyDescription"
+          :action-text="activeFilters.length > 0 ? '重置筛选' : '创建域名'"
+          @action="handleEmptyAction"
         />
       </template>
 
-      <template #bodyCell="{ column, record }">
-        <template v-if="column.key === 'host'">
+      <template #bodyCell="{ column, record, index }">
+        <template v-if="column.key === 'seq'">
+          <span class="numeric-text">{{ resolveRowNumber(pagination, index) }}</span>
+        </template>
+        <template v-else-if="column.key === 'host'">
           <div class="copy-cell">
             <EllipsisText :text="record.host" mono />
             <CopyButton :text="record.host" icon-only label="复制域名" />
           </div>
         </template>
         <template v-else-if="column.key === 'https_mode'">
-          <StatusTag v-if="record.https_mode === 'force'" tone="danger" dot>强制 HTTPS</StatusTag>
+          <StatusTag v-if="record.https_mode === 'force'" tone="danger" dot truncate>强制 HTTPS</StatusTag>
           <StatusTag v-else-if="record.https_mode === 'on'" tone="success" dot>HTTPS</StatusTag>
           <StatusTag v-else tone="primary">HTTP</StatusTag>
         </template>
         <template v-else-if="column.key === 'certStatus'">
-          <StatusTag v-if="record.https_mode !== 'off'" tone="success" dot>
-            已绑定: {{ record.certificate_id || '默认证书' }}
-          </StatusTag>
+          <StatusTag v-if="record.https_mode !== 'off'" tone="success" dot>已绑定</StatusTag>
           <StatusTag v-else tone="neutral">未绑定证书</StatusTag>
+        </template>
+        <template v-else-if="column.key === 'certName'">
+          <EllipsisText
+            v-if="record.https_mode !== 'off'"
+            :text="record.certificate_id || '默认证书'"
+            mono
+          />
+          <span v-else class="muted-text">-</span>
         </template>
         <template v-else-if="column.key === 'action'">
           <a-space size="small">
@@ -143,18 +189,22 @@
 </template>
 
 <script lang="ts" setup>
+import { PlusOutlined } from '@ant-design/icons-vue';
 import { message } from 'ant-design-vue';
-import { onMounted, reactive, ref } from 'vue';
+import { computed, onMounted, reactive, ref } from 'vue';
 import AppDrawer from '../../components/AppDrawer.vue';
 import { useFormDirty } from '../../composables/useFormDirty';
 import { useMutationFeedback } from '../../composables/useMutationFeedback';
 import { useResourceList } from '../../composables/useResourceList';
-import { useTablePaginationQuery } from '../../composables/useTablePaginationQuery';
+import { useSyncedListFilter } from '../../composables/useSyncedListFilter';
+import { readQueryOptionalString, readQueryString } from '../../utils/queryParams';
+import { TABLE_SEQ_COLUMN, resolveRowNumber } from '../../utils/tableOptions';
 import { certificateApi, domainApi } from '../../api/console';
 import type { DomainConfig } from '../../types/console';
+import ActionIconButton from '../../components/ActionIconButton.vue';
 import PageHeader from '../../components/PageHeader.vue';
-import RefreshButton from '../../components/RefreshButton.vue';
 import CopyButton from '../../components/CopyButton.vue';
+import FilterBar from '../../components/FilterBar.vue';
 import EllipsisText from '../../components/EllipsisText.vue';
 import ListSummaryBar from '../../components/ListSummaryBar.vue';
 import LoadFailure from '../../components/LoadFailure.vue';
@@ -162,7 +212,45 @@ import StatusTag from '../../components/StatusTag.vue';
 import TableEmptyState from '../../components/TableEmptyState.vue';
 import TableSkeleton from '../../components/TableSkeleton.vue';
 
-const { pagination } = useTablePaginationQuery();
+type HttpsModeFilter = 'off' | 'on' | 'force';
+
+interface DomainListFilter {
+  keyword: string;
+  mode: HttpsModeFilter | undefined;
+}
+
+const httpsModeOptions: Array<{ label: string; value: HttpsModeFilter }> = [
+  { label: 'HTTP', value: 'off' },
+  { label: 'HTTPS', value: 'on' },
+  { label: '强制 HTTPS', value: 'force' },
+];
+
+function normalizeHttpsMode(raw: string | undefined): HttpsModeFilter | undefined {
+  if (raw === 'off' || raw === 'on' || raw === 'force') {
+    return raw;
+  }
+  return undefined;
+}
+
+const {
+  draft: filterState,
+  applied: appliedFilter,
+  apply: applyFilter,
+  scheduleApply,
+  reset: handleReset,
+  patchApplied,
+  pagination,
+} = useSyncedListFilter<DomainListFilter>({
+  initial: { keyword: '', mode: undefined },
+  codec: {
+    decode: (query) => ({
+      keyword: readQueryString(query, 'keyword'),
+      mode: normalizeHttpsMode(readQueryOptionalString(query, 'mode')),
+    }),
+    encode: (filter) => ({ keyword: filter.keyword, mode: filter.mode }),
+    keys: ['keyword', 'mode'],
+  },
+});
 
 const {
   loading,
@@ -177,11 +265,78 @@ const {
 const { submitting, runAction } = useMutationFeedback();
 const certificateOptions = ref<{ label: string; value: string }[]>([]);
 
+const HTTPS_MODE_TEXT: Record<string, string> = {
+  'off': 'HTTP',
+  on: 'HTTPS',
+  force: '强制 HTTPS',
+};
+
+const filteredDataSource = computed(() => {
+  const filter = appliedFilter.value;
+  const query = filter.keyword.trim().toLowerCase();
+  return dataSource.value.filter((record) => {
+    if (filter.mode && record.https_mode !== filter.mode) {
+      return false;
+    }
+    if (query) {
+      const haystack = `${record.host} ${record.certificate_id || ''}`.toLowerCase();
+      if (!haystack.includes(query)) {
+        return false;
+      }
+    }
+    return true;
+  });
+});
+
+const activeFilters = computed(() => {
+  const filter = appliedFilter.value;
+  const list: Array<{ id: string; label: string; value: string }> = [];
+  if (filter.keyword.trim()) {
+    list.push({ id: 'keyword', label: '关键字', value: filter.keyword.trim() });
+  }
+  if (filter.mode) {
+    list.push({
+      id: 'mode',
+      label: 'HTTPS 模式',
+      value: HTTPS_MODE_TEXT[filter.mode] || filter.mode,
+    });
+  }
+  return list;
+});
+
+const emptyTitle = computed(() =>
+  dataSource.value.length === 0 ? '暂无域名配置' : '没有匹配的域名配置'
+);
+
+const emptyDescription = computed(() =>
+  dataSource.value.length === 0
+    ? '创建域名并绑定证书后，可为网关开启 HTTPS 或强制 HTTPS 跳转。'
+    : '调整筛选条件后重试。'
+);
+
+function handleRemoveFilter(id: string): void {
+  if (id === 'keyword') {
+    patchApplied({ keyword: '' });
+  } else if (id === 'mode') {
+    patchApplied({ mode: undefined });
+  }
+}
+
+function handleEmptyAction(): void {
+  if (activeFilters.value.length > 0) {
+    handleReset();
+  } else {
+    showCreateDrawer();
+  }
+}
+
 const columns = [
-  { title: '域名', dataIndex: 'host', key: 'host', width: 260, ellipsis: true },
-  { title: '协议', key: 'https_mode', width: 160 },
-  { title: '证书绑定状态', key: 'certStatus' },
-  { title: '操作', key: 'action', width: 150, fixed: 'right' },
+  { ...TABLE_SEQ_COLUMN },
+  { title: '域名', dataIndex: 'host', key: 'host', width: '27%', ellipsis: true },
+  { title: 'HTTPS 模式', key: 'https_mode', width: '14%' },
+  { title: '证书状态', key: 'certStatus', width: '13%' },
+  { title: '关联证书', key: 'certName', width: '27%', ellipsis: true },
+  { title: '操作', key: 'action', width: '13%' },
 ];
 
 const drawerState = reactive({

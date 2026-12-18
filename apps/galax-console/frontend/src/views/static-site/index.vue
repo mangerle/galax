@@ -2,7 +2,12 @@
   <div>
     <PageHeader title="静态站点">
       <template #extra>
-        <a-button type="primary" @click="showCreateDrawer">新增静态站点</a-button>
+        <ActionIconButton
+          type="primary"
+          :icon="PlusOutlined"
+          tooltip="新增静态站点"
+          @click="showCreateDrawer"
+        />
       </template>
     </PageHeader>
 
@@ -12,7 +17,7 @@
       @reset="handleReset"
       @refresh="fetchSites"
     >
-      <a-form layout="inline" @submit.prevent="applyFilter">
+      <a-form :model="filterState" layout="inline" @submit.prevent="applyFilter">
         <a-form-item label="关键字">
           <a-input
             v-model:value="filterState.keyword"
@@ -21,6 +26,17 @@
             @change="scheduleApply"
             @pressEnter="applyFilter"
           />
+        </a-form-item>
+        <a-form-item label="SPA 回退">
+          <a-select
+            v-model:value="filterState.spaFallback"
+            placeholder="全部状态"
+            allow-clear
+            @change="applyFilter"
+          >
+            <a-select-option :value="true">开启</a-select-option>
+            <a-select-option :value="false">关闭</a-select-option>
+          </a-select>
         </a-form-item>
       </a-form>
     </FilterBar>
@@ -44,7 +60,7 @@
         :columns="columns"
         rowKey="id"
         size="middle"
-        :scroll="{ x: 1100 }"
+        table-layout="fixed"
         bordered
         :pagination="pagination"
       >
@@ -57,15 +73,25 @@
         />
       </template>
 
-      <template #bodyCell="{ column, record }">
-        <template v-if="column.key === 'id'">
-          <EllipsisText :text="record.id" mono />
+      <template #bodyCell="{ column, record, index }">
+        <template v-if="column.key === 'seq'">
+          <span class="numeric-text">{{ resolveRowNumber(pagination, index) }}</span>
+        </template>
+        <template v-else-if="column.key === 'id'">
+          <button
+            type="button"
+            class="cell-link mono-text"
+            :title="record.id"
+            @click="openDetail(record as StaticSiteConfig)"
+          >
+            {{ record.id }}
+          </button>
         </template>
         <template v-else-if="column.key === 'root'">
           <EllipsisText :text="record.root" mono />
         </template>
         <template v-else-if="column.key === 'index'">
-          <span class="mono-text">{{ record.index }}</span>
+          <EllipsisText :text="record.index" mono />
         </template>
         <template v-else-if="column.key === 'spa'">
           <StatusTag :tone="record.spa_fallback ? 'success' : 'neutral'" :dot="record.spa_fallback">
@@ -73,12 +99,7 @@
           </StatusTag>
         </template>
         <template v-else-if="column.key === 'precompressed'">
-          <a-space v-if="record.precompressed?.length" size="small" wrap>
-            <StatusTag v-for="encoding in record.precompressed" :key="encoding" tone="primary">
-              {{ encoding }}
-            </StatusTag>
-          </a-space>
-          <span v-else>-</span>
+          <EllipsisText :text="precompressedText(record)" mono fallback="-" />
         </template>
         <template v-else-if="column.key === 'cacheRules'">
           <span class="numeric-text">{{ (record.cache_control ?? []).length }} 条</span>
@@ -102,6 +123,15 @@
       </a-table>
     </template>
 
+    <AppDrawer
+      :open="detailOpen"
+      :title="detailTitle"
+      size="lg"
+      @close="closeDetail"
+    >
+      <StaticSiteDetailPanel v-if="detailRecord" :record="detailRecord" />
+    </AppDrawer>
+
     <StaticSiteFormDrawer
       :open="drawerVisible"
       :mode="drawerMode"
@@ -114,14 +144,20 @@
 </template>
 
 <script setup lang="ts">
+import { PlusOutlined } from '@ant-design/icons-vue';
 import { computed, onMounted, ref } from 'vue';
 import { staticSiteApi } from '../../api/console';
 import type { StaticSiteConfig } from '../../types/console';
-import { readQueryString } from '../../utils/queryParams';
+import { readQueryBoolean, readQueryString } from '../../utils/queryParams';
+import { TABLE_SEQ_COLUMN, resolveRowNumber } from '../../utils/tableOptions';
+import { useDetailDrawer } from '../../composables/useDetailDrawer';
 import { useSyncedListFilter } from '../../composables/useSyncedListFilter';
 import { useMutationFeedback } from '../../composables/useMutationFeedback';
 import { useResourceList } from '../../composables/useResourceList';
+import StaticSiteDetailPanel from './components/StaticSiteDetailPanel.vue';
 import StaticSiteFormDrawer from './components/StaticSiteFormDrawer.vue';
+import ActionIconButton from '../../components/ActionIconButton.vue';
+import AppDrawer from '../../components/AppDrawer.vue';
 import PageHeader from '../../components/PageHeader.vue';
 import FilterBar from '../../components/FilterBar.vue';
 import EllipsisText from '../../components/EllipsisText.vue';
@@ -131,6 +167,11 @@ import StatusTag from '../../components/StatusTag.vue';
 import TableEmptyState from '../../components/TableEmptyState.vue';
 import TableSkeleton from '../../components/TableSkeleton.vue';
 
+interface StaticSiteListFilter {
+  keyword: string;
+  spaFallback: boolean | undefined;
+}
+
 const {
   draft: filterState,
   applied: appliedFilter,
@@ -139,12 +180,19 @@ const {
   reset: handleReset,
   patchApplied,
   pagination,
-} = useSyncedListFilter<{ keyword: string }>({
-  initial: { keyword: '' },
+} = useSyncedListFilter<StaticSiteListFilter>({
+  initial: { keyword: '', spaFallback: undefined },
   codec: {
-    decode: (query) => ({ keyword: readQueryString(query, 'keyword') }),
-    encode: (filter) => ({ keyword: filter.keyword }),
-    keys: ['keyword'],
+    decode: (query) => ({
+      keyword: readQueryString(query, 'keyword'),
+      spaFallback: readQueryBoolean(query, 'spaFallback'),
+    }),
+    encode: (filter) => ({
+      keyword: filter.keyword,
+      spaFallback:
+        filter.spaFallback === undefined ? undefined : filter.spaFallback ? 'true' : 'false',
+    }),
+    keys: ['keyword', 'spaFallback'],
   },
 });
 
@@ -164,31 +212,59 @@ const drawerMode = ref<'add' | 'edit'>('add');
 const editingId = ref('');
 const editingRecord = ref<StaticSiteConfig | null>(null);
 
+const { detailOpen, detailRecord, openDetail, closeDetail } =
+  useDetailDrawer<StaticSiteConfig>();
+const detailTitle = computed(() =>
+  detailRecord.value ? `静态站点详情：${detailRecord.value.id}` : '静态站点详情'
+);
+
 const columns = [
-  { title: '站点 ID', dataIndex: 'id', key: 'id', width: 160, ellipsis: true },
-  { title: '根目录 (root)', dataIndex: 'root', key: 'root', width: 300, ellipsis: true },
-  { title: '首页文件', dataIndex: 'index', key: 'index', width: 130 },
-  { title: 'SPA 回退', key: 'spa', width: 100 },
-  { title: '预压缩', key: 'precompressed', width: 130 },
-  { title: '缓存规则', key: 'cacheRules', width: 100 },
-  { title: '操作', key: 'action', width: 140, fixed: 'right' },
+  { ...TABLE_SEQ_COLUMN },
+  { title: '站点 ID', dataIndex: 'id', key: 'id', width: '14%', ellipsis: true },
+  { title: '根目录 (root)', dataIndex: 'root', key: 'root', width: '22%', ellipsis: true },
+  { title: '首页文件', dataIndex: 'index', key: 'index', width: '11%', ellipsis: true },
+  { title: 'SPA 回退', key: 'spa', width: '11%' },
+  { title: '预压缩', key: 'precompressed', width: '11%', ellipsis: true },
+  { title: '缓存规则', key: 'cacheRules', width: '12%' },
+  { title: '操作', key: 'action', width: '13%' },
 ];
 
+function precompressedText(record: StaticSiteConfig): string {
+  return (record.precompressed ?? []).join(', ');
+}
+
 const activeFilters = computed(() => {
-  const keyword = appliedFilter.value.keyword.trim();
-  return keyword ? [{ id: 'keyword', label: '关键字', value: keyword }] : [];
+  const filter = appliedFilter.value;
+  const list: Array<{ id: string; label: string; value: string }> = [];
+  if (filter.keyword.trim()) {
+    list.push({ id: 'keyword', label: '关键字', value: filter.keyword.trim() });
+  }
+  if (filter.spaFallback !== undefined) {
+    list.push({
+      id: 'spaFallback',
+      label: 'SPA 回退',
+      value: filter.spaFallback ? '开启' : '关闭',
+    });
+  }
+  return list;
 });
 
 function handleRemoveFilter(id: string): void {
   if (id === 'keyword') {
     patchApplied({ keyword: '' });
+  } else if (id === 'spaFallback') {
+    patchApplied({ spaFallback: undefined });
   }
 }
 
 const filteredDataSource = computed(() => {
-  const query = appliedFilter.value.keyword.trim().toLowerCase();
-  if (!query) return dataSource.value;
+  const filter = appliedFilter.value;
+  const query = filter.keyword.trim().toLowerCase();
   return dataSource.value.filter((site) => {
+    if (filter.spaFallback !== undefined && site.spa_fallback !== filter.spaFallback) {
+      return false;
+    }
+    if (!query) return true;
     const id = (site.id ?? '').toLowerCase();
     const root = (site.root ?? '').toLowerCase();
     const index = (site.index ?? '').toLowerCase();

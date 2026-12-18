@@ -54,7 +54,7 @@ export function buildAntdTheme(isDark: boolean) {
         headerSplitColor: 'transparent',
         rowHoverBg: isDark ? '#1f2630' : '#f7f9fc',
         cellPaddingBlockMD: 12,
-        cellPaddingInlineMD: 16,
+        cellPaddingInlineMD: 12,
         fontSize: 14,
       },
       Card: {

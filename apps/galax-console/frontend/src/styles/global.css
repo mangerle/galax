@@ -268,6 +268,63 @@ html.theme-switching *::after {
   min-width: 0;
 }
 
+/* 单元格内横向组合：主文本自动占满剩余空间并省略，状态标签与开关保持固定尺寸。 */
+.cell-inline {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.cell-inline .cell-ellipsis {
+  flex: 1;
+  min-width: 0;
+}
+
+.cell-inline > .status-tag,
+.cell-inline > .ant-switch {
+  flex: none;
+}
+
+.cell-inline .cell-link {
+  flex: 1;
+  min-width: 0;
+}
+
+/* 可点击实体名链接：固定表格布局下单行省略，点击打开详情抽屉。 */
+.cell-link {
+  display: block;
+  max-width: 100%;
+  padding: 0;
+  overflow: hidden;
+  color: var(--color-primary);
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+  background: transparent;
+  border: none;
+}
+
+.cell-link:hover {
+  color: var(--color-primary-hover);
+  text-decoration: underline;
+}
+
+.cell-link:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+  border-radius: var(--radius-xs);
+}
+
+/* 详情抽屉只读表单：沿用编辑表单的标签与分区结构，字段值以纯文本呈现。 */
+.readonly-value {
+  font-size: var(--font-size-base);
+  line-height: 1.6;
+  color: var(--color-text-heading);
+  overflow-wrap: anywhere;
+}
+
 .mono-badge .ant-badge-status-text {
   font-family: var(--font-mono);
   font-size: var(--font-size-sm);
@@ -275,6 +332,19 @@ html.theme-switching *::after {
 
 .ant-table-wrapper .ant-table-tbody > tr.ant-table-row {
   transition: background-color var(--transition-fast);
+}
+
+/* 序号列内容极短：收窄两侧内边距，避免百分比列宽下表头“序号”在窄视口换行。 */
+.ant-table-wrapper .ant-table .ant-table-thead > tr > th.col-seq,
+.ant-table-wrapper .ant-table .ant-table-tbody > tr > td.col-seq {
+  padding-inline: 4px;
+}
+
+/* 统一展开列：内边距归零并居中按钮，避免默认内边距挤压 40px 窄列导致视觉偏移。 */
+.ant-table-wrapper .ant-table-thead > tr > th.ant-table-row-expand-icon-cell,
+.ant-table-wrapper .ant-table-tbody > tr > td.ant-table-row-expand-icon-cell {
+  padding-inline: 0;
+  text-align: center;
 }
 
 @keyframes page-fade-in {
@@ -588,4 +658,18 @@ html[data-theme='dark'] .ant-table-wrapper .ant-table-tbody > tr.ant-table-expan
 .flex-fill {
   flex: 1;
   min-width: 0;
+}
+
+/* 列表详情抽屉内容堆叠：详情表单与附带的嵌套表格面板纵向排布。 */
+.detail-stack {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.detail-block-title {
+  margin: 0 0 var(--space-2);
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  color: var(--color-text-secondary);
 }
