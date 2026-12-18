@@ -18,7 +18,7 @@
 
     <div v-if="formState.rules.length === 0" style="margin-bottom: 16px">
       <a-alert
-        message="未添加任何时间规则时，默认所有时段均允许访问。"
+        message="黑名单模式未添加规则时允许所有访问；白名单模式必须至少添加一条规则，空规则列表会校验失败。"
         type="info"
         show-icon
       />

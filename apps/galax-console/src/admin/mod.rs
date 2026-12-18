@@ -18,6 +18,13 @@ pub(crate) use error::{AdminError, AdminResult};
 pub(crate) use mysql::MysqlAdminStore;
 pub(crate) use traits::{AdminStore, AuditLogStore, LoginLimitStore, NodeRegistryStore, UserStore};
 
+/// 登录失败限流统计窗口（秒）。
+pub(crate) const LOGIN_WINDOW_SECS: i64 = 300;
+/// 用户名维度登录失败阈值（窗口内）。
+pub(crate) const USERNAME_MAX_FAILURES: i64 = 30;
+/// IP 维度登录失败阈值（窗口内）。
+pub(crate) const IP_MAX_FAILURES: i64 = 20;
+
 /// 节点在线判定窗口（秒）：最近一次心跳在该窗口内视为在线。
 pub(crate) const NODE_ONLINE_TTL_SECS: i64 = 30;
 /// 节点离线后记录保留时长（秒）：超过后由后台清理任务删除。

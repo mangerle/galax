@@ -1,6 +1,6 @@
 <template>
   <div>
-    <a-form-item label="请求体大小限制上限 (单位: 字节)" tooltip="超过该大小的请求体将跳过转换直接透传，默认 2MB (2097152 字节)">
+    <a-form-item label="请求体大小限制上限 (单位: 字节)" tooltip="超过该大小的请求体将返回 413 并拒绝请求，默认 2MB (2097152 字节)">
       <a-input-number
         v-model:value="maxBodySize"
         :min="1"

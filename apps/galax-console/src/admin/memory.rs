@@ -6,14 +6,11 @@ use async_trait::async_trait;
 use parking_lot::Mutex;
 
 use super::{
-    AdminError, AdminResult, AuditLogEntry, AuditLogStore, LoginLimitStore, NODE_ONLINE_TTL_SECS,
-    NewAuditLog, NodeRecord, NodeRegistration, NodeRegistryStore, UserStore, normalize_username,
+    AdminError, AdminResult, AuditLogEntry, AuditLogStore, IP_MAX_FAILURES, LOGIN_WINDOW_SECS,
+    LoginLimitStore, NODE_ONLINE_TTL_SECS, NewAuditLog, NodeRecord, NodeRegistration,
+    NodeRegistryStore, USERNAME_MAX_FAILURES, UserStore, normalize_username,
 };
 use crate::models::{INITIAL_TOKEN_VERSION, UserDefinition, UserRole};
-
-const LOGIN_WINDOW_SECS: i64 = 300;
-const USERNAME_MAX_FAILURES: i64 = 30;
-const IP_MAX_FAILURES: i64 = 20;
 
 #[derive(Default)]
 struct MemoryState {

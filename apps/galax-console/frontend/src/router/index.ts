@@ -84,7 +84,7 @@ const routes: RouteRecordRaw[] = [
         path: 'system',
         name: 'SystemSettings',
         component: () => import('../views/system/index.vue'),
-        // 系统信息/指标接口已 admin-only
+        // 系统信息接口为 admin-only；指标接口 any 可访问，本设置页整体 requireAdmin
         meta: { title: '系统设置', icon: 'SettingOutlined', requireAdmin: true }
       },
       {

@@ -3,14 +3,10 @@
 use async_trait::async_trait;
 
 use super::{MysqlAdminStore, run_db};
-use crate::admin::{AdminError, AdminResult, LoginLimitStore, normalize_username};
-
-/// 登录失败限流窗口（秒）。
-const LOGIN_WINDOW_SECS: i64 = 300;
-/// 用户名维度失败阈值（5 分钟内）。
-pub(super) const USERNAME_MAX_FAILURES: i64 = 30;
-/// IP 维度失败阈值（5 分钟内）。
-pub(super) const IP_MAX_FAILURES: i64 = 20;
+use crate::admin::{
+    AdminError, AdminResult, IP_MAX_FAILURES, LOGIN_WINDOW_SECS, LoginLimitStore,
+    USERNAME_MAX_FAILURES, normalize_username,
+};
 
 impl MysqlAdminStore {
     async fn count_failures(&self, limit_key: &str, cutoff: i64) -> AdminResult<i64> {

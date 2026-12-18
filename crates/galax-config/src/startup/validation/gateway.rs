@@ -5,7 +5,7 @@ use std::fs;
 use anyhow::Context;
 
 use super::super::models::GatewayConfig;
-use super::{MIN_NODE_TOKEN_LEN, validate_private_key_permissions};
+use super::{MIN_NODE_TOKEN_LEN, validate_http_endpoint, validate_private_key_permissions};
 
 impl GatewayConfig {
     /// 校验网关数据面启动配置语义。
@@ -140,9 +140,7 @@ impl GatewayConfig {
         if url.is_empty() {
             anyhow::bail!("console.url 不能为空字符串");
         }
-        if !url.starts_with("http://") && !url.starts_with("https://") {
-            anyhow::bail!("console.url 必须以 http:// 或 https:// 开头: {url}");
-        }
+        validate_http_endpoint(url, "console.url", true, true)?;
         if self.console.token.is_empty() {
             anyhow::bail!("配置 console.url 时必须同时配置 console.token");
         }

@@ -230,6 +230,82 @@ fn test_validate_rejects_empty_nacos_server_addr() {
 }
 
 #[test]
+fn test_validate_rejects_invalid_nacos_server_addr_format() {
+    let mut cfg = cfg_with_port(8000);
+    for invalid in [
+        "127.0.0.1:notaport",
+        "ftp://127.0.0.1:8848",
+        "http://127.0.0.1:0",
+    ] {
+        cfg.dynamic_config = DynamicConfigSpec::Nacos {
+            server_addr: invalid.to_string(),
+            namespace: None,
+            group: None,
+            data_id: "gateway.yaml".to_string(),
+            username: None,
+            password: None,
+        };
+        assert!(
+            cfg.validate().is_err(),
+            "非法 Nacos server_addr [{invalid}] 应校验失败"
+        );
+    }
+    for valid in [
+        "127.0.0.1:8848",
+        "http://127.0.0.1:8848",
+        "https://nacos.example.com:8848",
+    ] {
+        cfg.dynamic_config = DynamicConfigSpec::Nacos {
+            server_addr: valid.to_string(),
+            namespace: None,
+            group: None,
+            data_id: "gateway.yaml".to_string(),
+            username: None,
+            password: None,
+        };
+        assert!(
+            cfg.validate().is_ok(),
+            "合法 Nacos server_addr [{valid}] 应通过校验"
+        );
+    }
+}
+
+#[test]
+fn test_validate_rejects_invalid_etcd_endpoint_format() {
+    let mut cfg = cfg_with_port(8000);
+    for invalid in [
+        "127.0.0.1:2379",
+        "ftp://127.0.0.1:2379",
+        "http://127.0.0.1:badport",
+        "http://127.0.0.1:2379/path",
+    ] {
+        cfg.dynamic_config = DynamicConfigSpec::Etcd {
+            endpoints: vec![invalid.to_string()],
+            key: "/galax/dynamic-config".to_string(),
+            username: None,
+            password: None,
+        };
+        assert!(
+            cfg.validate().is_err(),
+            "非法 etcd endpoint [{invalid}] 应校验失败"
+        );
+    }
+}
+
+#[test]
+fn test_gateway_validate_rejects_invalid_console_url_format() {
+    let mut cfg = cfg_with_port(8000);
+    cfg.console.url = Some("http://".to_string());
+    cfg.console.token = "shared-node-token-0123".to_string().into();
+    cfg.observability.enabled = true;
+    cfg.observability.port = 9000;
+    assert!(cfg.validate().is_err(), "缺少主机的 console.url 应校验失败");
+
+    cfg.console.url = Some("http://127.0.0.1:9001?x=1".to_string());
+    assert!(cfg.validate().is_err(), "console.url 不应允许查询串");
+}
+
+#[test]
 fn test_validate_rejects_empty_nacos_data_id() {
     let mut cfg = cfg_with_port(8000);
     cfg.dynamic_config = DynamicConfigSpec::Nacos {

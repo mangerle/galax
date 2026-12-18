@@ -1,9 +1,9 @@
-use super::login_limits::{IP_MAX_FAILURES, USERNAME_MAX_FAILURES};
 use super::*;
 use crate::admin::{
     AdminError, AuditLogStore, LoginLimitStore, NewAuditLog, NodeRegistration, NodeRegistryStore,
     UserStore,
 };
+use crate::admin::{IP_MAX_FAILURES, USERNAME_MAX_FAILURES};
 use crate::models::UserRole;
 use galax_config::AdminDatabaseConfig;
 

@@ -1,6 +1,7 @@
 //! 动态配置源规格校验。
 
 use super::super::models::DynamicConfigSpec;
+use super::validate_http_endpoint;
 
 impl DynamicConfigSpec {
     /// 校验动态配置源静态规格。
@@ -21,6 +22,9 @@ impl DynamicConfigSpec {
             } => {
                 if server_addr.trim().is_empty() {
                     anyhow::bail!("动态配置源 Nacos 的 server_addr 不能为空");
+                }
+                for part in server_addr.split(',') {
+                    validate_http_endpoint(part, "动态配置源 Nacos 的 server_addr", false, false)?;
                 }
                 if data_id.trim().is_empty() {
                     anyhow::bail!("动态配置源 Nacos 的 data_id 不能为空");
@@ -68,6 +72,12 @@ impl DynamicConfigSpec {
                     if endpoint.trim().is_empty() {
                         anyhow::bail!("动态配置源 Etcd 的 endpoints 第 {} 项不能为空", index + 1);
                     }
+                    validate_http_endpoint(
+                        endpoint,
+                        &format!("动态配置源 Etcd 的 endpoints 第 {} 项", index + 1),
+                        true,
+                        false,
+                    )?;
                 }
                 if key.trim().is_empty() {
                     anyhow::bail!("动态配置源 Etcd 的 key 不能为空");
