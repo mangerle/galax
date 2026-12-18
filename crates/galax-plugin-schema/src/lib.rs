@@ -336,4 +336,59 @@ mod schema_range_validation_tests {
             );
         }
     }
+
+    #[test]
+    fn plugin_form_default_payloads_pass_schema_validation() {
+        let defaults = [
+            (
+                "TimeBasedAccess",
+                json!({
+                    "policy": "allow",
+                    "timezone": "Asia/Shanghai",
+                    "rules": [{
+                        "type": "weekly",
+                        "days_of_week": [1, 2, 3, 4, 5],
+                        "start_time": "09:00",
+                        "end_time": "18:00"
+                    }],
+                    "reject_status": 403,
+                    "reject_message": "Access denied by time-based access policy"
+                }),
+            ),
+            (
+                "RequestTransform",
+                json!({
+                    "max_body_size": 2097152,
+                    "operations": [{
+                        "action": "set",
+                        "path": "$.metadata.gateway",
+                        "value": "Galax"
+                    }]
+                }),
+            ),
+            (
+                "Compression",
+                json!({
+                    "algorithms": ["Brotli", "Zstd", "Gzip"],
+                    "min_length": 1024,
+                    "level": 4,
+                    "content_types": ["text/", "application/json"]
+                }),
+            ),
+            (
+                "TrafficRouting",
+                json!({
+                    "meta_key": "lane",
+                    "inject_headers": true,
+                    "auto_fallback": true
+                }),
+            ),
+        ];
+        for (plugin, args) in defaults {
+            assert!(
+                validate_plugin_config(plugin, Some(&args)).is_ok(),
+                "插件表单默认载荷 [{plugin}] 必须通过 schema 校验: {args}"
+            );
+        }
+    }
 }
