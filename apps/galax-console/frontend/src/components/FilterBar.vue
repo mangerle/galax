@@ -5,8 +5,19 @@
     </div>
     <div class="filter-actions">
       <slot name="actions" />
-      <a-button v-if="showReset" @click="emit('reset')">{{ resetText }}</a-button>
-      <a-button v-if="showSearch" type="primary" @click="emit('search')">{{ searchText }}</a-button>
+      <ActionIconButton
+        v-if="showReset"
+        :icon="ClearOutlined"
+        :tooltip="resetText"
+        @click="emit('reset')"
+      />
+      <ActionIconButton
+        v-if="showSearch"
+        type="primary"
+        :icon="SearchOutlined"
+        :tooltip="searchText"
+        @click="emit('search')"
+      />
       <RefreshButton
         :loading="refreshLoading"
         :tooltip="refreshTooltip"
@@ -17,6 +28,8 @@
 </template>
 
 <script setup lang="ts">
+import { ClearOutlined, SearchOutlined } from '@ant-design/icons-vue';
+import ActionIconButton from './ActionIconButton.vue';
 import RefreshButton from './RefreshButton.vue';
 
 withDefaults(
@@ -32,7 +45,7 @@ withDefaults(
     showSearch: true,
     showReset: true,
     searchText: '查询',
-    resetText: '重置',
+    resetText: '重置筛选',
     refreshLoading: false,
     refreshTooltip: '刷新',
   }

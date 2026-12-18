@@ -80,14 +80,14 @@
                   <div class="plugin-icon" aria-hidden="true">
                     <component :is="resolvePluginIcon(plugin.name)" />
                   </div>
+                  <div class="plugin-title" :title="formatPluginTitle(plugin.title, plugin.name)">
+                    {{ formatPluginTitle(plugin.title, plugin.name) }}
+                  </div>
                   <StatusTag :tone="plugin.enabled ? 'success' : 'neutral'" :dot="plugin.enabled">
                     {{ plugin.enabled ? '已启用' : '未启用' }}
                   </StatusTag>
                 </div>
 
-                <div class="plugin-title" :title="plugin.title || plugin.name">
-                  {{ plugin.title || plugin.name }}
-                </div>
                 <div class="plugin-desc" :title="plugin.description">
                   {{ plugin.description }}
                 </div>
@@ -127,6 +127,7 @@ import { SearchOutlined } from '@ant-design/icons-vue';
 import { pluginApi } from '../../api/console';
 import type { PluginConfigPayload, PluginViewItem } from '../../types/console';
 import { readQueryBoolean, readQueryString } from '../../utils/queryParams';
+import { formatPluginTitle } from '../../utils/pluginTitle';
 import { useMutationFeedback } from '../../composables/useMutationFeedback';
 import { useResourceList } from '../../composables/useResourceList';
 import { useSyncedListFilter } from '../../composables/useSyncedListFilter';
@@ -349,7 +350,6 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   height: 100%;
-  min-height: 236px;
   border: 1px solid var(--color-border);
   border-radius: var(--radius-xl);
   box-shadow: var(--shadow-card);
@@ -371,9 +371,8 @@ onMounted(() => {
 
 .card-header {
   display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--space-3);
+  align-items: center;
+  gap: 10px;
   margin-bottom: var(--space-3);
 }
 
@@ -382,10 +381,14 @@ onMounted(() => {
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
-  width: 42px;
-  height: 42px;
-  font-size: 20px;
-  border-radius: var(--radius-xl);
+  width: 36px;
+  height: 36px;
+  font-size: 18px;
+  border-radius: var(--radius-lg);
+}
+
+.card-header :deep(.status-tag) {
+  flex: none;
 }
 
 .tone-auth .plugin-icon {
@@ -410,12 +413,12 @@ onMounted(() => {
 
 .plugin-title {
   display: -webkit-box;
-  min-height: 44px;
-  margin-bottom: 6px;
+  flex: 1;
+  min-width: 0;
   overflow: hidden;
-  font-size: 15px;
+  font-size: var(--font-size-lg);
   font-weight: 600;
-  line-height: 22px;
+  line-height: 24px;
   color: var(--color-text-heading);
   overflow-wrap: anywhere;
   -webkit-line-clamp: 2;
@@ -424,14 +427,14 @@ onMounted(() => {
 
 .plugin-desc {
   display: -webkit-box;
-  min-height: 60px;
+  min-height: 40px;
   margin-bottom: var(--space-3);
   overflow: hidden;
   font-size: var(--font-size-sm);
   line-height: 20px;
   color: var(--color-text-tertiary);
   overflow-wrap: anywhere;
-  -webkit-line-clamp: 3;
+  -webkit-line-clamp: 2;
   -webkit-box-orient: vertical;
 }
 

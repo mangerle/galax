@@ -3,7 +3,7 @@
     <a-divider orientation="left" class="section-divider">{{ title }}</a-divider>
     <a-form-item :label="enableLabel">
       <span class="readonly-value">{{ state.enabled ? '已开启' : '未开启' }}</span>
-      <span class="form-hint">{{ enableHint }}</span>
+      <span class="form-hint">{{ enableHintText }}</span>
     </a-form-item>
 
     <template v-if="state.enabled">
@@ -65,6 +65,7 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import type { RouteTimeoutConfig } from '../utils/routeCodec';
+import { summarizeKeepalive, summarizeTimeout } from '../utils/timeoutSummary';
 import { createEmptyTimeoutForm, hydrateTimeoutForm } from '../utils/upstreamTimeout';
 
 const props = withDefaults(
@@ -87,6 +88,19 @@ const state = computed(() => {
   const flags = hydrateTimeoutForm(model, props.timeout);
   return { model, enabled: flags.enabled, keepaliveEnabled: flags.keepaliveEnabled };
 });
+
+const timeoutSummary = computed(() => {
+  const base = summarizeTimeout(props.timeout);
+  if (!state.value.keepaliveEnabled) {
+    return base;
+  }
+  return `${base}；TCP Keepalive：${summarizeKeepalive(props.timeout)}`;
+});
+
+// 已开启时用当前超时摘要替代说明文案，未开启时保留启用说明
+const enableHintText = computed(() =>
+  state.value.enabled ? timeoutSummary.value : props.enableHint
+);
 
 function formatField(value: number | undefined): string {
   return value != null ? String(value) : '使用默认';

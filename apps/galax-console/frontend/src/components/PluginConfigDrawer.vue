@@ -11,7 +11,7 @@
     @submit="handleSubmit"
   >
     <div v-if="plugin" class="plugin-meta">
-      <h4 class="plugin-meta-title">{{ plugin.title }}</h4>
+      <h4 class="plugin-meta-title">{{ formatPluginTitle(plugin.title, plugin.name) }}</h4>
       <p class="plugin-meta-desc">{{ plugin.description }}</p>
     </div>
 
@@ -102,6 +102,7 @@ import type { PluginConfigPayload, PluginViewItem } from '../types/console';
 import { resolvePluginFormComponent } from '../views/plugin/registry';
 import AppDrawer from './AppDrawer.vue';
 import { useFormDirty } from '../composables/useFormDirty';
+import { formatPluginTitle } from '../utils/pluginTitle';
 
 const props = withDefaults(
   defineProps<{

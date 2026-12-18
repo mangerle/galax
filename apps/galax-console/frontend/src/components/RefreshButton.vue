@@ -1,13 +1,15 @@
 <template>
-  <a-tooltip :title="tooltip">
-    <a-button :loading="loading" :aria-label="tooltip" @click="emit('click')">
-      <template #icon><RedoOutlined /></template>
-    </a-button>
-  </a-tooltip>
+  <ActionIconButton
+    :icon="RedoOutlined"
+    :tooltip="tooltip"
+    :loading="loading"
+    @click="emit('click')"
+  />
 </template>
 
 <script setup lang="ts">
 import { RedoOutlined } from '@ant-design/icons-vue';
+import ActionIconButton from './ActionIconButton.vue';
 
 withDefaults(
   defineProps<{
