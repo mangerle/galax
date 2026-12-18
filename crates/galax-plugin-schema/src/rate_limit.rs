@@ -3,6 +3,7 @@
 use http::header::HeaderName;
 use serde::Deserialize;
 
+use crate::ip_pattern::{IpPattern, parse_trusted_proxies};
 use crate::{PluginMeta, parse_header_name, parse_plugin_config};
 
 /// RateLimit 插件展示元数据。
@@ -80,14 +81,17 @@ pub fn default_rejected_message() -> String {
 pub enum KeySpec {
     /// 按客户端 IP 限流。
     ///
-    /// 默认使用 TCP 直连地址(不可伪造);仅当网关明确部署在可信反向代理之后,
-    /// 且 `trust_x_forwarded_for: true` 时,才优先读取 `X-Forwarded-For` 首个 IP
-    /// 与 `X-Real-IP`——否则客户端可伪造这些头直接绕过限流,并对每个伪 IP 各取
-    /// 一个满桶,限流形同虚设。
+    /// 默认使用 TCP 直连地址(不可伪造);仅当 `trust_x_forwarded_for: true` 且
+    /// 直连对端命中 `trusted_proxies` 可信代理列表时,才从 `X-Forwarded-For`
+    /// 右向左跳过受信代理取首个非受信 IP,缺失时回退 `X-Real-IP`——否则客户端
+    /// 可伪造这些头绕过限流,并对每个伪 IP 各取一个满桶。
     Ip {
         /// 是否信任 `X-Forwarded-For` / `X-Real-IP` 代理头(默认 false)。
         #[serde(default)]
         trust_x_forwarded_for: bool,
+        /// 可信反向代理 IP/CIDR 列表；开启 `trust_x_forwarded_for` 时必填且非空。
+        #[serde(default)]
+        trusted_proxies: Vec<String>,
     },
     /// 按指定请求头的值限流(如 `X-User-Id`)。
     Header {
@@ -99,8 +103,13 @@ pub enum KeySpec {
 /// 构建期预编译后的限流 Key 提取规格,消除热路径 `HeaderName` 字符串查找与校验开销。
 #[derive(Debug, Clone)]
 pub enum CompiledKeySpec {
-    Ip { trust_x_forwarded_for: bool },
-    Header { name: HeaderName },
+    Ip {
+        trust_x_forwarded_for: bool,
+        trusted_proxies: Vec<IpPattern>,
+    },
+    Header {
+        name: HeaderName,
+    },
 }
 
 impl KeySpec {
@@ -112,8 +121,10 @@ impl KeySpec {
         match self {
             KeySpec::Ip {
                 trust_x_forwarded_for,
+                trusted_proxies,
             } => Ok(CompiledKeySpec::Ip {
                 trust_x_forwarded_for: *trust_x_forwarded_for,
+                trusted_proxies: parse_trusted_proxies(*trust_x_forwarded_for, trusted_proxies)?,
             }),
             KeySpec::Header { name } => {
                 let header_name = parse_header_name(name, "限流 key.header.name")?;

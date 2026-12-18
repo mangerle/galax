@@ -18,7 +18,17 @@
 
     <a-form-item v-if="formState.key_type === 'ip'" label="信任 X-Forwarded-For">
       <a-switch v-model:checked="formState.trust_x_forwarded_for" @change="syncFormToYaml" />
-      <span style="margin-left: 8px; color: rgba(0,0,0,0.45)">按 IP 限流时从 X-Forwarded-For 提取真实客户端地址</span>
+      <span style="margin-left: 8px; color: rgba(0,0,0,0.45)">仅当直连对端命中可信代理列表时才采信 X-Forwarded-For / X-Real-IP</span>
+    </a-form-item>
+
+    <a-form-item v-if="formState.key_type === 'ip' && formState.trust_x_forwarded_for" label="可信代理列表 (Trusted Proxies)">
+      <a-select
+        v-model:value="formState.trusted_proxies"
+        mode="tags"
+        style="width: 100%"
+        placeholder="输入反代 IP 或网段并按回车，例如: 10.0.0.0/8"
+        @change="syncFormToYaml"
+      />
     </a-form-item>
 
     <a-form-item label="拒绝响应状态码" tooltip="超出并发上限时立即返回给客户端的 HTTP 状态码（默认 503 Service Unavailable）">
@@ -52,12 +62,14 @@ const formState = reactive<{
   max_concurrency: number;
   key_type: 'global' | 'ip';
   trust_x_forwarded_for: boolean;
+  trusted_proxies: string[];
   reject_status: number;
   reject_message: string;
 }>({
   max_concurrency: 100,
   key_type: 'global',
   trust_x_forwarded_for: false,
+  trusted_proxies: [],
   reject_status: 503,
   reject_message: 'Service Unavailable: concurrency limit exceeded',
 });
@@ -66,12 +78,22 @@ const { syncFormToYaml } = usePluginYamlForm(
   () => props.modelValue,
   (val) => emit('update:modelValue', val),
   {
-    managedKeys: ['max_concurrency', 'key_type', 'trust_x_forwarded_for', 'reject_status', 'reject_message'],
+    managedKeys: [
+      'max_concurrency',
+      'key_type',
+      'trust_x_forwarded_for',
+      'trusted_proxies',
+      'reject_status',
+      'reject_message',
+    ],
     fromObject: (obj, isEmpty) => {
       if (isEmpty) return;
       formState.max_concurrency = typeof obj.max_concurrency === 'number' ? obj.max_concurrency : 100;
       formState.key_type = obj.key_type === 'ip' ? 'ip' : 'global';
       formState.trust_x_forwarded_for = obj.trust_x_forwarded_for === true;
+      formState.trusted_proxies = Array.isArray(obj.trusted_proxies)
+        ? (obj.trusted_proxies as string[])
+        : [];
       formState.reject_status = typeof obj.reject_status === 'number' ? obj.reject_status : 503;
       formState.reject_message =
         typeof obj.reject_message === 'string'
@@ -82,6 +104,7 @@ const { syncFormToYaml } = usePluginYamlForm(
       max_concurrency: formState.max_concurrency || 100,
       key_type: formState.key_type || 'global',
       trust_x_forwarded_for: formState.trust_x_forwarded_for,
+      trusted_proxies: formState.trusted_proxies,
       reject_status: formState.reject_status || 503,
       reject_message: formState.reject_message || 'Service Unavailable: concurrency limit exceeded',
     }),

@@ -26,6 +26,7 @@ pub mod debug_headers;
 pub mod fault_injection;
 pub mod grpc;
 pub mod header;
+pub mod ip_pattern;
 pub mod ip_restriction;
 pub mod jwt;
 pub mod mock;

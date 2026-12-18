@@ -6,6 +6,7 @@ use crate::traits::{
 };
 use dashmap::DashMap;
 use dashmap::mapref::entry::Entry;
+use galax_plugin_schema::ip_pattern::{IpPattern, parse_trusted_proxies};
 use pingora::proxy::Session;
 use std::borrow::Cow;
 use std::net::IpAddr;
@@ -127,6 +128,7 @@ pub struct ConcurrencyLimitPlugin {
     max_concurrency: usize,
     key_type: ConcurrencyKeyType,
     trust_xff: bool,
+    trusted_proxies: Vec<IpPattern>,
     global_counter: Arc<AtomicUsize>,
     ip_table: Arc<IpCounterTable>,
     reject_status: u16,
@@ -139,11 +141,14 @@ impl ConcurrencyLimitPlugin {
 
         let reject_body =
             PluginAction::reject_json_bytes("Too Many Requests", &config.reject_message);
+        let trusted_proxies =
+            parse_trusted_proxies(config.trust_x_forwarded_for, &config.trusted_proxies)?;
 
         Ok(Self {
             max_concurrency: config.max_concurrency,
             key_type: config.key_type,
             trust_xff: config.trust_x_forwarded_for,
+            trusted_proxies,
             global_counter: Arc::new(AtomicUsize::new(0)),
             ip_table: Arc::new(IpCounterTable::new()),
             reject_status: config.reject_status,
@@ -193,7 +198,13 @@ impl GatewayPlugin for ConcurrencyLimitPlugin {
         let cfg: ConcurrencyLimitConfig = crate::parse_plugin_config("ConcurrencyLimit", args)?;
         validate_config_fields(&cfg)
             .map_err(|error| crate::PluginError::validation(META.name, error))?;
-        if cfg.key_type != self.key_type || cfg.trust_x_forwarded_for != self.trust_xff {
+        let trusted_proxies =
+            parse_trusted_proxies(cfg.trust_x_forwarded_for, &cfg.trusted_proxies)
+                .map_err(|error| crate::PluginError::validation(META.name, error))?;
+        if cfg.key_type != self.key_type
+            || cfg.trust_x_forwarded_for != self.trust_xff
+            || trusted_proxies != self.trusted_proxies
+        {
             return Ok(None);
         }
         let mut plugin =
@@ -225,7 +236,9 @@ impl GatewayPlugin for ConcurrencyLimitPlugin {
                     }
                 },
                 ConcurrencyKeyType::Ip => {
-                    let Some(client_ip) = resolve_client_ip(session, ctx, self.trust_xff) else {
+                    let Some(client_ip) =
+                        resolve_client_ip(session, ctx, self.trust_xff, &self.trusted_proxies)
+                    else {
                         log::debug!(
                             "ConcurrencyLimit: 无法解析客户端 IP，直接拒绝请求以防共享未指定 IP 桶耗尽配额"
                         );
@@ -297,6 +310,7 @@ mod tests {
             "max_concurrency": 50,
             "key_type": "ip",
             "trust_x_forwarded_for": true,
+            "trusted_proxies": ["10.0.0.0/8"],
             "reject_status": 503,
             "reject_message": "Too many concurrent connections"
         });
@@ -304,10 +318,23 @@ mod tests {
         assert_eq!(config.max_concurrency, 50);
         assert_eq!(config.key_type, ConcurrencyKeyType::Ip);
         assert!(config.trust_x_forwarded_for);
+        assert_eq!(config.trusted_proxies, vec!["10.0.0.0/8".to_string()]);
         assert_eq!(config.reject_status, 503);
 
         let plugin = ConcurrencyLimitPlugin::new(config);
         assert!(plugin.is_ok());
+    }
+
+    #[test]
+    fn test_concurrency_limit_rejects_trust_xff_without_trusted_proxies() {
+        let json = serde_json::json!({
+            "max_concurrency": 10,
+            "key_type": "ip",
+            "trust_x_forwarded_for": true
+        });
+        let config: ConcurrencyLimitConfig = serde_json::from_value(json).unwrap();
+        let err = validate_config_fields(&config).expect_err("缺少可信代理列表应拒绝");
+        assert!(format!("{err:?}").contains("trusted_proxies"));
     }
 
     #[test]

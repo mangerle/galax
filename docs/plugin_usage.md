@@ -145,7 +145,7 @@
 
 | type | 参数 | 说明 |
 | :--- | :--- | :--- |
-| `Ip` | `trust_x_forwarded_for`: bool(默认 false) | 按客户端 IP 分别计数。默认仅取 TCP 直连地址;显式开启信任后按 `X-Forwarded-For` 从右向左首个合法 IP -> `X-Real-IP` -> TCP 直连地址回落。 |
+| `Ip` | `trust_x_forwarded_for`: bool(默认 false)，`trusted_proxies`: Array<String> | 按客户端 IP 分别计数。默认仅取 TCP 直连地址；显式开启信任时必须配置非空 `trusted_proxies`，仅直连对端命中可信代理列表时按 `X-Forwarded-For` 从右向左跳过受信代理取首个非受信 IP -> `X-Real-IP` -> TCP 直连地址回落。 |
 | `Header` | `name`: String(必填) | 按指定请求头的值分别计数,如 `X-User-Id`。 |
 
 > **两个正交维度**:
@@ -324,7 +324,8 @@
 | :--- | :--- | :--- | :--- | :--- |
 | `allow_list` | Array<String> | 否 | 无 | 白名单列表。配置后,仅命中白名单的 IP 可通过;不能配置为空列表。 |
 | `deny_list` | Array<String> | 否 | 无 | 黑名单列表。命中黑名单的 IP 直接拒绝。 |
-| `trust_x_forwarded_for` | bool | 否 | `false` | 是否信任 `X-Forwarded-For` / `X-Real-IP` 代理头。仅当网关明确部署在可信反向代理之后才应开启。 |
+| `trust_x_forwarded_for` | bool | 否 | `false` | 是否信任 `X-Forwarded-For` / `X-Real-IP` 代理头。仅当网关明确部署在可信反向代理之后才应开启，且必须同时配置 `trusted_proxies`。 |
+| `trusted_proxies` | Array<String> | 否 | `[]` | 可信反向代理 IP/CIDR 列表；`trust_x_forwarded_for: true` 时必填且非空，仅当直连对端命中列表时才采信代理头并从右向左跳过受信代理取首个非受信客户端 IP。 |
 
 > 列表元素支持 IPv4/IPv6 单 IP(如 `192.168.1.1`、`2001:db8::1`)或对应地址族 CIDR 网段(IPv4 掩码上限 /32,IPv6 掩码上限 /128)。
 
@@ -345,8 +346,8 @@
 ```
 
 **注意事项**
-- 客户端 IP 由共享的 `client_ip` 解析实现处理:默认使用 TCP 直连地址(不可伪造);仅当 `trust_x_forwarded_for: true` 时按 `X-Forwarded-For` 从右向左首个合法 IP -> `X-Real-IP` -> 直连地址的顺序回落。
-- 若网关位于反向代理之后且未开启 `trust_x_forwarded_for`,看到的是代理地址;在反代后可开启该开关,但必须确保网关不被公网直接访问。
+- 客户端 IP 由共享的 `client_ip` 解析实现处理:默认使用 TCP 直连地址(不可伪造);仅当 `trust_x_forwarded_for: true` 时必须配置 `trusted_proxies`，仅直连对端命中可信代理列表时按 `X-Forwarded-For` 从右向左跳过受信代理取首个非受信 IP -> `X-Real-IP` -> 直连地址的顺序回落。
+- 若网关位于反向代理之后且未开启 `trust_x_forwarded_for`,看到的是代理地址;在反代后可开启该开关并显式配置 `trusted_proxies`，直连对端不在列表时一律忽略代理头回落直连地址。
 
 ---
 
@@ -751,7 +752,8 @@ AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n" + Path + "\n" + Q
 | :--- | :--- | :--- | :--- | :--- |
 | `max_concurrency` | usize | 是 | - | 允许的最大并发进行中请求数(必须大于 0)。 |
 | `key_type` | String | 否 | `global` | 并发限制维度:`global`(全局)或 `ip`(按客户端 IP)。 |
-| `trust_x_forwarded_for` | bool | 否 | `false` | `key_type: ip` 时是否信任 `X-Forwarded-For` / `X-Real-IP` 代理头。 |
+| `trust_x_forwarded_for` | bool | 否 | `false` | `key_type: ip` 时是否信任 `X-Forwarded-For` / `X-Real-IP` 代理头；开启时必须配置 `trusted_proxies`。 |
+| `trusted_proxies` | Array<String> | 否 | `[]` | 可信反向代理 IP/CIDR 列表；开启 `trust_x_forwarded_for` 时必填且非空。 |
 | `reject_status` | u16 | 否 | `503` | 超出并发限制时的响应状态码(400..=599)。 |
 | `reject_message` | String | 否 | 内置英文提示 | 超出并发限制时的响应消息。 |
 

@@ -22,7 +22,8 @@ fn test_config_key_parses_ip() {
     assert_eq!(
         cfg.key,
         Some(KeySpec::Ip {
-            trust_x_forwarded_for: false
+            trust_x_forwarded_for: false,
+            trusted_proxies: Vec::new()
         })
     );
 }
@@ -31,15 +32,31 @@ fn test_config_key_parses_ip() {
 fn test_config_key_parses_ip_with_trust_flag() {
     let args = serde_json::json!({
         "algorithm": { "type": "SlidingWindow", "window_ms": 1000, "max_requests": 100 },
-        "key": { "type": "Ip", "trust_x_forwarded_for": true }
+        "key": {
+            "type": "Ip",
+            "trust_x_forwarded_for": true,
+            "trusted_proxies": ["10.0.0.0/8"]
+        }
     });
     let cfg: RateLimitConfig = serde_json::from_value(args).unwrap();
     assert_eq!(
         cfg.key,
         Some(KeySpec::Ip {
-            trust_x_forwarded_for: true
+            trust_x_forwarded_for: true,
+            trusted_proxies: vec!["10.0.0.0/8".to_string()]
         })
     );
+}
+
+#[test]
+fn test_config_rejects_trust_xff_without_trusted_proxies() {
+    let args = serde_json::json!({
+        "algorithm": { "type": "SlidingWindow", "window_ms": 1000, "max_requests": 100 },
+        "key": { "type": "Ip", "trust_x_forwarded_for": true }
+    });
+    let cfg: RateLimitConfig = serde_json::from_value(args).unwrap();
+    let err = validate_rate_limit_config(&cfg).expect_err("开启信任代理缺少可信代理列表应拒绝");
+    assert!(format!("{err:?}").contains("trusted_proxies"));
 }
 
 #[test]

@@ -13,24 +13,23 @@ pub struct IpRestrictionPlugin {
     // 原始字符串，用于在日志中回显
     raw_deny_list: Option<Vec<String>>,
     /// 是否信任 `X-Forwarded-For` / `X-Real-IP` 代理头(默认 false)。
-    /// 仅当网关明确部署在可信反向代理之后才可开启——否则客户端可直接伪造
-    /// 这些头,白/黑名单被绕过(与 rate_limit 的 KeySpec::Ip 同一语义)。
     trust_x_forwarded_for: bool,
+    /// 受信代理 IP/CIDR 列表，仅在直连对端命中时采信代理头。
+    trusted_proxies: Vec<IpPattern>,
 }
 
 impl IpRestrictionPlugin {
-    pub fn new(
-        allow_list: Option<Vec<IpPattern>>,
-        deny_list: Option<Vec<IpPattern>>,
-        raw_deny_list: Option<Vec<String>>,
-        trust_x_forwarded_for: bool,
-    ) -> Self {
-        Self {
+    pub fn new(config: IpRestrictionConfig) -> anyhow::Result<Self> {
+        let (allow_list, deny_list) = parse_ip_lists(&config)?;
+        let trusted_proxies =
+            parse_trusted_proxies(config.trust_x_forwarded_for, &config.trusted_proxies)?;
+        Ok(Self {
             allow_list,
             deny_list,
-            raw_deny_list,
-            trust_x_forwarded_for,
-        }
+            raw_deny_list: config.deny_list,
+            trust_x_forwarded_for: config.trust_x_forwarded_for,
+            trusted_proxies,
+        })
     }
 }
 impl GatewayPlugin for IpRestrictionPlugin {
@@ -55,6 +54,7 @@ impl GatewayPlugin for IpRestrictionPlugin {
                 session,
                 ctx,
                 self.trust_x_forwarded_for,
+                &self.trusted_proxies,
             ) {
                 Some(ip) => ip,
                 None => {
@@ -118,15 +118,9 @@ impl GatewayPluginWithConfig for IpRestrictionPlugin {
     type Config = IpRestrictionConfig;
 
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
-        let (allow_list, deny_list) = parse_ip_lists(&config)
-            .map_err(|error| crate::PluginError::validation(META.name, error))?;
-
-        Ok(Arc::new(IpRestrictionPlugin::new(
-            allow_list,
-            deny_list,
-            config.deny_list,
-            config.trust_x_forwarded_for,
-        )))
+        Ok(Arc::new(IpRestrictionPlugin::new(config).map_err(
+            |error| crate::PluginError::validation(META.name, error),
+        )?))
     }
 }
 

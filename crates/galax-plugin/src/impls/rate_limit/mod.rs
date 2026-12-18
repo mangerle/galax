@@ -16,6 +16,7 @@ use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
     ShortCircuitHeader,
 };
+use galax_plugin_schema::ip_pattern::IpPattern;
 
 mod limiter;
 mod sliding_window;
@@ -88,6 +89,7 @@ enum RateLimitMode {
     /// 按客户端 IP 维度分桶。
     KeyedIp {
         trust_x_forwarded_for: bool,
+        trusted_proxies: Vec<IpPattern>,
         entries: BoundedLimiterCache<IpAddr>,
         /// 客户端 IP 无法解析时共用的兜底单桶，无需维护第二张字符串映射表。
         unknown_limiter: Limiter,
@@ -170,16 +172,18 @@ impl GatewayPlugin for RateLimitPlugin {
                 RateLimitMode::Global(limiter) => ("all", limiter.try_acquire()),
                 RateLimitMode::KeyedIp {
                     trust_x_forwarded_for,
+                    trusted_proxies,
                     entries,
                     unknown_limiter,
                 } => {
-                    let decision =
-                        if let Some(ip) = resolve_client_ip(session, ctx, *trust_x_forwarded_for) {
-                            let limiter = entries.get_or_init(ip, || rt.template.new_instance());
-                            limiter.try_acquire()
-                        } else {
-                            unknown_limiter.try_acquire()
-                        };
+                    let decision = if let Some(ip) =
+                        resolve_client_ip(session, ctx, *trust_x_forwarded_for, trusted_proxies)
+                    {
+                        let limiter = entries.get_or_init(ip, || rt.template.new_instance());
+                        limiter.try_acquire()
+                    } else {
+                        unknown_limiter.try_acquire()
+                    };
                     ("ip", decision)
                 }
                 RateLimitMode::KeyedHeader { name, entries } => {
@@ -247,8 +251,10 @@ impl GatewayPluginWithConfig for RateLimitPlugin {
             {
                 CompiledKeySpec::Ip {
                     trust_x_forwarded_for,
+                    trusted_proxies,
                 } => RateLimitMode::KeyedIp {
                     trust_x_forwarded_for,
+                    trusted_proxies,
                     entries: Self::build_bounded_cache(),
                     unknown_limiter: template.new_instance(),
                 },

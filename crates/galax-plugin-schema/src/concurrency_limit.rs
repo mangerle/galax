@@ -32,6 +32,9 @@ pub struct ConcurrencyLimitConfig {
     /// 是否信任 X-Forwarded-For 与 X-Real-IP 等代理头（SEC-4），默认 false
     #[serde(default)]
     pub trust_x_forwarded_for: bool,
+    /// 可信反向代理 IP/CIDR 列表；开启 `trust_x_forwarded_for` 时必填且非空
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
     /// 超出并发限制时的拒绝状态码，默认 503
     #[serde(default = "default_503")]
     pub reject_status: u16,
@@ -56,6 +59,10 @@ pub fn validate_config_fields(config: &ConcurrencyLimitConfig) -> anyhow::Result
     if !(400..=599).contains(&config.reject_status) {
         anyhow::bail!("reject_status 必须在 400..=599 之间");
     }
+    let _ = crate::ip_pattern::parse_trusted_proxies(
+        config.trust_x_forwarded_for,
+        &config.trusted_proxies,
+    )?;
     Ok(())
 }
 

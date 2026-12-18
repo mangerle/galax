@@ -49,6 +49,21 @@
       <a-input v-model:value="formState.key_header_name" placeholder="例如: X-User-Id" @change="syncFormToYaml" />
     </a-form-item>
 
+    <a-form-item v-if="formState.key_type === 'Ip'" label="信任 X-Forwarded-For">
+      <a-switch v-model:checked="formState.trust_x_forwarded_for" @change="syncFormToYaml" />
+      <span style="margin-left: 8px; color: rgba(0,0,0,0.45)">仅当直连对端命中可信代理列表时才采信代理头</span>
+    </a-form-item>
+
+    <a-form-item v-if="formState.key_type === 'Ip' && formState.trust_x_forwarded_for" label="可信代理列表 (Trusted Proxies)">
+      <a-select
+        v-model:value="formState.trusted_proxies"
+        mode="tags"
+        style="width: 100%"
+        placeholder="输入反代 IP 或网段并按回车，例如: 10.0.0.0/8"
+        @change="syncFormToYaml"
+      />
+    </a-form-item>
+
     <a-row :gutter="16">
       <a-col :span="24">
         <a-form-item label="限流拦截 HTTP 状态码">
@@ -81,6 +96,8 @@ const formState = reactive({
   max_requests: 10,
   key_type: 'Ip',
   key_header_name: '',
+  trust_x_forwarded_for: false,
+  trusted_proxies: [] as string[],
   rejected_status: 429,
   rejected_message: DEFAULT_REJECTED_MESSAGE,
 });
@@ -109,9 +126,15 @@ const { syncFormToYaml } = usePluginYamlForm(
       if (!keySpec) {
         formState.key_type = 'None';
         formState.key_header_name = '';
+        formState.trust_x_forwarded_for = false;
+        formState.trusted_proxies = [];
       } else {
         formState.key_type = typeof keySpec.type === 'string' && keySpec.type ? keySpec.type : 'Ip';
         formState.key_header_name = typeof keySpec.name === 'string' ? keySpec.name : '';
+        formState.trust_x_forwarded_for = keySpec.trust_x_forwarded_for === true;
+        formState.trusted_proxies = Array.isArray(keySpec.trusted_proxies)
+          ? (keySpec.trusted_proxies as string[])
+          : [];
       }
 
       formState.rejected_status = Number(obj.rejected_status ?? 429);
@@ -135,6 +158,9 @@ const { syncFormToYaml } = usePluginYamlForm(
         keySpec = { type: formState.key_type };
         if (formState.key_type === 'Header') {
           keySpec.name = formState.key_header_name;
+        } else if (formState.key_type === 'Ip') {
+          keySpec.trust_x_forwarded_for = formState.trust_x_forwarded_for;
+          keySpec.trusted_proxies = formState.trusted_proxies;
         }
       }
 

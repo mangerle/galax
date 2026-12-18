@@ -1,86 +1,10 @@
 //! IPRestriction 插件配置类型、展示元数据与纯配置校验。
 
-use std::net::IpAddr;
-
 use serde::Deserialize;
 
 use crate::{PluginMeta, parse_plugin_config};
 
-/// 单个 IP 或 CIDR 网段匹配模式。
-#[derive(Clone, Debug)]
-pub enum IpPattern {
-    Single(IpAddr),
-    Cidr { net_ip: IpAddr, mask: u8 },
-}
-
-/// 解析单个 IP 或 CIDR 文案为匹配模式。
-///
-/// # Errors
-/// 掩码或网络地址解析失败、或掩码超过地址族上限时返回中文错误。
-pub fn parse_ip_pattern(pattern: &str) -> anyhow::Result<IpPattern> {
-    let trimmed = pattern.trim();
-    if let Some((ip_str, mask_str)) = trimmed.split_once('/') {
-        let mask = mask_str
-            .parse::<u8>()
-            .map_err(|e| anyhow::anyhow!("无效的 CIDR 掩码: {:?}", e))?;
-        let net_ip = ip_str
-            .parse::<IpAddr>()
-            .map_err(|e| anyhow::anyhow!("无效的 CIDR 网络地址: {:?}", e))?;
-        // 掩码上限按地址族校验:IPv4 最多 /32,IPv6 最多 /128
-        let max_mask = match net_ip {
-            IpAddr::V4(_) => 32,
-            IpAddr::V6(_) => 128,
-        };
-        if mask > max_mask {
-            anyhow::bail!("CIDR 掩码不能大于 {max_mask}(按地址族)");
-        }
-        Ok(IpPattern::Cidr { net_ip, mask })
-    } else {
-        let ip = trimmed
-            .parse::<IpAddr>()
-            .map_err(|e| anyhow::anyhow!("无效的 IP 地址: {:?}", e))?;
-        Ok(IpPattern::Single(ip))
-    }
-}
-
-/// 判断客户端 IP 是否命中 IP/CIDR 匹配模式。
-pub fn match_ip(client_ip: &IpAddr, pattern: &IpPattern) -> bool {
-    // IPv4-mapped IPv6(::ffff:1.2.3.4)归一化为 IPv4:仅当 v6 地址确实
-    // 是 mapped 形式时转换(如双栈代理透传的客户端地址),否则保持原样,
-    // 使 mapped 客户端能与 IPv4 单 IP/CIDR 网段模式正确匹配
-    let client_ip = match client_ip {
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => IpAddr::V4(v4),
-            None => *client_ip,
-        },
-        _ => *client_ip,
-    };
-    match pattern {
-        IpPattern::Single(ip) => &client_ip == ip,
-        IpPattern::Cidr { net_ip, mask } => {
-            // 地址族不一致时(如 IPv6 客户端 vs IPv4 网段)不匹配
-            match (&client_ip, net_ip) {
-                (IpAddr::V4(c), IpAddr::V4(n)) => {
-                    let shift = 32 - mask;
-                    if shift == 32 {
-                        true
-                    } else {
-                        (u32::from(*c) >> shift) == (u32::from(*n) >> shift)
-                    }
-                }
-                (IpAddr::V6(c), IpAddr::V6(n)) => {
-                    let shift = 128 - mask;
-                    if shift == 128 {
-                        true
-                    } else {
-                        (u128::from(*c) >> shift) == (u128::from(*n) >> shift)
-                    }
-                }
-                _ => false,
-            }
-        }
-    }
-}
+pub use crate::ip_pattern::{IpPattern, match_ip, parse_ip_pattern, parse_trusted_proxies};
 
 /// 解析后的白名单与黑名单模式列表。
 pub type ParsedIpLists = (Option<Vec<IpPattern>>, Option<Vec<IpPattern>>);
@@ -95,6 +19,9 @@ pub struct IpRestrictionConfig {
     /// 这些头,白/黑名单被绕过(与 rate_limit 的 KeySpec::Ip 同一语义)。
     #[serde(default)]
     pub trust_x_forwarded_for: bool,
+    /// 可信反向代理 IP/CIDR 列表；开启 `trust_x_forwarded_for` 时必填且非空。
+    #[serde(default)]
+    pub trusted_proxies: Vec<String>,
 }
 
 /// 校验并解析黑白名单配置。
@@ -102,6 +29,7 @@ pub struct IpRestrictionConfig {
 /// # Errors
 /// `allow_list` 为空列表，或任一 IP/CIDR 文案解析失败时返回中文错误。
 pub fn parse_ip_lists(config: &IpRestrictionConfig) -> anyhow::Result<ParsedIpLists> {
+    let _ = parse_trusted_proxies(config.trust_x_forwarded_for, &config.trusted_proxies)?;
     // 空白名单 = 拒绝所有请求(Some(空) 与 None「不设白名单」语义截然不同),
     // 多为配置事故(模板占位/误清空),运行期静默全量 403 极难排查,构建期拒绝。
     if config
