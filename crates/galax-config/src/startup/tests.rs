@@ -302,7 +302,7 @@ fn test_console_config_is_independent_from_gateway_listener() {
 
     let mut gateway = cfg_with_port(8000);
     gateway.console.url = Some("http://127.0.0.1:9001".to_string());
-    gateway.console.token = "node-token".to_string().into();
+    gateway.console.token = "node-token-0123456789".to_string().into();
     gateway.observability.enabled = true;
     gateway.observability.port = 9000;
     assert!(gateway.validate().is_ok(), "网关只校验节点注册配置");
@@ -365,6 +365,20 @@ fn test_console_validate_requires_node_token() {
     cfg.console.token = String::new().into();
     let err = cfg.validate().expect_err("管理端缺少 console.token 应拒绝");
     assert!(format!("{err:?}").contains("console.token"));
+
+    cfg.console.token = "short-token".to_string().into();
+    let err = cfg.validate().expect_err("管理端过短 console.token 应拒绝");
+    assert!(format!("{err:?}").contains("长度不足"));
+
+    let mut gateway = cfg_with_port(8000);
+    gateway.console.url = Some("http://127.0.0.1:9001".to_string());
+    gateway.console.token = "short-token".to_string().into();
+    gateway.observability.enabled = true;
+    gateway.observability.port = 9000;
+    let err = gateway
+        .validate()
+        .expect_err("网关过短 console.token 应拒绝");
+    assert!(format!("{err:?}").contains("长度不足"));
 }
 
 #[test]
@@ -462,7 +476,7 @@ fn test_admin_database_debug_masks_password() {
 fn test_console_url_requires_observability() {
     let mut cfg = cfg_with_port(8000);
     cfg.console.url = Some("http://127.0.0.1:9001".to_string());
-    cfg.console.token = "node-token".to_string().into();
+    cfg.console.token = "node-token-0123456789".to_string().into();
     cfg.observability.enabled = false;
     let err = cfg
         .validate()

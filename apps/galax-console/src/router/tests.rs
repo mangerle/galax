@@ -694,6 +694,28 @@ async fn console_router_enforces_auth_rbac_rest_and_security_headers() {
             .status(),
         StatusCode::BAD_REQUEST
     );
+    for blocked_ip in ["127.0.0.1", "169.254.169.254", "::1", "64:ff9b::a9fe:a9fe"] {
+        let blocked_heartbeat = serde_json::json!({
+            "ip": blocked_ip,
+            "servicePort": 8100,
+            "observabilityPort": 9200,
+            "version": "1.0.0",
+            "startedAt": 1,
+            "metadata": ""
+        });
+        assert_eq!(
+            client
+                .post(format!("{base}/internal/nodes/heartbeat"))
+                .header("x-galax-node-token", "test-node-token")
+                .json(&blocked_heartbeat)
+                .send()
+                .await
+                .expect("危险 IP 心跳请求应完成")
+                .status(),
+            StatusCode::BAD_REQUEST,
+            "心跳不得注册 SSRF 目标地址 {blocked_ip}"
+        );
+    }
 
     let options_resp = client
         .get(format!("{base}/nodes/options"))

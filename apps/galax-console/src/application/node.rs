@@ -3,7 +3,7 @@
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
-use galax_common::NodeHeartbeat;
+use galax_common::{NodeHeartbeat, is_safe_node_report_ip};
 
 use super::security::now_secs_i64;
 pub(crate) use crate::admin::NodeRecord;
@@ -40,6 +40,12 @@ impl NodeApplication {
             .trim()
             .parse::<IpAddr>()
             .map_err(|_| AdminError::Validation("节点上报的 ip 格式非法".to_string()))?;
+        if !is_safe_node_report_ip(node_ip) {
+            return Err(AdminError::Validation(
+                "节点上报的 ip 属于回环、链路本地、组播或保留地址，禁止作为运行态查询目标"
+                    .to_string(),
+            ));
+        }
         let node_id = SocketAddr::new(node_ip, payload.service_port).to_string();
         let api_url = format!(
             "http://{}",

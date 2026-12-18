@@ -5,6 +5,7 @@ use std::path::Path;
 use base64::Engine;
 
 use super::super::models::{ConsoleAdminConfig, ConsoleServerConfig};
+use super::MIN_NODE_TOKEN_LEN;
 
 impl ConsoleServerConfig {
     /// 校验独立管理端启动配置语义。
@@ -25,6 +26,13 @@ impl ConsoleServerConfig {
             warnings.push(
                 "console.jwt_secret 使用的是仓库内置默认密钥,该值公开可知,任何看过仓库的人 \
                  都能伪造管理员令牌。生产环境必须更换:`openssl rand -base64 32` 生成随机密钥"
+                    .to_string(),
+            );
+        }
+        if self.console.token.expose_secret().contains("change_me") {
+            warnings.push(
+                "console.token 仍是示例占位值，任何知道默认值的节点都可上报心跳并暴露 SSRF 风险，\
+                 请使用 `openssl rand -hex 32` 更换并与网关 console.token 保持一致"
                     .to_string(),
             );
         }
@@ -77,6 +85,11 @@ impl ConsoleAdminConfig {
         }
         if self.token.is_empty() {
             anyhow::bail!("管理端必须配置 console.token（节点内部接口与心跳鉴权令牌）");
+        }
+        if self.token.expose_secret().trim().len() < MIN_NODE_TOKEN_LEN {
+            anyhow::bail!(
+                "console.token 长度不足: 至少 {MIN_NODE_TOKEN_LEN} 个字符，请使用 `openssl rand -hex 32` 生成"
+            );
         }
         Ok(())
     }

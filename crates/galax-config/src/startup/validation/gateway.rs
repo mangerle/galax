@@ -5,6 +5,7 @@ use std::fs;
 use anyhow::Context;
 
 use super::super::models::GatewayConfig;
+use super::MIN_NODE_TOKEN_LEN;
 
 impl GatewayConfig {
     /// 校验网关数据面启动配置语义。
@@ -143,6 +144,11 @@ impl GatewayConfig {
         }
         if self.console.token.is_empty() {
             anyhow::bail!("配置 console.url 时必须同时配置 console.token");
+        }
+        if self.console.token.expose_secret().trim().len() < MIN_NODE_TOKEN_LEN {
+            anyhow::bail!(
+                "console.token 长度不足: 至少 {MIN_NODE_TOKEN_LEN} 个字符，请使用 `openssl rand -hex 32` 生成"
+            );
         }
         if !self.observability.enabled {
             anyhow::bail!("配置 console.url 时必须启用 observability，供独立管理端查询节点运行态");

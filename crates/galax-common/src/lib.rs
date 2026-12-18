@@ -22,7 +22,7 @@ pub use config_status::{
     NodeConfigApplyStatus,
 };
 pub use metrics::*;
-pub use net::{detect_local_ip_for_ip, detect_local_ip_for_url};
+pub use net::{detect_local_ip_for_ip, detect_local_ip_for_url, is_safe_node_report_ip};
 pub use node::NodeHeartbeat;
 pub use retry::{Jitter, RetryBackoff, sleep_or_shutdown};
 pub use runtime::{
