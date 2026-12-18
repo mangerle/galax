@@ -11,7 +11,7 @@ use galax_model::{CertificateConfig, validate_certificate_entity};
 
 mod pem;
 
-use pem::{resolve_certificate_validities, resolve_private_key, verify_certificate_pem};
+use pem::{resolve_certificate_validities, verify_certificate_pem};
 
 /// 证书展示数据（不含私钥，统一采用 camelCase 字段命名）。
 #[derive(Debug, Clone, Serialize)]
@@ -130,17 +130,23 @@ impl CertificateApplication {
         certificate_id: &str,
         mut cert: CertificateConfig,
     ) -> ConfigStoreResult<()> {
-        // 若提交时私钥留空，记录预校验阶段依赖的旧私钥，并在原子提交时核验未被并发修改，
-        // 消除先读快照再写配置之间的 TOCTOU 竞态。
+        // 先确认目标证书存在（不存在优先返回 404），再处理留空私钥继承；
+        // 同时记录预校验阶段依赖的旧私钥，并在原子提交时核验未被并发修改。
+        let snapshot = load_config_snapshot(self.store.as_ref());
+        let existing_cert = snapshot
+            .certificates
+            .iter()
+            .find(|item| item.id == certificate_id)
+            .cloned()
+            .ok_or_else(|| StoreError::NotFound(format!("未找到要修改的证书: {certificate_id}")))?;
         let expected_existing_key = if cert.key.expose_secret().trim().is_empty() {
-            let snapshot = load_config_snapshot(self.store.as_ref());
-            let existing_key = resolve_private_key(
-                &snapshot.certificates,
-                certificate_id,
-                cert.key.expose_secret(),
-            )?;
-            cert.key = existing_key.clone();
-            Some(existing_key)
+            if existing_cert.key.expose_secret().trim().is_empty() {
+                return Err(StoreError::Validation(
+                    "私钥不能为空:原证书私钥为空且本次未提供私钥".to_string(),
+                ));
+            }
+            cert.key = existing_cert.key.clone();
+            Some(existing_cert.key)
         } else {
             None
         };
@@ -318,6 +324,18 @@ mod tests {
         );
 
         // 4. 更新时私钥留空应保留原私钥并校验通过
+        let missing_target = CertificateConfig {
+            id: "cert-missing".to_string(),
+            cert: "invalid".to_string(),
+            key: String::new().into(),
+        };
+        assert!(
+            matches!(
+                app.update("cert-missing", missing_target).await,
+                Err(StoreError::NotFound(_))
+            ),
+            "目标证书不存在时应返回 404，而非私钥为空 400"
+        );
         let keep_key = CertificateConfig {
             id: "cert-a".to_string(),
             cert: cert_pem,

@@ -81,12 +81,16 @@ pub async fn update_route_plugin(
     ApiJson(payload): ApiJson<PluginConfigPayload>,
 ) -> ApiResult<()> {
     ensure_plugin_mutation_allowed(&current, &plugin_name)?;
-    let args = parse_plugin_yaml_args(&payload.config_yaml).map_err(ApiError::bad_request)?;
-    let plugin = payload.enabled.then_some(PluginDefinition {
-        name: plugin_name.clone(),
-        args,
-        order: payload.priority.unwrap_or(0),
-    });
+    let plugin = if payload.enabled {
+        let args = parse_plugin_yaml_args(&payload.config_yaml).map_err(ApiError::bad_request)?;
+        Some(PluginDefinition {
+            name: plugin_name.clone(),
+            args,
+            order: payload.priority.unwrap_or(0),
+        })
+    } else {
+        None
+    };
     state
         .route_app()
         .update_plugin(&route_id, &plugin_name, plugin)

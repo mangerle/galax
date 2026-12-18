@@ -375,6 +375,21 @@ async fn console_plugin_mutations_enforce_admin_for_security_sensitive_plugins()
     );
     assert_eq!(
         client
+            .put(format!("{base}/routes/user-route/plugins/Header"))
+            .bearer_auth(&user_token)
+            .json(&serde_json::json!({
+                "enabled": false,
+                "configYaml": "invalid: [unterminated"
+            }))
+            .send()
+            .await
+            .expect("禁用路由插件请求应完成")
+            .status(),
+        StatusCode::OK,
+        "禁用插件时不应解析 YAML，避免非法存量配置无法停用"
+    );
+    assert_eq!(
+        client
             .put(format!("{base}/routes/user-route/plugins/Jwt"))
             .bearer_auth(&admin_token)
             .json(&serde_json::json!({ "enabled": false, "configYaml": "" }))

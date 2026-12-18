@@ -62,15 +62,15 @@ impl DomainApplication {
             .modify_all_with_mask(
                 ChangeMask::TLS,
                 Box::new(move |config| {
-                    ensure_certificate_exists(config, domain.certificate_id.as_deref())?;
-                    let existing = config
+                    let index = config
                         .domains
-                        .iter_mut()
-                        .find(|item| item.host.eq_ignore_ascii_case(&target_host))
+                        .iter()
+                        .position(|item| item.host.eq_ignore_ascii_case(&target_host))
                         .ok_or_else(|| {
                             StoreError::NotFound(format!("未找到要修改的域名: {target_host}"))
                         })?;
-                    *existing = domain;
+                    ensure_certificate_exists(config, domain.certificate_id.as_deref())?;
+                    config.domains[index] = domain;
                     Ok(())
                 }),
             )
@@ -218,6 +218,18 @@ mod tests {
         app.update("api.example.com", updated)
             .await
             .expect("更新域名应成功");
+        let missing_target = DomainConfig {
+            host: "missing.example.com".to_string(),
+            https_mode: HttpsMode::Off,
+            certificate_id: Some("missing-cert".to_string()),
+        };
+        assert!(
+            matches!(
+                app.update("missing.example.com", missing_target).await,
+                Err(StoreError::NotFound(_))
+            ),
+            "目标域名不存在时应优先返回 404，而非证书校验失败 400"
+        );
 
         // 4. 被路由引用时禁止删除，解绑后可正常删除
         store
