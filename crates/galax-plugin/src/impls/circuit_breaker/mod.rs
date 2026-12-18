@@ -30,11 +30,67 @@ struct BreakerFallback {
     body: bytes::Bytes,
 }
 
+/// 按线程分片的正常快成功计数器：每线程固定映射一个 64 字节对齐分片，
+/// 消除高并发窗口填充期所有核心写同一原子导致的缓存行乒乓。
+#[repr(align(64))]
+struct CleanSuccessShard(AtomicUsize);
+
+struct ShardedCleanSuccesses {
+    shards: [CleanSuccessShard; CLEAN_SUCCESS_SHARD_COUNT],
+}
+
+const CLEAN_SUCCESS_SHARD_COUNT: usize = 16;
+
+impl ShardedCleanSuccesses {
+    fn new() -> Self {
+        Self {
+            shards: std::array::from_fn(|_| CleanSuccessShard(AtomicUsize::new(0))),
+        }
+    }
+
+    #[inline]
+    fn shard_index() -> usize {
+        thread_local! {
+            static CURRENT_SHARD: usize = {
+                static NEXT_SHARD: AtomicUsize = AtomicUsize::new(0);
+                NEXT_SHARD.fetch_add(1, Ordering::Relaxed) % CLEAN_SUCCESS_SHARD_COUNT
+            };
+        }
+        CURRENT_SHARD.with(|index| *index)
+    }
+
+    /// 在当前线程分片累加并返回该分片累计值，供调用方判断是否达到批量刷盘阈值。
+    #[inline]
+    fn increment(&self) -> usize {
+        self.shards[Self::shard_index()]
+            .0
+            .fetch_add(1, Ordering::Relaxed)
+            + 1
+    }
+
+    /// 汇总并清空全部分片计数。
+    fn drain(&self) -> usize {
+        let mut total = 0usize;
+        for shard in &self.shards {
+            total = total.saturating_add(shard.0.swap(0, Ordering::AcqRel));
+        }
+        total
+    }
+
+    /// 清空全部分片计数（状态离开 Closed 时调用）。
+    fn reset(&self) {
+        for shard in &self.shards {
+            shard.0.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
 pub struct CircuitBreakerPlugin {
     fallback: BreakerFallback,
     runtime: Mutex<BreakerRuntime>,
-    /// Closed 态下正常快成功请求的免锁批量计数器，消除冷启动及偶发异常后的全量互斥锁串行化。
-    clean_successes: AtomicUsize,
+    /// Closed 态下正常快成功请求的分片批量计数器，消除冷启动及窗口填充期的
+    /// 全量互斥锁串行化与跨核单原子缓存行争用。
+    clean_successes: ShardedCleanSuccesses,
     /// 请求热路径无锁读取的状态视图，由状态机变更后发布。
     view: ArcSwap<BreakerView>,
 }
@@ -61,14 +117,14 @@ impl CircuitBreakerPlugin {
                 body: bytes::Bytes::from(params.fallback_body),
             },
             runtime: Mutex::new(runtime),
-            clean_successes: AtomicUsize::new(0),
+            clean_successes: ShardedCleanSuccesses::new(),
             view: ArcSwap::new(Arc::new(view)),
         }
     }
 
     /// 将无锁累计的正常快成功次数批量同步回滑动窗口（仅 Closed 态生效）。
     fn flush_clean_into(&self, runtime: &mut BreakerRuntime) {
-        let drained = self.clean_successes.swap(0, Ordering::AcqRel);
+        let drained = self.clean_successes.drain();
         if drained > 0 && runtime.state == BreakerState::Closed {
             runtime.window.record_clean_batch(drained);
         }
@@ -76,7 +132,7 @@ impl CircuitBreakerPlugin {
 
     fn publish_view(&self, runtime: &BreakerRuntime) {
         if runtime.state != BreakerState::Closed {
-            self.clean_successes.store(0, Ordering::Relaxed);
+            self.clean_successes.reset();
         }
         let next = runtime.view();
         if **self.view.load() != next {
@@ -171,16 +227,17 @@ impl GatewayPlugin for CircuitBreakerPlugin {
         // 高并发免锁快路径：
         // 1. 窗口已满且纯净（window_clean == true）：零原子零锁直接放行；
         // 2. Closed 态正常快成功（!is_failure && duration < slow_threshold）：
-        //    先无锁递增 clean_successes；仅当需要促进滑窗淘汰旧错或凑满窗口时才尝试非阻塞 try_lock() 刷盘，
-        //    争用发生时直接跳过锁，交由获锁线程或后续非争用请求批量合并写入。
+        //    先无锁递增当前线程分片 clean_successes；仅当累计达到一个完整窗口时才尝试
+        //    非阻塞 try_lock() 刷盘，避免窗口内存在异常记录时每个成功请求都抢锁重算视图；
+        //    编码/慢调用与错误路径会先批量 flush 再记账，保证判定窗口始终准确。
         if !is_failure {
             let view = self.view.load();
             if view.window_clean && duration_ms < view.slow_call_duration_ms {
                 return Ok(());
             }
             if view.state == BreakerState::Closed && duration_ms < view.slow_call_duration_ms {
-                let pending = self.clean_successes.fetch_add(1, Ordering::Relaxed) + 1;
-                if (view.window_has_errors || pending >= view.sliding_window_size)
+                let pending = self.clean_successes.increment();
+                if pending >= view.sliding_window_size
                     && let Some(mut runtime) = self.runtime.try_lock()
                 {
                     self.flush_clean_into(&mut runtime);
