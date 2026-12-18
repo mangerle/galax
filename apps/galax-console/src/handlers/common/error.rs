@@ -112,12 +112,24 @@ impl ApiError {
         Self(error_response(StatusCode::FORBIDDEN, 403, message))
     }
 
+    pub(crate) fn not_found(message: impl Into<String>) -> Self {
+        Self(not_found(message))
+    }
+
     pub(crate) fn conflict(message: impl Into<String>) -> Self {
         Self(error_response(StatusCode::CONFLICT, 409, message))
     }
 
     pub(crate) fn too_many_requests(message: impl Into<String>) -> Self {
         Self(error_response(StatusCode::TOO_MANY_REQUESTS, 429, message))
+    }
+
+    pub(crate) fn service_unavailable(message: impl Into<String>) -> Self {
+        Self(error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            503,
+            message,
+        ))
     }
 
     pub(crate) fn internal(message: &'static str, error: impl std::fmt::Debug) -> Self {

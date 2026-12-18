@@ -30,7 +30,7 @@ pub async fn get_service_names(
         .service_app()
         .list_names(&query.selector())
         .await
-        .map_err(|error| ApiError::internal("查询服务名称列表失败", error))?;
+        .map_err(|error| map_runtime_error("查询服务名称列表失败", error))?;
     ok_json(names)
 }
 
@@ -47,7 +47,7 @@ pub async fn get_services(
             query.force_refresh,
         )
         .await
-        .map_err(|error| ApiError::internal("查询服务列表失败", error))?;
+        .map_err(|error| map_runtime_error("查询服务列表失败", error))?;
     ok_json(services)
 }
 

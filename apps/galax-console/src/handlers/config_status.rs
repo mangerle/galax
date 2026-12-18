@@ -35,7 +35,7 @@ pub async fn config_status_handler(
         .runtime_client()
         .config_apply_status(&query.selector())
         .await
-        .map_err(|error| ApiError::internal("查询节点配置生效状态失败", error))?;
+        .map_err(|error| map_runtime_error("查询节点配置生效状态失败", error))?;
     let nodes = project_nodes_for_role(nodes, current.role == UserRole::Admin);
     ok_json(ConfigStatusReport { nodes })
 }

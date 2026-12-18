@@ -75,6 +75,6 @@ pub async fn get_mcp_service_tools(
         .mcp_app()
         .tools(&query.selector(), &service_id)
         .await
-        .map_err(|error| ApiError::internal("读取 MCP 工具明细失败", error))?;
+        .map_err(|error| map_runtime_error("读取 MCP 工具明细失败", error))?;
     ok_json(tools)
 }

@@ -14,6 +14,6 @@ pub async fn metrics_handler(
         .runtime_client()
         .metrics(&query.selector())
         .await
-        .map_err(|error| ApiError::internal("采集运行监控指标失败", error))?;
+        .map_err(|error| map_runtime_error("采集运行监控指标失败", error))?;
     ok_json(Arc::new(collected))
 }

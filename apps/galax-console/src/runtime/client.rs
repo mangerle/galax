@@ -8,6 +8,7 @@ use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
 use tokio::task::{Id, JoinError, JoinSet};
 
+use super::RuntimeNodeError;
 use super::aggregate::{
     aggregate_metrics, merge_mcp_statuses, merge_mcp_tools, merge_service_names, merge_services,
 };
@@ -143,7 +144,7 @@ impl NodeRuntimeClient {
                 .then_with(|| left.node_id.cmp(&right.node_id))
         });
         if nodes.is_empty() {
-            anyhow::bail!("当前没有在线的网关节点可查询");
+            return Err(anyhow::Error::new(RuntimeNodeError::NoOnlineNode));
         }
         Ok(nodes)
     }
@@ -162,10 +163,14 @@ impl NodeRuntimeClient {
             NodeSelector::Node(node_id) => {
                 let nodes = self.list_nodes_cached().await?;
                 let Some(node) = nodes.iter().find(|node| node.node_id == *node_id).cloned() else {
-                    anyhow::bail!("节点 [{node_id}] 不存在");
+                    return Err(anyhow::Error::new(RuntimeNodeError::NodeNotFound(
+                        node_id.clone(),
+                    )));
                 };
                 if !node.online {
-                    anyhow::bail!("节点 [{node_id}] 当前离线");
+                    return Err(anyhow::Error::new(RuntimeNodeError::NodeOffline(
+                        node_id.clone(),
+                    )));
                 }
                 Ok(vec![node])
             }
@@ -345,7 +350,7 @@ impl NodeRuntimeClient {
     ) -> anyhow::Result<T> {
         let nodes = self.resolve_nodes(selector).await?;
         let Some(node) = nodes.first() else {
-            anyhow::bail!("当前没有在线的网关节点可查询");
+            return Err(anyhow::Error::new(RuntimeNodeError::NoOnlineNode));
         };
         self.request_node_json(node, path, &[]).await
     }
