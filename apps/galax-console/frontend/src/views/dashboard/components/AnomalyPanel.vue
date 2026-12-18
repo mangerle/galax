@@ -1,41 +1,56 @@
 <template>
-  <section class="anomaly-panel" aria-label="异常分布">
+  <section class="anomaly-panel" :class="{ 'is-clean': !hasAnyAnomaly }" aria-label="异常分布">
     <header class="panel-head">
-      <h3 class="panel-title">异常分布</h3>
-      <span class="panel-subtitle">{{ windowLabel }}</span>
+      <div class="panel-head-main">
+        <h3 class="panel-title">异常分布</h3>
+        <span class="panel-subtitle">{{ windowLabel }}</span>
+      </div>
+      <div class="panel-head-meta">
+        <span class="health-status" :class="`is-${healthTone}`">
+          <span class="health-dot" aria-hidden="true"></span>
+          {{ healthText }}
+        </span>
+        <span class="meta-text">生效路由 {{ formatCount(current.routesCount) }} 条</span>
+      </div>
     </header>
 
-    <div class="anomaly-grid">
+    <div v-if="hasAnyAnomaly" class="anomaly-grid">
       <div class="anomaly-block">
         <div class="block-head">
           <span class="block-label">上游错误</span>
-          <span class="block-total" :class="{ 'is-alert': summary.upstreamErrorTotal > 0 }">
+          <span
+            v-if="summary.upstreamErrorTotal > 0"
+            class="block-total is-danger"
+          >
             {{ formatCount(summary.upstreamErrorTotal) }} 次
           </span>
         </div>
         <ul v-if="summary.upstreamErrors.length > 0" class="anomaly-list">
           <li v-for="item in summary.upstreamErrors" :key="item.type" class="anomaly-row">
             <span class="row-label">{{ item.label }}</span>
-            <span class="row-value">{{ formatCount(item.value) }} 次</span>
+            <span class="row-value is-danger">{{ formatCount(item.value) }} 次</span>
           </li>
         </ul>
-        <p v-else class="empty-text">无上游错误</p>
+        <p v-else class="empty-text">无</p>
       </div>
 
       <div class="anomaly-block">
         <div class="block-head">
           <span class="block-label">插件短路</span>
-          <span class="block-total" :class="{ 'is-alert': summary.shortCircuitTotal > 0 }">
+          <span
+            v-if="summary.shortCircuitTotal > 0"
+            class="block-total is-warning"
+          >
             {{ formatCount(summary.shortCircuitTotal) }} 次
           </span>
         </div>
         <ul v-if="topShortCircuits.length > 0" class="anomaly-list">
           <li v-for="item in topShortCircuits" :key="item.plugin" class="anomaly-row">
             <span class="row-label">{{ item.plugin }}</span>
-            <span class="row-value">{{ formatCount(item.value) }} 次</span>
+            <span class="row-value is-warning">{{ formatCount(item.value) }} 次</span>
           </li>
         </ul>
-        <p v-else class="empty-text">无插件短路</p>
+        <p v-else class="empty-text">无</p>
         <p v-if="remainingShortCircuitPlugins > 0" class="more-note">
           另有 {{ remainingShortCircuitPlugins }} 个插件
         </p>
@@ -43,22 +58,24 @@
 
       <div class="anomaly-block">
         <div class="block-head">
-          <span class="block-label">路由与配置</span>
+          <span class="block-label">路由与配置异常</span>
         </div>
         <dl class="kv-list">
           <div class="anomaly-row">
-            <dt class="row-label">生效路由</dt>
-            <dd class="row-value">{{ formatCount(current.routesCount) }} 条</dd>
-          </div>
-          <div class="anomaly-row">
             <dt class="row-label">404 未命中</dt>
-            <dd class="row-value" :class="{ 'is-alert': summary.routeMatchFailures > 0 }">
+            <dd
+              class="row-value"
+              :class="{ 'is-warning': summary.routeMatchFailures > 0 }"
+            >
               {{ formatCount(summary.routeMatchFailures) }} 次
             </dd>
           </div>
           <div class="anomaly-row">
             <dt class="row-label">配置热更失败</dt>
-            <dd class="row-value" :class="{ 'is-alert': summary.configRebuildFailures > 0 }">
+            <dd
+              class="row-value"
+              :class="{ 'is-danger': summary.configRebuildFailures > 0 }"
+            >
               {{ formatCount(summary.configRebuildFailures) }} 次
             </dd>
           </div>
@@ -98,6 +115,40 @@ const showHistoricalConfigFailures = computed(
   () =>
     props.current.cumulativeConfigRebuildFailures > props.summary.configRebuildFailures
 );
+
+// 异常类别数按上游错误、插件短路、404 未命中、配置热更失败（含历史累计）统计
+const anomalyKinds = computed(() => {
+  let count = 0;
+  if (props.summary.upstreamErrorTotal > 0) count += 1;
+  if (props.summary.shortCircuitTotal > 0) count += 1;
+  if (props.summary.routeMatchFailures > 0) count += 1;
+  if (
+    props.summary.configRebuildFailures > 0 ||
+    showHistoricalConfigFailures.value
+  ) {
+    count += 1;
+  }
+  return count;
+});
+
+const hasAnyAnomaly = computed(() => anomalyKinds.value > 0);
+
+const healthTone = computed(() => {
+  if (!hasAnyAnomaly.value) {
+    return 'success';
+  }
+  if (
+    props.summary.upstreamErrorTotal > 0 ||
+    props.summary.configRebuildFailures > 0
+  ) {
+    return 'danger';
+  }
+  return 'warning';
+});
+
+const healthText = computed(() =>
+  hasAnyAnomaly.value ? `发现 ${anomalyKinds.value} 类异常` : '窗口内无异常'
+);
 </script>
 
 <style scoped>
@@ -109,11 +160,29 @@ const showHistoricalConfigFailures = computed(
   box-shadow: var(--shadow-card);
 }
 
+.anomaly-panel.is-clean {
+  padding-top: var(--space-3);
+  padding-bottom: var(--space-3);
+}
+
 .panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-4);
+  margin-bottom: var(--space-3);
+}
+
+.anomaly-panel.is-clean .panel-head {
+  margin-bottom: 0;
+}
+
+.panel-head-main {
   display: flex;
   align-items: baseline;
   gap: var(--space-2);
-  margin-bottom: var(--space-3);
+  min-width: 0;
 }
 
 .panel-title {
@@ -126,6 +195,52 @@ const showHistoricalConfigFailures = computed(
 .panel-subtitle {
   font-size: var(--font-size-xs);
   color: var(--color-text-muted);
+}
+
+.panel-head-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2) var(--space-3);
+}
+
+.health-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  font-size: var(--font-size-xs);
+  font-weight: 500;
+  line-height: 18px;
+  border-radius: var(--radius-pill);
+}
+
+.health-status.is-success {
+  color: var(--color-success-text);
+  background: var(--color-success-soft);
+}
+
+.health-status.is-warning {
+  color: var(--color-warning-text);
+  background: var(--color-warning-soft);
+}
+
+.health-status.is-danger {
+  color: var(--color-danger-text);
+  background: var(--color-danger-soft);
+}
+
+.health-dot {
+  width: 6px;
+  height: 6px;
+  background: currentColor;
+  border-radius: 50%;
+}
+
+.meta-text {
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
 }
 
 .anomaly-grid {
@@ -161,12 +276,15 @@ const showHistoricalConfigFailures = computed(
 
 .block-total {
   font-size: var(--font-size-xs);
-  color: var(--color-text-muted);
   font-variant-numeric: tabular-nums;
 }
 
-.block-total.is-alert {
+.block-total.is-danger {
   color: var(--color-danger-text);
+}
+
+.block-total.is-warning {
+  color: var(--color-warning-text);
 }
 
 .anomaly-list,
@@ -203,11 +321,20 @@ const showHistoricalConfigFailures = computed(
   white-space: nowrap;
 }
 
-.row-value.is-alert {
+.row-value.is-danger {
   color: var(--color-danger-text);
 }
 
-.empty-text,
+.row-value.is-warning {
+  color: var(--color-warning-text);
+}
+
+.empty-text {
+  margin: 0;
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+}
+
 .more-note,
 .cumulative-note {
   margin: var(--space-2) 0 0;
