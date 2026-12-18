@@ -103,7 +103,11 @@
 
 ## 3. 数据模型
 
-### 3.1 静态配置变更(`crates/galax-config/src/startup.rs`)
+### 3.1 静态配置变更（历史嵌入式设计草案）
+
+> 以下代码块描述早期嵌入式控制台方案，仅保留历史背景；现行独立管理端配置为
+> `crates/galax-config/src/startup/models/console.rs` 中的 `ConsoleServerConfig` 与
+> `ConsoleAdminConfig`（不含 `enabled`/`accounts`，`jwt_secret`、`database`、`token` 由启动校验强制配置）。
 
 ```rust
 /// 控制台管理服务配置。
@@ -292,10 +296,10 @@ CREATE TABLE IF NOT EXISTS users (
 
 | 方法 | 路径 | 角色 | 说明 |
 |---|---|---|---|
-| POST | `/api/session/logout` | any | 无状态登出（客户端清除 token） |
+| POST | `/api/session/logout` | any | 递增当前用户 `token_version`，立即撤销该用户全部已签发 JWT 会话 |
 | GET | `/api/user/info` | any | 当前用户信息（含网关数据面协议/端口） |
 | PUT | `/api/user/password` | any | 当前用户校验原密码后自助改密，同步刷新 `updated_at` 吊销旧 token |
-| GET | `/api/system/metrics` | any | 网关运行监控指标（异步采集 + 1s 共享快照 + 高基数 Top-N 聚合桶） |
+| GET | `/api/system/metrics` | any | 网关运行监控指标（异步采集 + 2s 共享快照缓存 + 高基数 Top-N 聚合桶） |
 | GET | `/api/system/info` | **admin** | 网关运行时系统信息（含配置源路径/内网地址，限 admin） |
 | GET / POST | `/api/users` | **admin** | 用户列表（不含 `password_hash`）/ 严格创建用户（201 Created / 409 Conflict） |
 | PUT / DELETE | `/api/users/{username}` | **admin** | 改密码或角色 / 删除用户（禁止删己及最后一个 admin） |
@@ -350,17 +354,17 @@ pub struct UserView {
 
 ### 5.1 首次启动初始化
 
-1. **启动**:`console.enabled=true`,`jwt_secret` 已配(否则启动失败),监听 `0.0.0.0:port`
-2. ConfigStore 加载 `DynamicConfig.users` 为空 -> `Uninitialized` 状态
-3. 前端访问控制台 -> `GET /api/setup/status` 返回 `{initialized: false}` -> 显示"设置管理员密码"引导页
+1. **启动**：独立管理端进程 `galax-console -c configs/console.yaml` 校验 `console.jwt_secret`（base64 解码 ≥32 字节）、`console.database` 与 `console.token` 必填项后监听 `console.host:console.port`（默认 `0.0.0.0:9001`）。
+2. 管理端数据库 `console_users` 为空 -> `Uninitialized` 状态。
+3. 前端访问控制台 -> `GET /api/setup/status` 返回 `{initialized: false}` -> 显示"设置管理员密码"引导页。
 4. 用户填用户名+密码 -> `POST /api/setup/init {username, password}`
-   - 后端校验:users 为空(仅未初始化可调),否则 409
-   - 校验密码强度(≥8 位含字母+数字)、username 格式
+   - 后端校验：`console_users` 为空（仅未初始化可调），否则 409
+   - 校验密码强度（≥8 位含字母+数字）、username 格式
    - `argon2::hash_password(密码, rng)` 生成 PHC 字符串
-   - 构造 `UserDefinition { username, role: Admin, password_hash, created_at, updated_at }`
-   - `upsert_user` 写入 ConfigStore
-5. 签发 JWT(sub=username, role=Admin),返回前端,进入控制台
-6. **多节点**:此时 users 已写入 ConfigStore 后端,其他节点通过热更新拿到,直接进入 `Initialized` 状态
+   - 构造 `UserDefinition { username, role: Admin, password_hash, token_version, created_at, updated_at }`
+   - 写入管理端数据库 `console_users`
+5. 签发 JWT（含 `sub=username`、`role=Admin` 与 `token_version`），返回前端，进入控制台。
+6. **多节点**：各管理端副本共享同一管理端数据库，用户、初始化状态、登录限流与令牌版本直接一致，不依赖 ConfigStore 热更新同步。
 
 ### 5.2 登录
 
@@ -426,7 +430,7 @@ pub struct UserView {
 | 密码强度 | 创建/改密校验 ≥8 位含字母+数字 |
 | 凭据日志 | jwt_secret 不打日志;`UserDefinition` Debug 手写,password_hash 输出 `******` |
 | 用户列表泄露 | `GET /api/users` 返回 UserView,绝不序列化 password_hash |
-| 旧明文配置 | 不兼容旧 accounts,静默忽略;升级走首次初始化重新设置 |
+| 旧明文配置 | 不兼容旧 `accounts`；动态配置启用 `deny_unknown_fields`，加载时显式报未知字段错误，升级需删除旧字段并走首次初始化 |
 
 ### 6.3 argon2id 参数
 
@@ -447,8 +451,8 @@ pub struct UserView {
 
 | 文件 | 改动 |
 |---|---|
-| `crates/galax-config/src/startup.rs` | `AdminConsoleConfig`:删 `accounts`/`ConsoleAccount`/`DEFAULT_JWT_SECRET`/`effective_jwt_secret`;`jwt_secret` 改 `String` 必填;加 validate 校验(非空+base64+≥32字节) |
-| `crates/galax-model/src/config.rs` | 新增 `UserRole`/`UserDefinition`/`DynamicConfig.users`/`validate_users`;`UserDefinition` 手写 Debug |
+| `crates/galax-config/src/startup/models/console.rs` | 现行 `ConsoleServerConfig` / `ConsoleAdminConfig`：`jwt_secret` 为 base64 ≥32 字节必填，`database` 与 `token` 必填，已移除历史 `enabled`/`accounts` 字段 |
+| `crates/galax-model/src/config.rs` | 现行用户模型由管理端数据库 `console_users` 承载；`DynamicConfig` 仅保留网关运行时配置 |
 | `crates/galax-config/src/store/contracts` | `ConfigEvent` 加 `UserUpserted`/`UserDeleted`;`ConfigStore` 加 `upsert_user`/`delete_user` 默认实现;`diff_configs` 加 users 段 |
 | `crates/galax-model/src/lib.rs` | re-export `UserRole`/`UserDefinition` |
 | `crates/galax-config/src/store/mysql/operations.rs` | users 表 SELECT/INSERT/DELETE/UPSERT |

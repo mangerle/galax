@@ -123,7 +123,7 @@
 ### 3.11 动态配置热重载与独立刷新路径
 *   **路由树重构**：`ConfigEvent::McpServiceUpserted` 和 `McpServiceDeleted` 触发 `RouteRegistry` 自动刷新 matchit 树。
 *   **工具表独立刷新**：`McpRefreshService` 5s 定时轮询拉取远程 OpenAPI，通过 `ArcSwap::rcu` 无缝原子更新 `McpRegistry` 中的工具表，无需重建路由树。
-*   **路径冲突防护**：普通路由创建/更新时，拦截与 `/mcp-servers` 保留路径前缀重叠的定义。
+*   **路径冲突说明**：当前校验层未强制拦截普通路由与 `/mcp-servers` 前缀重叠的配置；MCP 聚合路由与普通路由按 `order` 竞争匹配，部署时应避免普通路由占用 MCP 前缀路径。
 
 ### 3.12 双侧 Buffer 上限与截断替换策略
 *   **请求侧**：读取 JSON-RPC body 累计达到 10MB 时触发熔断，回应 `-32600` 请求体过大错误。

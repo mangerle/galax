@@ -79,16 +79,17 @@ WebSocket 握手成功(上游返回 `101 Switching Protocols`)后,该 TCP 连接
 
 ### 3.3 网关的映射策略
 
-基于上述原理,Galax 对用户配置的单一「空闲超时」值,按协议做如下映射:
+`TimeoutConfig` 各字段按四级优先级**独立解析**，不做字段间隐式回退（例如配置了 `idle` 不会自动填充 `read`）：
 
-| 路由协议 | 映射到 PeerOptions | 说明 |
-| :--- | :--- | :--- |
-| HTTP | `idle_timeout` + `read_timeout` | `idle_timeout` 管连接池清理,`read_timeout` 防慢速攻击(如 Slowloris)。 |
-| WebSocket | `read_timeout` + `write_timeout` | 升级后连接独占,靠 `read_timeout` 做空闲检测,`write_timeout` 防写阻塞。 |
+| `TimeoutConfig` 字段 | 映射到 PeerOptions | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `connect` | `connection_timeout` | 5s | TCP 建连超时。 |
+| `read` | `read_timeout` | HTTP 30s / WS 300s | 单次 socket 读超时，防慢速攻击；WS duplex 下等价最大空闲时长。 |
+| `write` | `write_timeout` | HTTP 30s / WS 300s | 单次 socket 写超时。 |
+| `idle` | `idle_timeout` | HTTP 30s | 仅 HTTP 生效（连接池空闲清理）；WebSocket 独占连接不设置。 |
+| `tcp_keepalive` | `tcp_keepalive` | 未启用 | 仅配置时启用 TCP 保活探测。 |
 
 **`read_timeout` 的精确语义**:作用于**单次 socket 读操作**——即两次数据到达之间的间隔上限,而非整个响应的总时长。对 HTTP 路由,这意味着上游在 30s(默认)内必须至少返回一个字节,否则判定为慢速攻击/死连接并断开。对长轮询、SSE(Server-Sent Events)等"长时间无数据"场景,若数据间隔超过配置值会被误断,需在路由级显式调大 `timeout`(详见 [Q6](#q6长轮询--sse-等长时间无数据的-http-接口如何配置))。
-
-> 用户无需关心上述映射,只需配置「空闲超时」一个值。
 
 ---
 

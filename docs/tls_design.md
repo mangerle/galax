@@ -175,8 +175,8 @@ services:
 ```
 
 > 注意:早期文档曾记载 `services.<name>.scheme` 字段,该字段**并不存在**;
-> serde 对未知键静默忽略,按旧文档配置 `scheme: https` 的 HTTPS 上游声明会被
-> 静默丢弃、流量明文上行且无任何报错。请使用 `protocol` + `tls` 字段。
+> 当前配置结构启用了 `deny_unknown_fields`，旧文档中的 `scheme: https` 会在加载时
+> 显式报未知字段错误而不会静默生效。请使用 `protocol` + `tls` 字段。
 
 `merge_routes` 生成兜底路由时,按服务名查 `base.services` 取 `protocol`/`tls`:
 

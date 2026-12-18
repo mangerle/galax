@@ -270,7 +270,8 @@
         order: 1
         headers:
           X-Traffic-Lane:
-            exact: "gray"
+            match: exact
+            value: "gray"
     default_tag: "baseline"
     fallback_chains:
       gray: ["staging", "baseline"]
@@ -807,9 +808,9 @@ plugins:
 
 ### 9.2 Compression(响应体压缩)
 
-**作用**: 根据客户端 `Accept-Encoding` 协商压缩算法与质量权重,在 `response_filter` 阶段配置 Pingora 原生响应压缩模块,由 Pingora 对响应体进行压缩;支持 Gzip / Brotli / Zstd,不支持 Deflate。
+**作用**: 根据客户端 `Accept-Encoding` 协商压缩算法与质量权重，采用「小响应自研固定 Huffman Gzip 快速路径 + 大/流式响应池化 zlib-ng Gzip + Brotli/Zstd Pingora 原生模块」三层实现压缩；支持 Gzip / Brotli / Zstd，不支持 Deflate。
 
-**执行阶段**: response_filter
+**执行阶段**: response_filter / response_body_filter
 
 **配置参数**:
 
@@ -834,8 +835,8 @@ plugins:
 ```
 
 **注意事项**
-- 插件只声明 `response_filter` 阶段;不处理 HEAD、204/304 或已带 `Content-Encoding` 的响应。
-- 上游响应头在压缩协商后由 Pingora 压缩模块改写相关编码头,插件不额外暴露 `response_body_filter` 阶段。
+- 插件声明 `response_filter` 与 `response_body_filter` 两个阶段；不处理 HEAD、204/304、206 或已带 `Content-Encoding` 的响应。
+- Gzip 由插件在 `response_filter` 改写编码头后，于 `response_body_filter` 执行小响应快速编码或池化流式压缩（压缩失败按 Fail-Closed 终止响应）；Brotli / Zstd 委托 Pingora 原生响应压缩模块。
 
 ---
 
