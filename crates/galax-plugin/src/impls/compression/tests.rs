@@ -451,3 +451,20 @@ async fn test_gzip_pool_streaming_multichunk_reuse_and_early_drop_raii() {
         "PluginCtx 析构后压缩器必须通过 RAII 归还"
     );
 }
+
+#[test]
+fn response_body_filter_compression_failure_is_fail_closed() {
+    use crate::traits::{GatewayPlugin, PluginErrorPolicy, PluginPhase};
+    let plugin = CompressionPlugin::new(CompressionConfig {
+        algorithms: default_algorithms(),
+        min_length: default_1024(),
+        content_types: default_compressible_types(),
+        level: default_4(),
+    })
+    .expect("构造压缩插件");
+    assert_eq!(
+        plugin.error_policy(PluginPhase::ResponseBodyFilter),
+        PluginErrorPolicy::FailClosed,
+        "响应头已改为 gzip 后压缩失败必须终止响应，避免未压缩体配错误 Content-Encoding"
+    );
+}

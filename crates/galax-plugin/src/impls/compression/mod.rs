@@ -12,7 +12,10 @@ use pingora::protocols::http::compression::Algorithm;
 use pingora::proxy::Session;
 
 use crate::context::PluginCtx;
-use crate::traits::{GatewayPlugin, GatewayPluginWithConfig, PluginPhases, ResponseBodyAction};
+use crate::traits::{
+    GatewayPlugin, GatewayPluginWithConfig, PluginErrorPolicy, PluginPhase, PluginPhases,
+    ResponseBodyAction,
+};
 
 mod fast_small;
 mod pool;
@@ -183,6 +186,15 @@ impl GatewayPlugin for CompressionPlugin {
 
     fn phases(&self) -> PluginPhases {
         PluginPhases::RESPONSE_FILTER | PluginPhases::RESPONSE_BODY_FILTER
+    }
+
+    fn error_policy(&self, phase: PluginPhase) -> PluginErrorPolicy {
+        // 响应头已声明 Content-Encoding 并移除原始长度，body 阶段压缩失败若按默认 FailOpen
+        // 跳过会把未压缩原始字节以 gzip 头下发给客户端；必须 FailClosed 截断响应流。
+        match phase {
+            PluginPhase::ResponseBodyFilter => PluginErrorPolicy::FailClosed,
+            _ => phase.default_error_policy(),
+        }
     }
 
     fn response_filter(
