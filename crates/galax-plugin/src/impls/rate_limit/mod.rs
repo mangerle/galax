@@ -76,6 +76,44 @@ where
     }
 }
 
+impl BoundedLimiterCache<String> {
+    /// 以请求头键值查询缓存，仅冷启动未命中时分配拥有型 `String`。
+    ///
+    /// `mini_moka` 0.10 的 `get` 要求 `Arc<K>: Borrow<Q>`，无法直接以 `&str` 查询
+    /// `String` 键；这里复用线程本地临时缓冲把键写入后按 `&String` 查询，命中路径零分配。
+    #[inline]
+    fn get_or_init_header_key(
+        &self,
+        key: Cow<'_, str>,
+        init: impl FnOnce() -> Limiter,
+    ) -> Arc<Limiter> {
+        thread_local! {
+            static HEADER_KEY_BUFFER: std::cell::RefCell<String> =
+                const { std::cell::RefCell::new(String::new()) };
+        }
+        HEADER_KEY_BUFFER.with(|buffer| {
+            let mut lookup = buffer.borrow_mut();
+            lookup.clear();
+            lookup.push_str(key.as_ref());
+            if let Some(limiter) = self.cache.get(&*lookup) {
+                return limiter;
+            }
+            let shard = (self.hasher.hash_one(lookup.as_str()) as usize) & 63;
+            let _guard = self.init_locks[shard].lock();
+            if let Some(limiter) = self.cache.get(&*lookup) {
+                return limiter;
+            }
+            let limiter = Arc::new(init());
+            let owned_key = match key {
+                Cow::Owned(owned) => owned,
+                Cow::Borrowed(_) => lookup.clone(),
+            };
+            self.cache.insert(owned_key, limiter.clone());
+            limiter
+        })
+    }
+}
+
 /// 限流模式与专属状态存储：由枚举在编译期保证不同维度互斥，且零无关容器预分配。
 ///
 /// # 设计原理（Why）
@@ -189,7 +227,7 @@ impl GatewayPlugin for RateLimitPlugin {
                 RateLimitMode::KeyedHeader { name, entries } => {
                     let key = extract_header_key(name, session);
                     let limiter =
-                        entries.get_or_init(key.into_owned(), || rt.template.new_instance());
+                        entries.get_or_init_header_key(key, || rt.template.new_instance());
                     (name.as_str(), limiter.try_acquire())
                 }
             };

@@ -81,8 +81,9 @@ impl SlidingWindowLimiter {
 impl SlidingWindowLimiter {
     pub(super) fn try_acquire(&self) -> RateLimitDecision {
         let p = self.params;
-        let mut state = self.state.lock();
+        // 在锁外读取单调时钟，缩短互斥锁临界区。
         let now = Instant::now();
+        let mut state = self.state.lock();
         if state.last_bucket_width_ms != p.bucket_width_ms
             || state.last_effective_buckets != p.effective_buckets
         {

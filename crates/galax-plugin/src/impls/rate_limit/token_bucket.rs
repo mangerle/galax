@@ -52,8 +52,9 @@ impl TokenBucketLimiter {
 impl TokenBucketLimiter {
     pub(super) fn try_acquire(&self) -> RateLimitDecision {
         let p = self.params;
-        let mut state = self.state.lock();
+        // 在锁外读取单调时钟，缩短互斥锁临界区，避免时钟系统调用放大同 key 串行度。
         let now = Instant::now();
+        let mut state = self.state.lock();
 
         // 1. 懒补充:按距上次补充的流逝时间,线性补充令牌,上限不超过最新容量
         let elapsed = now
