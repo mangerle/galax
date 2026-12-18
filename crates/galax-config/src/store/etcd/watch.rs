@@ -263,15 +263,46 @@ pub(super) fn spawn_watch_task_with_policy(
 }
 
 async fn run_watch_loop(ctx: EtcdWatchContext, start_revision: i64, policy: WatchRetryPolicy) {
-    let mut next_revision = start_revision;
+    // `None` 表示当前没有可信续订 revision，必须先完成一次全量对账后才能建立 Watch，
+    // 严禁以 start_revision=0 重连（etcd 语义为从当前 revision 开始，会永久跳过断线变更）。
+    let mut next_revision: Option<i64> = Some(start_revision);
     let mut backoff = RetryBackoff::new(policy.min_delay, policy.max_delay, policy.jitter_max_ms);
     loop {
         if ctx.shutdown.is_cancelled() {
             log::info!("etcd 配置监听任务收到停机信号，退出");
             break;
         }
+        if next_revision.is_none() {
+            log::warn!(
+                "etcd 配置监听缺少可信续订 revision，先执行全量对账 [key={}]",
+                ctx.key
+            );
+            match ctx.resync().await {
+                Ok(header_revision) => {
+                    next_revision = Some(watch_start_revision(header_revision));
+                    // 对账成功说明服务端已恢复，立即以 header_revision + 1 续订
+                    backoff.reset();
+                    continue;
+                }
+                Err(error) => {
+                    log::warn!(
+                        "etcd 配置重新同步失败，暂不建立监听并稍后重试 [key={}, error={}]",
+                        ctx.key,
+                        error
+                    );
+                    let delay = backoff.next_delay();
+                    if !sleep_or_shutdown(&ctx.shutdown, delay).await {
+                        break;
+                    }
+                    continue;
+                }
+            }
+        }
+        let Some(current_revision) = next_revision else {
+            continue;
+        };
         let session_started = Instant::now();
-        match watch_once(&ctx, next_revision).await {
+        match watch_once(&ctx, current_revision).await {
             WatchExit::Shutdown => {
                 log::info!("etcd 配置监听任务收到停机信号，退出");
                 break;
@@ -291,28 +322,11 @@ async fn run_watch_loop(ctx: EtcdWatchContext, start_revision: i64, policy: Watc
                 if session_started.elapsed() >= policy.reset_after {
                     backoff.reset();
                 }
-                log::warn!("etcd 配置监听中断({reason})，重新同步 [key={}]", ctx.key);
-                match ctx.resync().await {
-                    Ok(header_revision) => {
-                        next_revision = watch_start_revision(header_revision);
-                        // 重新同步成功说明服务端已恢复，重置退避并立即重建监听流，避免无谓空等
-                        backoff.reset();
-                        continue;
-                    }
-                    Err(error) => {
-                        // 清除可能已被 etcd 压缩的旧修订号，防止下次重连继续触发 compacted Canceled 循环
-                        next_revision = 0;
-                        log::warn!(
-                            "etcd 配置重新同步失败，重置监听起点并稍后重试 [key={}, error={}]",
-                            ctx.key,
-                            error
-                        );
-                    }
-                }
-                let delay = backoff.next_delay();
-                if !sleep_or_shutdown(&ctx.shutdown, delay).await {
-                    break;
-                }
+                log::warn!(
+                    "etcd 配置监听中断({reason})，准备全量对账 [key={}]",
+                    ctx.key
+                );
+                next_revision = None;
             }
         }
     }
@@ -474,7 +488,7 @@ mod tests {
     }
 
     struct FakeTransport {
-        states: Mutex<VecDeque<WatchResyncState>>,
+        states: Mutex<VecDeque<ConfigStoreResult<WatchResyncState>>>,
         opens: Mutex<VecDeque<ScriptedOpen>>,
         starts: Mutex<Vec<i64>>,
     }
@@ -482,10 +496,11 @@ mod tests {
     #[async_trait]
     impl EtcdWatchTransport for FakeTransport {
         async fn fetch_state(&self, _key: &str) -> ConfigStoreResult<WatchResyncState> {
-            self.states
-                .lock()
-                .pop_front()
-                .ok_or_else(|| crate::StoreError::Backend("测试重连对账状态队列已耗尽".to_string()))
+            self.states.lock().pop_front().unwrap_or_else(|| {
+                Err(crate::StoreError::Backend(
+                    "测试重连对账状态队列已耗尽".to_string(),
+                ))
+            })
         }
 
         async fn open_stream(
@@ -515,10 +530,10 @@ mod tests {
         let mut rx = emitter.subscribe();
         let shutdown = CancellationToken::new();
         let transport = Arc::new(FakeTransport {
-            states: Mutex::new(VecDeque::from([WatchResyncState {
+            states: Mutex::new(VecDeque::from([Ok(WatchResyncState {
                 value: Some((yaml_with_route("b"), 12)),
                 header_revision: 12,
-            }])),
+            })])),
             opens: Mutex::new(VecDeque::from([
                 ScriptedOpen::Fail("建立监听失败: 模拟首次连接失败".to_string()),
                 ScriptedOpen::Stream {
@@ -578,6 +593,69 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), task)
             .await
             .expect("监听任务应响应停机信号优雅退出")
+            .expect("监听任务不应 panic");
+    }
+
+    #[tokio::test]
+    async fn watch_loop_never_reopens_at_zero_when_resync_fails() {
+        let emitter = ChangeEmitter::new();
+        let mut rx = emitter.subscribe();
+        let shutdown = CancellationToken::new();
+        let transport = Arc::new(FakeTransport {
+            states: Mutex::new(VecDeque::from([
+                Err(crate::StoreError::Backend(
+                    "模拟 etcd 短暂不可用".to_string(),
+                )),
+                Ok(WatchResyncState {
+                    value: Some((yaml_with_route("recovered"), 20)),
+                    header_revision: 20,
+                }),
+            ])),
+            opens: Mutex::new(VecDeque::from([
+                ScriptedOpen::Stream {
+                    batches: vec![WatchBatch::Closed],
+                    close_after: true,
+                },
+                ScriptedOpen::Stream {
+                    batches: vec![WatchBatch::Events(vec![WatchEventData::Put {
+                        content: yaml_with_route("after-recovery"),
+                        revision: 21,
+                    }])],
+                    close_after: false,
+                },
+            ])),
+            starts: Mutex::new(Vec::new()),
+        });
+        let ctx = EtcdWatchContext {
+            transport: transport.clone(),
+            key: "/test/key-resync".to_string(),
+            emitter,
+            shutdown: shutdown.clone(),
+        };
+        let policy = WatchRetryPolicy {
+            min_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+            reset_after: Duration::from_secs(3600),
+            jitter_max_ms: 0,
+        };
+        let task = spawn_watch_task_with_policy(ctx, 10, policy);
+
+        let first = rx.recv().await.expect("对账恢复后应广播最新快照");
+        let second = rx.recv().await.expect("恢复后续订事件应广播");
+        let revisions = [first, second].map(|change| match change {
+            ConfigChange::Snapshot { revision, .. } => revision,
+            ConfigChange::Invalidated => panic!("etcd Watch 不应广播失效事件"),
+        });
+        assert_eq!(revisions, [20, 21]);
+        assert_eq!(
+            *transport.starts.lock(),
+            vec![10, 21],
+            "resync 失败期间不得以 0 作为 start_revision 重连"
+        );
+        shutdown.cancel();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("监听任务应响应停机信号")
             .expect("监听任务不应 panic");
     }
 }
