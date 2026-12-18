@@ -128,12 +128,6 @@ impl FileConfigStore {
         Ok(config)
     }
 
-    fn load_from_path(path: &Path) -> ConfigStoreResult<DynamicConfig> {
-        let content = Self::read_content(path)
-            .map_err(|error| StoreError::from_anyhow("读取动态配置单文件", error))?;
-        Self::parse_content(&content, path)
-    }
-
     /// 写路径读取旧配置：仅做语法解析与发现源 ID 规范化，持久化前统一做一次完整校验。
     fn load_for_update(path: &Path) -> ConfigStoreResult<DynamicConfig> {
         let content = Self::read_content(path)
@@ -216,18 +210,36 @@ struct FileLockGuard {
 impl FileLockGuard {
     /// 在超时上限内循环尝试获取排他文件锁，避免竞争方永久挂起。
     fn acquire(lock_path: &Path, timeout: Duration) -> ConfigStoreResult<Self> {
+        Self::acquire_with_mode(lock_path, timeout, false)
+    }
+
+    /// 在超时上限内循环尝试获取共享文件锁，用于读取路径与排他写者串行化。
+    fn acquire_shared(lock_path: &Path, timeout: Duration) -> ConfigStoreResult<Self> {
+        Self::acquire_with_mode(lock_path, timeout, true)
+    }
+
+    fn acquire_with_mode(
+        lock_path: &Path,
+        timeout: Duration,
+        shared: bool,
+    ) -> ConfigStoreResult<Self> {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(lock_path)
-            .with_context(|| format!("打开文件配置写锁 {:?} 失败", lock_path))
-            .map_err(|error| StoreError::from_anyhow("打开文件配置写锁", error))?;
+            .with_context(|| format!("打开文件配置锁 {:?} 失败", lock_path))
+            .map_err(|error| StoreError::from_anyhow("打开文件配置锁", error))?;
         let contended = fs2::lock_contended_error();
         let deadline = Instant::now() + timeout;
         loop {
-            match FileExt::try_lock_exclusive(&file) {
+            let result = if shared {
+                FileExt::try_lock_shared(&file)
+            } else {
+                FileExt::try_lock_exclusive(&file)
+            };
+            match result {
                 Ok(()) => {
                     return Ok(Self {
                         file,
@@ -237,7 +249,7 @@ impl FileLockGuard {
                 Err(error) if is_lock_contended(&error, &contended) => {
                     if Instant::now() >= deadline {
                         return Err(StoreError::Timeout {
-                            operation: format!("获取文件配置写锁({})", lock_path.display()),
+                            operation: format!("获取文件配置锁({})", lock_path.display()),
                             timeout_ms: timeout.as_millis() as u64,
                         });
                     }
@@ -245,7 +257,7 @@ impl FileLockGuard {
                 }
                 Err(error) => {
                     return Err(StoreError::from_anyhow(
-                        format!("获取文件配置写锁({})", lock_path.display()),
+                        format!("获取文件配置锁({})", lock_path.display()),
                         error.into(),
                     ));
                 }
@@ -291,13 +303,22 @@ fn sync_parent_directory(_path: &Path) -> Result<()> {
 #[async_trait]
 impl ConfigBackend for FileConfigStore {
     async fn load_config(&self) -> ConfigStoreResult<VersionedConfig> {
-        // 在读取文件之前预留修订号，使并发或乱序返回的快照仍按观测时序排序。
-        let revision = self.revision_clock.next_revision();
         let path = self.path.clone();
-        let config = tokio::task::spawn_blocking(move || Self::load_from_path(&path))
-            .await
-            .map_err(|e| StoreError::from_anyhow("加载动态配置任务 join 失败", e.into()))??;
-        Ok(VersionedConfig::new(config, revision))
+        let lock_path = self.lock_path.clone();
+        let revision_clock = self.revision_clock.clone();
+        tokio::task::spawn_blocking(move || -> ConfigStoreResult<VersionedConfig> {
+            // 读取与修订号分配需在共享文件锁内完成：排他写者在写锁内先分配修订号再原子替换，
+            // 读者等待共享锁释放后才能读取并分配更高修订号，保证内容与修订号观测顺序一致。
+            let guard = FileLockGuard::acquire_shared(&lock_path, FILE_LOCK_TIMEOUT)?;
+            let content = Self::read_content(&path)
+                .map_err(|error| StoreError::from_anyhow("读取动态配置单文件", error))?;
+            let revision = revision_clock.next_revision();
+            drop(guard);
+            let config = Self::parse_content(&content, &path)?;
+            Ok(VersionedConfig::new(config, revision))
+        })
+        .await
+        .map_err(|e| StoreError::from_anyhow("加载动态配置任务 join 失败", e.into()))?
     }
 
     async fn modify_all(&self, modify: ConfigModify) -> ConfigStoreResult<VersionedConfig> {
