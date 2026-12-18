@@ -15,13 +15,18 @@ pub const BODY_BUFFER_LIMIT: usize = 10 * 1024 * 1024;
 pub struct ApiSignatureConfig {
     pub clock_skew_seconds: Option<u64>,
     pub app_secrets: HashMap<String, String>,
-    /// 是否强制带 body 的方法(POST/PUT/PATCH/DELETE)必须携带 `X-Body-Sha256`。
-    /// 默认 `false`:请求体摘要是可选的签名材料,客户端不声明时 body 不在签名覆盖
-    /// 范围内,可被篡改后重放。对写接口建议开启,使请求体纳入完整性保护。
+    /// 是否强制携带请求体的请求声明并校验 `X-Body-Sha256`，默认 `true`。
+    /// 默认开启使请求体纳入签名完整性保护；仅对明确无请求体或无法改造客户端的
+    /// 存量接入方可显式配置 `false` 退出（退出后请求体可被篡改而不影响验签）。
     pub require_body_sha256: Option<bool>,
     /// 声明 `X-Body-Sha256` 时请求体的缓冲上限(字节),默认 10MiB。摘要校验
     /// 通过前请求体需整体驻留内存,按部署内存预算调小可收紧该占用面。
     pub max_body_buffer_bytes: Option<u64>,
+}
+
+/// 返回是否强制校验请求体摘要，未显式配置时默认开启（Fail-Secure）。
+pub fn require_body_sha256(config: &ApiSignatureConfig) -> bool {
+    config.require_body_sha256.unwrap_or(true)
 }
 
 /// 插件展示元数据。
@@ -72,4 +77,26 @@ pub fn validate_config_args(args: Option<&Value>) -> anyhow::Result<()> {
 
 inventory::submit! {
     crate::PluginSchema { meta: META, validate: validate_config_args }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn require_body_sha256_defaults_to_true() {
+        let config = ApiSignatureConfig {
+            clock_skew_seconds: None,
+            app_secrets: HashMap::new(),
+            require_body_sha256: None,
+            max_body_buffer_bytes: None,
+        };
+        assert!(require_body_sha256(&config));
+        let explicit_false = ApiSignatureConfig {
+            require_body_sha256: Some(false),
+            ..config
+        };
+        assert!(!require_body_sha256(&explicit_false));
+    }
 }

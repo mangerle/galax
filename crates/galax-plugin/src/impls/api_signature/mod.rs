@@ -318,7 +318,12 @@ impl ApiSignaturePlugin {
 
         if self.require_body_sha256 && body_sha256.is_none() {
             let method = req_header.method.as_str();
-            if matches!(method, "POST" | "PUT" | "PATCH" | "DELETE") {
+            let declares_body = crate::parse_content_length(&req_header.headers)
+                .is_some_and(|length| length > 0)
+                || req_header
+                    .headers
+                    .contains_key(http::header::TRANSFER_ENCODING);
+            if declares_body || matches!(method, "POST" | "PUT" | "PATCH" | "DELETE") {
                 log::debug!(
                     "ApiSignature 插件拦截: require_body_sha256 开启但请求缺少 X-Body-Sha256 [app_key={}]",
                     app_key
@@ -326,7 +331,7 @@ impl ApiSignaturePlugin {
                 return PluginAction::reject(
                     401,
                     "Unauthorized",
-                    "require_body_sha256 开启时,带请求体的方法必须携带 X-Body-Sha256",
+                    "require_body_sha256 开启时,携带请求体的请求必须提供 X-Body-Sha256",
                 );
             }
         }
@@ -378,6 +383,21 @@ impl GatewayPlugin for ApiSignaturePlugin {
         HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
             use sha2::Digest;
 
+            if !ctx.has_state::<BodyDigestState>() {
+                // 声明方式之外的真实请求体（如 GET/HEAD 携带 chunked 或 HTTP/2 DATA）
+                // 同样不得绕过摘要强制校验。
+                if self.require_body_sha256 && body.as_ref().is_some_and(|chunk| !chunk.is_empty())
+                {
+                    log::debug!("ApiSignature 插件拦截: 未声明 X-Body-Sha256 的请求实际携带请求体");
+                    *body = None;
+                    return Ok(PluginAction::reject(
+                        401,
+                        "Unauthorized",
+                        "携带请求体的请求必须提供 X-Body-Sha256",
+                    ));
+                }
+                return Ok(PluginAction::Continue);
+            }
             let Some(state) = ctx.get_state_mut::<BodyDigestState>() else {
                 return Ok(PluginAction::Continue);
             };
@@ -434,10 +454,11 @@ impl GatewayPluginWithConfig for ApiSignaturePlugin {
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
         validate_config(&config)
             .map_err(|error| crate::PluginError::validation(META.name, error))?;
+        let require_body_sha256 = require_body_sha256(&config);
         Ok(Arc::new(ApiSignaturePlugin::new(
             config.clock_skew_seconds.unwrap_or(300),
             config.app_secrets,
-            config.require_body_sha256.unwrap_or(false),
+            require_body_sha256,
             config
                 .max_body_buffer_bytes
                 .and_then(|n| usize::try_from(n).ok())

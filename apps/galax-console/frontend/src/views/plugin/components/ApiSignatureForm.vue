@@ -67,7 +67,7 @@ const DEFAULT_MAX_BODY_BUFFER_BYTES = 10 * 1024 * 1024;
 
 const formState = reactive({
   clock_skew_seconds: 300,
-  require_body_sha256: false,
+  require_body_sha256: true,
   max_body_buffer_bytes: DEFAULT_MAX_BODY_BUFFER_BYTES,
   app_secrets: [] as { key: string; value: string }[],
 });
@@ -85,7 +85,7 @@ const { syncFormToYaml } = usePluginYamlForm(
     fromObject: (obj, isEmpty) => {
       if (isEmpty) return;
       formState.clock_skew_seconds = Number(obj.clock_skew_seconds ?? 300);
-      formState.require_body_sha256 = obj.require_body_sha256 === true;
+      formState.require_body_sha256 = obj.require_body_sha256 !== false;
       formState.max_body_buffer_bytes = Number(
         obj.max_body_buffer_bytes ?? DEFAULT_MAX_BODY_BUFFER_BYTES
       );

@@ -468,7 +468,7 @@ AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n" + Path + "\n" + Q
 | :--- | :--- | :--- | :--- | :--- |
 | `app_secrets` | Map<String, String> | 是 | — | AppKey → AppSecret 映射表。 |
 | `clock_skew_seconds` | u64 | 否 | `300` | 允许的时间偏差窗口(秒),超出视为重放攻击。 |
-| `require_body_sha256` | bool | 否 | `false` | 开启后,POST/PUT/PATCH/DELETE 请求必须携带 `X-Body-Sha256`,否则 401 拒绝。 |
+| `require_body_sha256` | bool | 否 | `true` | 开启后,任何声明或实际携带请求体的请求必须携带 `X-Body-Sha256`,否则 401 拒绝;仅存量无请求体接入方需显式配置 `false` 退出。 |
 | `max_body_buffer_bytes` | u64 | 否 | `10485760`(10MiB) | 声明 `X-Body-Sha256` 时请求体的缓冲上限(必须大于 0)。摘要校验通过前请求体整体驻留内存,按部署内存预算调小可收紧占用面。 |
 
 **配置示例**
@@ -487,7 +487,7 @@ AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n" + Path + "\n" + Q
 **注意事项**
 - 配置预检要求 `app_secrets` 非空且每个 AppKey/AppSecret 非空白,`clock_skew_seconds` 与 `max_body_buffer_bytes` 时必须大于 0。
 - 缺少任一必填头返回 401;`X-Timestamp` 格式无效返回 400;时间戳超窗返回 401;AppKey 未识别返回 401;签名不匹配返回 401。
-- 注意: 默认情况下 `X-Body-Sha256` 为**可选**签名材料:客户端不声明时,请求体不在签名覆盖范围内,可被篡改后重放且签名仍通过。**对写接口务必开启 `require_body_sha256`**,使请求体纳入完整性保护。
+- 注意: `require_body_sha256` 默认开启，请求体必须提供 `X-Body-Sha256` 才能通过验签；若显式为 `false`，请求体不在签名覆盖范围内，可被篡改后重放且签名仍通过。
 - 防重放:同一 `(AppKey, Timestamp, X-Signature)` 在时钟偏差窗口内只放行一次,窗口内重放返回 401。客户端重试须重新生成时间戳与签名。
 
 ---
