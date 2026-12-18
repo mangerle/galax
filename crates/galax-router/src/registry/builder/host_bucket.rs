@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use matchit::Router as MatchitRouter;
@@ -17,46 +17,62 @@ use super::PathBuilderMap;
 
 /// 排序后的路径模式与其候选路由条目列表。
 type SortedPathEntries<T> = Vec<(Arc<str>, Vec<Arc<RouteEntry<T>>>)>;
+/// 排序前带 catch-all 标记的待排序路径条目。
+type PendingSortedEntry<T> = (bool, Arc<str>, Vec<Arc<RouteEntry<T>>>);
 
 /// 按 catch-all 模式靠后、路径字典序排序待插入条目，保证冲突判定确定性。
 fn sorted_path_entries<T>(path_to_routes: PathBuilderMap<T>) -> SortedPathEntries<T> {
-    let mut entries: Vec<_> = path_to_routes.into_iter().collect();
-    entries.sort_by(|(a, _), (b, _)| {
-        split_catch_all_pattern(a)
-            .is_some()
-            .cmp(&split_catch_all_pattern(b).is_some())
+    let mut entries: Vec<PendingSortedEntry<T>> = path_to_routes
+        .into_iter()
+        .map(|(path, routes)| {
+            let is_catch_all = split_catch_all_pattern(&path).is_some();
+            (is_catch_all, path, routes)
+        })
+        .collect();
+    entries.sort_by(|(a_catch, a, _), (b_catch, b, _)| {
+        a_catch
+            .cmp(b_catch)
             .then_with(|| a.as_ref().cmp(b.as_ref()))
     });
     entries
+        .into_iter()
+        .map(|(_, path, routes)| (path, routes))
+        .collect()
 }
 
 /// 为 catch-all 路由补充裸前缀匹配；裸前缀插入冲突时转入回退链兜底。
+fn push_fallback_once<T>(
+    fallbacks: &mut Vec<FallbackEntry<T>>,
+    fallback_patterns: &mut HashSet<Arc<str>>,
+    path: &Arc<str>,
+    chain: &RouteChain<T>,
+) {
+    if fallback_patterns.insert(Arc::clone(path)) {
+        fallbacks.push(FallbackEntry {
+            pattern: Arc::clone(path),
+            first_segment: extract_static_first_segment(path),
+            chain: chain.clone(),
+        });
+    }
+}
+
 fn insert_catch_all_bare_prefixes<T>(
     router: &mut MatchitRouter<RouteChain<T>>,
     fallbacks: &mut Vec<FallbackEntry<T>>,
+    fallback_patterns: &mut HashSet<Arc<str>>,
     path: &Arc<str>,
     chain: &RouteChain<T>,
 ) {
     let Some(bare) = catch_all_bare_prefix(path) else {
         return;
     };
-    let candidates = if bare == "/" {
-        vec![bare]
-    } else {
+    if router.insert(&bare, chain.clone()).is_err() {
+        push_fallback_once(fallbacks, fallback_patterns, path, chain);
+    }
+    if bare != "/" {
         let with_slash = format!("{bare}/");
-        vec![bare, with_slash]
-    };
-    for bare_path in candidates {
-        if router.insert(&bare_path, chain.clone()).is_err()
-            && !fallbacks
-                .iter()
-                .any(|f| f.pattern.as_ref() == path.as_ref())
-        {
-            fallbacks.push(FallbackEntry {
-                pattern: Arc::clone(path),
-                first_segment: extract_static_first_segment(path),
-                chain: chain.clone(),
-            });
+        if router.insert(&with_slash, chain.clone()).is_err() {
+            push_fallback_once(fallbacks, fallback_patterns, path, chain);
         }
     }
 }
@@ -65,6 +81,7 @@ fn insert_catch_all_bare_prefixes<T>(
 pub(super) fn build_leaf_bucket<T>(path_to_routes: PathBuilderMap<T>) -> LeafBucket<T> {
     let mut router = MatchitRouter::new();
     let mut fallbacks: Vec<FallbackEntry<T>> = Vec::new();
+    let mut fallback_patterns: HashSet<Arc<str>> = HashSet::new();
     let sorted_entries = sorted_path_entries(path_to_routes);
 
     let mut frozen_paths: PathEntriesMap<T> = HashMap::with_capacity(sorted_entries.len());
@@ -80,17 +97,19 @@ pub(super) fn build_leaf_bucket<T>(path_to_routes: PathBuilderMap<T>) -> LeafBuc
         frozen_paths.insert(Arc::clone(&path), chain.clone());
 
         match router.insert(path.as_ref(), chain.clone()) {
-            Ok(()) => insert_catch_all_bare_prefixes(&mut router, &mut fallbacks, &path, &chain),
+            Ok(()) => insert_catch_all_bare_prefixes(
+                &mut router,
+                &mut fallbacks,
+                &mut fallback_patterns,
+                &path,
+                &chain,
+            ),
             Err(_) => {
                 log::warn!(
                     "路径 [{}] 与已注册路由冲突,转入回退匹配链(order 竞争)",
                     path
                 );
-                fallbacks.push(FallbackEntry {
-                    first_segment: extract_static_first_segment(&path),
-                    pattern: path,
-                    chain,
-                });
+                push_fallback_once(&mut fallbacks, &mut fallback_patterns, &path, &chain);
             }
         }
     }

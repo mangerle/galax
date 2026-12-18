@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use http::header::{HOST, HeaderName};
+
 use crate::route::{MethodMask, Route, normalize_host};
 
 use super::bucket::{HostBucket, LeafBucket, request_lookup_shards};
@@ -30,7 +32,7 @@ fn match_in_bucket<'a, T, F>(
     query: &mut ParsedQuery<'_>,
 ) -> Option<BucketMatch<'a, T>>
 where
-    F: FnMut(&str, &mut dyn FnMut(&str) -> bool),
+    F: FnMut(&HeaderName, &mut dyn FnMut(&str) -> bool),
 {
     let mut best: Option<BucketMatch<'a, T>> = None;
     let mut best_order = req.best_order;
@@ -82,7 +84,7 @@ fn match_in_leaf<'a, T, F>(
     query: &mut ParsedQuery<'_>,
 ) -> Option<BucketMatch<'a, T>>
 where
-    F: FnMut(&str, &mut dyn FnMut(&str) -> bool),
+    F: FnMut(&HeaderName, &mut dyn FnMut(&str) -> bool),
 {
     let tree_hit = match_in_tree(leaf, req, get_headers, query);
     if leaf.fallbacks.is_empty() {
@@ -102,7 +104,7 @@ fn match_in_tree<'a, T, F>(
     query: &mut ParsedQuery<'_>,
 ) -> Option<BucketMatch<'a, T>>
 where
-    F: FnMut(&str, &mut dyn FnMut(&str) -> bool),
+    F: FnMut(&HeaderName, &mut dyn FnMut(&str) -> bool),
 {
     let matched = leaf.router.at(req.path).ok()?;
     for entry in matched.value.routes.iter() {
@@ -125,7 +127,7 @@ fn match_in_fallbacks<'a, T, F>(
     query: &mut ParsedQuery<'_>,
 ) -> Option<BucketMatch<'a, T>>
 where
-    F: FnMut(&str, &mut dyn FnMut(&str) -> bool),
+    F: FnMut(&HeaderName, &mut dyn FnMut(&str) -> bool),
 {
     let mut local_best: Option<BucketMatch<'a, T>> = None;
     let mut local_best_order = req.best_order;
@@ -177,7 +179,7 @@ fn route_matches<F>(
     query: &mut ParsedQuery<'_>,
 ) -> bool
 where
-    F: FnMut(&str, &mut dyn FnMut(&str) -> bool),
+    F: FnMut(&HeaderName, &mut dyn FnMut(&str) -> bool),
 {
     route.matches_predicates_borrowed_ext(
         req.method_bit,
@@ -234,14 +236,14 @@ impl RequestHosts {
 
     fn collect<F>(get_headers: &mut F) -> Self
     where
-        F: FnMut(&str, &mut dyn FnMut(&str) -> bool),
+        F: FnMut(&HeaderName, &mut dyn FnMut(&str) -> bool),
     {
         let mut hosts = Self {
             stack_buf: [0u8; 255],
             stack_len: None,
             overflow: Vec::new(),
         };
-        get_headers("Host", &mut |raw_host| {
+        get_headers(&HOST, &mut |raw_host| {
             hosts.push(raw_host);
             true
         });
@@ -281,7 +283,7 @@ struct RequestMatcher<'r, 'p, 'q, T, F> {
 
 impl<'r, 'p, 'q, T, F> RequestMatcher<'r, 'p, 'q, T, F>
 where
-    F: FnMut(&str, &mut dyn FnMut(&str) -> bool),
+    F: FnMut(&HeaderName, &mut dyn FnMut(&str) -> bool),
 {
     fn new(
         registry: &'r RouteRegistry<T>,
@@ -357,7 +359,7 @@ pub(super) fn match_across_buckets<'a, T, F>(
     need_params: bool,
 ) -> Option<BucketMatch<'a, T>>
 where
-    F: FnMut(&str, &mut dyn FnMut(&str) -> bool),
+    F: FnMut(&HeaderName, &mut dyn FnMut(&str) -> bool),
 {
     let method_bit = MethodMask::method_bit(method);
     let mut matcher = RequestMatcher::new(

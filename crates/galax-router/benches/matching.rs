@@ -97,7 +97,7 @@ fn route_matching(c: &mut Criterion) {
                 black_box("GET"),
                 None,
                 |name, cb| {
-                    if name.eq_ignore_ascii_case("Host") {
+                    if name == http::header::HOST {
                         cb(host);
                     }
                 },

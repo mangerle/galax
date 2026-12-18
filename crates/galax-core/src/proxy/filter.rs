@@ -14,6 +14,7 @@ use pingora::proxy::Session;
 use galax_model::url_util::{contains_encoded_path_traversal, is_clean_path, normalize_path};
 use galax_plugin::headers::{X_FORWARDED_FOR, X_REQUEST_ID, X_TRACE_ID};
 use galax_router::{Route, RouteEntry};
+use http::header::{HOST, HeaderName};
 use std::borrow::Cow;
 
 use super::path::{rebuild_uri_with_path, rewrite_path};
@@ -25,12 +26,12 @@ use crate::error::{GatewayErrorResponse, respond_short_circuit};
 /// 读取请求头供路由谓词匹配，并对 HTTP/2 缺失 `Host` 头时回退读取 `:authority` 伪头主机名。
 fn lookup_route_header<'a>(
     req_header: &'a RequestHeader,
-    name: &str,
+    name: &HeaderName,
     cb: &mut dyn FnMut(&str) -> bool,
 ) {
-    if name.eq_ignore_ascii_case("Host") {
+    if name == HOST {
         let mut found = false;
-        for val in req_header.headers.get_all(name) {
+        for val in req_header.headers.get_all(HOST) {
             if let Ok(s) = val.to_str() {
                 found = true;
                 if !cb(s) {

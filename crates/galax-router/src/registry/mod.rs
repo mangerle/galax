@@ -15,6 +15,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use galax_model::RouteDefinition;
+use http::header::HeaderName;
 
 use crate::RouteRegistryError;
 use crate::route::Route;
@@ -177,7 +178,7 @@ impl<T> RouteRegistry<T> {
         F: FnMut(&str) -> Option<&'a str>,
     {
         self.match_route_multi(path, method, query_str, |name, cb| {
-            if let Some(val) = get_header(name) {
+            if let Some(val) = get_header(name.as_str()) {
                 cb(val);
             }
         })
@@ -192,7 +193,7 @@ impl<T> RouteRegistry<T> {
         get_headers: F,
     ) -> Option<&Arc<RouteEntry<T>>>
     where
-        F: FnMut(&str, &mut dyn FnMut(&str) -> bool),
+        F: FnMut(&HeaderName, &mut dyn FnMut(&str) -> bool),
     {
         match_across_buckets(self, path, method, query_str, get_headers, false)
             .map(|(entry, _)| entry)
@@ -208,7 +209,7 @@ impl<T> RouteRegistry<T> {
         get_headers: F,
     ) -> Option<&Arc<Route>>
     where
-        F: FnMut(&str, &mut dyn FnMut(&str) -> bool),
+        F: FnMut(&HeaderName, &mut dyn FnMut(&str) -> bool),
     {
         self.match_route_fast_entry(path, method, query_str, get_headers)
             .map(|entry| &entry.route)
@@ -223,7 +224,7 @@ impl<T> RouteRegistry<T> {
         get_headers: F,
     ) -> Option<RouteMatch<'_>>
     where
-        F: FnMut(&str, &mut dyn FnMut(&str) -> bool),
+        F: FnMut(&HeaderName, &mut dyn FnMut(&str) -> bool),
     {
         match_across_buckets(self, path, method, query_str, get_headers, true)
             .map(|(entry, params)| (&entry.route, params))

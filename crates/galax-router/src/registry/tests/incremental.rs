@@ -50,7 +50,7 @@ fn test_incremental_bucket_rebuild_preserves_unaffected_buckets() {
     // 验证新路由生效且旧路径不再匹配 r-a
     let hit_v2 = reg2
         .match_route_fast("/v2/orders", "GET", None, |h, cb| {
-            if h.eq_ignore_ascii_case("host") {
+            if h == http::header::HOST {
                 cb("a.example.com");
             }
         })
@@ -109,7 +109,7 @@ fn test_incremental_route_moves_between_host_buckets() {
     assert!(
         registry
             .match_route_fast("/api/test", "GET", None, |name, cb| {
-                if name.eq_ignore_ascii_case("host") {
+                if name == http::header::HOST {
                     cb("a.example.com");
                 }
             })
@@ -117,7 +117,7 @@ fn test_incremental_route_moves_between_host_buckets() {
     );
     let hit = registry
         .match_route_fast("/v2/test", "GET", None, |name, cb| {
-            if name.eq_ignore_ascii_case("host") {
+            if name == http::header::HOST {
                 cb("b.example.com");
             }
         })

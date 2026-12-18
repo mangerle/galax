@@ -9,6 +9,7 @@ repository.workspace = true
 
 [dependencies]
 galax-model = { path = "../galax-model" }
+http = { workspace = true }
 matchit = { workspace = true }
 log = { workspace = true }
 thiserror = { workspace = true }

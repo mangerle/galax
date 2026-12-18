@@ -34,7 +34,7 @@ fn test_host_bucketing_cross_bucket_order_priority() {
     // 命中 *.example.com 桶 (order=2 最优)
     let hit = registry
         .match_route_fast("/api/v1/users", "GET", None, |name, cb| {
-            if name.eq_ignore_ascii_case("host") {
+            if name == http::header::HOST {
                 cb("api.example.com:8443");
             }
         })
@@ -44,7 +44,7 @@ fn test_host_bucketing_cross_bucket_order_priority() {
     // 其他域名仅命中全局桶
     let hit_other = registry
         .match_route_fast("/api/v1/users", "GET", None, |name, cb| {
-            if name.eq_ignore_ascii_case("host") {
+            if name == http::header::HOST {
                 cb("other.domain.org");
             }
         })
@@ -62,7 +62,7 @@ fn test_host_bucket_multi_host_fallback_matching() {
     };
     let registry = RouteRegistry::new(vec![def]).unwrap();
     let hit = registry.match_route_fast("/v1/test", "GET", None, |h, cb| {
-        if h.eq_ignore_ascii_case("host") && cb("a.example.com") {
+        if h == http::header::HOST && cb("a.example.com") {
             cb("b.example.com");
         }
     });

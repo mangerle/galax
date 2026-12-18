@@ -1,6 +1,7 @@
 use galax_model::{
     PluginDefinition, Predicates, RouteDefinition, StaticMountMode, TimeoutConfig, UpstreamTarget,
 };
+use http::header::{HOST, HeaderName};
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::net::Ipv6Addr;
@@ -144,6 +145,10 @@ pub struct Route {
     method_mask: MethodMask,
     /// 预规范化的 Host 模式列表（为空表示未配置 Host 限制）
     compiled_hosts: Vec<CompiledHostPattern>,
+    /// 编译期解析完成的 Header 断言列表，避免每请求按字符串重复解析 HeaderName。
+    compiled_headers: Vec<(HeaderName, galax_model::predicates::HeaderMatch)>,
+    /// Header 断言中存在非法名称时置位，保证该路由永不匹配（与原按字符串查询失败语义一致）。
+    has_invalid_header_predicate: bool,
 }
 
 /// 从路由配置一次性预计算出的编译期派生字段。
@@ -151,6 +156,8 @@ struct CompiledRouteFields {
     target: UpstreamTarget,
     method_mask: MethodMask,
     compiled_hosts: Vec<CompiledHostPattern>,
+    compiled_headers: Vec<(HeaderName, galax_model::predicates::HeaderMatch)>,
+    has_invalid_header_predicate: bool,
 }
 
 impl CompiledRouteFields {
@@ -167,10 +174,23 @@ impl CompiledRouteFields {
                     .collect()
             })
             .unwrap_or_default();
+        let mut compiled_headers = Vec::new();
+        let mut has_invalid_header_predicate = false;
+        if let Some(headers) = predicates.header.as_ref() {
+            compiled_headers.reserve(headers.len());
+            for (name, matcher) in headers {
+                match HeaderName::from_bytes(name.as_bytes()) {
+                    Ok(header_name) => compiled_headers.push((header_name, matcher.clone())),
+                    Err(_) => has_invalid_header_predicate = true,
+                }
+            }
+        }
         Self {
             target,
             method_mask,
             compiled_hosts,
+            compiled_headers,
+            has_invalid_header_predicate,
         }
     }
 }
@@ -215,6 +235,8 @@ impl Route {
             target: compiled.target,
             method_mask: compiled.method_mask,
             compiled_hosts: compiled.compiled_hosts,
+            compiled_headers: compiled.compiled_headers,
+            has_invalid_header_predicate: compiled.has_invalid_header_predicate,
         }
     }
 
@@ -281,35 +303,36 @@ impl Route {
         skip_host_check: bool,
     ) -> bool
     where
-        FH: FnMut(&str, &mut dyn FnMut(&str) -> bool),
+        FH: FnMut(&HeaderName, &mut dyn FnMut(&str) -> bool),
         FQ: FnMut(&str, &mut dyn FnMut(&str) -> bool) -> bool,
     {
         // 1. Method 断言校验 (使用入口预解析的位掩码执行 O(1) 判定)
         if !self.method_mask.matches_preparsed(method_bit, method) {
             return false;
         }
+        if self.has_invalid_header_predicate {
+            return false;
+        }
 
-        // 2. Header 断言校验 (多键值对 AND，单键多值 OR)
-        if let Some(headers) = &self.predicates.header {
-            for (name, matcher) in headers {
-                let mut matched = false;
-                get_headers(name, &mut |val| {
-                    if matcher.matches(val) {
-                        matched = true;
-                        return false;
-                    }
-                    true
-                });
-                if !matched {
+        // 2. Header 断言校验 (多键值对 AND，单键多值 OR；使用编译期已解析 HeaderName)
+        for (name, matcher) in &self.compiled_headers {
+            let mut matched = false;
+            get_headers(name, &mut |val| {
+                if matcher.matches(val) {
+                    matched = true;
                     return false;
                 }
+                true
+            });
+            if !matched {
+                return false;
             }
         }
 
         // 3. Host 断言校验 (多条 OR，已由 Host 专属桶命中的路由可跳过冗余校验)
         if !skip_host_check && !self.compiled_hosts.is_empty() {
             let mut matched = false;
-            get_headers("Host", &mut |raw_host| {
+            get_headers(&HOST, &mut |raw_host| {
                 let normalized = normalize_host(raw_host);
                 if self
                     .compiled_hosts

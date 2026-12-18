@@ -24,7 +24,7 @@ fn test_route_matching() {
 
     let registry = RouteRegistry::new(vec![def]).unwrap();
     let mut headers = HashMap::new();
-    headers.insert("X-Auth".to_string(), "Admin".to_string());
+    headers.insert("x-auth".to_string(), "Admin".to_string());
 
     // 匹配成功(GET 命中 Method 列表)
     let matched = registry.match_route("/user/profile/info", "GET", None, |n| {
@@ -54,7 +54,7 @@ fn test_route_matching() {
 
     // 请求头不匹配
     let mut bad_headers = HashMap::new();
-    bad_headers.insert("X-Auth".to_string(), "User".to_string());
+    bad_headers.insert("x-auth".to_string(), "User".to_string());
     let matched_wrong_header = registry.match_route("/user/profile/info", "GET", None, |n| {
         bad_headers.get(n).map(|s| s.as_str())
     });
@@ -89,7 +89,7 @@ fn test_route_matching_with_order_and_predicates() {
 
     let registry = RouteRegistry::new(vec![def1, def2]).unwrap();
 
-    let headers = HashMap::from([("X-Env".to_string(), "gray".to_string())]);
+    let headers = HashMap::from([("x-env".to_string(), "gray".to_string())]);
     let matched = registry.match_route(
         "/user/profile/info",
         "GET",
@@ -132,9 +132,9 @@ fn test_header_match_modes() {
     // 三个头都满足 → 命中
     let ok = |n: &str| -> Option<&'static str> {
         match n {
-            "X-Exact" => Some("v1"),
-            "X-Prefix" => Some("Bearer abc123"),
-            "X-Version" => Some("v2.3"),
+            "x-exact" => Some("v1"),
+            "x-prefix" => Some("Bearer abc123"),
+            "x-version" => Some("v2.3"),
             _ => None,
         }
     };
@@ -143,9 +143,9 @@ fn test_header_match_modes() {
     // 前缀不满足 → 不命中
     let bad_prefix = |n: &str| -> Option<&'static str> {
         match n {
-            "X-Exact" => Some("v1"),
-            "X-Prefix" => Some("Basic abc"), // 非 Bearer 前缀
-            "X-Version" => Some("v2.3"),
+            "x-exact" => Some("v1"),
+            "x-prefix" => Some("Basic abc"), // 非 Bearer 前缀
+            "x-version" => Some("v2.3"),
             _ => None,
         }
     };
@@ -158,9 +158,9 @@ fn test_header_match_modes() {
     // 正则不满足 → 不命中
     let bad_regex = |n: &str| -> Option<&'static str> {
         match n {
-            "X-Exact" => Some("v1"),
-            "X-Prefix" => Some("Bearer abc123"),
-            "X-Version" => Some("vX.Y"), // 不匹配 ^v\d+\.\d+$
+            "x-exact" => Some("v1"),
+            "x-prefix" => Some("Bearer abc123"),
+            "x-version" => Some("vX.Y"), // 不匹配 ^v\d+\.\d+$
             _ => None,
         }
     };
@@ -173,9 +173,9 @@ fn test_header_match_modes() {
     // 精确不满足 → 不命中
     let bad_exact = |n: &str| -> Option<&'static str> {
         match n {
-            "X-Exact" => Some("v2"), // 非 v1
-            "X-Prefix" => Some("Bearer abc123"),
-            "X-Version" => Some("v2.3"),
+            "x-exact" => Some("v2"), // 非 v1
+            "x-prefix" => Some("Bearer abc123"),
+            "x-version" => Some("v2.3"),
             _ => None,
         }
     };
@@ -483,7 +483,7 @@ fn test_generic_route_registry_with_payload() {
 
     let hit = registry
         .match_route_fast_entry("/orders/123", "GET", None, |h, cb| {
-            if h.eq_ignore_ascii_case("host") {
+            if h == http::header::HOST {
                 cb("api.example.com:8443");
             }
         })
