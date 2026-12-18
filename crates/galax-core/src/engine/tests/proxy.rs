@@ -182,6 +182,51 @@ async fn test_encoded_path_traversal_is_rejected_without_waf_plugin() {
     assert_eq!(ctx.plugin.upstream_status(), Some(400));
 }
 
+#[tokio::test]
+async fn test_literal_backslash_path_is_rejected() {
+    use tokio::io::AsyncWriteExt;
+
+    let mut config = RuntimeConfig::default();
+    config.routes.push(RouteDefinition {
+        id: "api".to_string(),
+        uri: "http://127.0.0.1:8080".to_string(),
+        order: 0,
+        predicates: Predicates {
+            path: Some(vec!["/api/**".to_string()]),
+            ..Default::default()
+        },
+        plugins: vec![],
+        strip_prefix: None,
+        strip_index: None,
+        timeout: None,
+        static_mount: None,
+    });
+    let gateway = Gateway::new(config, TimeoutConfig::default(), None).unwrap();
+    gateway.mark_ready();
+    let engine = gateway.proxy_engine();
+
+    let (mut client, server) = tokio::io::duplex(4096);
+    let stream: pingora::protocols::Stream = Box::new(server);
+    let mut session = Session::new_h1(stream);
+    client
+        .write_all(
+            b"GET /api\\..\\admin HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .expect("写入测试请求失败");
+    session
+        .read_request()
+        .await
+        .expect("Pingora 应接受字面反斜杠路径并由网关安全校验拒绝");
+    let mut ctx = crate::ProxyCtx::default();
+    let handled = engine
+        .handle_request_filter(&mut session, &mut ctx)
+        .await
+        .expect("字面反斜杠路径应被安全短路");
+    assert!(handled);
+    assert_eq!(ctx.plugin.upstream_status(), Some(400));
+}
+
 #[test]
 fn test_cleanup_orphan_plugins_exact_set_difference() {
     let global_plugin = PluginDefinition {

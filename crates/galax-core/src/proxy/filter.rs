@@ -217,6 +217,10 @@ impl ProxyEngine {
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<bool> {
         let raw_path = session.req_header().uri.path();
+        if raw_path.contains('\\') {
+            log::warn!("请求路径包含字面反斜杠，已按非法 URI 拒绝: {}", raw_path);
+            return self.respond_invalid_uri(session, ctx).await;
+        }
         if is_clean_path(raw_path) {
             return Ok(false);
         }
