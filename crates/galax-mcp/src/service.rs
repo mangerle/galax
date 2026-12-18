@@ -6,8 +6,10 @@
 use crate::openapi::ParsedToolPair;
 use crate::tools::McpRouteMetaInfo;
 use rmcp::model::Tool;
+#[cfg(test)]
 use serde_json::Value;
 use serde_json::value::RawValue;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -28,14 +30,33 @@ pub struct McpServiceRuntime {
     tool_raw_values: Arc<[Box<RawValue>]>,
 }
 
-struct CompiledToolParts {
+/// 编译后的工具集合：协议工具、转发元数据索引与预序列化原始 JSON 一次性构建完成，
+/// 可在预取结果重试与快照重建之间以轻量 `Arc` 指针克隆复用，避免重复解析与序列化。
+#[derive(Debug, Clone)]
+pub(crate) struct CompiledToolParts {
     protocol_tools: Vec<Arc<Tool>>,
     meta_map: HashMap<String, Arc<McpRouteMetaInfo>>,
     tool_raw_values: Arc<[Box<RawValue>]>,
 }
 
+/// 预取的 MCP 服务工具集合（公开不透明句柄，供跨层传递已编译工具，避免重复序列化）。
+#[derive(Debug, Clone)]
+pub struct PrefetchedTools {
+    pub(crate) parts: CompiledToolParts,
+}
+
+impl PrefetchedTools {
+    /// 从解析得到的工具对直接编译为可复用工具集合。
+    pub(crate) fn from_pairs(pairs: Vec<ParsedToolPair>) -> Self {
+        Self {
+            parts: McpServiceRuntime::compile_tools(pairs),
+        }
+    }
+}
+
 impl McpServiceRuntime {
-    fn compile_tool_parts(pairs: Vec<ParsedToolPair>) -> CompiledToolParts {
+    /// 编译解析结果：每个工具单次直接序列化为 `RawValue`，消除 `Value` 中转与二次序列化。
+    pub(crate) fn compile_tools(pairs: Vec<ParsedToolPair>) -> CompiledToolParts {
         let mut protocol_tools = Vec::with_capacity(pairs.len());
         let mut meta_map = HashMap::with_capacity(pairs.len());
         let mut tool_raw_values = Vec::with_capacity(pairs.len());
@@ -43,8 +64,7 @@ impl McpServiceRuntime {
         for pair in pairs {
             let p_tool = Arc::new(pair.protocol_tool);
             let r_meta = Arc::new(pair.route_meta);
-            let val = serialize_tool_value(p_tool.as_ref());
-            tool_raw_values.push(value_to_raw_value(&val));
+            tool_raw_values.push(serialize_tool_raw(p_tool.as_ref()));
             protocol_tools.push(p_tool);
             meta_map.insert(r_meta.tool_name.clone(), r_meta);
         }
@@ -63,7 +83,17 @@ impl McpServiceRuntime {
         upstream: Option<String>,
         pairs: Vec<ParsedToolPair>,
     ) -> Self {
-        let parts = Self::compile_tool_parts(pairs);
+        let parts = Self::compile_tools(pairs);
+        Self::from_compiled_parts(id, enabled, upstream, parts)
+    }
+
+    /// 从已编译工具集合构造运行时实体，仅克隆指针级句柄避免工具数据重复序列化。
+    pub(crate) fn from_compiled_parts(
+        id: String,
+        enabled: bool,
+        upstream: Option<String>,
+        parts: CompiledToolParts,
+    ) -> Self {
         Self {
             id,
             enabled,
@@ -74,9 +104,28 @@ impl McpServiceRuntime {
         }
     }
 
+    /// 复用旧服务已编译工具集合，仅更新服务元数据（上游等），避免重新解析与序列化。
+    pub(crate) fn reuse_from(
+        old: &McpServiceRuntime,
+        id: String,
+        enabled: bool,
+        upstream: Option<String>,
+    ) -> Self {
+        Self::from_compiled_parts(
+            id,
+            enabled,
+            upstream,
+            CompiledToolParts {
+                protocol_tools: old.protocol_tools.clone(),
+                meta_map: old.meta_map.clone(),
+                tool_raw_values: Arc::clone(&old.tool_raw_values),
+            },
+        )
+    }
+
     /// 更新/替换服务持有的工具集合。
     pub fn update_tools(&mut self, pairs: Vec<ParsedToolPair>) {
-        let parts = Self::compile_tool_parts(pairs);
+        let parts = Self::compile_tools(pairs);
         self.protocol_tools = parts.protocol_tools;
         self.meta_map = parts.meta_map;
         self.tool_raw_values = parts.tool_raw_values;
@@ -171,21 +220,17 @@ impl McpRegistry {
     }
 }
 
-fn value_to_raw_value(value: &Value) -> Box<RawValue> {
-    let serialized = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string());
-    RawValue::from_string(serialized).unwrap_or_else(|_| {
-        RawValue::from_string("{}".to_string()).expect("\"{}\" 必为合法 JSON RawValue")
-    })
-}
-
-fn serialize_tool_value(tool: &rmcp::model::Tool) -> Value {
-    serde_json::to_value(tool).unwrap_or_else(|error| {
+/// 将工具直接序列化为原始 JSON，失败时回退空对象并记录错误日志。
+fn serialize_tool_raw(tool: &rmcp::model::Tool) -> Box<RawValue> {
+    serde_json::value::to_raw_value(tool).unwrap_or_else(|error| {
         log::error!(
             "序列化 MCP 工具 [name={}] 失败，tools/list 将使用空对象兜底: {}",
             tool.name,
             error
         );
-        Value::Object(serde_json::Map::new())
+        RawValue::from_string("{}".to_string()).unwrap_or_else(|_| {
+            RawValue::from_string("{}".to_string()).expect("常量空对象必为合法 JSON RawValue")
+        })
     })
 }
 
@@ -228,9 +273,9 @@ fn build_indexes(services: &HashMap<String, Arc<McpServiceRuntime>>) -> IndexedR
             if !seen.insert(full_name.clone()) {
                 continue;
             }
-            let mut value = serialize_tool_value(tool.as_ref());
-            value["name"] = Value::String(full_name);
-            aggregate_raw_values.push(value_to_raw_value(&value));
+            let mut aggregate_tool = (**tool).clone();
+            aggregate_tool.name = Cow::Owned(full_name);
+            aggregate_raw_values.push(serialize_tool_raw(&aggregate_tool));
         }
     }
     (aggregate_raw_values.into(), tool_index)

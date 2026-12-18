@@ -42,7 +42,7 @@ pub use generation::{
 pub(crate) use generation::{
     ControlConfigSnapshot, DefaultPeerPolicies, GatewayGeneration, GatewayGenerationRuntime,
     GenerationParts, GenerationPatch, MCP_ROUTE_ID, PolicySnapshot, ProtocolPeerPolicies,
-    RouteSnapshot, ServiceRuntimePolicy,
+    RouteSnapshot, RouteSnapshotParts, ServiceRuntimePolicy,
 };
 pub use lifecycle::LifecycleState;
 

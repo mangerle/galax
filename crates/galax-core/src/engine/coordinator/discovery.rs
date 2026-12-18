@@ -14,12 +14,10 @@ use galax_discovery::{
 use galax_model::{DiscoveryConfig, ServiceName};
 use tokio_util::sync::CancellationToken;
 
-use super::{
-    Gateway, LockedCommitOutcome, MAX_OPTIMISTIC_ATTEMPTS, build_dynamic_routes,
-    collect_active_lb_services,
-};
+use super::{Gateway, LockedCommitOutcome, MAX_OPTIMISTIC_ATTEMPTS, build_dynamic_routes};
 use crate::engine::{
     DynamicRoutesParams, GatewayGeneration, GenerationPatch, PolicySnapshot, RouteSnapshot,
+    RouteSnapshotParts,
 };
 
 /// 单个服务发现源并发构建任务的返回三元组（源 ID、配置、构建结果）。
@@ -276,11 +274,10 @@ impl Gateway {
                 self.control
                     .store_discovered_services(Arc::clone(&valid_services));
                 self.engine.state.store(new_state.clone());
-                let active_services = collect_active_lb_services(
-                    new_state.route_registry(),
-                    &self.control.discovered_services(),
-                );
-                self.engine.lb_registry().gc_unused(&active_services);
+                let route_lb_services = new_state.route_lb_services();
+                self.engine.lb_registry().gc_unused_where(|service| {
+                    route_lb_services.contains(service) || valid_services.contains(service)
+                });
                 LockedCommitOutcome::Committed((merged_count, base_routes_count))
             })
             .await
@@ -303,20 +300,23 @@ async fn compile_discovered_route_snapshots(
             prev_dynamic_routes: Some(prev.dynamic_routes().as_ref()),
             policy_slots: Some(&mut policy_slots),
         });
-        let service_policies = policy_slots.ensure_and_build_service_policies(
+        let service_policies = policy_slots.extend_service_policies(
             &control_meta.services,
             valid_services.as_ref(),
             &prev.runtime().lb_registry,
             prev.global_timeouts(),
+            prev.service_policies(),
         );
-        let route_timeout_policies =
-            policy_slots.build_route_timeout_policies(&service_policies, prev.global_timeouts());
-        let route_snapshot = RouteSnapshot::new(
-            prev.route_registry().clone(),
-            Arc::new(routes),
-            prev.global_plugin_chain().clone(),
-            Arc::clone(prev.static_sites()),
-        );
+        // 发现变更仅追加服务槽位，不改写显式路由超时规格及既有服务超时，
+        // 直接复用上一代预合并路由超时策略切片，避免 O(路由超时数) 重建。
+        let route_timeout_policies = prev.route_timeout_policies().clone();
+        let route_snapshot = RouteSnapshot::new(RouteSnapshotParts {
+            registry: prev.route_registry().clone(),
+            dynamic_routes: Arc::new(routes),
+            global_plugin_chain: prev.global_plugin_chain().clone(),
+            static_sites: Arc::clone(prev.static_sites()),
+            route_lb_services: Arc::clone(prev.route_lb_services()),
+        });
         let policy_snapshot = PolicySnapshot::new(
             Arc::new(policy_slots),
             service_policies,

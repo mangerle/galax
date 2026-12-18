@@ -7,6 +7,7 @@ use galax_model::route::is_valid_wildcard_placement;
 use crate::RouteRegistryError;
 use crate::registry::RouteEntry;
 use crate::registry::bucket::HostBucket;
+use crate::registry::entries::RouteEntries;
 use crate::registry::pattern::format_matchit_path;
 use crate::route::{CompiledHostPattern, Route, StringInterner};
 
@@ -21,7 +22,7 @@ type HostBucketPathsMap<T> = HashMap<String, PathBuilderMap<T>>;
 
 /// 构建期输出的分桶路由索引集合（不额外保存冗余 `route_targets` 百万级映射，并以 `Arc<str>` 复用键）。
 pub(crate) struct BuiltBuckets<T = ()> {
-    pub(crate) entries: HashMap<Arc<str>, Arc<RouteEntry<T>>>,
+    pub(crate) entries: RouteEntries<T>,
     pub(crate) exact_buckets: HashMap<String, Arc<HostBucket<T>>>,
     pub(crate) wildcard_buckets: HashMap<String, Arc<HostBucket<T>>>,
     pub(crate) global_bucket: Arc<HostBucket<T>>,
@@ -182,7 +183,7 @@ where
         .collect();
 
     Ok(BuiltBuckets {
-        entries,
+        entries: RouteEntries::from_map(entries),
         exact_buckets,
         wildcard_buckets,
         global_bucket,

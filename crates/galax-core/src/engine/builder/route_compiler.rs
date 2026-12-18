@@ -8,8 +8,8 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 
 use galax_model::{
-    PluginDefinition, Predicates, RouteDefinition, RuntimeConfig, ServiceConfig, ServiceName,
-    StaticMountMode, UpstreamTarget, static_alias_prefix_segments,
+    HeaderMatch, PluginDefinition, Predicates, RouteDefinition, RuntimeConfig, ServiceConfig,
+    ServiceName, StaticMountMode, TimeoutConfig, UpstreamTarget, static_alias_prefix_segments,
 };
 use galax_plugin::{CompiledPluginPipeline, GatewayPlugin, PluginPipelineLayout};
 use galax_router::{Route, RouteEntry, RouteRegistry};
@@ -198,6 +198,154 @@ fn hash_json_value<H: Hasher>(value: &serde_json::Value, hasher: &mut H) {
     }
 }
 
+/// 路由指纹计算所需字段集合（收敛参数列表，统一来自 `RouteDefinition` 或已编译 `Route`）。
+struct RouteFingerprintFields<'a> {
+    uri: &'a str,
+    order: i32,
+    predicates: &'a Predicates,
+    plugins: &'a [PluginDefinition],
+    strip_prefix: Option<usize>,
+    strip_index: Option<usize>,
+    static_mount: Option<StaticMountMode>,
+    timeout: Option<&'a TimeoutConfig>,
+}
+
+/// 计算路由定义规范化指纹的公共字段哈希实现。
+///
+/// 浮点参数按 JSON 语义以位模式哈希，谓词中的 HashMap 按键排序后哈希，
+/// 确保同一配置在任意哈希表迭代顺序下产生一致指纹。
+fn hash_route_fields<H: Hasher>(fields: &RouteFingerprintFields<'_>, hasher: &mut H) {
+    fields.uri.hash(hasher);
+    fields.order.hash(hasher);
+    hash_predicates(fields.predicates, hasher);
+    fields.plugins.len().hash(hasher);
+    for def in fields.plugins {
+        def.name.hash(hasher);
+        def.order.hash(hasher);
+        match def.args.as_ref() {
+            None => 0u8.hash(hasher),
+            Some(value) => {
+                1u8.hash(hasher);
+                hash_json_value(value, hasher);
+            }
+        }
+    }
+    fields.strip_prefix.hash(hasher);
+    fields.strip_index.hash(hasher);
+    match fields.static_mount {
+        None => 0u8.hash(hasher),
+        Some(StaticMountMode::Root) => 1u8.hash(hasher),
+        Some(StaticMountMode::Alias) => 2u8.hash(hasher),
+    }
+    match fields.timeout {
+        None => 0u8.hash(hasher),
+        Some(tc) => {
+            1u8.hash(hasher);
+            tc.connect.hash(hasher);
+            tc.read.hash(hasher);
+            tc.write.hash(hasher);
+            tc.idle.hash(hasher);
+            match tc.tcp_keepalive.as_ref() {
+                None => 0u8.hash(hasher),
+                Some(keepalive) => {
+                    1u8.hash(hasher);
+                    keepalive.idle.hash(hasher);
+                    keepalive.interval.hash(hasher);
+                    keepalive.count.hash(hasher);
+                }
+            }
+        }
+    }
+}
+
+fn hash_predicates<H: Hasher>(predicates: &Predicates, hasher: &mut H) {
+    hash_string_list(predicates.path.as_deref(), hasher);
+    hash_string_list(predicates.method.as_deref(), hasher);
+    hash_string_list(predicates.host.as_deref(), hasher);
+    hash_match_map(predicates.header.as_ref(), hasher);
+    hash_match_map(predicates.query.as_ref(), hasher);
+}
+
+fn hash_string_list<H: Hasher>(values: Option<&[String]>, hasher: &mut H) {
+    match values {
+        None => 0u8.hash(hasher),
+        Some(values) => {
+            1u8.hash(hasher);
+            values.len().hash(hasher);
+            for value in values {
+                value.hash(hasher);
+            }
+        }
+    }
+}
+
+fn hash_match_map<H: Hasher>(map: Option<&HashMap<String, HeaderMatch>>, hasher: &mut H) {
+    match map {
+        None => 0u8.hash(hasher),
+        Some(map) => {
+            1u8.hash(hasher);
+            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            keys.len().hash(hasher);
+            for key in keys {
+                key.hash(hasher);
+                if let Some(matcher) = map.get(key) {
+                    match matcher {
+                        HeaderMatch::Exact(value) => {
+                            1u8.hash(hasher);
+                            value.hash(hasher);
+                        }
+                        HeaderMatch::Prefix(value) => {
+                            2u8.hash(hasher);
+                            value.hash(hasher);
+                        }
+                        HeaderMatch::Regex(spec) => {
+                            3u8.hash(hasher);
+                            spec.pattern().hash(hasher);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn route_definition_fingerprint(def: &RouteDefinition) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    hash_route_fields(
+        &RouteFingerprintFields {
+            uri: &def.uri,
+            order: def.order,
+            predicates: &def.predicates,
+            plugins: &def.plugins,
+            strip_prefix: def.strip_prefix,
+            strip_index: def.strip_index,
+            static_mount: def.static_mount,
+            timeout: def.timeout.as_ref(),
+        },
+        &mut hasher,
+    );
+    hasher.finish()
+}
+
+fn route_fingerprint_from_route(route: &Route) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    hash_route_fields(
+        &RouteFingerprintFields {
+            uri: &route.uri,
+            order: route.order,
+            predicates: &route.predicates,
+            plugins: &route.plugins,
+            strip_prefix: route.strip_prefix,
+            strip_index: route.strip_index,
+            static_mount: route.static_mount,
+            timeout: route.timeout.as_ref(),
+        },
+        &mut hasher,
+    );
+    hasher.finish()
+}
+
 impl RouteCompileState<'_> {
     /// 编译单条路由的插件流水线、策略槽位与指标缓存。
     fn compile_route(
@@ -207,9 +355,10 @@ impl RouteCompileState<'_> {
         let plugins = self.resolve_route_plugins(route)?;
         let metrics = self
             .prev
-            .and_then(|prev_reg| prev_reg.entries().get(route.id.as_ref()))
+            .and_then(|prev_reg| prev_reg.get_entry(route.id.as_ref()))
             .map(|old| old.payload.metrics.clone())
             .unwrap_or_default();
+        let definition_fingerprint = route_fingerprint_from_route(route);
         let service_slot = match (&route.target, self.policy_slots.as_deref_mut()) {
             (UpstreamTarget::LoadBalance { service_name, .. }, Some(slots)) => {
                 Some(slots.register_service(service_name))
@@ -249,6 +398,7 @@ impl RouteCompileState<'_> {
             timeout_slot,
             static_target,
             metrics,
+            definition_fingerprint,
         })
     }
 
@@ -256,7 +406,7 @@ impl RouteCompileState<'_> {
     fn resolve_route_plugins(&mut self, route: &Route) -> Result<PluginChain> {
         if self.global_plugins_unchanged
             && let Some(prev_reg) = self.prev
-            && let Some(old_entry) = prev_reg.entries().get(route.id.as_ref())
+            && let Some(old_entry) = prev_reg.get_entry(route.id.as_ref())
             && old_entry.route.plugins == route.plugins
         {
             return Ok(old_entry.payload.plugins.clone());
@@ -351,30 +501,22 @@ fn collect_incremental_route_diff(
     let mut upserts = Vec::new();
     for def in base.routes.iter().chain(mcp_route) {
         new_ids.insert(def.id.as_str());
-        let unchanged = prev_reg.entries().get(def.id.as_str()).is_some_and(|old| {
-            let r = &old.route;
+        let fingerprint = route_definition_fingerprint(def);
+        let unchanged = prev_reg.get_entry(def.id.as_str()).is_some_and(|old| {
             let static_ref_valid = old
                 .payload
                 .static_target
                 .as_ref()
                 .is_none_or(|target| static_sites.contains_key(target.site_id.as_ref()));
-            static_ref_valid
-                && r.uri.as_ref() == def.uri
-                && r.order == def.order
-                && r.predicates == def.predicates
-                && r.plugins == def.plugins
-                && r.strip_prefix == def.strip_prefix
-                && r.strip_index == def.strip_index
-                && r.static_mount == def.static_mount
-                && r.timeout == def.timeout
+            static_ref_valid && old.payload.definition_fingerprint == fingerprint
         });
         if !unchanged {
             upserts.push(def.clone());
         }
     }
     let removals = prev_reg
-        .entries()
-        .keys()
+        .iter_entries()
+        .map(|(id, _)| id)
         .filter(|id| !new_ids.contains(id.as_ref()))
         .map(|id| id.to_string())
         .collect();
@@ -461,6 +603,22 @@ pub(crate) fn build_compiled_route_registry(
     .context("构建路由注册表失败")
 }
 
+/// 收集显式路由引用的全部负载均衡服务名，供代际级 LB 回收索引复用。
+///
+/// 仅在显式路由注册表构建/变更时执行一次全量提取，发现与超时等高频提交直接复用
+/// 预计算索引，避免每次提交遍历十万/百万级路由表。
+pub(crate) fn collect_explicit_lb_services(
+    registry: &RouteRegistry<CompiledRoute>,
+) -> Arc<HashSet<String>> {
+    let mut services = HashSet::with_capacity(registry.route_count().min(1024));
+    for (_, entry) in registry.iter_entries() {
+        if let UpstreamTarget::LoadBalance { service_name, .. } = &entry.route.target {
+            services.insert(service_name.clone());
+        }
+    }
+    Arc::new(services)
+}
+
 /// 构建自动发现兜底路由映射（`service_name -> Arc<RouteEntry<CompiledRoute>>`），与显式路由树分离，
 /// 保证高频微服务上下线不会触发显式路由树与插件缓存重建；同名路由直接复用旧条目的
 /// [`RouteMetricCache`](crate::metrics::RouteMetricCache) 避免指标槽位反复冷启动。
@@ -478,11 +636,6 @@ pub(crate) fn build_dynamic_routes(
     if discovered.is_empty() {
         return HashMap::new();
     }
-    let existing_uris: HashSet<&str> = route_registry
-        .entries()
-        .values()
-        .map(|entry| entry.route.uri.as_ref())
-        .collect();
     let mut dynamic_routes = HashMap::with_capacity(discovered.len());
 
     for svc in discovered {
@@ -494,7 +647,7 @@ pub(crate) fn build_dynamic_routes(
             protocol,
         };
         let target_uri = format!("{}{}", target.to_uri_prefix(), svc.as_str());
-        if existing_uris.contains(target_uri.as_str()) {
+        if route_registry.contains_uri(target_uri.as_str()) {
             continue;
         }
         let def = RouteDefinition {
@@ -531,6 +684,7 @@ pub(crate) fn build_dynamic_routes(
                     timeout_slot: None,
                     static_target: None,
                     metrics,
+                    definition_fingerprint: route_fingerprint_from_route(&route),
                 },
             }),
         );

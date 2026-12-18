@@ -57,8 +57,7 @@ fn test_build_plugin_cache_sorts_by_order() {
         .unwrap()
         .registry;
     let chain = &registry
-        .entries()
-        .get("r1")
+        .get_entry("r1")
         .expect("应存在 r1 条目")
         .payload
         .plugins;
@@ -260,14 +259,12 @@ fn test_identical_route_plugins_share_layout_but_isolate_instances() {
         .expect("同配置双路由应构建成功")
         .registry;
     let pipeline_a = &registry
-        .entries()
-        .get("route-a")
+        .get_entry("route-a")
         .expect("路由 A 存在")
         .payload
         .plugins;
     let pipeline_b = &registry
-        .entries()
-        .get("route-b")
+        .get_entry("route-b")
         .expect("路由 B 存在")
         .payload
         .plugins;

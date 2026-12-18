@@ -8,11 +8,11 @@ use super::super::build_error::BuildError;
 use super::{
     DynamicRoutesParams, PluginCacheGcPlan, PluginCacheStaged, PluginInstanceCache,
     PolicySlotTable, PrefetchedOpenapi, RouteBuildContext, build_compiled_route_registry,
-    build_dynamic_routes, build_global_plugin_chain,
+    build_dynamic_routes, build_global_plugin_chain, collect_explicit_lb_services,
 };
 use crate::engine::{
     ControlConfigSnapshot, DefaultPeerPolicies, GatewayGeneration, GatewayGenerationRuntime,
-    GenerationParts, GenerationPatch, PolicySnapshot, RouteSnapshot,
+    GenerationParts, GenerationPatch, PolicySnapshot, RouteSnapshot, RouteSnapshotParts,
 };
 use crate::proxy::timeout::GlobalTimeouts;
 use crate::static_site::{StaticSiteRuntime, compile_static_sites};
@@ -106,12 +106,14 @@ pub(crate) fn try_build_state(
     )
     .map_err(BuildError::generic)?;
 
-    let routes = RouteSnapshot::new(
-        route_registry,
-        Arc::new(dynamic_routes),
+    let route_lb_services = collect_explicit_lb_services(&route_registry);
+    let routes = RouteSnapshot::new(RouteSnapshotParts {
+        registry: route_registry,
+        dynamic_routes: Arc::new(dynamic_routes),
         global_plugin_chain,
         static_sites,
-    );
+        route_lb_services,
+    });
     let policies = PolicySnapshot::new(
         Arc::new(policy_slots),
         service_policies,
@@ -146,6 +148,7 @@ pub(crate) fn try_build_state(
 /// 选择性状态重建的配置与维度范围参数。
 pub(crate) struct SelectiveRebuildParams<'a> {
     pub base_config: Arc<RuntimeConfig>,
+    pub change_mask: galax_config::ChangeMask,
     pub discovered: &'a HashSet<ServiceName>,
     pub default_cert_paths: Option<(&'a str, &'a str)>,
     pub prev: &'a GatewayGeneration,
@@ -169,6 +172,7 @@ pub(crate) fn try_rebuild_state_selective(
 ) -> Result<CompiledGeneration, BuildError> {
     let SelectiveRebuildParams {
         base_config,
+        change_mask,
         discovered,
         default_cert_paths,
         prev,
@@ -185,7 +189,9 @@ pub(crate) fn try_rebuild_state_selective(
     let base = base_config.as_ref();
     let prev_slots = prev.policy_slots();
     let compact_slots = need_route && prev_slots.should_compact();
-    let static_sites_changed = prev.control_meta().static_sites != base.static_sites;
+    let static_sites_changed = (change_mask.contains(galax_config::ChangeMask::STATIC_SITES)
+        || change_mask.contains(galax_config::ChangeMask::FULL_RELOAD))
+        && prev.control_meta().static_sites.as_ref() != &base.static_sites;
     let static_sites: Arc<HashMap<String, Arc<StaticSiteRuntime>>> = if static_sites_changed {
         Arc::new(compile_static_sites(base).map_err(BuildError::from_static_sites)?)
     } else {
@@ -221,6 +227,11 @@ pub(crate) fn try_rebuild_state_selective(
     } else {
         (prev.route_registry().clone(), PluginCacheGcPlan::None)
     };
+    let route_lb_services = if need_route {
+        collect_explicit_lb_services(&route_registry)
+    } else {
+        Arc::clone(prev.route_lb_services())
+    };
     let global_plugin_chain = if !need_route || global_plugins_unchanged {
         prev.global_plugin_chain().clone()
     } else {
@@ -251,9 +262,11 @@ pub(crate) fn try_rebuild_state_selective(
         } else {
             prev.service_policies().clone()
         };
+    let timeout_slots_changed =
+        policy_slots.route_timeout_revision() != prev_slots.route_timeout_revision();
     let route_timeout_policies = if compact_slots
         || need_lb
-        || need_route
+        || timeout_slots_changed
         || prev.route_timeout_policies().len() < policy_slots.route_timeout_count()
     {
         policy_slots.build_route_timeout_policies(&service_policies, global_timeouts)
@@ -270,12 +283,21 @@ pub(crate) fn try_rebuild_state_selective(
         prev.tls_cert_manager().clone()
     };
     let mcp = if need_mcp {
-        Arc::new(galax_mcp::McpGatewaySnapshot::build(
-            &base.mcp,
-            &base.services,
-            &base.mcp_services,
-            prefetched,
-        ))
+        if change_mask
+            .intersects(galax_config::ChangeMask::MCP | galax_config::ChangeMask::FULL_RELOAD)
+        {
+            Arc::new(prev.mcp().build_next(
+                &base.mcp,
+                &base.services,
+                &base.mcp_services,
+                prefetched,
+            ))
+        } else {
+            Arc::new(
+                prev.mcp()
+                    .with_upstream_configs(&base.services, &base.mcp_services),
+            )
+        }
     } else {
         prev.mcp().clone()
     };
@@ -284,12 +306,13 @@ pub(crate) fn try_rebuild_state_selective(
     } else {
         Arc::new(policy_slots)
     };
-    let routes = RouteSnapshot::new(
-        route_registry,
+    let routes = RouteSnapshot::new(RouteSnapshotParts {
+        registry: route_registry,
         dynamic_routes,
         global_plugin_chain,
         static_sites,
-    );
+        route_lb_services,
+    });
     let policies = PolicySnapshot::new(
         next_policy_slots,
         service_policies,
@@ -302,7 +325,11 @@ pub(crate) fn try_rebuild_state_selective(
         .with_policies(policies)
         .with_tls_cert_manager(tls_cert_manager)
         .with_mcp(mcp)
-        .with_control_meta(Arc::new(ControlConfigSnapshot::from_runtime_config(base)));
+        .with_control_meta(Arc::new(ControlConfigSnapshot::selective(
+            base,
+            prev.control_meta(),
+            change_mask,
+        )));
     Ok(CompiledGeneration {
         patch,
         staged_plugins,

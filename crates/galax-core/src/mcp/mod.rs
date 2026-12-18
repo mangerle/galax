@@ -110,11 +110,7 @@ pub(crate) fn match_fallback_route(
     if matches!(endpoint, galax_mcp::EndpointMatch::NoMatch) {
         return None;
     }
-    let entry = state
-        .route_registry()
-        .entries()
-        .get(MCP_ROUTE_ID)
-        .cloned()?;
+    let entry = state.route_registry().get_entry(MCP_ROUTE_ID).cloned()?;
     Some((entry, endpoint))
 }
 

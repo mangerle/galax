@@ -87,14 +87,10 @@ pub(super) fn local_revision_is_stale(
         && (local_revision < current || (local_revision == current && pending_dirty.is_empty()))
 }
 
-/// 判断当前有效变更维度是否需要预取远程 OpenAPI。
+/// 判断当前有效变更维度是否需要预取 MCP OpenAPI。
 ///
-/// 当仅 `SERVICES` 变更且当前未启用任何 MCP 服务时跳过远程预取，避免无 MCP 场景下的无效网络开销。
-pub(super) fn should_prefetch_mcp(config: &RuntimeConfig, effective_mask: ChangeMask) -> bool {
-    if effective_mask.contains(ChangeMask::FULL_RELOAD) || effective_mask.contains(ChangeMask::MCP)
-    {
-        return true;
-    }
-    effective_mask.contains(ChangeMask::SERVICES)
-        && config.mcp_services.iter().any(|svc| svc.enabled)
+/// 仅 MCP 配置本身变更或全量重载时才重新预取；`SERVICES` 维度只影响上游传输配置
+/// （TLS/协议），直接复用既有 MCP 快照工具表并刷新上游映射，不触发远程拉取与本地重解析。
+pub(super) fn should_prefetch_mcp(effective_mask: ChangeMask) -> bool {
+    effective_mask.contains(ChangeMask::FULL_RELOAD) || effective_mask.contains(ChangeMask::MCP)
 }

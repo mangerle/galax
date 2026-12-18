@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use galax_config::{ChangeMask, DiscoveryDiff};
-use galax_model::{RuntimeConfig, ServiceName};
+use galax_model::{McpServiceConfig, RuntimeConfig, ServiceName};
 
 use super::super::super::{
     BuildError, CompiledGeneration, Gateway, GatewayGeneration, PrefetchedOpenapi,
@@ -95,15 +95,46 @@ fn log_ignored_stale_event(local_revision: u64, current_revision: u64) {
     );
 }
 
-/// 按需预取增量配置事件的远程 OpenAPI 内容。
-async fn prefetch_incremental_openapi(
+/// 计算增量 MCP 变更中需要重新拉取/解析 OpenAPI 的服务列表。
+///
+/// 全量重载预取全部启用服务；MCP 维度变更仅挑选相对前置快照发生配置变化的服务，
+/// 未变化服务由快照构建阶段复用既有已编译工具集合。
+fn services_needing_prefetch(
     config: &RuntimeConfig,
-    prefetch_mcp: bool,
-) -> Arc<PrefetchedOpenapi> {
-    if prefetch_mcp {
-        Arc::new(galax_mcp::openapi::prefetch_openapi(config).await)
-    } else {
+    prev: &GatewayGeneration,
+    effective_mask: ChangeMask,
+) -> Vec<McpServiceConfig> {
+    if effective_mask.contains(ChangeMask::FULL_RELOAD) {
+        return config
+            .mcp_services
+            .iter()
+            .filter(|service| service.enabled)
+            .cloned()
+            .collect();
+    }
+    if !effective_mask.contains(ChangeMask::MCP) {
+        return Vec::new();
+    }
+    let previous_services = &prev.control_meta().mcp_services;
+    config
+        .mcp_services
+        .iter()
+        .filter(|service| service.enabled)
+        .filter(|service| {
+            !previous_services
+                .iter()
+                .any(|old| old.id == service.id && old == *service)
+        })
+        .cloned()
+        .collect()
+}
+
+/// 按需预取增量配置事件的远程 OpenAPI 内容（仅预取发生变化的 MCP 服务）。
+async fn prefetch_incremental_openapi(services: &[McpServiceConfig]) -> Arc<PrefetchedOpenapi> {
+    if services.is_empty() {
         Arc::new(PrefetchedOpenapi::new())
+    } else {
+        Arc::new(galax_mcp::openapi::prefetch_openapi_services(services).await)
     }
 }
 
@@ -166,10 +197,11 @@ impl Gateway {
             log_ignored_stale_event(request.local_revision, current_revision);
             return None;
         }
-        let prefetch_mcp = should_prefetch_mcp(&request.config, request.mask | pending);
-        let prefetched = prefetch_incremental_openapi(&request.config, prefetch_mcp).await;
+        let effective_mask = request.mask | pending;
+        let prefetch_mcp = should_prefetch_mcp(effective_mask);
         let prev = self.load_generation_for_revision(request.local_revision)?;
-        let effective_mask = request.mask | self.control.pending_dirty_mask();
+        let prefetch_services = services_needing_prefetch(&request.config, &prev, effective_mask);
+        let prefetched = prefetch_incremental_openapi(&prefetch_services).await;
         if !self
             .ensure_incremental_mask_ready(request, effective_mask, prefetch_mcp)
             .await
@@ -177,7 +209,7 @@ impl Gateway {
             return None;
         }
         let global_plugins_unchanged =
-            prev.control_meta().global_plugins == request.config.global_plugins;
+            prev.control_meta().global_plugins.as_ref() == &request.config.global_plugins;
         Some(PreparedApply {
             config: Arc::clone(&request.config),
             mode: ApplyMode::Incremental,
@@ -218,7 +250,7 @@ impl Gateway {
             );
             return false;
         }
-        if should_prefetch_mcp(&request.config, effective_mask) && !prefetch_mcp {
+        if should_prefetch_mcp(effective_mask) && !prefetch_mcp {
             self.control.mark_pending_dirty(effective_mask);
             log::warn!("配置事件等待应用期间新增 MCP 变更维度，已延后到下一轮重新预取 OpenAPI");
             return false;
@@ -236,6 +268,7 @@ impl Gateway {
         let prev = Arc::clone(&prepared.prev);
         let prefetched = Arc::clone(&prepared.prefetched);
         let plan = prepared.plan;
+        let plan_mask = prepared.effective_mask;
         let default_paths = self.control.default_cert_paths();
         let instance_cache = prev.runtime().plugin_instance_cache.clone();
         let lb_registry = prev.runtime().lb_registry.clone();
@@ -245,6 +278,7 @@ impl Gateway {
                 .map(|(cert, key)| (cert.as_str(), key.as_str()));
             try_rebuild_state_selective(SelectiveRebuildParams {
                 base_config: config,
+                change_mask: plan_mask,
                 discovered: &discovered,
                 default_cert_paths: default_paths,
                 prev: &prev,

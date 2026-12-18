@@ -22,6 +22,7 @@ pub(crate) use policy_slots::PolicySlotTable;
 pub(crate) use route_compiler::build_mcp_catchall_route;
 pub(crate) use route_compiler::{
     DynamicRoutesParams, RouteBuildContext, build_compiled_route_registry, build_dynamic_routes,
+    collect_explicit_lb_services,
 };
 pub(crate) use state::{
     CompiledGeneration, FullBuildParams, SelectiveRebuildParams, build_timeout_update_patch,

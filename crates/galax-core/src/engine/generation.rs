@@ -3,7 +3,7 @@
 //! 将数据面请求路径消费的不可变代际结构（[`GatewayGeneration`]、[`CompiledRoute`] 等）
 //! 与控制面编排入口（[`super::Gateway`]、[`super::coordinator::ControlPlaneCoordinator`]）分离，避免引擎顶层模块职责混杂。
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -84,6 +84,9 @@ pub struct CompiledRoute {
     /// `static://` 路由编译期目标；非静态路由为 `None`。
     pub(crate) static_target: Option<CompiledStaticTarget>,
     pub metrics: RouteMetricCache,
+    /// 路由定义规范化指纹（含 uri/order/predicates/plugins/strip/static_mount/timeout），
+    /// 供增量重建 O(1) 判定路由是否变化，避免逐字段深比较 HashMap 与 JSON 参数。
+    pub(crate) definition_fingerprint: u64,
 }
 
 /// 单个服务在当前运行代际的编译期运行时策略（LB 绑定、服务超时与三协议预计算策略）。
@@ -215,22 +218,66 @@ pub(crate) struct GatewayGenerationRuntime {
 /// 数百 MB 堆内存；因此运行态快照仅保留服务定义、全局插件、发现源与 MCP 服务元数据。
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ControlConfigSnapshot {
-    pub(crate) global_plugins: Vec<PluginDefinition>,
-    pub(crate) services: BTreeMap<String, ServiceConfig>,
-    pub(crate) discovery_sources: Vec<DiscoveryConfig>,
-    pub(crate) mcp_services: Vec<McpServiceConfig>,
+    pub(crate) global_plugins: Arc<Vec<PluginDefinition>>,
+    pub(crate) services: Arc<BTreeMap<String, ServiceConfig>>,
+    pub(crate) discovery_sources: Arc<Vec<DiscoveryConfig>>,
+    pub(crate) mcp_services: Arc<Vec<McpServiceConfig>>,
     /// 静态站点定义快照，用于选择性重建时判断是否复用已编译的静态站点运行视图。
-    pub(crate) static_sites: Vec<StaticSiteConfig>,
+    pub(crate) static_sites: Arc<Vec<StaticSiteConfig>>,
 }
 
 impl ControlConfigSnapshot {
     pub(crate) fn from_runtime_config(config: &RuntimeConfig) -> Self {
         Self {
-            global_plugins: config.global_plugins.clone(),
-            services: config.services.clone(),
-            discovery_sources: config.discovery_sources.clone(),
-            mcp_services: config.mcp_services.clone(),
-            static_sites: config.static_sites.clone(),
+            global_plugins: Arc::new(config.global_plugins.clone()),
+            services: Arc::new(config.services.clone()),
+            discovery_sources: Arc::new(config.discovery_sources.clone()),
+            mcp_services: Arc::new(config.mcp_services.clone()),
+            static_sites: Arc::new(config.static_sites.clone()),
+        }
+    }
+
+    /// 按变更维度复用前置快照的不可变字段，仅深克隆实际发生变化的配置维度。
+    ///
+    /// 各字段独立包装为 `Arc`，新代际未变更维度直接共享指针；路由或静态站点等
+    /// 未涉及控制面元数据的变更不再重复克隆 services/MCP/发现源等大对象。
+    pub(crate) fn selective(
+        config: &RuntimeConfig,
+        prev: &ControlConfigSnapshot,
+        mask: galax_config::ChangeMask,
+    ) -> Self {
+        let full = mask.contains(galax_config::ChangeMask::FULL_RELOAD);
+        let global_plugins = if full || mask.contains(galax_config::ChangeMask::GLOBAL_PLUGINS) {
+            Arc::new(config.global_plugins.clone())
+        } else {
+            Arc::clone(&prev.global_plugins)
+        };
+        let services = if full || mask.contains(galax_config::ChangeMask::SERVICES) {
+            Arc::new(config.services.clone())
+        } else {
+            Arc::clone(&prev.services)
+        };
+        let discovery_sources = if full || mask.contains(galax_config::ChangeMask::DISCOVERY) {
+            Arc::new(config.discovery_sources.clone())
+        } else {
+            Arc::clone(&prev.discovery_sources)
+        };
+        let mcp_services = if full || mask.contains(galax_config::ChangeMask::MCP) {
+            Arc::new(config.mcp_services.clone())
+        } else {
+            Arc::clone(&prev.mcp_services)
+        };
+        let static_sites = if full || mask.contains(galax_config::ChangeMask::STATIC_SITES) {
+            Arc::new(config.static_sites.clone())
+        } else {
+            Arc::clone(&prev.static_sites)
+        };
+        Self {
+            global_plugins,
+            services,
+            discovery_sources,
+            mcp_services,
+            static_sites,
         }
     }
 }
@@ -250,6 +297,18 @@ pub(crate) struct RouteSnapshot {
     pub(crate) global_plugin_chain: PluginChain,
     /// 本代际编译期固化的静态站点运行视图；无静态站点变更时跨代际复用同一 `Arc`。
     pub(crate) static_sites: Arc<HashMap<String, Arc<StaticSiteRuntime>>>,
+    /// 显式路由引用的 LB 服务名索引，随路由注册表构建/更新预计算，供提交期 LB 回收 O(1) 判断，
+    /// 避免每次代际提交（含超时热更新与发现变更）遍历全量显式路由。
+    pub(crate) route_lb_services: Arc<HashSet<String>>,
+}
+
+/// [`RouteSnapshot::new`] 的构造参数对象，避免子快照字段扩展后平铺过长参数列表。
+pub(crate) struct RouteSnapshotParts {
+    pub(crate) registry: Arc<RouteRegistry<CompiledRoute>>,
+    pub(crate) dynamic_routes: Arc<HashMap<ServiceName, Arc<RouteEntry<CompiledRoute>>>>,
+    pub(crate) global_plugin_chain: PluginChain,
+    pub(crate) static_sites: Arc<HashMap<String, Arc<StaticSiteRuntime>>>,
+    pub(crate) route_lb_services: Arc<HashSet<String>>,
 }
 
 impl RouteSnapshot {
@@ -259,17 +318,20 @@ impl RouteSnapshot {
     /// 槽位索引（`CompiledRoute.service_slot` / `timeout_slot`）在路由编译期写入路由条目，
     /// 必须与同代际 [`PolicySnapshot`] 的槽位表严格对齐；子快照值类型保证调用方始终
     /// 成组替换路由表与策略，避免只更新其中一半导致索引错位。
-    pub(crate) fn new(
-        registry: Arc<RouteRegistry<CompiledRoute>>,
-        dynamic_routes: Arc<HashMap<ServiceName, Arc<RouteEntry<CompiledRoute>>>>,
-        global_plugin_chain: PluginChain,
-        static_sites: Arc<HashMap<String, Arc<StaticSiteRuntime>>>,
-    ) -> Self {
+    pub(crate) fn new(parts: RouteSnapshotParts) -> Self {
+        let RouteSnapshotParts {
+            registry,
+            dynamic_routes,
+            global_plugin_chain,
+            static_sites,
+            route_lb_services,
+        } = parts;
         Self {
             registry,
             dynamic_routes,
             global_plugin_chain,
             static_sites,
+            route_lb_services,
         }
     }
 }
@@ -475,6 +537,11 @@ impl GatewayGeneration {
     #[inline]
     pub(crate) fn route_registry(&self) -> &Arc<RouteRegistry<CompiledRoute>> {
         &self.routes.registry
+    }
+
+    /// 返回显式路由引用服务名索引。
+    pub(crate) fn route_lb_services(&self) -> &Arc<HashSet<String>> {
+        &self.routes.route_lb_services
     }
 
     /// 路由表子快照中的自动发现兜底路由映射。

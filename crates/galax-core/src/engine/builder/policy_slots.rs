@@ -25,7 +25,9 @@ const COMPACT_MIN_SLOTS: usize = 1024;
 #[derive(Clone, Default)]
 pub(crate) struct PolicySlotTable {
     service_slots: ServiceSlotTable,
-    route_timeout_slots: RouteTimeoutTable,
+    /// 路由超时槽位表使用 Arc 写时复制：发现变更等仅新增服务槽位的场景克隆
+    /// `PolicySlotTable` 时无需深拷贝全量路由超时规格表。
+    route_timeout_slots: Arc<RouteTimeoutTable>,
 }
 
 #[derive(Clone, Default)]
@@ -34,7 +36,7 @@ struct ServiceSlotTable {
     names_by_slot: Vec<String>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct RouteTimeoutSpec {
     service_slot: Option<u32>,
     timeout: TimeoutConfig,
@@ -44,6 +46,9 @@ struct RouteTimeoutSpec {
 struct RouteTimeoutTable {
     slots_by_route_id: HashMap<Arc<str>, u32>,
     specs: Vec<Option<RouteTimeoutSpec>>,
+    /// 槽位内容版本号：仅在实际注册/更新/清空路由超时规格时递增，
+    /// 供选择性重建判断是否可复用上一代预合并超时策略切片。
+    revision: u64,
 }
 
 impl PolicySlotTable {
@@ -82,26 +87,53 @@ impl PolicySlotTable {
             timeout: timeout.clone(),
         };
         if let Some(&slot) = self.route_timeout_slots.slots_by_route_id.get(route_id) {
-            if let Some(entry) = self.route_timeout_slots.specs.get_mut(slot as usize) {
+            if self
+                .route_timeout_slots
+                .specs
+                .get(slot as usize)
+                .and_then(Option::as_ref)
+                == Some(&spec)
+            {
+                return slot;
+            }
+            let table = Arc::make_mut(&mut self.route_timeout_slots);
+            if let Some(entry) = table.specs.get_mut(slot as usize) {
                 *entry = Some(spec);
+                table.revision = table.revision.wrapping_add(1);
             }
             return slot;
         }
-        let slot = self.route_timeout_slots.specs.len() as u32;
-        self.route_timeout_slots.specs.push(Some(spec));
-        self.route_timeout_slots
-            .slots_by_route_id
-            .insert(Arc::clone(route_id), slot);
+        let table = Arc::make_mut(&mut self.route_timeout_slots);
+        let slot = table.specs.len() as u32;
+        table.specs.push(Some(spec));
+        table.slots_by_route_id.insert(Arc::clone(route_id), slot);
+        table.revision = table.revision.wrapping_add(1);
         slot
     }
 
     /// 当路由删除或清空 `route.timeout` 时置空对应超时槽位。
     pub(crate) fn clear_route_timeout(&mut self, route_id: &str) {
-        if let Some(&slot) = self.route_timeout_slots.slots_by_route_id.get(route_id)
-            && let Some(entry) = self.route_timeout_slots.specs.get_mut(slot as usize)
+        let Some(&slot) = self.route_timeout_slots.slots_by_route_id.get(route_id) else {
+            return;
+        };
+        if self
+            .route_timeout_slots
+            .specs
+            .get(slot as usize)
+            .is_none_or(Option::is_none)
         {
-            *entry = None;
+            return;
         }
+        let table = Arc::make_mut(&mut self.route_timeout_slots);
+        if let Some(entry) = table.specs.get_mut(slot as usize) {
+            *entry = None;
+            table.revision = table.revision.wrapping_add(1);
+        }
+    }
+
+    /// 返回路由超时槽位内容版本号，用于判断预合并超时策略切片能否跨代际复用。
+    pub(crate) fn route_timeout_revision(&self) -> u64 {
+        self.route_timeout_slots.revision
     }
 
     /// 返回当前已分配路由超时槽位总数。
@@ -125,13 +157,12 @@ impl PolicySlotTable {
     }
 
     /// 确保配置服务与发现服务均已登记槽位，并构建与槽位号严格对齐的密集 [`ServiceRuntimePolicy`] 切片。
-    pub(crate) fn ensure_and_build_service_policies(
+    /// 确保配置服务与发现服务均已登记连续槽位（不重建策略切片）。
+    pub(crate) fn ensure_service_slots(
         &mut self,
         services: &BTreeMap<String, ServiceConfig>,
         discovered: &HashSet<ServiceName>,
-        lb_registry: &LoadBalancerRegistry,
-        global_timeouts: &GlobalTimeouts,
-    ) -> Arc<[ServiceRuntimePolicy]> {
+    ) {
         for name in services.keys() {
             if !self.service_slots.slots_by_name.contains_key(name.as_str()) {
                 let slot = self.service_slots.names_by_slot.len() as u32;
@@ -147,7 +178,53 @@ impl PolicySlotTable {
                 self.service_slots.slots_by_name.insert(s, slot);
             }
         }
+    }
+
+    pub(crate) fn ensure_and_build_service_policies(
+        &mut self,
+        services: &BTreeMap<String, ServiceConfig>,
+        discovered: &HashSet<ServiceName>,
+        lb_registry: &LoadBalancerRegistry,
+        global_timeouts: &GlobalTimeouts,
+    ) -> Arc<[ServiceRuntimePolicy]> {
+        self.ensure_service_slots(services, discovered);
         self.build_service_policies_readonly(services, lb_registry, global_timeouts)
+    }
+
+    /// 仅补建新增服务槽位的策略，复用前置代际已有槽位策略切片。
+    ///
+    /// 服务发现只追加新发现服务槽位，不改写既有槽位的服务配置与超时，因此无需每轮
+    /// 为全量已登记服务重建 LB 绑定与三协议超时。若前置策略长度与现有槽位数不匹配
+    /// 则安全回退为全量构建。
+    pub(crate) fn extend_service_policies(
+        &mut self,
+        services: &BTreeMap<String, ServiceConfig>,
+        discovered: &HashSet<ServiceName>,
+        lb_registry: &LoadBalancerRegistry,
+        global_timeouts: &GlobalTimeouts,
+        previous: &[ServiceRuntimePolicy],
+    ) -> Arc<[ServiceRuntimePolicy]> {
+        self.ensure_service_slots(services, discovered);
+        let names = &self.service_slots.names_by_slot;
+        if previous.len() > names.len() {
+            return self.build_service_policies_readonly(services, lb_registry, global_timeouts);
+        }
+        let mut policies = Vec::with_capacity(names.len());
+        policies.extend_from_slice(previous);
+        for name in &names[previous.len()..] {
+            let cfg = services.get(name.as_str());
+            let timeout = cfg.and_then(|c| c.timeout.as_ref());
+            let policy = cfg.map(|c| c.lb_policy).unwrap_or_default();
+            policies.push(ServiceRuntimePolicy {
+                lb: CompiledLbBinding {
+                    lb: lb_registry.get_ready(name),
+                    policy,
+                },
+                timeout: timeout.cloned(),
+                peer_policies: ProtocolPeerPolicies::from_timeouts(None, timeout, global_timeouts),
+            });
+        }
+        policies.into()
     }
 
     /// 只读构建与当前已登记槽位对齐的 [`ServiceRuntimePolicy`] 切片（不新增槽位）。

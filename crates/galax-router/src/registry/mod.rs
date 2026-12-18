@@ -1,6 +1,7 @@
 mod bucket;
 mod builder;
 mod chain;
+mod entries;
 mod fallback;
 mod matcher;
 mod path;
@@ -21,6 +22,7 @@ use bucket::HostBucket;
 use builder::{
     IncrementalReindexParams, apply_incremental_bucket_changes, build_registry_buckets_from_iter,
 };
+use entries::RouteEntries;
 use matcher::match_across_buckets;
 
 /// 路由树挂载的编译期节点，聚合不可变 [`Route`] 与调用方自定义编译载荷 `T`。
@@ -35,7 +37,9 @@ pub type RouteMatch<'a> = (&'a Arc<Route>, Vec<(String, String)>);
 
 /// 多级 Host 分桶 + Radix Tree 泛型路由注册中心。
 pub struct RouteRegistry<T = ()> {
-    entries: HashMap<Arc<str>, Arc<RouteEntry<T>>>,
+    entries: RouteEntries<T>,
+    /// 显式路由 URI 索引：供动态兜底路由去重与冲突检测 O(1) 查询，避免每次服务发现全量扫描路由表。
+    route_uris: std::collections::HashSet<Arc<str>>,
     pub(super) exact_buckets: HashMap<String, Arc<HostBucket<T>>>,
     /// 通配符 Host 桶（以去掉 `*.` 前缀后的域名后缀为键，O(1) 查找）
     pub(super) wildcard_buckets: HashMap<String, Arc<HostBucket<T>>>,
@@ -107,8 +111,14 @@ impl<T> RouteRegistry<T> {
         F: FnMut(&Arc<Route>) -> Result<T, Box<dyn std::error::Error + Send + Sync>>,
     {
         let built = build_registry_buckets_from_iter(definitions, build_payload)?;
+        let route_uris = built
+            .entries
+            .values()
+            .map(|entry| Arc::clone(&entry.route.uri))
+            .collect();
         Ok(Self {
             entries: built.entries,
+            route_uris,
             exact_buckets: built.exact_buckets,
             wildcard_buckets: built.wildcard_buckets,
             global_bucket: built.global_bucket,
@@ -141,8 +151,14 @@ impl<T> RouteRegistry<T> {
             },
             build_payload,
         )?;
+        let route_uris = built
+            .entries
+            .values()
+            .map(|entry| Arc::clone(&entry.route.uri))
+            .collect();
         Ok(Self {
             entries: built.entries,
+            route_uris,
             exact_buckets: built.exact_buckets,
             wildcard_buckets: built.wildcard_buckets,
             global_bucket: built.global_bucket,
@@ -213,9 +229,24 @@ impl<T> RouteRegistry<T> {
             .map(|(entry, params)| (&entry.route, params))
     }
 
-    /// 获取全量路由编译节点映射。
-    pub fn entries(&self) -> &HashMap<Arc<str>, Arc<RouteEntry<T>>> {
-        &self.entries
+    /// 按路由 ID 获取编译节点。
+    pub fn get_entry(&self, route_id: &str) -> Option<&Arc<RouteEntry<T>>> {
+        self.entries.get(route_id)
+    }
+
+    /// 判断是否存在指定路由 ID。
+    pub fn contains_route(&self, route_id: &str) -> bool {
+        self.entries.contains_key(route_id)
+    }
+
+    /// 遍历全量路由编译节点（顺序不保证，跨分片分布）。
+    pub fn iter_entries(&self) -> impl Iterator<Item = (&Arc<str>, &Arc<RouteEntry<T>>)> {
+        self.entries.iter()
+    }
+
+    /// 判断是否已存在指定目标 URI 的显式路由（O(1) 索引查询）。
+    pub fn contains_uri(&self, uri: &str) -> bool {
+        self.route_uris.contains(uri)
     }
 
     /// 获取已注册路由条数。

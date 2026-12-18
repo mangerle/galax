@@ -186,7 +186,7 @@ pub(crate) async fn run_mcp_refresh_loop(runtime: Arc<Gateway>) {
                         .collect();
                     times.retain(|key, _| live.contains(key.as_str()));
                 }
-                for service in &base.mcp_services {
+                for service in base.mcp_services.iter() {
                     if !service.enabled {
                         continue;
                     }

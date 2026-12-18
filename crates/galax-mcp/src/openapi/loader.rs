@@ -13,7 +13,7 @@ use url::Url;
 use galax_model::{McpServiceConfig, OpenapiLocation, RuntimeConfig};
 
 use super::ParsedToolPair;
-use crate::service::{McpRegistry, McpServiceRuntime};
+use crate::service::{McpRegistry, McpServiceRuntime, PrefetchedTools};
 
 /// 远程/本地/内联 OpenAPI 规范大小上限（8MB），防止误配超大文件触发 OOM。
 pub const MAX_OPENAPI_BYTES: usize = 8 * 1024 * 1024;
@@ -24,8 +24,11 @@ const MAX_CONCURRENT_OPENAPI_FETCH: usize = 8;
 /// 本地 OpenAPI 沙箱根目录环境变量名（配置后强制限制 `Local` 源只能读取该目录内常规文件）。
 const OPENAPI_SANDBOX_DIR_ENV: &str = "GALAX_OPENAPI_BASE_DIR";
 
-/// 远程 OpenAPI 锁外预取结果：服务 id -> 解析后的工具对或可读错误。
-pub type PrefetchedOpenapi = HashMap<String, Result<Vec<ParsedToolPair>, String>>;
+/// 远程 OpenAPI 锁外预取结果：服务 id -> 已编译工具集合或可读错误。
+///
+/// 预取阶段即把解析结果编译为预序列化工具集合，构建快照时仅克隆轻量句柄，
+/// 避免将工具经 `Value` 中转重复序列化或在重试间深拷贝解析产物。
+pub type PrefetchedOpenapi = HashMap<String, Result<PrefetchedTools, String>>;
 
 /// 抗 DNS Rebinding TOCTOU 与 SSRF 的异步 DNS 解析器。
 struct SsrfSafeResolver;
@@ -101,10 +104,7 @@ fn openapi_http_client() -> std::result::Result<&'static reqwest::Client, OpenAp
 /// 回收一条已完成的 OpenAPI 预取任务结果。
 fn record_prefetch_join(
     result: &mut PrefetchedOpenapi,
-    joined: std::result::Result<
-        (String, Result<Vec<ParsedToolPair>, String>),
-        tokio::task::JoinError,
-    >,
+    joined: std::result::Result<(String, Result<PrefetchedTools, String>), tokio::task::JoinError>,
 ) {
     match joined {
         Ok((id, outcome)) => {
@@ -118,9 +118,14 @@ fn record_prefetch_join(
 ///
 /// 通过固定并发窗口（[`MAX_CONCURRENT_OPENAPI_FETCH`]）限制瞬时内存与 CPU 尖峰。
 pub async fn prefetch_openapi(config: &RuntimeConfig) -> PrefetchedOpenapi {
-    let mut result = HashMap::with_capacity(config.mcp_services.len());
+    prefetch_openapi_services(&config.mcp_services).await
+}
+
+/// 仅预取指定 MCP 服务列表（供增量 MCP 配置变更按需刷新变更服务）。
+pub async fn prefetch_openapi_services(services: &[McpServiceConfig]) -> PrefetchedOpenapi {
+    let mut result = HashMap::with_capacity(services.len());
     let mut set = tokio::task::JoinSet::new();
-    for svc in &config.mcp_services {
+    for svc in services {
         if !svc.enabled {
             continue;
         }
@@ -139,6 +144,7 @@ pub async fn prefetch_openapi(config: &RuntimeConfig) -> PrefetchedOpenapi {
                     let outcome = match fetch_remote_openapi(&url).await {
                         Ok(content) => tokio::task::spawn_blocking(move || {
                             super::parse_openapi(&content, &include, &exclude)
+                                .map(PrefetchedTools::from_pairs)
                         })
                         .await
                         .unwrap_or_else(|e| Err(anyhow::anyhow!("OpenAPI 解析任务 join 失败: {e}")))
@@ -155,6 +161,7 @@ pub async fn prefetch_openapi(config: &RuntimeConfig) -> PrefetchedOpenapi {
                     let outcome = tokio::task::spawn_blocking(move || {
                         let content = load_local_or_inline_openapi(&loc)?;
                         super::parse_openapi(&content, &include, &exclude)
+                            .map(PrefetchedTools::from_pairs)
                     })
                     .await
                     .unwrap_or_else(|e| {
@@ -171,6 +178,7 @@ pub async fn prefetch_openapi(config: &RuntimeConfig) -> PrefetchedOpenapi {
                     let outcome = tokio::task::spawn_blocking(move || {
                         let text = load_local_or_inline_openapi(&loc)?;
                         super::parse_openapi(&text, &include, &exclude)
+                            .map(PrefetchedTools::from_pairs)
                     })
                     .await
                     .unwrap_or_else(|e| {
@@ -193,44 +201,76 @@ pub fn build_registry(
     services: &[McpServiceConfig],
     prefetched: &PrefetchedOpenapi,
 ) -> McpRegistry {
+    build_registry_with_reuse(services, prefetched, None)
+}
+
+/// 构建 MCP 服务注册表并复用前置注册表中未变更服务的已编译工具集合。
+///
+/// 增量 MCP 配置变更只预取发生变化的服务；未出现在 `prefetched` 中的服务若存在于
+/// `previous` 注册表则直接复用工具元数据，避免重新读取/解析 OpenAPI 或重新序列化工具。
+pub fn build_registry_with_reuse(
+    services: &[McpServiceConfig],
+    prefetched: &PrefetchedOpenapi,
+    previous: Option<&McpRegistry>,
+) -> McpRegistry {
     let mut runtimes = Vec::with_capacity(services.len());
     for svc in services {
         if !svc.enabled {
             continue;
         }
-        let pairs = if let Some(prefetched_res) = prefetched.get(&svc.id) {
+        let runtime = if let Some(prefetched_res) = prefetched.get(&svc.id) {
             match prefetched_res {
-                Ok(pairs) => Ok(pairs.clone()),
-                Err(e) => Err(anyhow::anyhow!("预取失败: {e}")),
+                Ok(tools) => McpServiceRuntime::from_compiled_parts(
+                    svc.id.clone(),
+                    svc.enabled,
+                    svc.upstream.clone(),
+                    tools.parts.clone(),
+                ),
+                Err(e) => {
+                    log::warn!(
+                        "MCP 服务 [{}] 解析 OpenAPI 失败,以空工具表启动: 预取失败: {e}",
+                        svc.id
+                    );
+                    McpServiceRuntime::new(
+                        svc.id.clone(),
+                        svc.enabled,
+                        svc.upstream.clone(),
+                        Vec::new(),
+                    )
+                }
             }
+        } else if let Some(old) = previous.and_then(|registry| registry.get(&svc.id)) {
+            McpServiceRuntime::reuse_from(old, svc.id.clone(), svc.enabled, svc.upstream.clone())
         } else {
-            match &svc.openapi.source {
-                OpenapiLocation::Remote { .. } => Err(anyhow::anyhow!(
-                    "远程 OpenAPI 尚未预取，将由后台刷新任务拉取"
-                )),
-                local_or_inline => {
-                    load_local_or_inline_openapi(local_or_inline).and_then(|content| {
+            let pairs: Result<Vec<ParsedToolPair>, String> = match &svc.openapi.source {
+                OpenapiLocation::Remote { .. } => {
+                    Err("远程 OpenAPI 尚未预取，将由后台刷新任务拉取".to_string())
+                }
+                local_or_inline => load_local_or_inline_openapi(local_or_inline)
+                    .and_then(|content| {
                         super::parse_openapi(&content, &svc.openapi.include, &svc.openapi.exclude)
                     })
+                    .map_err(|error| error.to_string()),
+            };
+            match pairs {
+                Ok(pairs) => {
+                    McpServiceRuntime::new(svc.id.clone(), svc.enabled, svc.upstream.clone(), pairs)
+                }
+                Err(e) => {
+                    log::warn!(
+                        "MCP 服务 [{}] 解析 OpenAPI 失败,以空工具表启动: {e}",
+                        svc.id
+                    );
+                    McpServiceRuntime::new(
+                        svc.id.clone(),
+                        svc.enabled,
+                        svc.upstream.clone(),
+                        Vec::new(),
+                    )
                 }
             }
         };
-        let pairs = match pairs {
-            Ok(pairs) => pairs,
-            Err(e) => {
-                log::warn!(
-                    "MCP 服务 [{}] 解析 OpenAPI 失败,以空工具表启动: {e}",
-                    svc.id
-                );
-                Vec::new()
-            }
-        };
-        runtimes.push(Arc::new(McpServiceRuntime::new(
-            svc.id.clone(),
-            svc.enabled,
-            svc.upstream.clone(),
-            pairs,
-        )));
+        runtimes.push(Arc::new(runtime));
     }
     McpRegistry::new(runtimes)
 }

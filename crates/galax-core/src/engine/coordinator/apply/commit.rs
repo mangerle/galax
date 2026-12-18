@@ -11,8 +11,8 @@ use galax_model::RuntimeConfig;
 use super::super::super::{
     CompiledGeneration, Gateway, GatewayGeneration, GenerationPatch, PluginCacheGcPlan,
 };
+use super::super::LockedCommitOutcome;
 use super::super::plan::{LbConfigMaps, extract_lb_configs, local_revision_is_stale};
-use super::super::{LockedCommitOutcome, collect_active_lb_services};
 use super::prepare::{ApplyMode, PreparedApply};
 
 /// 持 `state_mutex` 的代际提交参数（收敛多参列表）。
@@ -169,11 +169,11 @@ impl Gateway {
             new_state.applied_local_revision(),
             new_state.generation_id(),
         );
-        let active_services = collect_active_lb_services(
-            new_state.route_registry(),
-            &self.control.discovered_services(),
-        );
-        self.engine.lb_registry().gc_unused(&active_services);
+        let discovered = self.control.discovered_services();
+        let route_lb_services = new_state.route_lb_services();
+        self.engine.lb_registry().gc_unused_where(|service| {
+            route_lb_services.contains(service) || discovered.contains(service)
+        });
         if !matches!(plugin_gc, PluginCacheGcPlan::None) {
             new_state
                 .runtime()

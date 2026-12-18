@@ -13,11 +13,12 @@ use crate::registry::RouteEntry;
 use crate::registry::bucket::{
     BucketShardKey, COMPACT_BUCKET_PATH_THRESHOLD, HostBucket, LeafBucket, shard_key_for_segments,
 };
+use crate::registry::entries::RouteEntries;
 use crate::route::Route;
 
 /// 增量路由重建所需的现有索引与变更集合。
 pub(crate) struct IncrementalReindexParams<'a, T> {
-    pub(crate) entries: &'a HashMap<Arc<str>, Arc<RouteEntry<T>>>,
+    pub(crate) entries: &'a RouteEntries<T>,
     pub(crate) exact_buckets: &'a HashMap<String, Arc<HostBucket<T>>>,
     pub(crate) wildcard_buckets: &'a HashMap<String, Arc<HostBucket<T>>>,
     pub(crate) global_bucket: &'a Arc<HostBucket<T>>,
@@ -55,7 +56,8 @@ type ShardDeltaMap<T> = HashMap<BucketShardKey, Vec<PatternDelta<T>>>;
 type HostShardDeltaMap<T> = HashMap<String, ShardDeltaMap<T>>;
 
 /// 仅对受变更路由命中的 `(HostBucket, BucketShardKey)` 叶子分片执行局部重建，
-/// 未命中分片直接通过 `Arc::clone` 复用；`entries` 与桶映射表仍需浅拷贝（O(N) 指针拷贝）。
+/// 未命中分片直接通过 `Arc::clone` 复用；条目表按分片结构共享仅复制受影响分片，
+/// 桶映射表仍需浅拷贝（O(Host) 指针拷贝）。
 pub(crate) fn apply_incremental_bucket_changes<T, F>(
     params: IncrementalReindexParams<'_, T>,
     mut build_payload: F,
@@ -72,14 +74,15 @@ where
         removals,
     } = params;
 
-    let mut entries = base_entries.clone();
+    let removal_ids: HashSet<&str> = removals.iter().map(String::as_str).collect();
     let mut removed_entries: Vec<Arc<RouteEntry<T>>> = Vec::with_capacity(removals.len());
     let mut inserted_entries = Vec::with_capacity(upserts.len());
+    let mut inserted_pairs: Vec<(Arc<str>, Arc<RouteEntry<T>>)> = Vec::with_capacity(upserts.len());
     let mut seen_upsert_ids: HashSet<Arc<str>> = HashSet::with_capacity(upserts.len());
 
     for id in removals {
-        if let Some(old_entry) = entries.remove(id.as_str()) {
-            removed_entries.push(old_entry);
+        if let Some(old_entry) = base_entries.get(id.as_str()) {
+            removed_entries.push(old_entry.clone());
         }
     }
     for definition in upserts {
@@ -96,11 +99,15 @@ where
         })?;
         let route_id = Arc::clone(&route.id);
         let new_entry = Arc::new(RouteEntry { route, payload });
-        if let Some(old_entry) = entries.insert(route_id, new_entry.clone()) {
-            removed_entries.push(old_entry);
+        if !removal_ids.contains(route_id.as_ref())
+            && let Some(old_entry) = base_entries.get(route_id.as_ref())
+        {
+            removed_entries.push(old_entry.clone());
         }
+        inserted_pairs.push((route_id, new_entry.clone()));
         inserted_entries.push((new_entry, formatted_patterns));
     }
+    let entries = base_entries.apply_patch(removals, inserted_pairs);
 
     let mut deltas = DeltaTables::<T>::new();
     for old_entry in &removed_entries {

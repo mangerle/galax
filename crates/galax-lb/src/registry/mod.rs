@@ -308,11 +308,19 @@ impl LoadBalancerRegistry {
 
     /// 回收已下线服务（不在 `active_services` 中）的负载均衡器与 watch 转发任务。
     pub fn gc_unused(&self, active_services: &HashSet<String>) -> usize {
+        self.gc_unused_where(|service| active_services.contains(service))
+    }
+
+    /// 按活跃判定闭包回收已下线服务，避免调用方为组合多个索引而构造临时服务名集合。
+    pub fn gc_unused_where<F>(&self, is_active: F) -> usize
+    where
+        F: Fn(&str) -> bool,
+    {
         let stale_keys: Vec<String> = self
             .inner
             .cells
             .iter()
-            .filter(|entry| !active_services.contains(entry.key()))
+            .filter(|entry| !is_active(entry.key()))
             .map(|entry| entry.key().clone())
             .collect();
         if stale_keys.is_empty() {
@@ -321,7 +329,7 @@ impl LoadBalancerRegistry {
         let mut removed = Vec::new();
         let mut aborted_tasks = Vec::new();
         for key in stale_keys {
-            if !active_services.contains(&key)
+            if !is_active(&key)
                 && let Some((_, cell)) = self.inner.cells.remove(&key)
             {
                 if let Some(Ok((_, handle))) = cell.get()

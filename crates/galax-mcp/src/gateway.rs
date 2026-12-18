@@ -6,7 +6,9 @@ use galax_model::{
     UpstreamProtocol, parse_mcp_upstream,
 };
 
-use crate::openapi::{ParsedToolPair, PrefetchedOpenapi, build_registry};
+use crate::openapi::{
+    ParsedToolPair, PrefetchedOpenapi, build_registry, build_registry_with_reuse,
+};
 use crate::protocol::{EndpointMatch, McpCustomPath, match_endpoint_custom};
 use crate::service::McpRegistry;
 
@@ -66,6 +68,49 @@ impl McpGatewaySnapshot {
             path_prefix: Arc::from(global.path_prefix.as_str()),
             sse_endpoint_mode: global.sse_endpoint_mode,
             response_buffer_limit: global.response_buffer_limit,
+            upstream_configs: Arc::new(build_upstream_configs(service_configs, mcp_services)),
+        }
+    }
+
+    /// 基于前置快照与本次变更服务的预取结果构建下一代快照。
+    ///
+    /// 未出现在 `prefetched` 中的服务沿用旧注册表的已编译工具集合，仅刷新服务元数据；
+    /// 全局端点与路径配置按新配置重建，避免未变更服务的 OpenAPI 重复拉取与序列化。
+    pub fn build_next(
+        &self,
+        global: &McpGlobalConfig,
+        service_configs: &BTreeMap<String, ServiceConfig>,
+        mcp_services: &[McpServiceConfig],
+        prefetched: &PrefetchedOpenapi,
+    ) -> Self {
+        Self {
+            registry: Arc::new(build_registry_with_reuse(
+                mcp_services,
+                prefetched,
+                Some(&self.registry),
+            )),
+            custom_paths: Arc::new(build_custom_paths(mcp_services)),
+            path_prefix: Arc::from(global.path_prefix.as_str()),
+            sse_endpoint_mode: global.sse_endpoint_mode,
+            response_buffer_limit: global.response_buffer_limit,
+            upstream_configs: Arc::new(build_upstream_configs(service_configs, mcp_services)),
+        }
+    }
+
+    /// 仅刷新上游服务传输配置（TLS/协议），复用全部已编译工具注册表与端点配置。
+    ///
+    /// 服务级配置（SERVICES 维度）变更只需更新 `upstream_configs`，无需重建 MCP 工具表。
+    pub fn with_upstream_configs(
+        &self,
+        service_configs: &BTreeMap<String, ServiceConfig>,
+        mcp_services: &[McpServiceConfig],
+    ) -> Self {
+        Self {
+            registry: Arc::clone(&self.registry),
+            custom_paths: Arc::clone(&self.custom_paths),
+            path_prefix: Arc::clone(&self.path_prefix),
+            sse_endpoint_mode: self.sse_endpoint_mode,
+            response_buffer_limit: self.response_buffer_limit,
             upstream_configs: Arc::new(build_upstream_configs(service_configs, mcp_services)),
         }
     }

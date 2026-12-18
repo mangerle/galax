@@ -337,10 +337,10 @@ async fn test_stale_config_local_revision_does_not_overwrite_newer_runtime_state
     assert_eq!(gw.route_count(), 1);
     let state = gw.engine.state.load_full();
     assert!(
-        state.route_registry().entries().contains_key("new-route"),
+        state.route_registry().contains_route("new-route"),
         "晚到的旧配置不得覆盖已应用的新配置"
     );
-    assert!(!state.route_registry().entries().contains_key("stale-route"));
+    assert!(!state.route_registry().contains_route("stale-route"));
 }
 
 #[test]
@@ -477,8 +477,7 @@ async fn test_failed_compile_does_not_pollute_policy_slots_or_plugin_cache() {
     let before = gw.engine.state.load_full();
     let before_slot = before
         .route_registry()
-        .entries()
-        .get("r-keep")
+        .get_entry("r-keep")
         .unwrap()
         .payload
         .timeout_slot
@@ -619,8 +618,7 @@ async fn test_route_timeout_premerged_slot_updates_with_service_without_rebuildi
     let before = gw.engine.state.load_full();
     let entry = before
         .route_registry()
-        .entries()
-        .get("r-custom-timeout")
+        .get_entry("r-custom-timeout")
         .expect("路由必须存在");
     let timeout_slot = entry.payload.timeout_slot.expect("应分配预合并超时槽位");
     assert!(entry.payload.service_slot.is_some(), "应分配服务槽位");

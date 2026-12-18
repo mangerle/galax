@@ -28,8 +28,9 @@ pub use jsonrpc::{
     RequestId,
 };
 pub use openapi::{
-    ParsedToolPair, PrefetchedOpenapi, build_registry, fetch_remote_openapi, parse_openapi,
-    prefetch_openapi, validate_remote_url_ssrf,
+    ParsedToolPair, PrefetchedOpenapi, build_registry, build_registry_with_reuse,
+    fetch_remote_openapi, parse_openapi, prefetch_openapi, prefetch_openapi_services,
+    validate_remote_url_ssrf,
 };
 pub use protocol::{
     EndpointMatch, McpCustomPath, SseEndpointMode, match_endpoint, match_endpoint_custom,
@@ -37,7 +38,7 @@ pub use protocol::{
 pub use request_builder::{RequestBuildError, RequestBuilder};
 pub use response_builder::{CallToolResultRef, ResponseBuilder};
 pub use rmcp::model::CallToolResult;
-pub use service::{McpRegistry, McpServiceRuntime};
+pub use service::{McpRegistry, McpServiceRuntime, PrefetchedTools};
 pub use session::{MAX_SSE_SESSIONS, SessionRegistry, SseEvent, SseReceiver};
 pub use tools::{McpRouteMetaInfo, ParamLocation, ParamMapping};
 

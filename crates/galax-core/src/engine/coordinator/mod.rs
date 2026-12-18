@@ -14,12 +14,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use arc_swap::ArcSwap;
 use galax_common::ConfigApplyFailure;
 use galax_config::{ChangeMask, DiscoveryDiff};
-use galax_model::{DiscoveryConfig, ServiceName, UpstreamTarget};
-use galax_router::RouteRegistry;
+use galax_model::{DiscoveryConfig, ServiceName};
 use tokio::sync::MutexGuard;
 
 use super::apply_status::{ApplyStatusHistory, ApplyStatusTracker};
-use super::{CompiledRoute, Gateway, GatewayGeneration, GenerationPatch, build_dynamic_routes};
+use super::{Gateway, GatewayGeneration, GenerationPatch, build_dynamic_routes};
 
 mod apply;
 mod discovery;
@@ -305,23 +304,6 @@ impl Gateway {
             merged_count.saturating_sub(base_routes_count)
         );
     }
-}
-
-/// 收集当前路由表与发现列表中全部仍在使用的微服务名称集合，供 LB 注册表回收已下线服务。
-fn collect_active_lb_services(
-    route_registry: &RouteRegistry<CompiledRoute>,
-    discovered: &HashSet<ServiceName>,
-) -> HashSet<String> {
-    let mut active = HashSet::with_capacity(discovered.len() + route_registry.route_count());
-    for service_name in discovered {
-        active.insert(service_name.as_str().to_string());
-    }
-    for entry in route_registry.entries().values() {
-        if let UpstreamTarget::LoadBalance { service_name, .. } = &entry.route.target {
-            active.insert(service_name.clone());
-        }
-    }
-    active
 }
 
 #[cfg(test)]

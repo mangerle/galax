@@ -1,10 +1,12 @@
 //! 实例级插件缓存与锁外事务暂存集：保证插件派生复用、孤儿 GC 与原子提交。
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
-use parking_lot::Mutex;
+use dashmap::DashMap;
 
 use galax_model::{PluginDefinition, RuntimeConfig};
 
@@ -24,25 +26,71 @@ pub(crate) struct PluginInstanceKey {
     name: String,
 }
 
-/// 单个插件缓存槽位。
+/// 单个插件缓存槽位（内嵌完整键字段以便按借用键做哈希桶内精确匹配，避免查询时分配 String）。
 #[derive(Clone)]
 struct PluginInstanceSlot {
+    scope: String,
+    ordinal: usize,
+    name: String,
     args: Option<serde_json::Value>,
     plugin: Arc<dyn GatewayPlugin>,
 }
 
-type PluginSlots = HashMap<PluginInstanceKey, PluginInstanceSlot>;
+impl PluginInstanceSlot {
+    #[inline]
+    fn matches_key(&self, scope: &str, ordinal: usize, name: &str) -> bool {
+        self.ordinal == ordinal && self.name == name && self.scope == scope
+    }
+}
+
+/// 计算插件槽位键的稳定哈希，供分片桶查找与存储定位；桶内仍做完整字段精确比较，碰撞安全。
+#[inline]
+fn plugin_cache_hash(scope: &str, ordinal: usize, name: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    scope.hash(&mut hasher);
+    ordinal.hash(&mut hasher);
+    name.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// 共享插件缓存分片桶映射：键为 64 位探测哈希，值为同一哈希下的槽位列表。
+type PluginBucketMap = DashMap<u64, Vec<PluginInstanceSlot>>;
 
 /// 锁外编译期插件派生暂存集（仅在原子提交成功时合入共享 [`PluginInstanceCache`]）。
 #[derive(Default)]
 pub(crate) struct PluginCacheStaged {
-    entries: HashMap<PluginInstanceKey, PluginInstanceSlot>,
+    buckets: HashMap<u64, Vec<PluginInstanceSlot>>,
 }
 
 impl PluginCacheStaged {
     /// 返回本次编译暂存的新建/派生插件槽位是否为空。
     pub(crate) fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.buckets.is_empty()
+    }
+
+    fn find(
+        &self,
+        hash: u64,
+        scope: &str,
+        ordinal: usize,
+        name: &str,
+    ) -> Option<&PluginInstanceSlot> {
+        self.buckets
+            .get(&hash)?
+            .iter()
+            .find(|slot| slot.matches_key(scope, ordinal, name))
+    }
+
+    fn insert(&mut self, hash: u64, slot: PluginInstanceSlot) {
+        let bucket = self.buckets.entry(hash).or_default();
+        if let Some(existing) = bucket
+            .iter_mut()
+            .find(|existing| existing.matches_key(&slot.scope, slot.ordinal, &slot.name))
+        {
+            *existing = slot;
+        } else {
+            bucket.push(slot);
+        }
     }
 }
 
@@ -95,7 +143,7 @@ impl PluginCacheGcPlan {
 /// 编译失败或并发冲突回滚时直接丢弃暂存集，彻底消除锁外编译污染共享缓存的风险。
 #[derive(Clone, Default)]
 pub(crate) struct PluginInstanceCache {
-    inner: Arc<Mutex<PluginSlots>>,
+    inner: Arc<PluginBucketMap>,
     context: PluginBuildContext,
 }
 
@@ -103,12 +151,15 @@ impl PluginInstanceCache {
     /// 使用显式插件构建上下文创建缓存，供网关注入服务端点解析器等运行期依赖。
     pub(crate) fn with_context(context: PluginBuildContext) -> Self {
         Self {
-            inner: Arc::new(Mutex::new(HashMap::new())),
+            inner: Arc::new(DashMap::new()),
             context,
         }
     }
 
     /// 锁外只读解析或派生插件实例，新实例仅写入调用方局部 `staged`，绝不原地修改共享缓存。
+    ///
+    /// 查找阶段以借用 `scope`/插件名直接探测分片哈希桶，不构造任何拥有型键字符串；
+    /// 共享缓存采用 `DashMap` 分段锁且只做短临界区读，消除逐路由逐插件的全局互斥锁竞争。
     pub(crate) fn resolve_staged(
         &self,
         staged: &mut PluginCacheStaged,
@@ -116,22 +167,30 @@ impl PluginInstanceCache {
         ordinal: usize,
         def: &PluginDefinition,
     ) -> Result<Arc<dyn GatewayPlugin>> {
-        let key = plugin_cache_key_at(scope, ordinal, def);
-        if let Some(existing) = staged.entries.get(&key)
+        let hash = plugin_cache_hash(scope, ordinal, &def.name);
+        if let Some(existing) = staged.find(hash, scope, ordinal, &def.name)
             && existing.args == def.args
         {
             return Ok(existing.plugin.clone());
         }
 
-        let committed = self.inner.lock().get(&key).cloned();
-        if let Some(existing) = committed.as_ref()
-            && existing.args == def.args
-        {
-            return Ok(existing.plugin.clone());
-        }
+        let committed_plugin = match self.inner.get(&hash) {
+            Some(bucket) => {
+                let existing = bucket
+                    .iter()
+                    .find(|slot| slot.matches_key(scope, ordinal, &def.name));
+                if let Some(slot) = existing
+                    && slot.args == def.args
+                {
+                    return Ok(slot.plugin.clone());
+                }
+                existing.map(|slot| slot.plugin.clone())
+            }
+            None => None,
+        };
 
-        let forked = match committed.as_ref() {
-            Some(existing) => existing.plugin.fork_with_config(def.args.as_ref())?,
+        let forked = match committed_plugin.as_ref() {
+            Some(existing) => existing.fork_with_config(def.args.as_ref())?,
             None => None,
         };
         let plugin = match forked {
@@ -141,9 +200,12 @@ impl PluginInstanceCache {
             }
             None => create_plugin_with_context(def, &self.context)?,
         };
-        staged.entries.insert(
-            key,
+        staged.insert(
+            hash,
             PluginInstanceSlot {
+                scope: scope.to_string(),
+                ordinal,
+                name: def.name.clone(),
                 args: def.args.clone(),
                 plugin: plugin.clone(),
             },
@@ -162,8 +224,46 @@ impl PluginInstanceCache {
         if staged.is_empty() {
             return;
         }
-        let mut guard = self.inner.lock();
-        guard.extend(staged.entries);
+        for (hash, slots) in staged.buckets {
+            let mut bucket = self.inner.entry(hash).or_default();
+            for slot in slots {
+                if let Some(existing) = bucket
+                    .iter_mut()
+                    .find(|existing| existing.matches_key(&slot.scope, slot.ordinal, &slot.name))
+                {
+                    *existing = slot;
+                } else {
+                    bucket.push(slot);
+                }
+            }
+        }
+    }
+
+    /// 按谓词原地清理分片桶内槽位并移除清空后的哈希桶，返回清理前后槽位数。
+    ///
+    /// 迭代 `DashMap` 的 `iter_mut` 时仅修改桶内 `Vec`，不在迭代中重入修改 `DashMap`；
+    /// 清空的哈希桶先收集键，迭代结束释放分片守卫后再统一移除，避免分段锁自死锁。
+    fn retain_slots<F>(&self, mut keep: F) -> (usize, usize)
+    where
+        F: FnMut(&PluginInstanceSlot) -> bool,
+    {
+        let mut before = 0usize;
+        let mut after = 0usize;
+        let mut empty_hashes = Vec::new();
+        for mut bucket in self.inner.iter_mut() {
+            let hash = *bucket.key();
+            let slots = bucket.value_mut();
+            before = before.saturating_add(slots.len());
+            slots.retain(|slot| keep(slot));
+            after = after.saturating_add(slots.len());
+            if slots.is_empty() {
+                empty_hashes.push(hash);
+            }
+        }
+        for hash in empty_hashes {
+            self.inner.remove_if(&hash, |_, slots| slots.is_empty());
+        }
+        (before, after)
     }
 
     /// 按增量作用域计划回收孤儿插件实例，避免路由提交扫描全量路由表。
@@ -195,18 +295,15 @@ impl PluginInstanceCache {
                     })
                     .collect();
                 let removed: HashSet<&str> = removed_scopes.iter().map(String::as_str).collect();
-                let mut guard = self.inner.lock();
-                let before = guard.len();
-                guard.retain(|key, _| {
-                    if removed.contains(key.scope.as_str()) {
+                let (before, after) = self.retain_slots(|slot| {
+                    if removed.contains(slot.scope.as_str()) {
                         return false;
                     }
-                    match active_by_scope.get(key.scope.as_str()) {
-                        Some(active) => active.contains(&(key.ordinal, key.name.as_str())),
+                    match active_by_scope.get(slot.scope.as_str()) {
+                        Some(active) => active.contains(&(slot.ordinal, slot.name.as_str())),
                         None => true,
                     }
                 });
-                let after = guard.len();
                 if before > after {
                     log::debug!(
                         "插件实例缓存增量 GC 完成: 清理了 {} 个废弃孤儿实例, 当前保留 {} 个活跃实例",
@@ -220,10 +317,19 @@ impl PluginInstanceCache {
 
     /// 清理未在活跃键集合中的孤儿插件实例。
     pub(crate) fn cleanup_orphans(&self, active_keys: &HashSet<PluginInstanceKey>) {
-        let mut guard = self.inner.lock();
-        let before = guard.len();
-        guard.retain(|key, _| active_keys.contains(key));
-        let after = guard.len();
+        let mut lookup_keys = HashSet::with_capacity(active_keys.len());
+        for key in active_keys {
+            lookup_keys.insert(plugin_cache_hash(&key.scope, key.ordinal, &key.name));
+        }
+        let (before, after) = self.retain_slots(|slot| {
+            let hash = plugin_cache_hash(&slot.scope, slot.ordinal, &slot.name);
+            lookup_keys.contains(&hash)
+                && active_keys.contains(&PluginInstanceKey {
+                    scope: slot.scope.clone(),
+                    ordinal: slot.ordinal,
+                    name: slot.name.clone(),
+                })
+        });
         if before > after {
             log::debug!(
                 "插件实例缓存 GC 完成: 清理了 {} 个废弃孤儿实例, 当前保留 {} 个活跃实例",
@@ -235,7 +341,7 @@ impl PluginInstanceCache {
 
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
-        self.inner.lock().len()
+        self.inner.iter().map(|bucket| bucket.len()).sum()
     }
 }
 
@@ -329,7 +435,7 @@ mod tests {
                 .expect("RequestId 默认配置应可创建");
         }
         cache.commit_staged(staged);
-        assert_eq!(cache.inner.lock().len(), 3);
+        assert_eq!(cache.len(), 3);
 
         let config = RuntimeConfig {
             routes: vec![
@@ -347,8 +453,12 @@ mod tests {
         );
         cache.cleanup_by_plan(plan, &config);
 
-        let guard = cache.inner.lock();
-        assert_eq!(guard.len(), 1, "仅未受影响作用域与当前活跃键应保留");
-        assert!(guard.keys().all(|key| key.scope == "route-b"));
+        assert_eq!(cache.len(), 1, "仅未受影响作用域与当前活跃键应保留");
+        assert!(
+            cache
+                .inner
+                .iter()
+                .all(|bucket| bucket.iter().all(|slot| slot.scope == "route-b"))
+        );
     }
 }
