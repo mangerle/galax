@@ -59,10 +59,6 @@ impl IpCounterTable {
             return IpAcquireOutcome::Acquired;
         }
 
-        if self.count.load(Ordering::Relaxed) >= MAX_TRACKED_IPS {
-            return IpAcquireOutcome::TableFull;
-        }
-
         match self.map.entry(ip) {
             Entry::Occupied(mut occ) => {
                 let current = *occ.get();
@@ -73,11 +69,27 @@ impl IpCounterTable {
                 IpAcquireOutcome::Acquired
             }
             Entry::Vacant(vac) => {
-                if self.count.load(Ordering::Relaxed) >= MAX_TRACKED_IPS {
-                    return IpAcquireOutcome::TableFull;
+                // 先用 CAS 原子预占容量槽位，再插入新 IP；避免多个新 IP 并发越过
+                // 上限检查后各自 fetch_add 使追踪表超过 MAX_TRACKED_IPS。
+                loop {
+                    let current = self.count.load(Ordering::Acquire);
+                    if current >= MAX_TRACKED_IPS {
+                        return IpAcquireOutcome::TableFull;
+                    }
+                    if self
+                        .count
+                        .compare_exchange_weak(
+                            current,
+                            current + 1,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .is_ok()
+                    {
+                        break;
+                    }
                 }
                 vac.insert(1);
-                self.count.fetch_add(1, Ordering::Relaxed);
                 IpAcquireOutcome::Acquired
             }
         }
@@ -418,5 +430,47 @@ mod tests {
             table.try_acquire("10.0.0.2".parse().unwrap(), 10),
             IpAcquireOutcome::TableFull
         ));
+    }
+
+    #[test]
+    fn ip_table_capacity_limit_is_atomic_under_concurrent_new_ips() {
+        use std::net::{IpAddr, Ipv4Addr};
+        use std::sync::Arc;
+        use std::thread;
+
+        let table = Arc::new(IpCounterTable::new());
+        // 先填充到距上限仅剩 4 个槽位
+        for i in 0..(MAX_TRACKED_IPS - 4) {
+            let ip = IpAddr::V4(Ipv4Addr::from((i as u32) + 1));
+            assert!(matches!(
+                table.try_acquire(ip, 10),
+                IpAcquireOutcome::Acquired
+            ));
+        }
+        let barrier = Arc::new(std::sync::Barrier::new(16));
+        let mut handles = Vec::new();
+        for i in 0..16u32 {
+            let table = Arc::clone(&table);
+            let barrier = Arc::clone(&barrier);
+            handles.push(thread::spawn(move || {
+                barrier.wait();
+                table.try_acquire(
+                    IpAddr::V4(Ipv4Addr::new(10, 0, (i / 256) as u8, i as u8)),
+                    10,
+                )
+            }));
+        }
+        let acquired = handles
+            .into_iter()
+            .filter_map(|handle| handle.join().ok())
+            .filter(|outcome| matches!(outcome, IpAcquireOutcome::Acquired))
+            .count();
+        assert_eq!(acquired, 4, "只剩 4 个槽位时并发新 IP 只应成功 4 个");
+        assert_eq!(
+            table.count.load(Ordering::Relaxed),
+            MAX_TRACKED_IPS,
+            "并发预占后追踪计数不得超过上限"
+        );
+        assert!(table.map.len() <= MAX_TRACKED_IPS);
     }
 }
