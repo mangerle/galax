@@ -20,7 +20,9 @@ const MAX_SSE_SESSION_QUEUE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_SSE_SESSION_QUEUE_LEN: usize = 256;
 
 /// SSE 事件:按 session_id 过滤,推送到对应 SSE 流。
-#[derive(Debug, Clone)]
+///
+/// 事件按值移动入队与消费，无需克隆；内存预算租约直接内联持有，省去每事件 `Arc` 分配。
+#[derive(Debug)]
 pub struct SseEvent {
     /// 目标会话 id。
     pub session_id: String,
@@ -30,8 +32,8 @@ pub struct SseEvent {
     pub data: String,
     /// 是否为注释帧 (以 `:` 开头,用于 SSE 心跳保活)。
     pub is_comment: bool,
-    /// 队列字节预算租约；事件克隆共享同一租约，最后一个实例析构时归还。
-    budget: Option<Arc<SseBudgetLease>>,
+    /// 队列字节预算租约；事件析构时自动归还至会话与实例预算。
+    budget: Option<SseBudgetLease>,
 }
 
 #[derive(Debug)]
@@ -366,10 +368,10 @@ impl SessionRegistry {
         }
 
         let mut event = SseEvent::new_event(session_id, "message", data);
-        event.budget = Some(Arc::new(SseBudgetLease {
+        event.budget = Some(SseBudgetLease {
             _session_reservation: session_reservation,
             _queue_reservation: queue_reservation,
-        }));
+        });
         if let Err(reason) = queue.try_push(event) {
             log::debug!("SSE 会话 [{session_id}] 入队失败({reason}),事件已丢弃");
             return false;

@@ -4,6 +4,8 @@
 //! 将 tools/call 的 `arguments` 严格装载到 path/query/header/body 对应位置,
 //! 已消费参数不污染其他位置(避免 POST 参数同时出现在 query 与 body)。
 
+use std::borrow::Cow;
+
 use crate::McpCtx;
 use crate::tools::{McpRouteMetaInfo, ParamLocation};
 use bytes::Bytes;
@@ -108,10 +110,10 @@ impl RequestBuilder {
                             reason: "路径参数不得为 null".to_string(),
                         });
                     }
-                    let value = value_to_str(val);
-                    validate_path_parameter(&pm.name, &value)?;
+                    let value = value_to_cow(val);
+                    validate_path_parameter(&pm.name, value.as_ref())?;
                     let mut encoded = String::with_capacity(value.len());
-                    append_percent_encoded(&mut encoded, &value);
+                    append_percent_encoded(&mut encoded, value.as_ref());
                     path_params.push((pm.name.as_str(), encoded));
                 }
                 ParamLocation::Query => {
@@ -120,10 +122,10 @@ impl RequestBuilder {
                     }
                     append_percent_encoded(&mut query, &pm.name);
                     query.push('=');
-                    append_percent_encoded(&mut query, &value_to_str(val));
+                    append_percent_encoded(&mut query, value_to_cow(val).as_ref());
                 }
                 ParamLocation::Header => {
-                    let v = value_to_str(val);
+                    let v = value_to_cow(val).into_owned();
                     if is_forbidden_upstream_header(&pm.name) {
                         return Err(RequestBuildError::InvalidHeaderParameter {
                             parameter: pm.name.clone(),
@@ -156,7 +158,7 @@ impl RequestBuilder {
                 }
             }
         }
-        let path = replace_path_placeholders(&tool.uri, &path_params);
+        let mut path = replace_path_placeholders(&tool.uri, &path_params);
 
         // 请求体:存在 Body 位参数即组装 JSON 请求体（借用流式序列化，零 Value 深拷贝）
         if body_fields.is_empty() {
@@ -209,18 +211,12 @@ impl RequestBuilder {
             }
         }
 
-        let uri = if query.is_empty() {
-            path
-        } else {
-            let sep = if path.contains('?') { '&' } else { '?' };
-            let mut full = String::with_capacity(path.len() + 1 + query.len());
-            full.push_str(&path);
-            full.push(sep);
-            full.push_str(&query);
-            full
-        };
+        if !query.is_empty() {
+            path.push(if path.contains('?') { '&' } else { '?' });
+            path.push_str(&query);
+        }
         mcp_ctx.rewritten_method = Some(tool.method.clone());
-        mcp_ctx.rewritten_uri = Some(uri);
+        mcp_ctx.rewritten_uri = Some(path);
         if !headers.is_empty() {
             mcp_ctx.rewritten_headers = Some(headers);
         }
@@ -228,28 +224,32 @@ impl RequestBuilder {
     }
 }
 
-/// 标量 Value 转字符串(path/query/header 装载用);Object/Array 转 JSON 字符串。
-fn value_to_str(val: &Value) -> String {
+/// 标量 Value 转字符串视图：String 直接借用，其余标量按需格式化；Object/Array 转 JSON 字符串。
+fn value_to_cow(val: &Value) -> Cow<'_, str> {
     match val {
-        Value::String(s) => s.clone(),
-        Value::Number(n) => n.to_string(),
-        Value::Bool(b) => b.to_string(),
-        Value::Null => String::new(),
-        _ => val.to_string(),
+        Value::String(s) => Cow::Borrowed(s.as_str()),
+        Value::Number(n) => Cow::Owned(n.to_string()),
+        Value::Bool(b) => Cow::Owned(b.to_string()),
+        Value::Null => Cow::Borrowed(""),
+        _ => Cow::Owned(val.to_string()),
     }
 }
 
 /// 校验 MCP 路径参数不会形成路径分隔或点段穿越。
 fn validate_path_parameter(parameter: &str, raw_value: &str) -> Result<(), RequestBuildError> {
-    let mut decoded = raw_value.to_string();
-    // 覆盖常见的双重/三重编码输入，避免上游再次解码后形成 ../。
-    for _ in 0..3 {
-        let next = percent_decode_preserving_plus(&decoded);
-        if next == decoded {
-            break;
+    // 仅包含百分号编码时才需要解码复核，普通参数零分配直接校验。
+    let mut decoded = raw_value.contains('%').then(|| raw_value.to_string());
+    if let Some(buffer) = decoded.as_mut() {
+        // 覆盖常见的双重/三重编码输入，避免上游再次解码后形成 ../。
+        for _ in 0..3 {
+            let next = percent_decode_preserving_plus(buffer);
+            if next == *buffer {
+                break;
+            }
+            *buffer = next;
         }
-        decoded = next;
     }
+    let decoded = decoded.as_deref().unwrap_or(raw_value);
 
     let reason = if decoded == "." || decoded == ".." {
         Some("解码后不得为当前目录或上级目录段")

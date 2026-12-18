@@ -52,19 +52,8 @@ impl McpControlPlane {
             }
         }
 
-        // 解析 Session-Id Header / Query
-        //
-        // 注意:Streamable 路径是**无状态**实现——本网关从不在此路径创建会话,
-        // 响应也从不返回 Mcp-Session-Id 头(会话注册表只服务于 SSE GET/POST)。
-        // 客户端按 2025-03-26 规范携带 session-id 复用会话时,校验存在性必然
-        // 404(死代码),因此直接忽略请求携带的 session_id,按无状态处理。
-        let session_id = session
-            .req_header()
-            .headers
-            .get("mcp-session-id")
-            .and_then(|v| v.to_str().ok())
-            .map(String::from);
-
+        // Streamable 路径是无状态实现：会话注册表仅服务 SSE GET/POST，直接忽略
+        // 客户端可能携带的 Mcp-Session-Id 请求头，避免每请求无意义读取与字符串分配。
         let McpDispatchContext {
             gateway,
             mcp: mcp_snapshot,
@@ -77,7 +66,7 @@ impl McpControlPlane {
             session,
             ctx,
             service_name,
-            session_id,
+            session_id: None,
             mcp_snapshot,
             sse_target: None,
         })
