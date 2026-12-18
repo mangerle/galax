@@ -15,8 +15,11 @@ pub(super) struct JsonBodyPreflightOptions {
 /// 在 `request_filter` 阶段统一执行 JSON 请求体插件的头部预检、容量提示与上游长度剥离标记。
 ///
 /// # 设计原理（Why）
-/// - 统一收口方法过滤、压缩编码判定（若前置已登记 `RequestDecompression` 解压，仍允许后续
+/// - 统一收口压缩编码判定（若前置已登记 `RequestDecompression` 解压，仍允许后续
 ///   JSON 插件校验/转换）与 `Content-Length` 预检；
+/// - 严禁按 HTTP 方法或客户端 `Content-Type` 跳过请求体插件：`DELETE` 等方法允许携带
+///   请求体，伪造 `Content-Type: text/plain` 更不能成为绕过 Schema 校验/转换的手段，
+///   是否真正有请求体由后续 `request_body_filter` 的实际数据块决定；
 /// - 仅在 `PluginCtx` 记录容量提示与 `strip_upstream_content_length` 延迟标记，严禁直接从
 ///   下游 `session.req_header_mut()` 移除 `Content-Length`——否则 Pingora 会延迟初始化
 ///   `BodyReader(0)` 并以 `Sent data after end of body` 拒绝后续分块。
@@ -26,11 +29,9 @@ pub(super) fn prepare_json_body_pipeline(
     opts: JsonBodyPreflightOptions,
 ) -> Result<bool, PluginAction> {
     let req_header = session.req_header();
-    if crate::is_no_body_method(&req_header.method)
-        || (opts.skip_non_identity_encoding
-            && !ctx.strip_upstream_content_encoding()
-            && crate::is_non_identity_content_encoding(&req_header.headers))
-        || !crate::is_json_content_type(&req_header.headers)
+    if opts.skip_non_identity_encoding
+        && !ctx.strip_upstream_content_encoding()
+        && crate::is_non_identity_content_encoding(&req_header.headers)
     {
         return Ok(false);
     }

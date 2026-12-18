@@ -2,19 +2,6 @@ use crate::runtime::{BodyMemoryBudget, BodyMemoryReservation};
 use crate::traits::PluginAction;
 use bytes::Bytes;
 
-/// 判断 HTTP 方法是否通常不携带请求体。
-#[inline]
-pub fn is_no_body_method(method: &http::Method) -> bool {
-    matches!(
-        *method,
-        http::Method::GET
-            | http::Method::HEAD
-            | http::Method::DELETE
-            | http::Method::OPTIONS
-            | http::Method::TRACE
-    )
-}
-
 /// 零堆分配判定 `Content-Type` 头值是否为 JSON 媒体类型（忽略参数与大小写）。
 ///
 /// 支持 `application/json` 与任意 `*+json` 结构化后缀类型（如 `application/problem+json`）。

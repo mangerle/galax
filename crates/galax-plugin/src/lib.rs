@@ -22,7 +22,7 @@ pub mod traits;
 
 pub use body_collector::{
     BodyBufferCollector, BodyCollectStep, BufferResult, SharedRequestBody,
-    check_content_length_limit, is_json_content_type, is_json_media_type, is_no_body_method,
+    check_content_length_limit, is_json_content_type, is_json_media_type,
     is_non_identity_content_encoding, parse_content_length,
 };
 pub use context::{

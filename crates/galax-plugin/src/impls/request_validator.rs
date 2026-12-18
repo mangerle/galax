@@ -413,6 +413,54 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_request_validator_enforces_body_for_delete_and_forged_content_type() {
+        let config: RequestValidatorConfig = serde_json::from_value(serde_json::json!({
+            "schema": {
+                "type": "object",
+                "required": ["name"]
+            }
+        }))
+        .unwrap();
+        let plugin = RequestValidatorPlugin::new(config).unwrap();
+        let body = b"{\"other\":123}";
+
+        for request in [
+            format!(
+                "POST /api HTTP/1.1\r\nHost: example.com\r\nContent-Type: text/plain\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            ),
+            format!(
+                "DELETE /api HTTP/1.1\r\nHost: example.com\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            ),
+        ] {
+            let mut session = crate::impls::test_support::mock_session(request.as_bytes()).await;
+            let mut ctx = PluginCtx::with_active_slot(0);
+            let action = plugin
+                .request_filter(&mut session, &mut ctx)
+                .resolve()
+                .await
+                .expect("请求预检不应异常");
+            assert_eq!(action, PluginAction::Continue);
+            assert!(
+                ctx.has_state::<ValidatorState>(),
+                "请求体校验必须激活，不因 DELETE 或伪造 Content-Type 跳过"
+            );
+
+            let mut body_chunk = Some(Bytes::from_static(body));
+            let action = plugin
+                .request_body_filter(&mut session, &mut body_chunk, true, &mut ctx)
+                .resolve()
+                .await
+                .expect("请求体校验不应异常");
+            assert!(
+                matches!(action, PluginAction::ShortCircuit { status: 400, .. }),
+                "非法请求体必须被 Schema 校验拦截"
+            );
+        }
+    }
+
     #[test]
     fn test_request_validator_rejects_unsatisfiable_schema() {
         let json = serde_json::json!({
