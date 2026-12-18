@@ -93,7 +93,13 @@ pub(crate) fn effective_parent(path: &Path) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// 判断防抖事件集合是否可能影响目标配置文件（含原子替换时的唯一临时文件名）。
+/// 判断防抖事件集合是否影响目标配置文件。
+///
+/// # 设计原理（Why）
+/// 本地原子写会先在父目录创建临时文件再 rename 到目标路径。临时文件事件发生时
+/// 目标文件仍为旧内容，若据此提前唤醒重读会把旧内容配上更新后的修订号，随后
+/// 真正的 rename 事件反而可能被修订号/指纹机制丢弃。因此仅响应目标文件名本身
+/// 的 create/modify/rename 事件，不把临时文件事件视为目标变更。
 pub fn touches_target(events: &[DebouncedEvent], target_path: &Path) -> bool {
     if events.is_empty() {
         return true;
@@ -101,16 +107,9 @@ pub fn touches_target(events: &[DebouncedEvent], target_path: &Path) -> bool {
     let Some(target_name) = target_path.file_name() else {
         return true;
     };
-    let temp_prefix = format!(".{}.", target_name.to_string_lossy());
-    events.iter().any(|ev| {
-        ev.path.file_name().is_some_and(|name| {
-            if name == target_name {
-                return true;
-            }
-            let name = name.to_string_lossy();
-            name.starts_with(&temp_prefix) && name.ends_with(".tmp")
-        })
-    })
+    events
+        .iter()
+        .any(|ev| ev.path.file_name().is_some_and(|name| name == target_name))
 }
 
 /// 本地文件事件驱动的配置变更源。
@@ -218,12 +217,25 @@ mod tests {
             )]));
         assert!(!should_notify_for_result(&unrelated, target, "测试配置"));
 
-        let related: DebounceEventResult =
+        let temp_file: DebounceEventResult =
             Ok(DebouncedEventBatch::Events(vec![DebouncedEvent::new(
                 PathBuf::from("/etc/galax/.gateway.yaml.1234.99.tmp"),
                 DebouncedEventKind::Any,
             )]));
-        assert!(should_notify_for_result(&related, target, "测试配置"));
+        assert!(
+            !should_notify_for_result(&temp_file, target, "测试配置"),
+            "临时文件创建事件不得提前唤醒读取旧目标内容"
+        );
+        let renamed_target: DebounceEventResult =
+            Ok(DebouncedEventBatch::Events(vec![DebouncedEvent::new(
+                target.to_path_buf(),
+                DebouncedEventKind::Any,
+            )]));
+        assert!(should_notify_for_result(
+            &renamed_target,
+            target,
+            "测试配置"
+        ));
 
         let lock_file: DebounceEventResult =
             Ok(DebouncedEventBatch::Events(vec![DebouncedEvent::new(
