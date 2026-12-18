@@ -190,6 +190,7 @@ impl Gateway {
     pub(crate) fn update_mcp_service_tools(
         &self,
         service_id: &str,
+        expectation: &crate::control::mcp::McpRefreshExpectation,
         pairs: Vec<galax_mcp::openapi::ParsedToolPair>,
     ) -> bool {
         let Some(_guard) = self.control.try_lock_state() else {
@@ -199,6 +200,21 @@ impl Gateway {
             );
             return false;
         };
+        // 在状态写锁内基于最新控制面配置二次校验，避免锁外校验后配置热更新完成，
+        // 旧 URL/过滤规则解析出的工具表覆盖新配置对应的工具集合。
+        let current_meta = self.engine.state.load().control_meta().clone();
+        let still_matches = current_meta
+            .mcp_services
+            .iter()
+            .find(|service| service.id == service_id)
+            .is_some_and(|service| expectation.matches_service(service));
+        if !still_matches {
+            log::info!(
+                "MCP 服务 [{}] 的 OpenAPI 配置已变更，锁内复核后丢弃旧工具表",
+                service_id
+            );
+            return false;
+        }
         let mut updated = false;
         self.engine.state.rcu(|current| {
             let Some(mcp) = current.mcp().update_tools(service_id, pairs.clone()) else {

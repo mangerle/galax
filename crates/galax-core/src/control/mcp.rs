@@ -33,6 +33,25 @@ struct RefreshSharedState {
     next_due_times: Arc<Mutex<HashMap<String, Instant>>>,
 }
 
+/// 定时刷新任务解析时依据的 MCP 服务 OpenAPI 配置快照，用于锁内二次校验。
+#[derive(Debug, Clone)]
+pub(crate) struct McpRefreshExpectation {
+    pub(crate) url: String,
+    pub(crate) include: Vec<String>,
+    pub(crate) exclude: Vec<String>,
+}
+
+impl McpRefreshExpectation {
+    /// 判断当前服务配置是否仍与刷新期间依据的配置一致。
+    pub(crate) fn matches_service(&self, service: &galax_model::McpServiceConfig) -> bool {
+        matches!(
+            &service.openapi.source,
+            OpenapiLocation::Remote { url, .. } if url == &self.url
+        ) && service.openapi.include == self.include
+            && service.openapi.exclude == self.exclude
+    }
+}
+
 struct RefreshOneParams {
     runtime: Arc<Gateway>,
     shared: RefreshSharedState,
@@ -99,19 +118,17 @@ async fn refresh_one_service(params: RefreshOneParams) {
         }
     };
 
+    let expectation = McpRefreshExpectation {
+        url: url.clone(),
+        include: include.clone(),
+        exclude: exclude.clone(),
+    };
     let current = runtime.control_meta();
     let still_current = current
         .mcp_services
         .iter()
         .find(|service| service.id == service_id)
-        .map(|service| {
-            matches!(
-                &service.openapi.source,
-                OpenapiLocation::Remote { url: current_url, .. } if current_url == &url
-            ) && service.openapi.include == include
-                && service.openapi.exclude == exclude
-        })
-        .unwrap_or(false);
+        .is_some_and(|service| expectation.matches_service(service));
     drop(current);
 
     if !still_current {
@@ -124,7 +141,7 @@ async fn refresh_one_service(params: RefreshOneParams) {
     }
 
     log::info!("拉取并成功解析远程 MCP 服务 [{}] OpenAPI 规范", service_id);
-    if runtime.update_mcp_service_tools(&service_id, tools) {
+    if runtime.update_mcp_service_tools(&service_id, &expectation, tools) {
         shared
             .next_due_times
             .lock()

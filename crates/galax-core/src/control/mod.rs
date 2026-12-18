@@ -7,7 +7,7 @@ mod config_runtime;
 mod control_plane;
 mod dynamic_route;
 mod health_check;
-mod mcp;
+pub(crate) mod mcp;
 
 pub use control_plane::{
     ControlPlaneConfig, ControlPlaneService, LogLevelUpdater, ManagedBackgroundTask,
