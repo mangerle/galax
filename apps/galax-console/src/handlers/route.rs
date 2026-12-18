@@ -1,7 +1,7 @@
 use super::common::*;
 use axum::{
     Json,
-    extract::{Path as AxumPath, Query, State},
+    extract::{Extension, Path as AxumPath, Query, State},
 };
 use galax_model::{PluginDefinition, RouteDefinition};
 use std::sync::Arc;
@@ -21,8 +21,10 @@ pub async fn get_routes(State(state): State<Arc<AppState>>) -> ApiResult<Vec<Rou
 /// 新建路由（严格 create 语义:拒绝重复）。
 pub async fn create_route(
     State(state): State<Arc<AppState>>,
+    Extension(current): Extension<CurrentUser>,
     Json(payload): Json<RouteDefinition>,
 ) -> ApiCreated<()> {
+    ensure_route_plugins_allowed(&current, &payload.plugins)?;
     state.route_app().create(payload).await?;
     created_json(())
 }
@@ -77,9 +79,11 @@ pub async fn get_route_plugins(
 /// 更新指定路由的某个插件配置（启用/禁用 + 参数落盘）。
 pub async fn update_route_plugin(
     State(state): State<Arc<AppState>>,
+    Extension(current): Extension<CurrentUser>,
     AxumPath((route_id, plugin_name)): AxumPath<(String, String)>,
     Json(payload): Json<PluginConfigPayload>,
 ) -> ApiResult<()> {
+    ensure_plugin_mutation_allowed(&current, &plugin_name)?;
     let args = parse_plugin_yaml_args(&payload.config_yaml).map_err(ApiError::bad_request)?;
     let plugin = payload.enabled.then_some(PluginDefinition {
         name: plugin_name.clone(),

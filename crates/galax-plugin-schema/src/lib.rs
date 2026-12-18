@@ -57,6 +57,18 @@ pub struct PluginMeta {
     pub category: &'static str,
 }
 
+impl PluginMeta {
+    /// 是否属于认证/安全敏感插件。
+    ///
+    /// 设计原理：`auth`（JWT、ApiKey、BasicAuth、ApiSignature）与 `security`
+    /// （WAF、IP 限制、CORS、请求校验、时间访问控制等）插件直接决定数据面认证与
+    /// 访问控制边界。管理端据此实施最小权限约束：普通用户不得新增、修改或禁用
+    /// 敏感插件，避免通过关闭鉴权插件绕过认证。
+    pub fn is_security_sensitive(&self) -> bool {
+        matches!(self.category, "auth" | "security")
+    }
+}
+
 /// 单个内置插件的 schema 注册描述符：展示元数据 + 从 JSON 参数执行的纯配置校验入口。
 #[derive(Clone, Copy)]
 pub struct PluginSchema {

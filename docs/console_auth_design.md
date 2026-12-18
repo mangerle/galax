@@ -304,9 +304,9 @@ CREATE TABLE IF NOT EXISTS users (
 | GET | `/api/tls-certificates/names` | any | 轻量证书 ID 列表（不含 PEM 与私钥），供普通用户在域名管理中安全绑定证书 |
 | GET / POST / PUT / DELETE | `/api/discovery-sources[/{id}]` | **admin** | 服务发现源管理（含凭据脱敏、201 创建与 `/toggle` 启停，基础设施敏感配置收归 admin） |
 | GET / POST / PUT / DELETE | `/api/domains[/{name}]` | any | 严格创建（201/409）与更新（200/404），校验关联证书存在性，删除前检查路由引用 |
-| GET / POST / PUT / DELETE | `/api/routes[/{id}]` | any | 严格路由 CRUD 及路由级插件管理（`/routes/{id}/plugins[/{name}]`） |
+| GET / POST / PUT / DELETE | `/api/routes[/{id}]` | any / 敏感插件需 **admin** | 严格路由 CRUD；创建路由内嵌 `auth`/`security` 分类插件及修改路由敏感插件（`/routes/{id}/plugins/{name}`）仅 admin |
 | GET / PUT / DELETE | `/api/services[/{name}[/config]]` | any | 服务列表（2s 快照缓存、支持 `keyword`/`force_refresh`）、轻量名称 `/services/names`、配置更新与孤儿配置清理 |
-| GET / PUT | `/api/global-plugins[/{name}]` | any | 全局插件列表与启停配置 |
+| GET / PUT | `/api/global-plugins[/{name}]` | GET any / PUT **admin** | 全局插件列表与启停配置（全局影响所有路由，写入仅 admin） |
 | GET / POST / PUT / DELETE | `/api/mcp/services[/{id}]` | any | MCP 服务 CRUD（201 创建）与工具明细查询；`local` OpenAPI 源额外限制仅 **admin** 可配 |
 
 ### 4.3 JWT Claims

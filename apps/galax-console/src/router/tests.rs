@@ -230,6 +230,124 @@ async fn create_admin_and_user_tokens(base: &str, client: &reqwest::Client) -> (
 mod static_sites;
 
 #[tokio::test]
+async fn console_plugin_mutations_enforce_admin_for_security_sensitive_plugins() {
+    let (_dir, addr, server_handle) = spawn_test_console().await;
+    let base = format!("http://{addr}/api");
+    let client = reqwest::Client::new();
+    let (admin_token, user_token) = create_admin_and_user_tokens(&base, &client).await;
+
+    // 1. 普通用户不得修改全局插件（全局插件影响所有路由）
+    let disable_jwt = serde_json::json!({ "enabled": false, "configYaml": "" });
+    assert_eq!(
+        client
+            .put(format!("{base}/global-plugins/Jwt"))
+            .bearer_auth(&user_token)
+            .json(&disable_jwt)
+            .send()
+            .await
+            .expect("全局插件请求应完成")
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        client
+            .put(format!("{base}/global-plugins/Jwt"))
+            .bearer_auth(&admin_token)
+            .json(&disable_jwt)
+            .send()
+            .await
+            .expect("管理员全局插件请求应完成")
+            .status(),
+        StatusCode::OK
+    );
+
+    // 2. 普通用户创建路由时不得内嵌认证/安全敏感插件
+    let sensitive_route = serde_json::json!({
+        "id": "protected-route",
+        "uri": "http://127.0.0.1:8080",
+        "predicates": { "path": ["/protected/**"] },
+        "plugins": [{
+            "name": "Jwt",
+            "order": 0,
+            "args": { "secret": "0123456789abcdef0123456789abcdef" }
+        }]
+    });
+    assert_eq!(
+        client
+            .post(format!("{base}/routes"))
+            .bearer_auth(&user_token)
+            .json(&sensitive_route)
+            .send()
+            .await
+            .expect("敏感插件路由创建请求应完成")
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 3. 普通用户可创建不含敏感插件的路由，但不能修改该路由的敏感插件
+    let route_payload = serde_json::json!({
+        "id": "user-route",
+        "uri": "http://127.0.0.1:8080",
+        "predicates": { "path": ["/user/**"] }
+    });
+    assert_eq!(
+        client
+            .post(format!("{base}/routes"))
+            .bearer_auth(&user_token)
+            .json(&route_payload)
+            .send()
+            .await
+            .expect("普通路由创建请求应完成")
+            .status(),
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        client
+            .put(format!("{base}/routes/user-route/plugins/Jwt"))
+            .bearer_auth(&user_token)
+            .json(&serde_json::json!({
+                "enabled": false,
+                "configYaml": ""
+            }))
+            .send()
+            .await
+            .expect("路由敏感插件请求应完成")
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 4. 普通用户可修改非安全敏感插件，但管理员仍保留敏感插件修改权限
+    let header_payload = serde_json::json!({
+        "enabled": true,
+        "configYaml": "{\"rules\":[{\"action\":\"add\",\"target\":\"request\",\"name\":\"X-Test\",\"value\":\"1\"}]}"
+    });
+    assert_eq!(
+        client
+            .put(format!("{base}/routes/user-route/plugins/Header"))
+            .bearer_auth(&user_token)
+            .json(&header_payload)
+            .send()
+            .await
+            .expect("普通插件更新请求应完成")
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        client
+            .put(format!("{base}/routes/user-route/plugins/Jwt"))
+            .bearer_auth(&admin_token)
+            .json(&serde_json::json!({ "enabled": false, "configYaml": "" }))
+            .send()
+            .await
+            .expect("管理员路由敏感插件请求应完成")
+            .status(),
+        StatusCode::OK
+    );
+
+    server_handle.abort();
+}
+
+#[tokio::test]
 async fn console_router_enforces_auth_rbac_rest_and_security_headers() {
     let (_dir, addr, server_handle) = spawn_test_console().await;
     let base = format!("http://{addr}/api");

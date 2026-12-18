@@ -2,6 +2,7 @@
 
 mod audit;
 mod error;
+mod plugin_policy;
 mod plugin_view;
 
 use std::time::Duration;
@@ -11,6 +12,9 @@ use galax_common::NodeSelector;
 pub(crate) use audit::audit_action_for_mutation;
 pub(crate) use error::{
     ApiCreated, ApiError, ApiResult, created_json, error_response, ok_json, unauthorized,
+};
+pub(crate) use plugin_policy::{
+    ensure_admin, ensure_plugin_mutation_allowed, ensure_route_plugins_allowed,
 };
 pub(crate) use plugin_view::{PluginConfigPayload, build_plugin_view_list, parse_plugin_yaml_args};
 

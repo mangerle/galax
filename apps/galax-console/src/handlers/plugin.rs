@@ -1,7 +1,7 @@
 use super::common::*;
 use axum::{
     Json,
-    extract::{Path as AxumPath, State},
+    extract::{Extension, Path as AxumPath, State},
 };
 use galax_model::PluginDefinition;
 use std::sync::Arc;
@@ -21,9 +21,11 @@ pub async fn get_global_plugins(
 
 pub async fn update_global_plugin(
     State(state): State<Arc<AppState>>,
+    Extension(current): Extension<CurrentUser>,
     AxumPath(plugin_name): AxumPath<String>,
     Json(payload): Json<PluginConfigPayload>,
 ) -> ApiResult<()> {
+    ensure_admin(&current, "全局插件配置仅管理员可修改")?;
     let plugin = if payload.enabled {
         let args = parse_plugin_yaml_args(&payload.config_yaml).map_err(ApiError::bad_request)?;
         Some(PluginDefinition {
