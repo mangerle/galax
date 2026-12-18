@@ -67,7 +67,7 @@
     <a-row :gutter="16">
       <a-col :span="24">
         <a-form-item label="限流拦截 HTTP 状态码">
-          <a-input-number v-model:value="formState.rejected_status" :min="100" :max="599" style="width: 100%" @change="syncFormToYaml" />
+          <a-input-number v-model:value="formState.rejected_status" :min="300" :max="599" style="width: 100%" @change="syncFormToYaml" />
         </a-form-item>
       </a-col>
     </a-row>
@@ -94,7 +94,7 @@ const formState = reactive({
   refill_rate: 10,
   window_ms: 1000,
   max_requests: 10,
-  key_type: 'Ip',
+  key_type: 'None',
   key_header_name: '',
   trust_x_forwarded_for: false,
   trusted_proxies: [] as string[],

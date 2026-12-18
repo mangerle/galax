@@ -3,7 +3,7 @@
     <a-row :gutter="16">
       <a-col :xs="24" :sm="12">
         <a-form-item label="响应状态码">
-          <a-input-number v-model:value="formState.status" :min="100" :max="599" style="width: 100%" @change="syncFormToYaml" />
+          <a-input-number v-model:value="formState.status" :min="200" :max="599" style="width: 100%" @change="syncFormToYaml" />
         </a-form-item>
       </a-col>
       <a-col :xs="24" :sm="12">

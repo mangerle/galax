@@ -27,11 +27,11 @@
       />
     </a-form-item>
 
-    <a-form-item label="压缩级别 (Compression Level)" tooltip="压缩质量与 CPU 开销的权衡（Gzip: 1-9, Brotli: 1-11, 默认 6）">
+    <a-form-item label="压缩级别 (Compression Level)" tooltip="压缩质量与 CPU 开销的权衡（统一限制 1-6，默认 4）">
       <a-input-number
         v-model:value="formState.level"
         :min="1"
-        :max="11"
+        :max="6"
         style="width: 100%"
         @change="syncFormToYaml"
       />
@@ -79,7 +79,7 @@ const formState = reactive<{
 }>({
   algorithms: ['Brotli', 'Zstd', 'Gzip'],
   min_length: 1024,
-  level: 6,
+  level: 4,
   content_types: [...defaultTypes],
 });
 
@@ -95,7 +95,7 @@ const { syncFormToYaml } = usePluginYamlForm(
           ? obj.algorithms.map(String)
           : ['Brotli', 'Zstd', 'Gzip'];
       formState.min_length = Number(obj.min_length ?? 1024);
-      formState.level = Number(obj.level ?? 6);
+      formState.level = Number(obj.level ?? 4);
       formState.content_types =
         Array.isArray(obj.content_types) && obj.content_types.length > 0
           ? obj.content_types.map(String)

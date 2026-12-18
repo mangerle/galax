@@ -137,7 +137,7 @@ const formState = reactive<{
   min_rtt_probe_interval_secs: 300,
   min_rtt_probe_duration_secs: 2,
   headroom: 1.0,
-  cpu_threshold: 85,
+  cpu_threshold: undefined,
   priority_header: 'X-Request-Priority',
   reject_status: 503,
   reject_message: DEFAULT_REJECT_MESSAGE,

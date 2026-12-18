@@ -49,7 +49,7 @@
       </a-col>
     </a-row>
     <a-form-item label="降级 HTTP 状态码">
-      <a-input-number v-model:value="formState.fallback_status" :min="100" :max="599" style="width: 100%" @change="syncFormToYaml" />
+      <a-input-number v-model:value="formState.fallback_status" :min="300" :max="599" style="width: 100%" @change="syncFormToYaml" />
     </a-form-item>
     <a-form-item label="降级返回响应体 (JSON 字符串)">
       <a-textarea v-model:value="formState.fallback_body" :rows="3" placeholder='例如: {"error": "Service Unavailable"}' @change="syncFormToYaml" />
@@ -74,7 +74,7 @@ const formState = reactive({
   minimum_number_of_calls: 10,
   wait_duration_in_open_state: 15,
   probe_timeout_ms: 5000,
-  half_open_success_threshold: 1,
+  half_open_success_threshold: 3,
   fallback_status: 503,
   fallback_body: DEFAULT_FALLBACK_BODY,
 });
@@ -104,7 +104,7 @@ const { syncFormToYaml } = usePluginYamlForm(
       formState.minimum_number_of_calls = Number(obj.minimum_number_of_calls ?? 10);
       formState.wait_duration_in_open_state = Number(obj.wait_duration_in_open_state ?? 15);
       formState.probe_timeout_ms = Number(obj.probe_timeout_ms ?? 5000);
-      formState.half_open_success_threshold = Number(obj.half_open_success_threshold ?? 1);
+      formState.half_open_success_threshold = Number(obj.half_open_success_threshold ?? 3);
       formState.fallback_status = Number(obj.fallback_status ?? 503);
       formState.fallback_body =
         typeof obj.fallback_body === 'string' ? obj.fallback_body : DEFAULT_FALLBACK_BODY;

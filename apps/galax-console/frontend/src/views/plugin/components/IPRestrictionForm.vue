@@ -44,12 +44,19 @@ const { syncFormToYaml } = usePluginYamlForm(
         ? (obj.trusted_proxies as string[])
         : [];
     },
-    toObject: () => ({
-      allow_list: formState.allow_list,
-      deny_list: formState.deny_list,
-      trust_x_forwarded_for: formState.trust_x_forwarded_for,
-      trusted_proxies: formState.trusted_proxies,
-    }),
+    toObject: () => {
+      const obj: Record<string, unknown> = {
+        trust_x_forwarded_for: formState.trust_x_forwarded_for,
+        trusted_proxies: formState.trusted_proxies,
+      };
+      if (formState.allow_list.length > 0) {
+        obj.allow_list = formState.allow_list;
+      }
+      if (formState.deny_list.length > 0) {
+        obj.deny_list = formState.deny_list;
+      }
+      return obj;
+    },
   }
 );
 </script>

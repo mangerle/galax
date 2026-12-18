@@ -10,10 +10,11 @@
       />
     </a-form-item>
 
-    <a-form-item label="响应体大小限制上限 (单位: 字节)" tooltip="超过该大小的响应体将跳过转换直接透传，默认 2MB (2097152 字节)">
+    <a-form-item label="响应体大小限制上限 (单位: 字节)" tooltip="超过该大小的响应体将跳过转换直接透传，默认 64KB (65536 字节)，最大 128KB (131072 字节)">
       <a-input-number
         v-model:value="maxBodySize"
         :min="1"
+        :max="131072"
         style="width: 100%"
         @change="syncFormToYaml"
       />
@@ -129,7 +130,7 @@ interface UiOperation {
 }
 
 const statusCodes = ref<(number | string)[]>([200]);
-const maxBodySize = ref(2097152);
+const maxBodySize = ref(65536);
 const failStrategy = ref<'passthrough' | 'block500'>('passthrough');
 const operations = ref<UiOperation[]>([]);
 
@@ -148,7 +149,7 @@ const { syncFormToYaml } = usePluginYamlForm(
       statusCodes.value = Array.isArray(obj.status_codes)
         ? (obj.status_codes as (number | string)[])
         : [200];
-      maxBodySize.value = Number(obj.max_body_size ?? 2097152);
+      maxBodySize.value = Number(obj.max_body_size ?? 65536);
       failStrategy.value =
         obj.fail_strategy === 'block500' || obj.fail_strategy === 'block_500'
           ? 'block500'

@@ -91,7 +91,7 @@
               v-model:value="formState.refreshInterval"
               :min="0"
               style="width: 100%"
-              placeholder="默认 300 秒"
+              placeholder="默认 0（禁用定时刷新）"
             />
           </a-form-item>
         </template>
@@ -177,7 +177,7 @@ const formState = ref({
   localPath: '',
   remoteUrl: '',
   inlineContent: '',
-  refreshInterval: 300,
+  refreshInterval: 0,
   // 工具白名单与黑名单（按 operationId 过滤）
   include: [] as string[],
   exclude: [] as string[],
@@ -208,7 +208,7 @@ const rules = computed(() => ({
     { pattern: /^[A-Za-z0-9-]{1,63}$/, message: '格式不正确 (仅支持字母、数字和中划线，长度 1-63 位)', trigger: 'blur' },
     { validator: validateMcpId, trigger: 'blur' }
   ],
-  upstream: [{ required: true, message: '请选择上游服务', trigger: 'change' }],
+  upstream: [],
   localPath: formState.value.sourceType === 'local'
     ? [{ required: true, message: '请输入规范文件路径', trigger: 'blur' }]
     : [],
@@ -253,7 +253,7 @@ watch(() => props.visible, (newVal) => {
         localPath: sourceType === 'local' ? source.path || '' : '',
         remoteUrl: sourceType === 'remote' ? source.url || '' : '',
         inlineContent: sourceType === 'inline' ? source.content || '' : '',
-        refreshInterval: sourceType === 'remote' ? source.refresh_interval ?? 300 : 300,
+        refreshInterval: sourceType === 'remote' ? source.refresh_interval ?? 0 : 0,
         // 回填工具白名单与黑名单
         include: rec.openapi?.include || [],
         exclude: rec.openapi?.exclude || [],
@@ -270,7 +270,7 @@ watch(() => props.visible, (newVal) => {
         localPath: '',
         remoteUrl: '',
         inlineContent: '',
-        refreshInterval: 300,
+        refreshInterval: 0,
         include: [],
         exclude: [],
         basePath: undefined

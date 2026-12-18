@@ -1,7 +1,7 @@
 <template>
   <div>
     <a-form-item label="允许的时钟偏差 (单位: 秒)">
-      <a-input-number v-model:value="formState.clock_skew_seconds" :min="0" style="width: 100%" @change="syncFormToYaml" />
+      <a-input-number v-model:value="formState.clock_skew_seconds" :min="1" style="width: 100%" @change="syncFormToYaml" />
     </a-form-item>
     <a-row :gutter="16">
       <a-col :xs="24" :sm="12">
