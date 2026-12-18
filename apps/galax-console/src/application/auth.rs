@@ -64,17 +64,13 @@ impl AuthApplication {
         }
     }
 
-    pub(crate) async fn clear_login_limits_best_effort(
-        &self,
-        username: &str,
-        client_ip: Option<&str>,
-    ) {
+    pub(crate) async fn clear_username_login_failures_best_effort(&self, username: &str) {
         if let Err(error) = self
             .login_limit_store
-            .clear_login_limits(username, client_ip)
+            .clear_username_login_failures(username)
             .await
         {
-            log::warn!("清理登录失败记录失败(username={username}): {error}");
+            log::warn!("清理用户名维度登录失败记录失败(username={username}): {error}");
         }
     }
 }

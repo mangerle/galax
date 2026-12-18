@@ -111,7 +111,7 @@ async fn test_admin_mysql_live_crud_limits_audit_nodes() {
             .await
             .unwrap()
     );
-    store.clear_login_limits("ADMIN", None).await.unwrap();
+    store.clear_username_login_failures("ADMIN").await.unwrap();
     assert!(!store.is_login_limited("admin", None, now).await.unwrap());
     for i in 0..IP_MAX_FAILURES {
         store

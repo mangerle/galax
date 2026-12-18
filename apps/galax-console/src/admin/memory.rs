@@ -242,10 +242,10 @@ impl LoginLimitStore for MemoryAdminStore {
         }
         Ok(())
     }
-    async fn clear_login_limits(&self, username: &str, ip: Option<&str>) -> AdminResult<()> {
-        let keys = failure_keys(username, ip);
+    async fn clear_username_login_failures(&self, username: &str) -> AdminResult<()> {
+        let key = user_key(username);
         let mut state = self.state.lock();
-        state.failures.retain(|(key, _)| !keys.contains(key));
+        state.failures.retain(|(existing, _)| existing != &key);
         Ok(())
     }
 }
@@ -412,7 +412,7 @@ mod tests {
                 .await
                 .unwrap()
         );
-        store.clear_login_limits("ADMIN", None).await.unwrap();
+        store.clear_username_login_failures("ADMIN").await.unwrap();
         assert!(!store.is_login_limited("admin", None, now).await.unwrap());
 
         for i in 0..IP_MAX_FAILURES {
@@ -426,6 +426,14 @@ mod tests {
                 .is_login_limited("other", Some("9.9.9.9"), now)
                 .await
                 .unwrap()
+        );
+        store.clear_username_login_failures("user-0").await.unwrap();
+        assert!(
+            store
+                .is_login_limited("other", Some("9.9.9.9"), now)
+                .await
+                .unwrap(),
+            "成功登录只清理用户名维度计数，不得重置 IP 维度失败计数"
         );
     }
 

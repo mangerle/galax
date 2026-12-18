@@ -76,15 +76,13 @@ impl LoginLimitStore for MysqlAdminStore {
         .await
     }
 
-    async fn clear_login_limits(&self, username: &str, ip: Option<&str>) -> Result<(), AdminError> {
-        let keys = failure_keys(username, ip);
-        run_db("清理登录失败记录", async {
-            for key in &keys {
-                sqlx::query("DELETE FROM console_login_failures WHERE limit_key = ?")
-                    .bind(key)
-                    .execute(&self.pool)
-                    .await?;
-            }
+    async fn clear_username_login_failures(&self, username: &str) -> Result<(), AdminError> {
+        let key = user_key(username);
+        run_db("清理用户名维度登录失败记录", async {
+            sqlx::query("DELETE FROM console_login_failures WHERE limit_key = ?")
+                .bind(&key)
+                .execute(&self.pool)
+                .await?;
             Ok(())
         })
         .await

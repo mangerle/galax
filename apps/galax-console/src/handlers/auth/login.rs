@@ -56,7 +56,7 @@ pub async fn login_handler(
         {
             drop(_argon2_permit);
             auth_app
-                .clear_login_limits_best_effort(&user.username, client_ip.as_deref())
+                .clear_username_login_failures_best_effort(&user.username)
                 .await;
             record_auth_audit(
                 &state,

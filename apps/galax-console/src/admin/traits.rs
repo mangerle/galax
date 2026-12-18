@@ -62,7 +62,9 @@ pub(crate) trait LoginLimitStore: Send + Sync {
         ip: Option<&str>,
         now: i64,
     ) -> AdminResult<()>;
-    async fn clear_login_limits(&self, username: &str, ip: Option<&str>) -> AdminResult<()>;
+    /// 登录成功后仅清除该账号的用户名维度失败计数；IP 维度失败计数保留至自然过期，
+    /// 防止攻击者用任一合法账号登录成功即重置整条 IP 的失败记录。
+    async fn clear_username_login_failures(&self, username: &str) -> AdminResult<()>;
 }
 
 /// 审计日志存储契约。
