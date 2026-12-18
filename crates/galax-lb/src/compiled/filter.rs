@@ -13,6 +13,8 @@ use super::selector::{compare_weighted_load, fnv1a_hash, rand_usize};
 pub(super) enum IndexFilter<'a> {
     All(usize),
     Bitmask128(u128),
+    /// 严格升序候选下标：用于 O(log N) 命中判断与 O(1) 秩选点。
+    SliceSorted(&'a [usize]),
     Slice(&'a [usize]),
 }
 
@@ -22,6 +24,7 @@ impl IndexFilter<'_> {
         match self {
             Self::All(len) => idx < *len,
             Self::Bitmask128(mask) => idx < 128 && (*mask & (1u128 << idx)) != 0,
+            Self::SliceSorted(indices) => indices.binary_search(&idx).is_ok(),
             Self::Slice(indices) => indices.contains(&idx),
         }
     }
@@ -31,7 +34,7 @@ impl IndexFilter<'_> {
         match self {
             Self::All(len) => *len,
             Self::Bitmask128(mask) => mask.count_ones() as usize,
-            Self::Slice(indices) => indices.len(),
+            Self::SliceSorted(indices) | Self::Slice(indices) => indices.len(),
         }
     }
 
@@ -51,7 +54,7 @@ impl IndexFilter<'_> {
                 }
                 None
             }
-            Self::Slice(indices) => indices.get(rank).copied(),
+            Self::SliceSorted(indices) | Self::Slice(indices) => indices.get(rank).copied(),
         }
     }
 
@@ -71,7 +74,7 @@ impl IndexFilter<'_> {
                     remaining &= remaining - 1;
                 }
             }
-            Self::Slice(indices) => {
+            Self::SliceSorted(indices) | Self::Slice(indices) => {
                 for &idx in *indices {
                     f(idx);
                 }

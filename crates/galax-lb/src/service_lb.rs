@@ -29,6 +29,8 @@ struct PolicyViewEntry {
     view: Arc<CompiledBackendSet>,
     /// 相对 `ServiceLoadBalancer::created_at` 的最近访问单调秒数
     last_access_secs: AtomicU64,
+    /// 该视图编译时对应的健康快照代际；与当前代际不一致时在下次访问时按需惰性重编。
+    generation: u64,
 }
 
 /// 单个服务的负载均衡器容器。
@@ -43,6 +45,8 @@ pub struct ServiceLoadBalancer {
     compiled: ArcSwap<CompiledBackendSet>,
     /// 非当前基准策略的选择器视图，供旧运行代际在策略切换后继续使用其固定策略（带 TTL 自动驱逐）。
     policy_views: DashMap<LbPolicy, PolicyViewEntry>,
+    /// 健康节点快照代际，每次发布新编译快照递增，驱动策略视图按需惰性刷新。
+    policy_view_generation: AtomicU64,
     active_health: ActiveHealthTracker,
     passive_outlier: PassiveOutlierTracker,
     write_lock: Mutex<()>,
@@ -93,6 +97,7 @@ impl ServiceLoadBalancer {
             all_nodes: ArcSwap::new(Arc::new(nodes)),
             compiled: ArcSwap::new(Arc::new(compiled)),
             policy_views: DashMap::new(),
+            policy_view_generation: AtomicU64::new(0),
             active_health,
             passive_outlier: PassiveOutlierTracker::new(),
             write_lock: Mutex::new(()),
@@ -181,7 +186,10 @@ impl ServiceLoadBalancer {
     /// 集合编译的视图覆盖刷新后的新视图。
     fn compiled_for_policy_slow(&self, policy: LbPolicy) -> Arc<CompiledBackendSet> {
         let now_secs = self.elapsed_secs();
-        if let Some(entry) = self.policy_views.get(&policy) {
+        let generation = self.policy_view_generation.load(Ordering::Acquire);
+        if let Some(entry) = self.policy_views.get(&policy)
+            && entry.generation == generation
+        {
             entry.last_access_secs.store(now_secs, Ordering::Relaxed);
             return entry.view.clone();
         }
@@ -190,7 +198,10 @@ impl ServiceLoadBalancer {
         if latest.policy == policy {
             return latest;
         }
-        if let Some(entry) = self.policy_views.get(&policy) {
+        let generation = self.policy_view_generation.load(Ordering::Acquire);
+        if let Some(entry) = self.policy_views.get(&policy)
+            && entry.generation == generation
+        {
             entry.last_access_secs.store(now_secs, Ordering::Relaxed);
             return entry.view.clone();
         }
@@ -200,35 +211,25 @@ impl ServiceLoadBalancer {
             PolicyViewEntry {
                 view: view.clone(),
                 last_access_secs: AtomicU64::new(now_secs),
+                generation,
             },
         );
         view
     }
 
-    /// 节点或健康状态变化后，先驱逐超过 TTL 未访问的历史视图，再刷新活跃的旧代际策略视图。
-    fn refresh_policy_views(&self, nodes: &[Arc<LbNode>]) {
+    /// 节点或健康状态变化后仅驱逐超过 TTL 未访问的历史视图；活跃视图在下次被访问时
+    /// 依据代际号按需惰性重编，避免每次快照刷新为所有旧策略全量重建 WRR/哈希环。
+    fn prune_expired_policy_views(&self) {
         let now_secs = self.elapsed_secs();
         let mut expired = Vec::new();
-        let mut active = Vec::new();
         for entry in self.policy_views.iter() {
             let last_access = entry.value().last_access_secs.load(Ordering::Relaxed);
             if now_secs.saturating_sub(last_access) >= POLICY_VIEW_TTL_SECS {
                 expired.push(*entry.key());
-            } else {
-                active.push((*entry.key(), last_access));
             }
         }
         for policy in expired {
             self.policy_views.remove(&policy);
-        }
-        for (policy, last_access) in active {
-            self.policy_views.insert(
-                policy,
-                PolicyViewEntry {
-                    view: Arc::new(CompiledBackendSet::compile(nodes.to_vec(), policy)),
-                    last_access_secs: AtomicU64::new(last_access),
-                },
-            );
         }
     }
 
@@ -240,11 +241,10 @@ impl ServiceLoadBalancer {
             .passive_outlier
             .filter_active_healthy(&self.service_name, active_healthy);
         let policy = self.compiled.load().policy;
-        self.compiled.store(Arc::new(CompiledBackendSet::compile(
-            healthy_nodes.clone(),
-            policy,
-        )));
-        self.refresh_policy_views(&healthy_nodes);
+        self.compiled
+            .store(Arc::new(CompiledBackendSet::compile(healthy_nodes, policy)));
+        self.policy_view_generation.fetch_add(1, Ordering::AcqRel);
+        self.prune_expired_policy_views();
     }
 
     /// 非阻塞合并刷新被动健康检查变更，避免多 Worker 在 `write_lock` 上排队重编快照。
@@ -454,6 +454,7 @@ impl ServiceLoadBalancer {
             PolicyViewEntry {
                 view: current.clone(),
                 last_access_secs: AtomicU64::new(now_secs),
+                generation: self.policy_view_generation.load(Ordering::Acquire),
             },
         );
         let nodes = current.nodes.to_vec();

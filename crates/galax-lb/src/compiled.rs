@@ -56,7 +56,21 @@ impl CompiledBackendSet {
     /// 直接在预编译好的 `schedule` / `ring` 或 `indices` 切片上原地过滤选点，
     /// 彻底消除 `Vec<Arc<LbNode>>` 临时分配与 WRR 调度表/一致性哈希环的每请求重建。
     pub fn choose_by_indices(&self, indices: &[usize], key: Option<&[u8]>) -> Option<Arc<LbNode>> {
-        let filter = IndexFilter::Slice(indices);
+        let strictly_sorted = indices.windows(2).all(|window| window[0] < window[1]);
+        let filter = if strictly_sorted
+            && self.nodes.len() <= 128
+            && indices.iter().all(|&idx| idx < self.nodes.len())
+        {
+            let mut mask = 0u128;
+            for &idx in indices {
+                mask |= 1u128 << idx;
+            }
+            IndexFilter::Bitmask128(mask)
+        } else if strictly_sorted {
+            IndexFilter::SliceSorted(indices)
+        } else {
+            IndexFilter::Slice(indices)
+        };
         self.choose_by_filter(&filter, key)
     }
 

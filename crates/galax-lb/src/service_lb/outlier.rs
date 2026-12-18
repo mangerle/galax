@@ -4,7 +4,6 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use parking_lot::Mutex;
 
@@ -163,7 +162,6 @@ pub(super) struct PassiveOutlierTracker {
     /// 仅在门控快照重建时串行化，避免低频结构变化并发写入重复分配。
     gate_lock: Mutex<()>,
     has_outliers: AtomicBool,
-    tracked_ids: ArcSwap<Box<[Box<str>]>>,
     next_expiry_ms: AtomicU64,
 }
 
@@ -173,31 +171,31 @@ impl PassiveOutlierTracker {
             states: DashMap::new(),
             gate_lock: Mutex::new(()),
             has_outliers: AtomicBool::new(false),
-            tracked_ids: ArcSwap::new(Arc::new(Box::new([]))),
             next_expiry_ms: AtomicU64::new(0),
         }
     }
 
     /// 基于当前分片表重建无锁快路径门控（仅低频结构变化触发）。
+    ///
+    /// 不再构造并发布 `tracked_ids` 快照字符串数组：成功路径直接通过分片表
+    /// `contains_key` O(1) 判断实例是否被跟踪，避免大服务任何异常实例存在时的每请求线性扫描。
     fn refresh_gate(&self) {
         let _guard = self.gate_lock.lock();
-        let mut ids: Vec<Box<str>> = Vec::with_capacity(self.states.len());
+        let mut tracked_count = 0usize;
         let mut next_expiry = 0u64;
         for entry in self.states.iter() {
             let (expiry_ms, failures) = decode_state(entry.value().state.load(Ordering::Relaxed));
             if expiry_ms > 0 || failures > 0 {
-                ids.push(entry.key().as_str().into());
+                tracked_count += 1;
                 if expiry_ms > 0 && (next_expiry == 0 || expiry_ms < next_expiry) {
                     next_expiry = expiry_ms;
                 }
             }
         }
-        if ids.is_empty() {
-            self.tracked_ids.store(Arc::new(Box::new([])));
+        if tracked_count == 0 {
             self.next_expiry_ms.store(0, Ordering::Release);
             self.has_outliers.store(false, Ordering::Release);
         } else {
-            self.tracked_ids.store(Arc::new(ids.into()));
             self.next_expiry_ms.store(next_expiry, Ordering::Release);
             self.has_outliers.store(true, Ordering::Release);
         }
@@ -303,11 +301,8 @@ impl PassiveOutlierTracker {
             // 仅在存在到期摘除任务时才读取单调时钟，保持无异常/无到期快速路径的零时钟查询。
             let now_ms = (next_expiry != 0).then(monotonic_now_ms);
             let expiry_due = now_ms.is_some_and(|now| now >= next_expiry);
-            if !expiry_due {
-                let tracked = self.tracked_ids.load();
-                if !tracked.iter().any(|id| id.as_ref() == instance_id) {
-                    return false;
-                }
+            if !expiry_due && !self.states.contains_key(instance_id) {
+                return false;
             }
             let mut need_rebuild = false;
             if expiry_due && let Some(now_ms) = now_ms {
@@ -463,9 +458,8 @@ mod tests {
             tracker.states.contains_key("stay"),
             "仍存在的实例状态应保留"
         );
-        let tracked = tracker.tracked_ids.load();
-        assert_eq!(tracked.len(), 1);
-        assert_eq!(tracked[0].as_ref(), "stay");
+        assert_eq!(tracker.states.len(), 1);
+        assert!(tracker.states.contains_key("stay"));
     }
 
     #[test]
@@ -480,7 +474,6 @@ mod tests {
         tracker.retain_nodes(&[]);
         assert!(!tracker.has_outliers.load(Ordering::Acquire));
         assert_eq!(tracker.next_expiry_ms.load(Ordering::Acquire), 0);
-        assert!(tracker.tracked_ids.load().is_empty());
         assert!(tracker.states.is_empty());
     }
 
@@ -550,9 +543,8 @@ mod tests {
                 "过期清理必须保留连续失败计数"
             );
         }
-        let tracked = tracker.tracked_ids.load();
-        assert_eq!(tracked.len(), 1);
-        assert_eq!(tracked[0].as_ref(), "expired-failures");
+        assert_eq!(tracker.states.len(), 1);
+        assert!(tracker.states.contains_key("expired-failures"));
         assert_eq!(
             tracker.next_expiry_ms.load(Ordering::Acquire),
             0,
@@ -580,7 +572,6 @@ mod tests {
         );
         assert!(tracker.states.is_empty(), "成功请求应清除零槽位状态");
         assert!(!tracker.has_outliers.load(Ordering::Acquire));
-        assert!(tracker.tracked_ids.load().is_empty());
     }
 
     #[test]
