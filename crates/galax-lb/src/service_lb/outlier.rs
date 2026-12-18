@@ -248,7 +248,9 @@ impl PassiveOutlierTracker {
     /// 连续失败但尚未摘除、或已下线不再承载流量的实例条目不会自行清零；
     /// 不随实例快照清理会导致动态实例 churn 下状态表与 tracked_ids 持续膨胀。
     pub(super) fn retain_nodes(&self, nodes: &[Arc<LbNode>]) {
-        if !self.has_outliers.load(Ordering::Acquire) {
+        // 不能依赖 has_outliers 快路径早退：record_failure 与 refresh_gate 之间存在窗口，
+        // 首次失败槽位已写入但门控尚未置位时清理会被跳过，随后 refresh_gate 会保留已下线实例。
+        if self.states.is_empty() {
             return;
         }
         let active_ids: HashSet<&str> = nodes
@@ -579,5 +581,22 @@ mod tests {
         assert!(tracker.states.is_empty(), "成功请求应清除零槽位状态");
         assert!(!tracker.has_outliers.load(Ordering::Acquire));
         assert!(tracker.tracked_ids.load().is_empty());
+    }
+
+    #[test]
+    fn retain_nodes_removes_stale_slot_even_before_gate_refresh() {
+        let tracker = PassiveOutlierTracker::new();
+        tracker.states.insert(
+            "stale-node".to_string(),
+            PassiveOutlierSlot {
+                state: AtomicU64::new(pack_state(0, 1)),
+            },
+        );
+        assert!(!tracker.has_outliers.load(Ordering::Acquire));
+        tracker.retain_nodes(&[]);
+        assert!(
+            !tracker.states.contains_key("stale-node"),
+            "即使门控尚未刷新，实例快照清理也必须移除已下线的被动故障槽位"
+        );
     }
 }
