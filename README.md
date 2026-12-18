@@ -117,8 +117,8 @@ cargo run --package galax-console -- -c ./configs/console.yaml
 
 启动后默认监听端口：
 - **数据面 HTTP / HTTPS**：`8000` / `8443`
-- **管理控制台（Web UI + REST API）**：`http://127.0.0.1:9001`（首次访问引导初始化管理员账号；首次启用前先执行 `sql/console.sql` 初始化独立管理端数据库）
-- **运维可观测端口**：`http://127.0.0.1:9000`（`/live`、`/ready`、`/health`、`/metrics`）
+- **管理控制台（Web UI + REST API）**：默认监听 `0.0.0.0:9001`（首次访问引导初始化管理员账号；首次启用前先执行 `sql/console.sql` 初始化独立管理端数据库）
+- **运维可观测端口**：默认监听 `0.0.0.0:9000`（`/live`、`/ready`、`/health`、`/metrics`）
 
 ## 配置示例
 
