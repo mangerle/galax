@@ -187,6 +187,10 @@ export interface SystemMetrics {
   cpuSecondsTotal: number;
   memoryResidentBytes: number;
   memoryVirtualBytes: number;
+  /** 网关宿主机总物理内存（字节），旧版本节点可能缺省为 0 */
+  systemMemoryTotalBytes?: number;
+  /** 网关宿主机逻辑 CPU 核数，旧版本节点可能缺省为 0 */
+  cpuCores?: number;
   openFds: number;
   maxFds: number;
 }

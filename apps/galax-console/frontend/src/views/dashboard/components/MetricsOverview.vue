@@ -1,229 +1,332 @@
 <template>
-  <div class="overview-panel">
-    <section class="overview-section">
-      <div class="overview-section-header">
-        <h3 class="overview-section-title">网关业务状态</h3>
+  <div class="metrics-panel">
+    <div class="metrics-grid core-grid" aria-label="核心状态">
+      <div class="metric-cell">
+        <StatCard
+          label="吞吐量（QPS）"
+          :value="qpsValue"
+          unit="req/s"
+          :tooltip="qpsTooltip"
+          :sparkline-values="qpsHistory"
+          sparkline-color="var(--color-chart-1)"
+        />
       </div>
-      <div class="metrics-grid business-grid">
-        <div class="metric-cell">
-          <StatCard
-            flat
-            label="实时吞吐量 (QPS)"
-            :value="currentQps.toFixed(1)"
-            unit="req/s"
-            :icon="ThunderboltOutlined"
-            tone="primary"
-          />
-        </div>
 
-        <div class="metric-cell">
-          <StatCard
-            flat
-            label="WebSocket 活跃连接"
-            :value="wsActiveConnections"
-            :icon="SwapOutlined"
-            tone="violet"
-          />
-        </div>
-
-        <div class="metric-cell">
-          <StatCard flat label="请求统计" :icon="PieChartOutlined" tone="success">
-            <div class="stat-breakdown">
-              <div class="breakdown-item">
-                <span class="breakdown-label">处理总数</span>
-                <span class="breakdown-value">{{ totalRequestsCount }}</span>
-              </div>
-              <div class="breakdown-item">
-                <span class="breakdown-label">成功率</span>
-                <span class="breakdown-value">{{ successRate }}%</span>
-              </div>
-              <div class="breakdown-item">
-                <span class="breakdown-label">成功数</span>
-                <span class="breakdown-value">{{ successRequestsCount }}</span>
-              </div>
-              <div class="breakdown-item">
-                <span class="breakdown-label">失败数</span>
-                <span class="breakdown-value" :class="{ 'is-danger': failedRequestsCount > 0 }">
-                  {{ failedRequestsCount }}
-                </span>
-              </div>
-            </div>
-          </StatCard>
-        </div>
-
-        <div class="metric-cell">
-          <StatCard
-            flat
-            label="路由与配置"
-            :icon="DeploymentUnitOutlined"
-            tone="primary"
-            :status="configRebuildFailures > 0 ? 'danger' : 'normal'"
-            :hint="configRebuildFailures > 0 ? '存在配置热更新失败' : ''"
-          >
-            <div class="stat-breakdown breakdown-three">
-              <div class="breakdown-item">
-                <span class="breakdown-label">生效路由</span>
-                <span class="breakdown-value">{{ routesCount }}</span>
-              </div>
-              <div class="breakdown-item">
-                <span class="breakdown-label">404 未命中</span>
-                <span class="breakdown-value">{{ routeMatchFailures }}</span>
-              </div>
-              <div class="breakdown-item">
-                <span class="breakdown-label">配置热更失败</span>
-                <span class="breakdown-value" :class="{ 'is-danger': configRebuildFailures > 0 }">
-                  {{ configRebuildFailures }}
-                </span>
-              </div>
-            </div>
-          </StatCard>
-        </div>
+      <div class="metric-cell">
+        <StatCard
+          :label="`${windowLabel}错误率`"
+          :value="errorValue"
+          :unit="errorValue === '—' ? '' : '%'"
+          :status="errorStatus"
+          :tooltip="errorTooltip"
+          :sparkline-values="errorHistory"
+          sparkline-color="var(--color-chart-3)"
+        />
       </div>
-    </section>
 
-    <div class="overview-divider" aria-hidden="true"></div>
-
-    <section class="overview-section">
-      <div class="overview-section-header">
-        <h3 class="overview-section-title">网关系统资源</h3>
+      <div class="metric-cell">
+        <StatCard
+          :label="`${windowLabel}平均耗时`"
+          :value="latencyParts.value"
+          :unit="latencyParts.unit"
+          tooltip="窗口内由请求耗时直方图增量计算的加权平均耗时（总耗时 / 请求数），不含 WebSocket。"
+          :sparkline-values="latencyHistory"
+          sparkline-color="var(--color-chart-2)"
+        />
       </div>
-      <div class="metrics-grid resource-grid">
-        <div class="metric-cell">
-          <StatCard
-            flat
-            label="进程 CPU 使用率"
-            :value="cpuUsage"
-            unit="%"
-            :icon="DashboardOutlined"
-            tone="warning"
-            :status="cpuStatus"
-            :hint="cpuHint"
-          />
-        </div>
 
-        <div class="metric-cell">
-          <StatCard
-            flat
-            label="常驻物理内存 (Resident Memory)"
-            :value="memoryResidentMB"
-            unit="MB"
-            :icon="HddOutlined"
-            tone="success"
-          />
-        </div>
-
-        <div class="metric-cell">
-          <StatCard
-            flat
-            label="系统文件描述符 (FD)"
-            :value="openFds"
-            :unit="`/ ${maxFds}`"
-            :icon="FolderOpenOutlined"
-            tone="primary"
-            :status="fdStatus"
-            :hint="fdHint"
-          />
-        </div>
+      <div class="metric-cell">
+        <StatCard
+          label="当前并发"
+          :value="concurrencyValue"
+          unit="请求"
+          tooltip="当前正在处理中的请求数（在途请求，瞬时值）。"
+          :sparkline-values="activeRequestsHistory"
+          sparkline-color="var(--color-chart-4)"
+        />
       </div>
-    </section>
+
+      <div class="metric-cell">
+        <StatCard
+          label="WS 活跃连接"
+          :value="wsConnectionsValue"
+          unit="连接"
+          tooltip="当前已升级并保持活跃的 WebSocket 连接数（瞬时值）。"
+          :sparkline-values="wsConnectionsHistory"
+          sparkline-color="var(--color-chart-2)"
+        />
+      </div>
+    </div>
+
+    <div class="metrics-divider" aria-hidden="true"></div>
+
+    <div class="metrics-grid detail-grid" aria-label="请求统计与资源水位">
+      <div class="metric-cell">
+        <StatCard
+          label="请求统计"
+          :value="requestStatsValue"
+          unit="次"
+          tooltip="网关启动以来累计处理的请求总数（含所有状态码）；失败 = 4xx + 5xx。"
+          :secondary="requestStatsSecondary"
+          secondary-side
+          :sparkline-values="cumulativeRequestsHistory"
+          sparkline-color="var(--color-chart-1)"
+        />
+      </div>
+
+      <div class="metric-cell">
+        <StatCard
+          :label="cpuLabel"
+          :value="cpuValue"
+          unit="%"
+          :status="cpuStatus"
+          :tooltip="cpuTooltip"
+          :secondary="cpuSecondary"
+          secondary-side
+          :sparkline-values="cpuHistory"
+          sparkline-color="var(--color-chart-3)"
+        />
+      </div>
+
+      <div class="metric-cell">
+        <StatCard
+          label="物理内存"
+          :value="memoryParts.value"
+          :unit="memoryParts.unit"
+          :status="memoryStatus"
+          tooltip="进程常驻物理内存（RSS）及其占宿主机总物理内存比例；集群聚合时按各节点容量加权计算。阈值：≥80% 提醒，≥95% 告警。"
+          :secondary="memorySecondary"
+          secondary-side
+          :sparkline-values="memoryHistory"
+          sparkline-color="var(--color-chart-4)"
+        />
+      </div>
+
+      <div class="metric-cell">
+        <StatCard
+          label="文件描述符"
+          :value="fdValue"
+          :unit="fdUnit"
+          :status="fdStatus"
+          tooltip="进程打开的文件描述符数量占上限比例；集群聚合时按各节点上限加权计算。阈值：≥80% 提醒，≥95% 告警。"
+          :secondary="fdSecondary"
+          secondary-side
+          :sparkline-values="fdHistory"
+          sparkline-color="var(--color-chart-2)"
+        />
+      </div>
+    </div>
   </div>
 </template>
 
 <script lang="ts" setup>
 import { computed } from 'vue';
+import StatCard, { type StatSecondaryItem, type StatStatus } from './StatCard.vue';
 import {
-  DashboardOutlined,
-  DeploymentUnitOutlined,
-  FolderOpenOutlined,
-  HddOutlined,
-  PieChartOutlined,
-  SwapOutlined,
-  ThunderboltOutlined,
-} from '@ant-design/icons-vue';
-import StatCard, { type StatStatus } from './StatCard.vue';
+  formatCount,
+  formatLatencyMs,
+  formatMemoryParts,
+  formatMemorySize,
+  formatPercentNumber,
+  formatUsagePercent,
+} from '../../../utils/metricsMath';
+import {
+  resolveErrorStatus,
+  resolveUtilizationStatus,
+  type MetricsChartPoint,
+  type MetricsCurrentState,
+  type MetricsWindowSummary,
+} from '../../../utils/metricsSnapshot';
 
 const props = defineProps<{
-  currentQps: number;
-  wsActiveConnections: number;
-  totalRequestsCount: number;
-  successRate: string;
-  successRequestsCount: number;
-  failedRequestsCount: number;
-  routesCount: number;
-  routeMatchFailures: number;
-  configRebuildFailures: number;
-  cpuUsage: string;
-  memoryResidentMB: string;
-  openFds: number;
-  maxFds: number;
+  current: MetricsCurrentState;
+  summary: MetricsWindowSummary;
+  windowLabel: string;
+  history: MetricsChartPoint[];
 }>();
 
-const cpuStatus = computed<StatStatus>(() => {
-  const value = Number(props.cpuUsage);
-  if (!Number.isFinite(value)) return 'normal';
-  if (value >= 90) return 'danger';
-  if (value >= 75) return 'warning';
-  return 'normal';
+const qpsHistory = computed(() => props.history.map((point) => point.qps));
+const errorHistory = computed(() => props.history.map((point) => point.errorRate));
+const latencyHistory = computed(() => props.history.map((point) => point.avgLatencyMs));
+const activeRequestsHistory = computed(() =>
+  props.history.map((point) => point.activeRequests)
+);
+const wsConnectionsHistory = computed(() =>
+  props.history.map((point) => point.wsActiveConnections)
+);
+const cumulativeRequestsHistory = computed(() =>
+  props.history.map((point) => point.cumulativeRequests)
+);
+
+const qpsValue = computed(() => props.current.qps.toFixed(1));
+const qpsTooltip =
+  '实时吞吐量按最近一次采样间隔归一化，单位为每秒请求数；首次采样仅建立基线。';
+
+const errorValue = computed(() => formatPercentNumber(props.summary.errorRatePercent));
+const errorStatus = computed<StatStatus>(() =>
+  resolveErrorStatus(props.summary.serverErrorRatePercent)
+);
+const errorTooltip =
+  '错误率为统计窗口内 4xx 与 5xx 请求占总请求比例；状态按窗口内 5xx 占比判定：≥1% 提醒，≥5% 告警，4xx 仅作中性展示。';
+
+const cumulativeRequestTotal = computed(() => {
+  const counts = props.current.cumulativeRequestCounts;
+  return counts.success + counts.clientError + counts.serverError + counts.other;
+});
+const requestStatsValue = computed(() => formatCount(cumulativeRequestTotal.value));
+const requestStatsSecondary = computed<StatSecondaryItem[]>(() => {
+  const counts = props.current.cumulativeRequestCounts;
+  const failed = counts.clientError + counts.serverError;
+  const items: StatSecondaryItem[] = [
+    { label: '失败', value: `${formatCount(failed)} 次`, alert: failed > 0 },
+    { label: '4xx', value: `${formatCount(counts.clientError)} 次` },
+    {
+      label: '5xx',
+      value: `${formatCount(counts.serverError)} 次`,
+      alert: counts.serverError > 0,
+    },
+  ];
+  if (counts.other > 0) {
+    items.push({ label: '其他', value: `${formatCount(counts.other)} 次` });
+  }
+  return items;
 });
 
-const cpuHint = computed(() => {
-  if (cpuStatus.value === 'danger') return 'CPU 使用率过高，请关注网关负载';
-  if (cpuStatus.value === 'warning') return 'CPU 使用率偏高';
-  return '';
-});
+const latencyParts = computed(() => formatLatencyMs(props.summary.avgLatencyMs));
+const concurrencyValue = computed(() => formatCount(props.current.activeRequests));
+const wsConnectionsValue = computed(() => formatCount(props.current.wsActiveConnections));
 
-const fdStatus = computed<StatStatus>(() => {
-  if (props.maxFds <= 0) return 'normal';
-  const ratio = props.openFds / props.maxFds;
-  if (ratio >= 0.9) return 'danger';
-  if (ratio >= 0.75) return 'warning';
-  return 'normal';
-});
+function formatUsedCores(usagePercent: number): string {
+  const cores = usagePercent / 100;
+  if (!Number.isFinite(cores) || cores <= 0) {
+    return '0';
+  }
+  if (cores < 0.01) {
+    return cores.toFixed(3);
+  }
+  if (cores < 1) {
+    return String(Number(cores.toFixed(2)));
+  }
+  return String(Number(cores.toFixed(1)));
+}
 
-const fdHint = computed(() => {
-  if (fdStatus.value === 'danger') return '文件描述符接近上限';
-  if (fdStatus.value === 'warning') return '文件描述符使用率偏高';
-  return '';
+const hasCpuCapacity = computed(() => props.current.cpuCores > 0);
+const cpuLabel = computed(() =>
+  hasCpuCapacity.value ? 'CPU 整机占比' : '进程 CPU 使用率'
+);
+const cpuValue = computed(() =>
+  hasCpuCapacity.value
+    ? formatPercentNumber(props.current.cpuOverallPercent)
+    : props.current.cpuPerCorePercent.toFixed(1)
+);
+const cpuStatus = computed<StatStatus>(() =>
+  hasCpuCapacity.value
+    ? resolveUtilizationStatus(props.current.cpuOverallPercent, 75, 90)
+    : 'normal'
+);
+const cpuSecondary = computed<StatSecondaryItem[]>(() =>
+  hasCpuCapacity.value
+    ? [
+        {
+          label: '已用核数',
+          value: `${formatUsedCores(props.current.cpuPerCorePercent)} / ${formatCount(props.current.cpuCores)} 核`,
+        },
+      ]
+    : [{ label: '核数', value: '未上报' }]
+);
+const cpuTooltip = computed(() =>
+  hasCpuCapacity.value
+    ? `主值为整机占比（进程单核 CPU 使用率 ${props.current.cpuPerCorePercent.toFixed(1)}% / 总核数 ${props.current.cpuCores}）；已用核数 = 进程单核使用率 / 100。阈值：≥75% 提醒，≥90% 告警。`
+    : '当前节点未上报 CPU 核数，主值按单核基准展示，不参与整机阈值判定。'
+);
+const cpuHistory = computed(() =>
+  hasCpuCapacity.value ? props.history.map((point) => point.cpuPercent) : []
+);
+
+const memoryParts = computed(() => formatMemoryParts(props.current.memoryBytes));
+const memoryStatus = computed<StatStatus>(() =>
+  resolveUtilizationStatus(props.current.memoryPercent, 80, 95)
+);
+const hasMemoryCapacity = computed(() => props.current.memoryPercent !== null);
+const memorySecondary = computed<StatSecondaryItem[]>(() => {
+  const percent = props.current.memoryPercent;
+  if (percent === null) {
+    return [{ label: '宿主总内存', value: '未上报' }];
+  }
+  const items: StatSecondaryItem[] = [
+    { label: '占宿主', value: formatUsagePercent(percent) },
+  ];
+  const totalText = formatMemorySize(props.current.systemMemoryTotalBytes);
+  if (totalText) {
+    items.push({ label: '总内存', value: totalText });
+  }
+  return items;
 });
+const memoryHistory = computed(() =>
+  hasMemoryCapacity.value ? props.history.map((point) => point.memoryPercent) : []
+);
+
+const hasFdLimit = computed(
+  () => props.current.maxFds > 0 && props.current.fdUsagePercent !== null
+);
+const fdValue = computed(() =>
+  hasFdLimit.value
+    ? formatPercentNumber(props.current.fdUsagePercent)
+    : formatCount(props.current.openFds)
+);
+const fdUnit = computed(() => (hasFdLimit.value ? '%' : '个'));
+const fdStatus = computed<StatStatus>(() =>
+  hasFdLimit.value
+    ? resolveUtilizationStatus(props.current.fdUsagePercent, 80, 95)
+    : 'normal'
+);
+const fdSecondary = computed<StatSecondaryItem[]>(() =>
+  hasFdLimit.value
+    ? [
+        {
+          label: '已用 / 上限',
+          value: `${formatCount(props.current.openFds)} / ${formatCount(props.current.maxFds)}`,
+        },
+      ]
+    : [{ label: '上限', value: '未上报' }]
+);
+const fdHistory = computed(() =>
+  hasFdLimit.value ? props.history.map((point) => point.fdPercent) : []
+);
 </script>
 
 <style scoped>
-.overview-panel {
-  padding: var(--space-5);
+.metrics-panel {
+  padding: var(--space-3) var(--space-5);
   background: var(--color-bg-container);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-xl);
   box-shadow: var(--shadow-card);
 }
 
-.overview-section-header {
-  margin-bottom: var(--space-4);
-}
-
-.overview-section-title {
-  margin: 0;
-  font-size: var(--font-size-base);
-  font-weight: 600;
-  color: var(--color-text-heading);
-}
-
 .metrics-grid {
   display: grid;
-  gap: var(--space-4) 0;
+  gap: var(--space-3) 0;
 }
 
-.business-grid {
+.core-grid {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+
+.detail-grid {
   grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
-.resource-grid {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+.metric-cell {
+  display: flex;
+  min-width: 0;
+  padding: 0 var(--space-3);
+  border-left: 1px solid var(--color-border);
 }
 
-.metric-cell {
+.metric-cell > * {
+  flex: 1;
   min-width: 0;
-  padding: 0 var(--space-5);
-  border-left: 1px solid var(--color-border);
 }
 
 .metric-cell:first-child {
@@ -235,104 +338,69 @@ const fdHint = computed(() => {
   padding-right: 0;
 }
 
-.overview-divider {
+.metrics-divider {
   height: 1px;
-  margin: var(--space-5) 0;
+  margin: var(--space-3) 0;
   background: var(--color-border);
 }
 
-.stat-breakdown {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: var(--space-2) var(--space-4);
-}
-
-.stat-breakdown.breakdown-three {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-}
-
-.breakdown-item {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.breakdown-label {
-  font-size: var(--font-size-xs);
-  color: var(--color-text-tertiary);
-  white-space: nowrap;
-}
-
-.breakdown-value {
-  font-size: var(--font-size-lg);
-  font-weight: 600;
-  line-height: 1.3;
-  color: var(--color-text-heading);
-  font-variant-numeric: tabular-nums;
-}
-
-.breakdown-value.is-danger {
-  color: var(--color-danger-text);
-}
-
-@media (max-width: 1200px) {
-  .business-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    row-gap: var(--space-5);
+@media (max-width: 1100px) {
+  .core-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
 
-  .business-grid .metric-cell:nth-child(odd) {
+  .core-grid .metric-cell:nth-child(3n + 1) {
     padding-left: 0;
     border-left: none;
   }
 
-  .business-grid .metric-cell:nth-child(even) {
+  .core-grid .metric-cell:nth-child(3n) {
     padding-right: 0;
   }
 
-  .business-grid .metric-cell:nth-child(n + 3) {
-    padding-top: var(--space-4);
+  .core-grid .metric-cell:nth-child(n + 4) {
+    padding-top: var(--space-3);
     border-top: 1px solid var(--color-border);
   }
 }
 
 @media (max-width: 900px) {
-  .resource-grid {
+  .detail-grid {
     grid-template-columns: 1fr;
-    row-gap: var(--space-5);
   }
 
-  .resource-grid .metric-cell {
-    padding: var(--space-4) 0 0;
+  .detail-grid .metric-cell {
+    padding: var(--space-3) 0 0;
     border-top: 1px solid var(--color-border);
     border-left: none;
   }
 
-  .resource-grid .metric-cell:first-child {
+  .detail-grid .metric-cell:first-child {
     padding-top: 0;
     border-top: none;
   }
 }
 
 @media (max-width: 640px) {
-  .overview-panel {
-    padding: var(--space-4);
+  .metrics-panel {
+    padding: var(--space-3) var(--space-4);
   }
 
-  .business-grid {
+  .core-grid,
+  .detail-grid {
     grid-template-columns: 1fr;
-    row-gap: var(--space-5);
   }
 
-  .business-grid .metric-cell {
-    padding: var(--space-4) 0 0;
+  .core-grid .metric-cell,
+  .detail-grid .metric-cell {
+    padding: var(--space-3) 0 0;
     border-top: 1px solid var(--color-border);
     border-right: none;
     border-left: none;
   }
 
-  .business-grid .metric-cell:first-child {
+  .core-grid .metric-cell:first-child,
+  .detail-grid .metric-cell:first-child {
     padding-top: 0;
     border-top: none;
   }

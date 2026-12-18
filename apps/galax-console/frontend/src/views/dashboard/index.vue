@@ -2,27 +2,25 @@
   <div class="dashboard-page">
     <PageHeader title="监控面板">
       <template #extra>
-        <StatusTag v-if="paused" tone="warning" dot>已暂停</StatusTag>
-        <span v-if="lastUpdateTime" class="update-time">上次更新：{{ lastUpdateTime }}</span>
-        <a-select
+        <span class="refresh-status">{{ refreshStatusText }}</span>
+        <a-radio-group
           v-model:value="refreshInterval"
-          class="refresh-select"
+          class="refresh-segment"
           size="small"
+          button-style="solid"
           aria-label="自动刷新间隔"
         >
-          <a-select-option :value="0">手动刷新</a-select-option>
-          <a-select-option :value="5000">5 秒刷新</a-select-option>
-          <a-select-option :value="10000">10 秒刷新</a-select-option>
-          <a-select-option :value="30000">30 秒刷新</a-select-option>
-        </a-select>
-        <a-button
-          :disabled="refreshInterval === 0"
+          <a-radio-button :value="5000">5s</a-radio-button>
+          <a-radio-button :value="10000">10s</a-radio-button>
+          <a-radio-button :value="30000">30s</a-radio-button>
+        </a-radio-group>
+        <ActionIconButton
+          :icon="paused ? CaretRightOutlined : PauseOutlined"
+          :tooltip="paused ? '恢复自动刷新' : '暂停自动刷新'"
           :aria-pressed="paused"
           @click="togglePause"
-        >
-          {{ paused ? '继续刷新' : '暂停刷新' }}
-        </a-button>
-        <a-button type="primary" :loading="refreshing" @click="refreshNow">立即刷新</a-button>
+        />
+        <RefreshButton :loading="refreshing" tooltip="立即刷新" @click="refreshNow" />
       </template>
     </PageHeader>
 
@@ -45,59 +43,63 @@
       />
 
       <MetricsOverview
-        :current-qps="currentQps"
-        :ws-active-connections="metrics?.wsActiveConnections ?? 0"
-        :total-requests-count="totalRequestsCount"
-        :success-rate="successRate"
-        :success-requests-count="successRequestsCount"
-        :failed-requests-count="failedRequestsCount"
-        :routes-count="metrics?.routesCount ?? 0"
-        :route-match-failures="metrics?.routeMatchFailures ?? 0"
-        :config-rebuild-failures="metrics?.configRebuildFailures ?? 0"
-        :cpu-usage="currentCpuUsage"
-        :memory-resident-m-b="currentMemoryResidentMB"
-        :open-fds="metrics?.openFds ?? 0"
-        :max-fds="metrics?.maxFds ?? 0"
+        :current="current"
+        :summary="windowSummary"
+        :window-label="windowLabel"
+        :history="historyData"
       />
 
-      <div class="trend-heading">
-        <h3 class="trend-heading-title">实时趋势</h3>
-      </div>
       <a-row :gutter="[16, 16]" class="trend-row">
         <a-col :xs="24" :lg="12">
           <TrendChartCard
             id-prefix="traffic"
-            title="实时吞吐量与连接趋势"
+            title="吞吐量趋势"
             loading-tip="正在收集流量监控指标..."
             :points="historyData"
-            :max-points="maxPoints"
+            :window-ms="METRICS_WINDOW_MS"
             :series="trafficSeries"
+            :axis-min-max="5"
           />
         </a-col>
         <a-col :xs="24" :lg="12">
           <TrendChartCard
             id-prefix="resource"
-            title="实时系统资源趋势"
+            title="资源水位趋势"
             loading-tip="正在收集系统资源指标..."
+            empty-title="暂无可绘制的资源指标"
+            empty-subtitle="当前节点未上报 CPU 核数、总内存或 FD 上限"
             :points="historyData"
-            :max-points="maxPoints"
+            :window-ms="METRICS_WINDOW_MS"
             :series="resourceSeries"
+            :axis-max="100"
+            axis-unit="%"
           />
         </a-col>
       </a-row>
+
+      <AnomalyPanel
+        class="anomaly-section"
+        :current="current"
+        :summary="windowSummary"
+        :window-label="windowLabel"
+      />
     </template>
   </div>
 </template>
 
 <script lang="ts" setup>
 import { computed, watch } from 'vue';
+import { CaretRightOutlined, PauseOutlined } from '@ant-design/icons-vue';
+import ActionIconButton from '../../components/ActionIconButton.vue';
 import PageHeader from '../../components/PageHeader.vue';
+import RefreshButton from '../../components/RefreshButton.vue';
 import NoOnlineNodeState from '../../components/NoOnlineNodeState.vue';
-import StatusTag from '../../components/StatusTag.vue';
 import { useMetricsPolling } from '../../composables/useMetricsPolling';
 import { useNodeChangeRefresh } from '../../composables/useNodeChangeRefresh';
 import { useConfigStatusStore } from '../../stores/configStatus';
 import { useNodeStore } from '../../stores/node';
+import { METRICS_WINDOW_MS } from '../../utils/metricsSnapshot';
+import AnomalyPanel from './components/AnomalyPanel.vue';
 import DashboardSkeleton from './components/DashboardSkeleton.vue';
 import MetricsOverview from './components/MetricsOverview.vue';
 import TrendChartCard, { type ChartSeriesDef } from './components/TrendChartCard.vue';
@@ -105,37 +107,11 @@ import TrendChartCard, { type ChartSeriesDef } from './components/TrendChartCard
 const trafficSeries: ChartSeriesDef[] = [
   {
     key: 'qps',
-    label: '实时吞吐量 (QPS)',
-    tooltipLabel: '实时吞吐量',
+    label: '吞吐量',
+    tooltipLabel: '吞吐量',
     color: 'var(--color-chart-1)',
-    minMax: 5,
     unit: 'req/s',
     decimals: 1,
-  },
-  {
-    key: 'wsActiveConnections',
-    label: 'WS 连接',
-    color: 'var(--color-chart-2)',
-    minMax: 2,
-    unit: '连接',
-  },
-];
-
-const resourceSeries: ChartSeriesDef[] = [
-  {
-    key: 'cpuUsage',
-    label: 'CPU 使用率',
-    color: 'var(--color-chart-3)',
-    minMax: 10,
-    unit: '%',
-  },
-  {
-    key: 'memoryMB',
-    label: '物理内存',
-    color: 'var(--color-chart-4)',
-    minMax: 50,
-    maxScale: 1.1,
-    unit: 'MB',
   },
 ];
 
@@ -147,27 +123,63 @@ const {
   refreshing,
   noOnlineNode,
   paused,
-  metrics,
+  hasData,
   lastUpdateTime,
   refreshInterval,
   errorMessage,
   historyData,
-  maxPoints,
-  currentQps,
-  totalRequestsCount,
-  successRequestsCount,
-  failedRequestsCount,
-  successRate,
-  currentCpuUsage,
-  currentMemoryResidentMB,
-  fetchMetrics,
+  windowSummary,
+  windowLabel,
+  current,
   refreshNow,
   togglePause,
+  reloadForNodeChange,
 } = useMetricsPolling({ initialInterval: 5000 });
 
-const showSkeleton = computed(() => loading.value && !metrics.value);
+const showSkeleton = computed(() => loading.value && !hasData.value);
 
-useNodeChangeRefresh(() => fetchMetrics());
+const refreshStatusText = computed(() => {
+  const mode = paused.value ? '已暂停' : `自动刷新 · ${refreshInterval.value / 1000}s`;
+  return lastUpdateTime.value ? `${mode} · 上次更新 ${lastUpdateTime.value}` : mode;
+});
+
+// 资源趋势的三条曲线统一使用百分比量纲；节点未上报对应容量时隐藏该序列
+const resourceSeries = computed<ChartSeriesDef[]>(() => {
+  const series: ChartSeriesDef[] = [];
+  if (current.value.cpuCores > 0) {
+    series.push({
+      key: 'cpuPercent',
+      label: 'CPU 整机占比',
+      tooltipLabel: 'CPU 整机占比',
+      color: 'var(--color-chart-3)',
+      unit: '%',
+      decimals: 1,
+    });
+  }
+  if (current.value.systemMemoryTotalBytes > 0) {
+    series.push({
+      key: 'memoryPercent',
+      label: '内存占宿主',
+      tooltipLabel: '内存占宿主',
+      color: 'var(--color-chart-4)',
+      unit: '%',
+      decimals: 1,
+    });
+  }
+  if (current.value.maxFds > 0) {
+    series.push({
+      key: 'fdPercent',
+      label: 'FD 使用率',
+      tooltipLabel: 'FD 使用率',
+      color: 'var(--color-chart-2)',
+      unit: '%',
+      decimals: 1,
+    });
+  }
+  return series;
+});
+
+useNodeChangeRefresh(() => reloadForNodeChange());
 
 // 节点恢复上线后同步刷新顶部配置状态与节点选择器，避免页面已恢复但头部仍停留在空态
 watch(noOnlineNode, (next, previous) => {
@@ -180,41 +192,38 @@ watch(noOnlineNode, (next, previous) => {
 
 <style scoped>
 .dashboard-page {
-  padding-bottom: var(--space-4);
+  max-width: 1760px;
+  margin: 0 auto;
 }
 
-.update-time {
+.refresh-status {
   margin-right: var(--space-1);
-  font-size: var(--font-size-sm);
-  color: var(--color-text-muted);
+  font-size: var(--font-size-xs);
+  color: var(--color-text-tertiary);
   font-variant-numeric: tabular-nums;
 }
 
-.refresh-select {
-  width: 120px;
+.refresh-segment :deep(.ant-radio-button-wrapper) {
+  height: 34px;
+  padding-inline: 10px;
+  font-size: var(--font-size-sm);
+  line-height: 32px;
 }
 
 .metrics-alert {
   margin-bottom: var(--space-4);
 }
 
-.trend-heading {
-  margin: var(--space-5) 0 var(--space-3);
-}
-
-.trend-heading-title {
-  margin: 0;
-  font-size: var(--font-size-base);
-  font-weight: 600;
-  color: var(--color-text-heading);
-}
-
 .trend-row {
-  margin-bottom: var(--space-5);
+  margin-top: var(--space-4);
+}
+
+.anomaly-section {
+  margin-top: var(--space-4);
 }
 
 @media (max-width: 768px) {
-  .update-time {
+  .refresh-status {
     display: none;
   }
 }

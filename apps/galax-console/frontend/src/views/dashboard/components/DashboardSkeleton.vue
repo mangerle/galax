@@ -2,25 +2,19 @@
   <div class="dashboard-skeleton" role="status" aria-live="polite" aria-busy="true">
     <span class="sr-only">正在加载监控指标</span>
     <div class="skeleton-panel" aria-hidden="true">
-      <div class="skeleton-line title"></div>
-      <div class="skeleton-grid">
-        <div v-for="index in 4" :key="index" class="skeleton-cell">
-          <div class="skeleton-circle"></div>
-          <div class="skeleton-cell-content">
-            <div class="skeleton-line short"></div>
-            <div class="skeleton-line value"></div>
-          </div>
+      <div class="skeleton-grid core">
+        <div v-for="index in 5" :key="index" class="skeleton-cell">
+          <div class="skeleton-line short"></div>
+          <div class="skeleton-line value"></div>
+          <div class="skeleton-line sub"></div>
         </div>
       </div>
       <div class="skeleton-divider"></div>
-      <div class="skeleton-line title"></div>
       <div class="skeleton-grid resource">
-        <div v-for="index in 3" :key="index" class="skeleton-cell">
-          <div class="skeleton-circle"></div>
-          <div class="skeleton-cell-content">
-            <div class="skeleton-line short"></div>
-            <div class="skeleton-line value"></div>
-          </div>
+        <div v-for="index in 4" :key="index" class="skeleton-cell">
+          <div class="skeleton-line short"></div>
+          <div class="skeleton-line value"></div>
+          <div class="skeleton-line sub"></div>
         </div>
       </div>
     </div>
@@ -29,6 +23,17 @@
       <div v-for="index in 2" :key="index" class="skeleton-chart-card">
         <div class="skeleton-line title"></div>
         <div class="skeleton-chart-area"></div>
+      </div>
+    </div>
+
+    <div class="skeleton-anomaly" aria-hidden="true">
+      <div class="skeleton-line title"></div>
+      <div class="skeleton-anomaly-grid">
+        <div v-for="index in 3" :key="index" class="skeleton-cell">
+          <div class="skeleton-line short"></div>
+          <div class="skeleton-line sub"></div>
+          <div class="skeleton-line sub"></div>
+        </div>
       </div>
     </div>
   </div>
@@ -42,8 +47,9 @@
 }
 
 .skeleton-panel,
-.skeleton-chart-card {
-  padding: var(--space-5);
+.skeleton-chart-card,
+.skeleton-anomaly {
+  padding: var(--space-4) var(--space-5);
   background: var(--color-bg-container);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-xl);
@@ -51,7 +57,6 @@
 }
 
 .skeleton-line,
-.skeleton-circle,
 .skeleton-chart-area {
   background: linear-gradient(
     90deg,
@@ -79,42 +84,37 @@
 
 .skeleton-line.value {
   width: 72px;
-  height: 24px;
+  height: 26px;
+}
+
+.skeleton-line.sub {
+  width: 120px;
+  height: 12px;
 }
 
 .skeleton-grid {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: var(--space-5);
 }
 
+.skeleton-grid.core {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+
 .skeleton-grid.resource {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
 .skeleton-cell {
   display: flex;
-  align-items: flex-start;
-  gap: var(--space-3);
-}
-
-.skeleton-cell-content {
-  display: flex;
   flex-direction: column;
   gap: var(--space-2);
-  flex: 1;
-}
-
-.skeleton-circle {
-  flex: none;
-  width: 40px;
-  height: 40px;
-  border-radius: var(--radius-lg);
+  min-width: 0;
 }
 
 .skeleton-divider {
   height: 1px;
-  margin: var(--space-5) 0;
+  margin: var(--space-4) 0;
   background: var(--color-border);
 }
 
@@ -125,8 +125,14 @@
 }
 
 .skeleton-chart-area {
-  height: 180px;
+  height: 200px;
   border-radius: var(--radius-md);
+}
+
+.skeleton-anomaly-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-5);
 }
 
 @keyframes skeleton-shimmer {
@@ -139,9 +145,10 @@
 }
 
 @media (max-width: 900px) {
-  .skeleton-grid,
+  .skeleton-grid.core,
   .skeleton-grid.resource,
-  .skeleton-charts {
+  .skeleton-charts,
+  .skeleton-anomaly-grid {
     grid-template-columns: 1fr;
   }
 }

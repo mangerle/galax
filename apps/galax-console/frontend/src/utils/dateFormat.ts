@@ -25,3 +25,15 @@ export function formatDateTimeSeconds(seconds: number | null | undefined): strin
   }
   return formatDateTimeMs(seconds * 1000);
 }
+
+/** 将毫秒时间戳格式化为 `HH:mm:ss`，空值与非法值返回 `-`。 */
+export function formatClockTime(ms: number | null | undefined): string {
+  if (ms == null || !Number.isFinite(ms) || ms <= 0) {
+    return '-';
+  }
+  const date = new Date(ms);
+  if (Number.isNaN(date.getTime())) {
+    return '-';
+  }
+  return `${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
+}

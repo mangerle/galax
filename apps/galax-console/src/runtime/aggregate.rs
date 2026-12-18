@@ -176,6 +176,10 @@ pub(super) fn aggregate_metrics(items: Vec<SystemMetrics>) -> SystemMetrics {
         merged.memory_virtual_bytes = merged
             .memory_virtual_bytes
             .saturating_add(item.memory_virtual_bytes);
+        merged.system_memory_total_bytes = merged
+            .system_memory_total_bytes
+            .saturating_add(item.system_memory_total_bytes);
+        merged.cpu_cores = merged.cpu_cores.saturating_add(item.cpu_cores);
         merged.open_fds = merged.open_fds.saturating_add(item.open_fds);
         merged.max_fds = merged.max_fds.saturating_add(item.max_fds);
 
@@ -323,6 +327,8 @@ mod tests {
             cpu_seconds_total: 1.5,
             memory_resident_bytes: 100,
             memory_virtual_bytes: 200,
+            system_memory_total_bytes: 1000,
+            cpu_cores: 4,
             open_fds: 10,
             max_fds: 100,
         };
@@ -333,6 +339,8 @@ mod tests {
         assert_eq!(merged.upstream_errors[0].value, 30);
         assert_eq!(merged.request_duration[0].count, 20);
         assert_eq!(merged.memory_resident_bytes, 200);
+        assert_eq!(merged.system_memory_total_bytes, 2000);
+        assert_eq!(merged.cpu_cores, 8);
         assert_eq!(merged.cpu_seconds_total, 3.0);
     }
 

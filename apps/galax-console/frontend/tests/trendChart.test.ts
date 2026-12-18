@@ -4,80 +4,84 @@ import {
   CHART_VIEW_HEIGHT,
   CHART_VIEW_WIDTH,
   buildTrendPaths,
-  computeMaxValues,
-  getIntervalCount,
-  getPointX,
   getPointY,
+  getTimeX,
+  getWindowRange,
   getXPercent,
   getYPercent,
-  resolveHoverIndex,
+  resolveNearestPointIndex,
   type TrendPoint,
 } from '../src/utils/trendChart.ts';
 
-const series = [
-  { key: 'qps', minMax: 5 },
-  { key: 'ws', minMax: 2, maxScale: 1.1 },
-];
-
-describe('trendChart 趋势图几何计算测试', () => {
-  it('最大值计算保留最小刻度与放大系数并忽略非法值', () => {
-    const points: TrendPoint[] = [
-      { time: 'a', qps: 3, ws: 1 },
-      { time: 'b', qps: 12, ws: 5 },
-      { time: 'c', qps: Number.NaN, ws: '4' },
-    ];
-    const maxValues = computeMaxValues(points, series);
-    assert.equal(maxValues.qps, 12);
-    assert.equal(maxValues.ws, 5.5);
-    assert.deepEqual(computeMaxValues([], series), { qps: 5, ws: 2.2 });
+describe('trendChart 时间窗趋势图几何计算测试', () => {
+  it('按锚点与窗口时长生成时间范围并安全回退非法入参', () => {
+    assert.deepEqual(getWindowRange(100000, 60000), { startMs: 40000, endMs: 100000 });
+    const fallback = getWindowRange(100000, 0);
+    assert.equal(fallback.endMs - fallback.startMs, 1);
+    assert.equal(getWindowRange(Number.NaN, 60000).endMs, 0);
   });
 
-  it('横纵坐标映射保持在绘图区范围内', () => {
-    assert.equal(getIntervalCount(20), 19);
-    assert.equal(getIntervalCount(1), 1);
-    assert.equal(getPointX(0, 20), 10);
-    assert.equal(getPointX(19, 20), CHART_VIEW_WIDTH - 10);
+  it('按真实时间戳映射横坐标并钳制在绘图区范围内', () => {
+    const range = getWindowRange(100000, 60000);
+    assert.equal(getTimeX(40000, range), 10);
+    assert.equal(getTimeX(70000, range), 500);
+    assert.equal(getTimeX(100000, range), CHART_VIEW_WIDTH - 10);
+    assert.equal(getTimeX(30000, range), 10, '早于窗口起点时钳制在左边界');
+    assert.equal(getTimeX(120000, range), CHART_VIEW_WIDTH - 10, '晚于窗口终点时钳制在右边界');
+    assert.equal(getXPercent(70000, range), 50);
+  });
+
+  it('纵坐标映射保持在绘图区范围内', () => {
     assert.equal(getPointY(0, 10), CHART_VIEW_HEIGHT - 10);
     assert.equal(getPointY(10, 10), 10);
     assert.equal(getPointY(20, 10), 10, '超出最大值时钳制在顶部');
     assert.equal(getPointY(5, 0), 10, '非正最大值回退安全值并使取值钳制顶部');
     assert.equal(getPointY(0, 0), 170);
-    assert.equal(getXPercent(0, 20), 1);
-    assert.equal(getYPercent(0, 10), (CHART_VIEW_HEIGHT - 10) / CHART_VIEW_HEIGHT * 100);
+    assert.equal(getYPercent(0, 10), ((CHART_VIEW_HEIGHT - 10) / CHART_VIEW_HEIGHT) * 100);
   });
 
-  it('构建折线与面积路径并在不足两点时返回空路径', () => {
-    const points: TrendPoint[] = [
-      { time: 'a', qps: 0 },
-      { time: 'b', qps: 10 },
+  it('按时间戳构建折线与面积路径并在不足两点时返回空路径', () => {
+    const range = getWindowRange(100000, 60000);
+    const twoPoints: TrendPoint[] = [
+      { timestamp: 40000, qps: 0 },
+      { timestamp: 70000, qps: 10 },
     ];
-    const maxValues = computeMaxValues(points, [series[0]]);
-    const paths = buildTrendPaths(points, [series[0]], maxValues, 2);
-    assert.match(paths.qps.line, /^M 10 170 L 990 10$/);
-    assert.match(paths.qps.area, /L 990 170 L 10 170 Z$/);
-    assert.deepEqual(buildTrendPaths(points.slice(0, 1), [series[0]], maxValues, 2), {
+    const twoPaths = buildTrendPaths(twoPoints, [{ key: 'qps' }], 10, range);
+    assert.equal(twoPaths.qps.line, 'M 10 170 L 500 10');
+    assert.equal(twoPaths.qps.area, 'M 10 170 L 500 10 L 500 170 L 10 170 Z');
+    assert.deepEqual(buildTrendPaths(twoPoints.slice(0, 1), [{ key: 'qps' }], 10, range), {
       qps: { line: '', area: '' },
     });
+    assert.deepEqual(
+      buildTrendPaths([{ timestamp: 0, qps: 1 }, { timestamp: 0, qps: 2 }], [{ key: 'qps' }], 10, range),
+      { qps: { line: '', area: '' } }
+    );
   });
 
   it('三点及以上数据生成平滑贝塞尔曲线并闭合面积路径', () => {
+    const range = getWindowRange(100000, 60000);
     const points: TrendPoint[] = [
-      { time: 'a', qps: 0 },
-      { time: 'b', qps: 10 },
-      { time: 'c', qps: 4 },
+      { timestamp: 40000, qps: 0 },
+      { timestamp: 70000, qps: 10 },
+      { timestamp: 100000, qps: 4 },
     ];
-    const maxValues = computeMaxValues(points, [series[0]]);
-    const paths = buildTrendPaths(points, [series[0]], maxValues, 3);
+    const paths = buildTrendPaths(points, [{ key: 'qps' }], 10, range);
     assert.match(paths.qps.line, /^M 10 170 C /);
     assert.equal((paths.qps.line.match(/ C /g) || []).length, 2);
     assert.match(paths.qps.area, /L 990 170 L 10 170 Z$/);
   });
 
-  it('指针位置与索引解析按下标区间正确取整并钳制边界', () => {
-    assert.equal(resolveHoverIndex(0, 0, 1000, 20, 5), 0);
-    assert.equal(resolveHoverIndex(1000, 0, 1000, 20, 5), 4);
-    assert.equal(resolveHoverIndex(500, 0, 1000, 20, 20), 10);
-    assert.equal(resolveHoverIndex(500, 0, 0, 20, 20), null);
-    assert.equal(resolveHoverIndex(500, 0, 1000, 20, 0), null);
+  it('指针位置按时间轴解析最近的采样点索引', () => {
+    const range = getWindowRange(100000, 60000);
+    const points: TrendPoint[] = [
+      { timestamp: 40000, qps: 1 },
+      { timestamp: 70000, qps: 2 },
+      { timestamp: 100000, qps: 3 },
+    ];
+    assert.equal(resolveNearestPointIndex(0, 0, 1000, points, range), 0);
+    assert.equal(resolveNearestPointIndex(500, 0, 1000, points, range), 1);
+    assert.equal(resolveNearestPointIndex(1000, 0, 1000, points, range), 2);
+    assert.equal(resolveNearestPointIndex(500, 0, 0, points, range), null);
+    assert.equal(resolveNearestPointIndex(500, 0, 1000, [], range), null);
   });
 });

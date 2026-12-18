@@ -1,9 +1,12 @@
 //! 运行指标聚合：将 Prometheus 指标族转换为控制台前端展示模型。
 
+use std::sync::OnceLock;
+
 use galax_common::{
     PluginShortCircuitMetric, RequestDurationMetric, RequestMetric, SystemMetrics,
     UpstreamErrorMetric,
 };
+use sysinfo::System;
 
 fn get_label(m: &prometheus::proto::Metric, key: &str) -> String {
     m.get_label()
@@ -71,6 +74,25 @@ fn parse_request_duration_metric(m: &prometheus::proto::Metric) -> RequestDurati
     }
 }
 
+/// 采集宿主机总物理内存与可用逻辑 CPU 核数。
+///
+/// 两项容量信息在进程生命周期内基本不变，使用 `OnceLock` 缓存避免每次汇总都访问系统接口；
+/// 采集失败返回 0，由前端按“未知容量上限”降级展示，不影响其余指标采集。
+fn host_capacity() -> (u64, u64) {
+    static CAPACITY: OnceLock<(u64, u64)> = OnceLock::new();
+    *CAPACITY.get_or_init(|| {
+        let Ok(mut system) = System::new() else {
+            return (0, 0);
+        };
+        system.refresh_memory();
+        let total_memory = system.total_memory();
+        let cpu_cores = std::thread::available_parallelism()
+            .map(|value| value.get() as u64)
+            .unwrap_or(0);
+        (total_memory, cpu_cores)
+    })
+}
+
 /// 将 Prometheus 指标族汇总为控制台展示模型。
 pub(crate) fn build_system_metrics(
     metric_families: Vec<prometheus::proto::MetricFamily>,
@@ -131,6 +153,7 @@ pub(crate) fn build_system_metrics(
         }
     }
 
+    let (system_memory_total_bytes, cpu_cores) = host_capacity();
     let mut metrics = SystemMetrics {
         active_requests,
         ws_active_connections,
@@ -145,6 +168,8 @@ pub(crate) fn build_system_metrics(
         cpu_seconds_total,
         memory_resident_bytes,
         memory_virtual_bytes,
+        system_memory_total_bytes,
+        cpu_cores,
         open_fds,
         max_fds,
     };

@@ -1,26 +1,28 @@
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue';
 import { metricsApi } from '../api/console';
 import type { SystemMetrics } from '../types/console';
-import { calculateRate } from '../utils/metricsMath';
+import { formatClockTime } from '../utils/dateFormat';
+import {
+  METRICS_WINDOW_MS,
+  appendSample,
+  buildChartHistory,
+  buildCurrentState,
+  buildMetricsSample,
+  extractCounterSnapshot,
+  formatWindowLabel,
+  summarizeMetricsWindow,
+  type CounterSnapshot,
+  type MetricsSample,
+} from '../utils/metricsSnapshot';
 import { getErrorMessage } from '../utils/request';
 import { isNoOnlineNodeError } from '../utils/runtimeErrors';
 
-/** 实时趋势图单个采样点 */
-export interface MetricsHistoryPoint {
-  [key: string]: number | string;
-  time: string;
-  qps: number;
-  wsActiveConnections: number;
-  cpuUsage: number;
-  memoryMB: number;
-}
-
 /** 监控轮询配置项 */
 export interface UseMetricsPollingOptions {
-  /** 初始自动刷新间隔（毫秒），0 表示手动刷新，默认 5000 */
+  /** 初始自动刷新间隔（毫秒），默认 5000 */
   initialInterval?: number;
-  /** 趋势图最多保留的历史采样点数量，默认 20 */
-  maxPoints?: number;
+  /** 趋势与窗口指标的聚合时长（毫秒），默认最近 5 分钟 */
+  windowMs?: number;
   /** 请求连续失败时的最大退避间隔（毫秒），默认 30000 */
   maxBackoffMs?: number;
 }
@@ -34,19 +36,20 @@ export interface FetchMetricsOptions {
 const MIN_RATE_SAMPLE_MS = 1000;
 
 /**
- * 网关运行监控指标轮询与差值计算 Composable。
+ * 网关运行监控指标轮询与时间窗派生 Composable。
  *
  * 设计要点：
  * 1. 使用串行 `setTimeout` + 单飞在途 Promise 替代 `setInterval`，彻底消除慢请求堆积
  *    与并发竞争；手动刷新遇到在途请求时排队补拉一次，保证返回最新快照。
  * 2. 区分 `loading`（首次无数据加载）与 `refreshing`（手动刷新），后台轮询不触发按钮 loading。
  * 3. 请求失败时记录可读错误态并按 2x 指数退避（上限 30s），成功后立即复位间隔并清空错误态。
- * 4. 标签页隐藏时暂停轮询；切回可见时仅在自动刷新模式（`refreshInterval > 0`）下立即拉取并恢复调度。
- * 5. 多核进程 CPU 使用率保留 >= 0 下界，不做 100% 截断以真实反映多核占用。
+ * 4. 标签页隐藏时暂停轮询；切回可见时仅在未暂停状态下立即拉取并恢复调度。
+ * 5. 历史采样按真实时间戳保留最近 5 分钟，与刷新间隔解耦；切换节点时重置基线，
+ *    避免不同节点的计数器混算产生错误增量。
  */
 export function useMetricsPolling(options: UseMetricsPollingOptions = {}) {
   const initialInterval = options.initialInterval ?? 5000;
-  const maxPoints = options.maxPoints ?? 20;
+  const windowMs = options.windowMs ?? METRICS_WINDOW_MS;
   const maxBackoffMs = options.maxBackoffMs ?? 30_000;
 
   const loading = ref(false);
@@ -57,60 +60,34 @@ export function useMetricsPolling(options: UseMetricsPollingOptions = {}) {
   const lastUpdateTime = ref<string>('');
   const refreshInterval = ref<number>(initialInterval);
   const errorMessage = ref<string>('');
-  const historyData = ref<MetricsHistoryPoint[]>([]);
-  const currentQps = ref<number>(0);
+  const samples = ref<MetricsSample[]>([]);
+  const collectionStartMs = ref(0);
 
   let timer: ReturnType<typeof setTimeout> | null = null;
   let inFlight: Promise<void> | null = null;
   let manualQueued = false;
+  let queuedNodeReload = false;
+  let contextGeneration = 0;
   let isDisposed = false;
   let consecutiveFailures = 0;
 
-  // 用于计算 QPS 与 CPU 使用率的上一有效采样基线
-  let lastTotalRequests: number | null = null;
-  let lastFetchTime = 0;
-  let lastCpuSeconds: number | null = null;
-  let lastCpuTime = 0;
-  let lastQps = 0;
-  let lastCpuUsage = 0;
+  // 用于计算区间增量的上一累计计数基线与采样时间
+  let baselineCounters: CounterSnapshot | null = null;
+  let lastSampleTime = 0;
 
-  // 请求计数单次遍历聚合，避免多个 computed 反复 filter/reduce
-  const requestCounts = computed(() => {
-    const items = metrics.value?.requestsTotal ?? [];
-    let total = 0;
-    let success = 0;
-    let failed = 0;
-    for (const item of items) {
-      total += item.value;
-      if (item.status.startsWith('2') || item.status.startsWith('3')) {
-        success += item.value;
-      } else if (item.status.startsWith('4') || item.status.startsWith('5')) {
-        failed += item.value;
-      }
-    }
-    return { total, success, failed };
-  });
-
-  const totalRequestsCount = computed(() => requestCounts.value.total);
-  const successRequestsCount = computed(() => requestCounts.value.success);
-  const failedRequestsCount = computed(() => requestCounts.value.failed);
-
-  const successRate = computed(() => {
-    const { total, success } = requestCounts.value;
-    if (total === 0) return '100.0';
-    return ((success / total) * 100).toFixed(1);
-  });
-
-  const currentCpuUsage = computed(() => {
-    const points = historyData.value;
-    if (points.length === 0) return '0.0';
-    return points[points.length - 1].cpuUsage.toFixed(1);
-  });
-
-  const currentMemoryResidentMB = computed(() => {
-    if (!metrics.value) return '0.0';
-    return (metrics.value.memoryResidentBytes / (1024 * 1024)).toFixed(1);
-  });
+  const hasData = computed(() => metrics.value !== null);
+  const latestSample = computed(() => samples.value[samples.value.length - 1] ?? null);
+  const current = computed(() => buildCurrentState(metrics.value, latestSample.value));
+  const windowSummary = computed(() =>
+    summarizeMetricsWindow(samples.value, {
+      windowMs,
+      collectionStartMs: collectionStartMs.value,
+    })
+  );
+  const windowLabel = computed(() =>
+    formatWindowLabel(windowSummary.value.collectedMs, windowSummary.value.complete, windowMs)
+  );
+  const historyData = computed(() => buildChartHistory(samples.value, windowMs));
 
   function clearTimer(): void {
     if (timer !== null) {
@@ -121,19 +98,22 @@ export function useMetricsPolling(options: UseMetricsPollingOptions = {}) {
 
   function computeNextDelay(): number {
     const base = refreshInterval.value;
-    if (base <= 0) return 0;
-    if (consecutiveFailures === 0) return base;
-    return Math.min(base * Math.pow(2, consecutiveFailures), maxBackoffMs);
+    if (!Number.isFinite(base) || base <= 0) {
+      return 0;
+    }
+    if (consecutiveFailures > 0) {
+      return Math.min(base * Math.pow(2, consecutiveFailures), maxBackoffMs);
+    }
+    // 仅采集到第一个点时快速补采第二个点，让趋势图尽快形成曲线
+    if (samples.value.length === 1) {
+      return Math.min(base, 1200);
+    }
+    return base;
   }
 
   function scheduleNext(): void {
     clearTimer();
-    if (
-      isDisposed ||
-      paused.value ||
-      refreshInterval.value <= 0 ||
-      document.visibilityState === 'hidden'
-    ) {
+    if (isDisposed || paused.value || document.visibilityState === 'hidden') {
       return;
     }
     const delay = computeNextDelay();
@@ -145,57 +125,53 @@ export function useMetricsPolling(options: UseMetricsPollingOptions = {}) {
   }
 
   function applySample(data: SystemMetrics, nowMs: number): void {
-    const now = new Date(nowMs);
-    const timeStr = now.toLocaleTimeString('zh-CN', { hour12: false });
+    const timeStr = formatClockTime(nowMs);
     lastUpdateTime.value = timeStr;
+    const counters = extractCounterSnapshot(data);
 
-    const totalReq = data.requestsTotal.reduce((sum, item) => sum + item.value, 0);
-
-    // 首次采样仅建立基线；达到最小采样窗口后才计算速率，计数回退按 0 处理
-    if (lastFetchTime === 0 || lastTotalRequests === null) {
-      lastFetchTime = nowMs;
-      lastTotalRequests = totalReq;
-      lastQps = 0;
-    } else if (nowMs - lastFetchTime >= MIN_RATE_SAMPLE_MS) {
-      const rate = calculateRate(totalReq, lastTotalRequests, nowMs - lastFetchTime);
-      lastQps = rate === null ? lastQps : Math.max(0, rate);
-      lastFetchTime = nowMs;
-      lastTotalRequests = totalReq;
+    if (baselineCounters === null || lastSampleTime === 0) {
+      baselineCounters = counters;
+      lastSampleTime = nowMs;
+      collectionStartMs.value = nowMs;
+      const firstSample = buildMetricsSample({
+        timestampMs: nowMs,
+        time: timeStr,
+        metrics: data,
+        counters,
+        previousCounters: null,
+        elapsedMs: 0,
+        cpuCores: data.cpuCores ?? 0,
+      });
+      samples.value = [firstSample];
+      return;
     }
 
-    // 进程 CPU 使用率（支持多核超过 100%，仅保留 >= 0 下界）
-    if (lastCpuTime === 0 || lastCpuSeconds === null) {
-      lastCpuTime = nowMs;
-      lastCpuSeconds = data.cpuSecondsTotal;
-      lastCpuUsage = 0;
-    } else if (nowMs - lastCpuTime >= MIN_RATE_SAMPLE_MS) {
-      const cpuRate = calculateRate(data.cpuSecondsTotal, lastCpuSeconds, nowMs - lastCpuTime);
-      lastCpuUsage = cpuRate === null ? lastCpuUsage : Math.max(0, cpuRate * 100);
-      lastCpuTime = nowMs;
-      lastCpuSeconds = data.cpuSecondsTotal;
+    const elapsedMs = nowMs - lastSampleTime;
+    if (elapsedMs < MIN_RATE_SAMPLE_MS) {
+      // 样本间隔过短（如手动连点）时不生成差分点，基线保留到下一次有效采样合并计算
+      return;
     }
 
-    currentQps.value = lastQps;
-    const memoryMB = data.memoryResidentBytes / (1024 * 1024);
-    const newPoint: MetricsHistoryPoint = {
+    const sample = buildMetricsSample({
+      timestampMs: nowMs,
       time: timeStr,
-      qps: Number(lastQps.toFixed(1)),
-      wsActiveConnections: data.wsActiveConnections ?? 0,
-      cpuUsage: Number(lastCpuUsage.toFixed(1)),
-      memoryMB: Number(memoryMB.toFixed(1)),
-    };
-
-    if (historyData.value.length >= maxPoints) {
-      historyData.value.shift();
-    }
-    historyData.value.push(newPoint);
+      metrics: data,
+      counters,
+      previousCounters: baselineCounters,
+      elapsedMs,
+      cpuCores: data.cpuCores ?? 0,
+    });
+    baselineCounters = counters;
+    lastSampleTime = nowMs;
+    samples.value = appendSample(samples.value, sample, windowMs);
   }
 
   /**
    * 拉取一次监控指标。
    *
    * 后台轮询遇到在途请求时直接复用；手动刷新遇到在途请求时等待其结束后补拉一次，
-   * 避免点击被静默吞掉且保证用户拿到最新数据。
+   * 避免点击被静默吞掉且保证用户拿到最新数据。节点切换会递增上下文代数，
+   * 使旧节点在途响应失效并在其结束后补拉新节点数据。
    */
   function fetchMetrics(fetchOptions: FetchMetricsOptions = {}): Promise<void> {
     if (isDisposed) {
@@ -221,6 +197,7 @@ export function useMetricsPolling(options: UseMetricsPollingOptions = {}) {
       });
     }
 
+    const generation = contextGeneration;
     let task: Promise<void>;
     task = Promise.resolve().then(async () => {
       clearTimer();
@@ -231,7 +208,7 @@ export function useMetricsPolling(options: UseMetricsPollingOptions = {}) {
       }
       try {
         const data = await metricsApi.getSystemMetrics();
-        if (isDisposed) {
+        if (isDisposed || generation !== contextGeneration) {
           return;
         }
         consecutiveFailures = 0;
@@ -240,21 +217,20 @@ export function useMetricsPolling(options: UseMetricsPollingOptions = {}) {
         metrics.value = data;
         applySample(data, Date.now());
       } catch (err) {
-        if (isDisposed) {
+        if (isDisposed || generation !== contextGeneration) {
           return;
         }
         if (isNoOnlineNodeError(err)) {
           // 无在线节点属于等待上线的正常空态：清空快照并按基础间隔探测，不展示错误告警
           noOnlineNode.value = true;
           errorMessage.value = '';
-          consecutiveFailures = 0;
           resetMetricsSnapshot();
           return;
         }
         noOnlineNode.value = false;
         consecutiveFailures = Math.min(consecutiveFailures + 1, 10);
         const reason = getErrorMessage(err, '获取监控指标失败');
-        if (refreshInterval.value > 0) {
+        if (!paused.value) {
           const nextRetrySec = Math.max(1, Math.round(computeNextDelay() / 1000));
           errorMessage.value = `监控指标拉取失败：${reason}（${nextRetrySec} 秒后自动重试）`;
         } else {
@@ -271,6 +247,10 @@ export function useMetricsPolling(options: UseMetricsPollingOptions = {}) {
         loading.value = false;
         if (!isDisposed) {
           scheduleNext();
+          if (queuedNodeReload && generation !== contextGeneration) {
+            queuedNodeReload = false;
+            void fetchMetrics();
+          }
         }
       }
     });
@@ -278,16 +258,13 @@ export function useMetricsPolling(options: UseMetricsPollingOptions = {}) {
     return task;
   }
 
-  /** 手动立即刷新入口。 */
+  /** 手动立即刷新入口；暂停状态下仅拉取一次，不恢复自动调度。 */
   function refreshNow(): Promise<void> {
     return fetchMetrics({ manual: true });
   }
 
   /** 暂停或恢复自动轮询；恢复时立即拉取一次最新快照。 */
   function togglePause(): void {
-    if (refreshInterval.value <= 0) {
-      return;
-    }
     paused.value = !paused.value;
     if (paused.value) {
       clearTimer();
@@ -298,31 +275,42 @@ export function useMetricsPolling(options: UseMetricsPollingOptions = {}) {
 
   function resetMetricsSnapshot(): void {
     metrics.value = null;
-    historyData.value = [];
-    currentQps.value = 0;
+    samples.value = [];
+    collectionStartMs.value = 0;
     lastUpdateTime.value = '';
-    lastTotalRequests = null;
-    lastFetchTime = 0;
-    lastCpuSeconds = null;
-    lastCpuTime = 0;
-    lastQps = 0;
-    lastCpuUsage = 0;
+    baselineCounters = null;
+    lastSampleTime = 0;
+    consecutiveFailures = 0;
+  }
+
+  /**
+   * 切换查询目标节点时重置历史与基线后重新拉取，避免跨节点计数器混算。
+   * 若当前存在在途请求，递增上下文代数使其结果失效并在结束后补拉新目标。
+   */
+  function reloadForNodeChange(): Promise<void> {
+    if (isDisposed) {
+      return Promise.resolve();
+    }
+    resetMetricsSnapshot();
+    contextGeneration += 1;
+    if (inFlight) {
+      queuedNodeReload = true;
+      return inFlight.then(() => Promise.resolve());
+    }
+    return fetchMetrics();
   }
 
   const handleVisibilityChange = () => {
     if (document.visibilityState === 'hidden') {
       clearTimer();
-    } else if (refreshInterval.value > 0 && !paused.value) {
+    } else if (!paused.value) {
       void fetchMetrics();
     }
   };
 
-  watch(refreshInterval, (nextVal) => {
+  watch(refreshInterval, () => {
     consecutiveFailures = 0;
-    if (nextVal <= 0) {
-      clearTimer();
-      paused.value = false;
-    } else if (!inFlight && !paused.value) {
+    if (!inFlight && !paused.value) {
       scheduleNext();
     }
   });
@@ -344,21 +332,16 @@ export function useMetricsPolling(options: UseMetricsPollingOptions = {}) {
     refreshing,
     noOnlineNode,
     paused,
-    metrics,
+    hasData,
     lastUpdateTime,
     refreshInterval,
     errorMessage,
     historyData,
-    maxPoints,
-    currentQps,
-    totalRequestsCount,
-    successRequestsCount,
-    failedRequestsCount,
-    successRate,
-    currentCpuUsage,
-    currentMemoryResidentMB,
-    fetchMetrics,
+    windowSummary,
+    windowLabel,
+    current,
     refreshNow,
     togglePause,
+    reloadForNodeChange,
   };
 }

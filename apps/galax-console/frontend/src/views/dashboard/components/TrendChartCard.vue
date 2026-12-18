@@ -1,7 +1,12 @@
 <template>
   <a-card :title="title" :bordered="false" class="trend-card">
     <template #extra>
-      <div class="trend-legend" role="group" aria-label="指标图例，点击可隐藏或显示对应曲线">
+      <div
+        v-if="series.length > 0"
+        class="trend-legend"
+        role="group"
+        aria-label="指标图例，点击可隐藏或显示对应曲线"
+      >
         <button
           v-for="s in series"
           :key="s.key"
@@ -30,180 +35,184 @@
     </template>
 
     <div class="trend-container">
-      <div v-if="showPlot" class="plot-layout">
-        <div v-if="leftAxis" class="chart-axis chart-axis-left" aria-hidden="true">
-          <div class="axis-ticks">
-            <span
-              v-for="tick in leftAxis.ticks"
-              :key="tick.position"
-              class="axis-tick"
-              :class="{ 'is-top': tick.isTop }"
-              :style="{ top: `${tick.position}%`, color: tick.isTop ? leftAxis.color : undefined }"
-            >
-              {{ tick.label }}
-            </span>
-          </div>
-        </div>
-
-        <div
-          ref="plotMainRef"
-          class="plot-main"
-          tabindex="0"
-          role="group"
-          :aria-label="`${title}，共 ${points.length} 个采样点，可使用左右方向键查看数据`"
-          @pointermove="handlePointerMove"
-          @pointerleave="handlePointerLeave"
-          @touchstart.passive="handleTouch"
-          @touchmove.passive="handleTouch"
-          @keydown="handleKeydown"
-          @focus="handleFocus"
-          @blur="handleBlur"
-        >
-          <div
-            v-if="hoveredPoint"
-            class="chart-tooltip"
-            :style="getTooltipStyle(hoveredIndex as number)"
-          >
-            <div class="tooltip-time">{{ hoveredPoint.time }}</div>
-            <div
-              v-for="s in visibleSeries"
-              :key="s.key"
-              class="tooltip-row"
-              :style="{ color: s.color }"
-            >
-              <span>{{ s.tooltipLabel || s.label }}:</span>
-              <strong>{{ formatPointVal(hoveredPoint[s.key], s) }}</strong>
+      <div v-if="showPlot" class="chart-shell">
+        <div class="chart-grid">
+          <div class="chart-axis" aria-hidden="true">
+            <div class="axis-track">
+              <span
+                v-for="tick in axisTicks"
+                :key="tick.position"
+                class="axis-tick"
+                :class="{ 'is-top': tick.isTop }"
+                :style="{ top: `${tick.position}%` }"
+              >
+                {{ tick.label }}
+              </span>
             </div>
           </div>
 
-          <svg
-            :viewBox="`0 0 ${CHART_VIEW_WIDTH} ${CHART_VIEW_HEIGHT}`"
-            class="trend-svg"
-            preserveAspectRatio="none"
-            role="img"
-            :aria-label="`${title}趋势图`"
+          <div
+            ref="plotMainRef"
+            class="plot-main"
+            tabindex="0"
+            role="group"
+            :aria-label="`${title}，共 ${points.length} 个采样点，可使用左右方向键查看数据`"
+            @pointermove="handlePointerMove"
+            @pointerleave="handlePointerLeave"
+            @touchstart.passive="handleTouch"
+            @touchmove.passive="handleTouch"
+            @keydown="handleKeydown"
+            @focus="handleFocus"
+            @blur="handleBlur"
           >
-            <defs>
-              <linearGradient
+            <div v-if="hoveredPoint" class="chart-tooltip" :style="getTooltipStyle(hoveredPoint)">
+              <div class="tooltip-time">{{ hoveredPoint.time }}</div>
+              <div
                 v-for="s in visibleSeries"
-                :id="`${idPrefix}-${s.key}`"
                 :key="s.key"
-                x1="0"
-                y1="0"
-                x2="0"
-                y2="1"
+                class="tooltip-row"
+                :style="{ color: s.color }"
               >
-                <stop offset="0%" :style="{ stopColor: s.color }" stop-opacity="0.28" />
-                <stop offset="100%" :style="{ stopColor: s.color }" stop-opacity="0" />
-              </linearGradient>
-            </defs>
+                <span>{{ s.tooltipLabel || s.label }}:</span>
+                <strong>{{ formatPointVal(hoveredPoint[s.key], s) }}</strong>
+              </div>
+            </div>
 
-            <line
-              v-for="ratio in [0.0556, 0.2778, 0.5, 0.7222]"
-              :key="ratio"
-              x1="10"
-              :y1="ratio * CHART_VIEW_HEIGHT"
-              x2="990"
-              :y2="ratio * CHART_VIEW_HEIGHT"
-              class="grid-line"
-            />
-            <line x1="10" y1="170" x2="990" y2="170" class="baseline" />
-
-            <g
-              v-for="s in visibleSeries"
-              :key="s.key"
-              class="series-group"
-              :class="{
-                'is-dimmed':
-                  hoveredSeriesKey !== null &&
-                  !hiddenSet.has(hoveredSeriesKey) &&
-                  hoveredSeriesKey !== s.key,
-              }"
+            <svg
+              :viewBox="`0 0 ${CHART_VIEW_WIDTH} ${CHART_VIEW_HEIGHT}`"
+              class="trend-svg"
+              preserveAspectRatio="none"
+              role="img"
+              :aria-label="`${title}趋势图`"
             >
-              <path :d="paths[s.key].area" :fill="`url(#${idPrefix}-${s.key})`" />
-              <path
-                :d="paths[s.key].line"
-                fill="none"
-                :style="{ stroke: s.color }"
-                stroke-width="2"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-                vector-effect="non-scaling-stroke"
+              <defs>
+                <linearGradient
+                  v-for="s in visibleSeries"
+                  :id="`${idPrefix}-${s.key}`"
+                  :key="s.key"
+                  x1="0"
+                  y1="0"
+                  x2="0"
+                  y2="1"
+                >
+                  <stop offset="0%" :style="{ stopColor: s.color }" stop-opacity="0.24" />
+                  <stop offset="100%" :style="{ stopColor: s.color }" stop-opacity="0" />
+                </linearGradient>
+              </defs>
+
+              <line
+                v-for="y in GRID_LINE_YS"
+                :key="y"
+                x1="10"
+                :y1="y"
+                x2="990"
+                :y2="y"
+                class="grid-line"
               />
-            </g>
+              <line x1="10" y1="170" x2="990" y2="170" class="baseline" />
 
-            <line
-              v-if="hoveredIndex !== null && hoveredPoint"
-              :x1="getPointX(hoveredIndex, maxPoints)"
-              y1="10"
-              :x2="getPointX(hoveredIndex, maxPoints)"
-              y2="170"
-              class="crosshair"
-            />
-          </svg>
+              <template v-if="points.length >= 2">
+                <g
+                  v-for="s in visibleSeries"
+                  :key="s.key"
+                  class="series-group"
+                  :class="{
+                    'is-dimmed':
+                      hoveredSeriesKey !== null &&
+                      !hiddenSet.has(hoveredSeriesKey) &&
+                      hoveredSeriesKey !== s.key,
+                  }"
+                >
+                  <path :d="paths[s.key].area" :fill="`url(#${idPrefix}-${s.key})`" />
+                  <path
+                    :d="paths[s.key].line"
+                    fill="none"
+                    :style="{ stroke: s.color }"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    vector-effect="non-scaling-stroke"
+                  />
+                </g>
+              </template>
 
-          <!-- 使用 HTML 定位绘制悬停圆点，避免 SVG 非等比拉伸导致圆点变形 -->
-          <template v-if="hoveredIndex !== null && hoveredPoint">
-            <span
-              v-for="s in visibleSeries"
-              :key="s.key"
-              class="hover-dot"
-              :style="getHoverDotStyle(hoveredIndex, s)"
-              aria-hidden="true"
-            ></span>
-          </template>
+              <line
+                v-if="hoveredPoint"
+                :x1="getHoverX(hoveredPoint)"
+                y1="10"
+                :x2="getHoverX(hoveredPoint)"
+                y2="170"
+                class="crosshair"
+              />
+            </svg>
 
-          <div class="sr-only" aria-live="polite">{{ hoveredAriaText }}</div>
+            <template v-if="hoveredPoint">
+              <span
+                v-for="s in visibleSeries"
+                :key="s.key"
+                class="hover-dot"
+                :style="getHoverDotStyle(hoveredPoint, s)"
+                aria-hidden="true"
+              ></span>
+            </template>
+            <template v-else-if="points.length === 1">
+              <span
+                v-for="s in visibleSeries"
+                :key="s.key"
+                class="hover-dot single-dot"
+                :style="getHoverDotStyle(points[0], s)"
+                aria-hidden="true"
+              ></span>
+            </template>
+
+            <span v-if="points.length === 1" class="collecting-badge">
+              等待第 2 个采样点后连线
+            </span>
+
+            <div class="sr-only" aria-live="polite">{{ hoveredAriaText }}</div>
+          </div>
         </div>
 
-        <div v-if="rightAxis" class="chart-axis chart-axis-right" aria-hidden="true">
-          <div class="axis-ticks">
-            <span
-              v-for="tick in rightAxis.ticks"
-              :key="tick.position"
-              class="axis-tick"
-              :class="{ 'is-top': tick.isTop }"
-              :style="{ top: `${tick.position}%`, color: tick.isTop ? rightAxis.color : undefined }"
-            >
-              {{ tick.label }}
-            </span>
+        <div class="chart-footer">
+          <div class="footer-gutter" aria-hidden="true"></div>
+          <div class="time-track" aria-hidden="true">
+            <span>{{ timeLabels.start }}</span>
+            <span>{{ timeLabels.mid }}</span>
+            <span>{{ timeLabels.end }}</span>
           </div>
         </div>
       </div>
 
       <div v-else class="chart-placeholder" role="status" aria-live="polite">
-        <div class="placeholder-grid" aria-hidden="true"></div>
-        <div class="placeholder-content">
-          <div class="placeholder-icon" aria-hidden="true"><LineChartOutlined /></div>
-          <div class="placeholder-title">{{ placeholderTitle }}</div>
-          <div class="placeholder-subtitle">{{ placeholderSubtitle }}</div>
+        <div class="placeholder-bars" aria-hidden="true">
+          <span v-for="index in 4" :key="index" class="placeholder-bar" :class="`bar-${index}`"></span>
         </div>
-      </div>
-    </div>
-
-    <div class="chart-footer">
-      <div v-if="showPlot" class="time-labels">
-        <span>{{ points[0].time }}</span>
-        <span>{{ points[Math.floor(points.length / 2)].time }}</span>
-        <span>{{ points[points.length - 1].time }}</span>
+        <div class="placeholder-caption">
+          <LineChartOutlined class="placeholder-icon" aria-hidden="true" />
+          <div class="placeholder-text">
+            <span class="placeholder-title">{{ placeholderTitle }}</span>
+            <span class="placeholder-subtitle">{{ placeholderSubtitle }}</span>
+          </div>
+        </div>
       </div>
     </div>
   </a-card>
 </template>
 
 <script lang="ts" setup>
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { LineChartOutlined } from '@ant-design/icons-vue';
-import { buildAxisTicks, type ChartAxisTick } from '../../../utils/chartAxis';
+import { buildAxisTicks } from '../../../utils/chartAxis';
+import { formatClockTime } from '../../../utils/dateFormat';
 import {
   CHART_VIEW_HEIGHT,
   CHART_VIEW_WIDTH,
   buildTrendPaths,
-  computeMaxValues,
-  getIntervalCount,
-  getPointX,
+  getTimeX,
+  getWindowRange,
+  getXPercent,
   getYPercent,
-  resolveHoverIndex,
+  resolveNearestPointIndex,
   type TrendPoint,
 } from '../../../utils/trendChart';
 
@@ -212,29 +221,33 @@ export interface ChartSeriesDef {
   label: string;
   tooltipLabel?: string;
   color: string;
-  minMax: number;
-  maxScale?: number;
   unit?: string;
   decimals?: number;
 }
 
-interface ChartAxisConfig {
-  key: string;
-  color: string;
-  ticks: ChartAxisTick[];
-}
+const GRID_LINE_YS = [50, 90, 130];
 
 const props = withDefaults(
   defineProps<{
     idPrefix: string;
     title: string;
     loadingTip?: string;
+    emptyTitle?: string;
+    emptySubtitle?: string;
     points: TrendPoint[];
-    maxPoints: number;
+    windowMs: number;
     series: ChartSeriesDef[];
+    axisMinMax?: number;
+    axisMax?: number;
+    axisUnit?: string;
   }>(),
   {
     loadingTip: '正在收集监控指标...',
+    emptyTitle: '',
+    emptySubtitle: '等待首个采样点后开始绘制曲线',
+    axisMinMax: 1,
+    axisMax: 0,
+    axisUnit: '',
   }
 );
 
@@ -247,30 +260,77 @@ const hiddenSet = computed(() => new Set(hiddenKeys.value));
 const visibleSeries = computed(() =>
   props.series.filter((series) => !hiddenSet.value.has(series.key))
 );
-const maxIntervalCount = computed(() => getIntervalCount(props.maxPoints));
-const hasChartData = computed(() => props.points.length >= 2);
-const showPlot = computed(() => hasChartData.value && visibleSeries.value.length > 0);
+const hasPoints = computed(() => props.points.length >= 1);
+const showPlot = computed(() => hasPoints.value && visibleSeries.value.length > 0);
 const latestPoint = computed(() => props.points[props.points.length - 1]);
 const hoveredPoint = computed(() =>
   hoveredIndex.value !== null ? props.points[hoveredIndex.value] ?? null : null
 );
-
 const allSeriesHidden = computed(
   () => props.series.length > 0 && visibleSeries.value.length === 0
 );
 
+// 固定时间窗以最新采样点为右锚点：暂停或手动刷新时窗口不会随系统时间继续滑动
+const chartRange = computed(() => {
+  const last = props.points[props.points.length - 1];
+  const timestamp = Number(last?.timestamp ?? 0);
+  return getWindowRange(Number.isFinite(timestamp) && timestamp > 0 ? timestamp : 0, props.windowMs);
+});
+
+const axisMaxValue = computed(() => {
+  if (Number.isFinite(props.axisMax) && props.axisMax > 0) {
+    return props.axisMax;
+  }
+  let max = Number.isFinite(props.axisMinMax) && props.axisMinMax > 0 ? props.axisMinMax : 1;
+  for (const point of props.points) {
+    for (const series of visibleSeries.value) {
+      const value = Number(point[series.key] ?? 0);
+      if (Number.isFinite(value) && value > max) {
+        max = value;
+      }
+    }
+  }
+  return max;
+});
+
+const axisTicks = computed(() =>
+  buildAxisTicks(axisMaxValue.value, props.axisUnit || visibleSeries.value[0]?.unit)
+);
+
+const paths = computed(() =>
+  buildTrendPaths(props.points, visibleSeries.value, axisMaxValue.value, chartRange.value)
+);
+
+const timeLabels = computed(() => {
+  const { startMs, endMs } = chartRange.value;
+  return {
+    start: formatClockTime(startMs),
+    mid: formatClockTime(startMs + (endMs - startMs) / 2),
+    end: formatClockTime(endMs),
+  };
+});
+
 const placeholderTitle = computed(() => {
-  if (hasChartData.value && allSeriesHidden.value) {
+  if (props.series.length === 0) {
+    return props.emptyTitle || '暂无可展示的指标';
+  }
+  if (!hasPoints.value) {
+    return props.emptyTitle || props.loadingTip;
+  }
+  if (allSeriesHidden.value) {
     return '已隐藏全部指标';
   }
   return props.loadingTip;
 });
 
 const placeholderSubtitle = computed(() => {
-  if (hasChartData.value && allSeriesHidden.value) {
+  if (props.series.length === 0 || !hasPoints.value) {
+    return props.emptySubtitle;
+  }
+  if (allSeriesHidden.value) {
     return '点击上方图例重新显示至少一条指标';
   }
-  return `已采集 ${props.points.length} / 2 个采样点，达到 2 个点后开始绘制趋势`;
+  return props.emptySubtitle;
 });
 
 function handleLegendEnter(key: string): void {
@@ -287,15 +347,12 @@ function toggleSeries(key: string): void {
   }
 }
 
-/**
- * 动态计算 Tooltip 水平定位与锚点，避免首尾数据点使用居中偏移时溢出卡片边界被裁剪。
- */
-const getTooltipStyle = (index: number): Record<string, string> => {
-  const paddingPercent = 1;
-  const rawPercent =
-    paddingPercent + (index * (100 - paddingPercent * 2)) / maxIntervalCount.value;
-  const percent = Math.min(100, Math.max(0, rawPercent));
+const getHoverX = (point: TrendPoint): number =>
+  getTimeX(Number(point.timestamp), chartRange.value);
 
+/** 动态计算 Tooltip 水平定位与锚点，避免首尾数据点使用居中偏移时溢出卡片边界被裁剪。 */
+const getTooltipStyle = (point: TrendPoint): Record<string, string> => {
+  const percent = getXPercent(Number(point.timestamp), chartRange.value);
   if (percent <= 18) {
     return { left: `${percent}%`, transform: 'translateX(0%)' };
   }
@@ -305,43 +362,19 @@ const getTooltipStyle = (index: number): Record<string, string> => {
   return { left: `${percent}%`, transform: 'translateX(-50%)' };
 };
 
-const maxVals = computed<Record<string, number>>(() =>
-  computeMaxValues(props.points, visibleSeries.value)
-);
-
-const buildAxis = (series?: ChartSeriesDef): ChartAxisConfig | null => {
-  if (!series) return null;
-  const maxValue = maxVals.value[series.key] ?? series.minMax;
+const getHoverDotStyle = (point: TrendPoint, series: ChartSeriesDef): Record<string, string> => {
+  const value = Number(point[series.key] ?? 0);
   return {
-    key: series.key,
-    color: series.color,
-    ticks: buildAxisTicks(maxValue, series.unit),
-  };
-};
-
-const leftAxis = computed(() => buildAxis(visibleSeries.value[0]));
-const rightAxis = computed(() =>
-  visibleSeries.value.length > 1 ? buildAxis(visibleSeries.value[1]) : null
-);
-
-const paths = computed(() =>
-  buildTrendPaths(props.points, visibleSeries.value, maxVals.value, props.maxPoints)
-);
-
-const getHoverDotStyle = (index: number, series: ChartSeriesDef): Record<string, string> => {
-  const point = props.points[index];
-  const value = Number(point?.[series.key] ?? 0);
-  const maxValue = maxVals.value[series.key] ?? series.minMax;
-  return {
-    left: `${(getPointX(index, props.maxPoints) / CHART_VIEW_WIDTH) * 100}%`,
-    top: `${getYPercent(value, maxValue)}%`,
+    left: `${getXPercent(Number(point.timestamp), chartRange.value)}%`,
+    top: `${getYPercent(value, axisMaxValue.value)}%`,
     backgroundColor: series.color,
   };
 };
 
 const formatPointVal = (val: number | string | undefined, s: ChartSeriesDef): string => {
   const num = Number(val ?? 0);
-  const text = s.decimals !== undefined ? num.toFixed(s.decimals) : String(num);
+  const safeNum = Number.isFinite(num) ? num : 0;
+  const text = s.decimals !== undefined ? safeNum.toFixed(s.decimals) : String(safeNum);
   return s.unit ? `${text} ${s.unit}` : text;
 };
 
@@ -359,12 +392,12 @@ function updateHoverFromClientX(clientX: number): void {
   const element = plotMainRef.value;
   if (!element) return;
   const rect = element.getBoundingClientRect();
-  hoveredIndex.value = resolveHoverIndex(
+  hoveredIndex.value = resolveNearestPointIndex(
     clientX,
     rect.left,
     rect.width,
-    props.maxPoints,
-    props.points.length
+    props.points,
+    chartRange.value
   );
 }
 
@@ -399,7 +432,8 @@ function handleBlur(): void {
 function handleKeydown(event: KeyboardEvent): void {
   const count = props.points.length;
   if (count === 0) return;
-  let next = hoveredIndex.value;
+  let next =
+    hoveredIndex.value === null ? null : Math.min(hoveredIndex.value, count - 1);
   switch (event.key) {
     case 'ArrowLeft':
       next = next === null ? count - 1 : Math.max(0, next - 1);
@@ -422,11 +456,21 @@ function handleKeydown(event: KeyboardEvent): void {
   event.preventDefault();
   hoveredIndex.value = next;
 }
+
+watch(
+  () => props.points.length,
+  (count) => {
+    if (hoveredIndex.value !== null && hoveredIndex.value >= count) {
+      hoveredIndex.value = count > 0 ? count - 1 : null;
+    }
+  }
+);
 </script>
 
 <style scoped>
 .trend-card {
   height: 100%;
+  background: var(--color-bg-elevated);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-xl);
   box-shadow: var(--shadow-card);
@@ -486,7 +530,8 @@ function handleKeydown(event: KeyboardEvent): void {
 }
 
 .legend-value {
-  color: var(--color-text-muted);
+  font-weight: 500;
+  color: var(--color-text-secondary);
   font-variant-numeric: tabular-nums;
 }
 
@@ -496,33 +541,35 @@ function handleKeydown(event: KeyboardEvent): void {
 }
 
 .trend-container {
-  position: relative;
   display: flex;
   align-items: stretch;
   justify-content: center;
-  height: 180px;
+  min-height: 200px;
 }
 
-.plot-layout {
+.chart-shell {
   display: flex;
-  align-items: stretch;
-  gap: var(--space-2);
+  flex-direction: column;
   width: 100%;
-  height: 180px;
+}
+
+.chart-grid {
+  display: grid;
+  grid-template-columns: 56px minmax(0, 1fr);
+  gap: var(--space-2);
+  height: 200px;
 }
 
 .chart-axis {
   position: relative;
-  flex: none;
-  width: 64px;
-  height: 180px;
+  min-width: 0;
 }
 
-.axis-ticks {
+.axis-track {
   position: absolute;
-  top: 10px;
+  top: 5.5556%;
   right: 0;
-  bottom: 10px;
+  bottom: 5.5556%;
   left: 0;
 }
 
@@ -534,12 +581,8 @@ function handleKeydown(event: KeyboardEvent): void {
   color: var(--color-text-muted);
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
+  opacity: 0.85;
   transform: translateY(-50%);
-}
-
-.chart-axis-right .axis-tick {
-  right: auto;
-  left: 0;
 }
 
 .axis-tick.is-top {
@@ -548,9 +591,8 @@ function handleKeydown(event: KeyboardEvent): void {
 
 .plot-main {
   position: relative;
-  flex: 1;
   min-width: 0;
-  height: 180px;
+  height: 100%;
   border-radius: var(--radius-sm);
   outline: none;
   touch-action: pan-y;
@@ -597,11 +639,32 @@ function handleKeydown(event: KeyboardEvent): void {
   z-index: 5;
   width: 10px;
   height: 10px;
-  border: 2px solid var(--color-bg-container);
+  border: 2px solid var(--color-bg-elevated);
   border-radius: 50%;
   box-shadow: var(--shadow-xs);
   pointer-events: none;
   transform: translate(-50%, -50%);
+}
+
+.hover-dot.single-dot {
+  width: 11px;
+  height: 11px;
+  box-shadow: 0 0 0 4px var(--color-primary-soft);
+}
+
+.collecting-badge {
+  position: absolute;
+  top: var(--space-1);
+  right: var(--space-1);
+  z-index: 4;
+  padding: 2px 8px;
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--color-text-tertiary);
+  pointer-events: none;
+  background: var(--color-bg-container);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-pill);
 }
 
 .chart-tooltip {
@@ -634,84 +697,110 @@ function handleKeydown(event: KeyboardEvent): void {
   margin-top: 2px;
 }
 
+.chart-footer {
+  display: grid;
+  grid-template-columns: 56px minmax(0, 1fr);
+  gap: var(--space-2);
+  margin-top: var(--space-2);
+  padding-top: var(--space-2);
+  border-top: 1px solid var(--color-border);
+}
+
+.time-track {
+  display: flex;
+  justify-content: space-between;
+  margin: 0 1%;
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
 .chart-placeholder {
   position: relative;
   display: flex;
   align-items: center;
   justify-content: center;
   width: 100%;
-  height: 180px;
+  height: 200px;
   overflow: hidden;
   background: var(--color-bg-subtle);
-  border: 1px dashed var(--color-border-strong);
+  border: 1px dashed var(--color-border);
   border-radius: var(--radius-md);
 }
 
-.placeholder-grid {
+.placeholder-bars {
   position: absolute;
-  inset: 0;
-  background-image:
-    linear-gradient(var(--color-border) 1px, transparent 1px),
-    linear-gradient(90deg, var(--color-border) 1px, transparent 1px);
-  background-size: 100% 45px, 12.5% 100%;
-  opacity: 0.7;
+  inset: 20px 24px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  opacity: 0.6;
 }
 
-.placeholder-content {
+.placeholder-bar {
+  height: 1px;
+  background: var(--color-border-strong);
+  border-radius: 1px;
+}
+
+.placeholder-bar.bar-1 {
+  width: 100%;
+}
+
+.placeholder-bar.bar-2 {
+  width: 86%;
+}
+
+.placeholder-bar.bar-3 {
+  width: 70%;
+}
+
+.placeholder-bar.bar-4 {
+  width: 54%;
+}
+
+.placeholder-caption {
   position: relative;
   z-index: 1;
   display: flex;
-  flex-direction: column;
   align-items: center;
-  gap: var(--space-1);
-  padding: var(--space-3) var(--space-4);
-  text-align: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
   background: var(--color-bg-container);
   border: 1px solid var(--color-border);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-sm);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-xs);
 }
 
 .placeholder-icon {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 32px;
-  height: 32px;
-  font-size: 18px;
+  flex: none;
+  font-size: 16px;
   color: var(--color-primary);
-  background: var(--color-primary-soft);
-  border-radius: var(--radius-md);
+}
+
+.placeholder-text {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
 }
 
 .placeholder-title {
-  font-size: var(--font-size-sm);
+  font-size: var(--font-size-xs);
   font-weight: 500;
+  line-height: 16px;
   color: var(--color-text-secondary);
 }
 
 .placeholder-subtitle {
-  font-size: var(--font-size-xs);
+  font-size: 11px;
+  line-height: 15px;
   color: var(--color-text-muted);
-}
-
-.chart-footer {
-  margin-top: var(--space-2);
-  padding-top: var(--space-2);
-  border-top: 1px solid var(--color-border);
-}
-
-.time-labels {
-  display: flex;
-  justify-content: space-between;
-  font-size: var(--font-size-xs);
-  color: var(--color-text-muted);
-  font-variant-numeric: tabular-nums;
 }
 
 @media (max-width: 768px) {
-  .chart-axis {
-    width: 48px;
+  .chart-grid,
+  .chart-footer {
+    grid-template-columns: 44px minmax(0, 1fr);
   }
 
   .axis-tick {

@@ -1,17 +1,15 @@
-/** 趋势图几何计算纯函数：坐标映射、折线/面积路径与指针索引解析。 */
+/** 时间窗趋势图几何计算纯函数：按真实时间戳映射横坐标、构建曲线并解析最近采样点。 */
 
 export const CHART_VIEW_WIDTH = 1000;
 export const CHART_VIEW_HEIGHT = 180;
 export const CHART_PADDING = 10;
 
-/** 趋势图采样点数据。 */
+/** 趋势图采样点数据，需携带毫秒时间戳字段。 */
 export type TrendPoint = Record<string, number | string>;
 
 /** 趋势图序列几何配置子集。 */
 export interface TrendSeriesShape {
   key: string;
-  minMax: number;
-  maxScale?: number;
 }
 
 export interface TrendSeriesPaths {
@@ -19,15 +17,32 @@ export interface TrendSeriesPaths {
   area: string;
 }
 
-/** 计算绘图区横轴区间数（防御 maxPoints <= 1 导致除零）。 */
-export function getIntervalCount(maxPoints: number): number {
-  return Math.max(1, maxPoints - 1);
+/** 时间窗横轴范围（毫秒）。 */
+export interface TrendWindowRange {
+  startMs: number;
+  endMs: number;
 }
 
-/** 将采样点索引映射到 SVG 横坐标。 */
-export function getPointX(index: number, maxPoints: number): number {
-  const intervalCount = getIntervalCount(maxPoints);
-  return CHART_PADDING + (index * (CHART_VIEW_WIDTH - CHART_PADDING * 2)) / intervalCount;
+/** 根据锚点时间与窗口时长计算横轴起止范围，非法入参回退安全值避免除零。 */
+export function getWindowRange(anchorMs: number, windowMs: number): TrendWindowRange {
+  const safeSpan = Number.isFinite(windowMs) && windowMs > 0 ? windowMs : 1;
+  const safeAnchor = Number.isFinite(anchorMs) ? anchorMs : 0;
+  return { startMs: safeAnchor - safeSpan, endMs: safeAnchor };
+}
+
+/** 将时间戳映射到 SVG 横坐标；窗口外时间戳钳制在绘图区左右边界。 */
+export function getTimeX(timestampMs: number, range: TrendWindowRange): number {
+  const span = range.endMs - range.startMs;
+  if (!Number.isFinite(timestampMs) || !Number.isFinite(span) || span <= 0) {
+    return CHART_VIEW_WIDTH - CHART_PADDING;
+  }
+  const ratio = Math.min(1, Math.max(0, (timestampMs - range.startMs) / span));
+  return CHART_PADDING + ratio * (CHART_VIEW_WIDTH - CHART_PADDING * 2);
+}
+
+/** 将时间戳映射为绘图区容器百分比横坐标。 */
+export function getXPercent(timestampMs: number, range: TrendWindowRange): number {
+  return (getTimeX(timestampMs, range) / CHART_VIEW_WIDTH) * 100;
 }
 
 /** 将指标数值映射到 SVG 纵坐标（非法/非正最大值回退安全值）。 */
@@ -40,23 +55,9 @@ export function getPointY(value: number, maxValue: number): number {
   );
 }
 
-/** 计算每个序列的绘图区最大值（保留最小刻度与放大系数）。 */
-export function computeMaxValues(
-  points: TrendPoint[],
-  series: TrendSeriesShape[]
-): Record<string, number> {
-  const result: Record<string, number> = {};
-  for (const item of series) {
-    let rawMax = item.minMax;
-    for (const point of points) {
-      const value = Number(point[item.key] ?? 0);
-      if (Number.isFinite(value) && value > rawMax) {
-        rawMax = value;
-      }
-    }
-    result[item.key] = item.maxScale ? rawMax * item.maxScale : rawMax;
-  }
-  return result;
+/** 将指标值映射为容器百分比纵坐标。 */
+export function getYPercent(value: number, maxValue: number): number {
+  return (getPointY(value, maxValue) / CHART_VIEW_HEIGHT) * 100;
 }
 
 function roundCoordinate(value: number): number {
@@ -93,62 +94,80 @@ export function buildSmoothLinePath(points: Array<{ x: number; y: number }>): st
   return path;
 }
 
-/** 构建所有序列的折线与面积路径。 */
+/**
+ * 构建与时间窗对应的折线与面积路径。
+ *
+ * 横坐标由采样点的毫秒时间戳与窗口范围决定，最新采样点固定在右端，
+ * 窗口尚未积累满时左侧自然留白；非有限时间戳与不足两点的序列返回空路径。
+ */
 export function buildTrendPaths(
   points: TrendPoint[],
   series: TrendSeriesShape[],
-  maxValues: Record<string, number>,
-  maxPoints: number
+  axisMax: number,
+  range: TrendWindowRange,
+  timestampKey = 'timestamp'
 ): Record<string, TrendSeriesPaths> {
   const result: Record<string, TrendSeriesPaths> = {};
   for (const item of series) {
-    if (points.length < 2) {
+    const coordinates: Array<{ x: number; y: number }> = [];
+    for (const point of points) {
+      const timestamp = Number(point[timestampKey]);
+      const value = Number(point[item.key] ?? 0);
+      if (!Number.isFinite(timestamp) || timestamp <= 0 || !Number.isFinite(value)) {
+        continue;
+      }
+      coordinates.push({ x: getTimeX(timestamp, range), y: getPointY(value, axisMax) });
+    }
+    if (coordinates.length < 2) {
       result[item.key] = { line: '', area: '' };
       continue;
     }
-    const spaces = points.map((point, index) => ({
-      x: getPointX(index, maxPoints),
-      y: getPointY(Number(point[item.key] ?? 0), maxValues[item.key] ?? item.minMax),
-    }));
-    const linePath = buildSmoothLinePath(spaces);
-    const lastIndex = spaces.length - 1;
+    const linePath = buildSmoothLinePath(coordinates);
+    const first = coordinates[0];
+    const last = coordinates[coordinates.length - 1];
     const baseline = CHART_VIEW_HEIGHT - CHART_PADDING;
-    const areaPath = `${linePath} L ${spaces[lastIndex].x} ${baseline} L ${spaces[0].x} ${baseline} Z`;
+    const areaPath = `${linePath} L ${roundCoordinate(last.x)} ${baseline} L ${roundCoordinate(first.x)} ${baseline} Z`;
     result[item.key] = { line: linePath, area: areaPath };
   }
   return result;
 }
 
 /**
- * 根据指针在绘图区内的水平位置解析最近采样点索引。
+ * 根据指针水平位置解析时间窗内最近的采样点索引。
  *
- * 指针事件挂载在 HTML 容器而非拉伸后的 SVG 上，避免 preserveAspectRatio="none"
- * 造成的坐标换算与标记变形。
+ * 按真实时间轴换算目标时刻，而非按数组下标均分，保证采样稀疏或窗口未满时悬停准确。
  */
-export function resolveHoverIndex(
+export function resolveNearestPointIndex(
   clientX: number,
   rectLeft: number,
   rectWidth: number,
-  maxPoints: number,
-  pointCount: number
+  points: TrendPoint[],
+  range: TrendWindowRange,
+  timestampKey = 'timestamp'
 ): number | null {
-  if (pointCount <= 0 || rectWidth <= 0) {
+  if (points.length === 0 || !Number.isFinite(rectWidth) || rectWidth <= 0) {
+    return null;
+  }
+  if (!Number.isFinite(clientX) || !Number.isFinite(rectLeft)) {
     return null;
   }
   const ratio = Math.min(1, Math.max(0, (clientX - rectLeft) / rectWidth));
   const plotX = ratio * CHART_VIEW_WIDTH;
-  const intervalCount = getIntervalCount(maxPoints);
   const usableWidth = CHART_VIEW_WIDTH - CHART_PADDING * 2;
-  const rawIndex = Math.round(((plotX - CHART_PADDING) / usableWidth) * intervalCount);
-  return Math.min(pointCount - 1, Math.max(0, rawIndex));
-}
-
-/** 将索引映射为容器百分比坐标，用于 HTML 悬停标记与提示框定位。 */
-export function getXPercent(index: number, maxPoints: number): number {
-  return (getPointX(index, maxPoints) / CHART_VIEW_WIDTH) * 100;
-}
-
-/** 将指标值映射为容器百分比纵坐标。 */
-export function getYPercent(value: number, maxValue: number): number {
-  return (getPointY(value, maxValue) / CHART_VIEW_HEIGHT) * 100;
+  const timeRatio = Math.min(1, Math.max(0, (plotX - CHART_PADDING) / usableWidth));
+  const targetMs = range.startMs + timeRatio * (range.endMs - range.startMs);
+  let bestIndex = -1;
+  let bestDistance = Number.POSITIVE_INFINITY;
+  points.forEach((point, index) => {
+    const timestamp = Number(point[timestampKey]);
+    if (!Number.isFinite(timestamp)) {
+      return;
+    }
+    const distance = Math.abs(timestamp - targetMs);
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      bestIndex = index;
+    }
+  });
+  return bestIndex >= 0 ? bestIndex : null;
 }

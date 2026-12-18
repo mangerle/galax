@@ -1,49 +1,99 @@
 <template>
-  <div
-    class="stat-card"
-    :class="[`tone-${tone}`, `status-${status}`, { 'is-flat': flat }]"
-  >
-    <div v-if="icon" class="stat-icon" aria-hidden="true">
-      <component :is="icon" />
+  <div class="stat-card" :class="`status-${status}`">
+    <div class="stat-head">
+      <a-tooltip v-if="tooltip" :title="tooltip">
+        <span class="stat-label is-tooltip">{{ label }}</span>
+      </a-tooltip>
+      <span v-else class="stat-label">{{ label }}</span>
+      <span
+        v-if="status !== 'normal'"
+        class="stat-status"
+        :aria-label="status === 'danger' ? '告警' : '提醒'"
+      >
+        {{ status === 'danger' ? '告警' : '提醒' }}
+      </span>
     </div>
-    <div class="stat-content">
-      <div class="stat-label">{{ label }}</div>
-      <slot>
-        <div class="stat-value">
-          <span>{{ value ?? '-' }}</span>
-          <span v-if="unit" class="stat-unit">{{ unit }}</span>
+
+    <div class="stat-body" :class="{ 'is-side': secondarySide }">
+      <div class="stat-value">
+        <span class="stat-number">{{ value }}</span>
+        <span v-if="unit" class="stat-unit">{{ unit }}</span>
+      </div>
+
+      <div
+        v-if="secondarySide && secondary.length > 0"
+        class="stat-details"
+      >
+        <div
+          v-for="item in secondary"
+          :key="item.label"
+          class="detail-item"
+          :class="{ 'is-alert': item.alert }"
+        >
+          <span class="detail-label">{{ item.label }}</span>
+          <span class="detail-value">{{ item.value }}</span>
         </div>
-      </slot>
-      <div v-if="hint" class="stat-hint">{{ hint }}</div>
+      </div>
     </div>
+
+    <div v-if="!secondarySide && secondary.length > 0" class="stat-secondary">
+      <span
+        v-for="item in secondary"
+        :key="item.label"
+        class="secondary-item"
+        :class="{ 'is-alert': item.alert }"
+      >
+        <span class="secondary-label">{{ item.label }}</span>
+        <span class="secondary-value">{{ item.value }}</span>
+      </span>
+    </div>
+
+    <MiniSparkline
+      v-if="sparklineValues.length > 0"
+      class="stat-sparkline"
+      :values="sparklineValues"
+      :color="sparklineColor"
+      :label="sparklineLabel || label"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
-import type { Component } from 'vue';
+import MiniSparkline from './MiniSparkline.vue';
 
-/** 指标卡图标色系。 */
-export type StatTone = 'primary' | 'success' | 'warning' | 'danger' | 'violet' | 'neutral';
-
-/** 指标健康状态：用于阈值告警高亮。 */
+/** 指标卡状态：用于阈值高亮与状态标记。 */
 export type StatStatus = 'normal' | 'warning' | 'danger';
+
+/** 指标卡次级信息项。 */
+export interface StatSecondaryItem {
+  label: string;
+  value: string;
+  alert?: boolean;
+}
 
 withDefaults(
   defineProps<{
     label: string;
-    value?: string | number;
+    value: string | number;
     unit?: string;
-    icon?: Component;
-    tone?: StatTone;
-    hint?: string;
+    tooltip?: string;
     status?: StatStatus;
-    /** 嵌入统一面板时使用无边框、无阴影的平铺样式 */
-    flat?: boolean;
+    secondary?: StatSecondaryItem[];
+    /** 次级信息显示在主数值右侧并放大字号，用于充分利用横向空白 */
+    secondarySide?: boolean;
+    sparklineValues?: number[];
+    sparklineColor?: string;
+    sparklineLabel?: string;
   }>(),
   {
-    tone: 'neutral',
+    unit: '',
+    tooltip: '',
     status: 'normal',
-    flat: false,
+    secondary: () => [],
+    secondarySide: false,
+    sparklineValues: () => [],
+    sparklineColor: 'var(--color-primary)',
+    sparklineLabel: '',
   }
 );
 </script>
@@ -51,132 +101,165 @@ withDefaults(
 <style scoped>
 .stat-card {
   display: flex;
-  align-items: flex-start;
-  gap: var(--space-4);
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
   height: 100%;
-  min-height: 88px;
-  padding: var(--space-4) var(--space-5);
-  background: var(--color-bg-container);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-xl);
-  box-shadow: var(--shadow-card);
-  transition: border-color var(--transition-base), box-shadow var(--transition-base);
 }
 
-.stat-card:not(.is-flat):hover {
-  border-color: var(--color-border-strong);
-  box-shadow: var(--shadow-card-hover);
-}
-
-.stat-card.status-warning {
-  border-color: var(--color-warning-border);
-}
-
-.stat-card.status-danger {
-  border-color: var(--color-danger-border);
-}
-
-.stat-card.is-flat {
-  height: auto;
-  min-height: 0;
-  padding: 0;
-  background: transparent;
-  border: none;
-  border-radius: 0;
-  box-shadow: none;
-}
-
-.stat-icon {
+.stat-head {
   display: flex;
   align-items: center;
-  justify-content: center;
-  flex-shrink: 0;
-  width: 40px;
-  height: 40px;
-  font-size: 20px;
-  border-radius: var(--radius-lg);
-}
-
-.stat-content {
-  display: flex;
-  flex-direction: column;
-  flex: 1;
+  gap: var(--space-2);
   min-width: 0;
 }
 
 .stat-label {
-  margin-bottom: var(--space-1);
+  flex: 1 1 auto;
+  width: fit-content;
+  min-width: 0;
+  overflow: hidden;
   font-size: var(--font-size-sm);
-  color: var(--color-text-tertiary);
+  color: var(--color-text-secondary);
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
-.stat-value {
-  display: inline-flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: var(--space-1);
-  font-size: var(--font-size-3xl);
-  font-weight: 600;
-  line-height: 1.25;
-  color: var(--color-text-heading);
-  font-variant-numeric: tabular-nums;
+.stat-label.is-tooltip {
+  cursor: help;
+  border-bottom: 1px dashed var(--color-border-strong);
 }
 
-.status-warning .stat-value {
-  color: var(--color-warning-text);
-}
-
-.status-danger .stat-value {
-  color: var(--color-danger-text);
-}
-
-.stat-unit {
-  font-size: var(--font-size-sm);
-  font-weight: 500;
-  color: var(--color-text-muted);
-}
-
-.stat-hint {
-  margin-top: var(--space-1);
+.stat-status {
+  flex: none;
+  padding: 0 6px;
   font-size: var(--font-size-xs);
-  color: var(--color-text-muted);
+  line-height: 18px;
+  color: var(--color-text-secondary);
+  background: var(--color-bg-muted);
+  border-radius: var(--radius-pill);
 }
 
-.status-warning .stat-hint {
-  color: var(--color-warning-text);
-}
-
-.status-danger .stat-hint {
-  color: var(--color-danger-text);
-}
-
-.tone-primary .stat-icon {
-  color: var(--color-primary);
-  background: var(--color-primary-soft);
-}
-
-.tone-success .stat-icon {
-  color: var(--color-success-text);
-  background: var(--color-success-soft);
-}
-
-.tone-warning .stat-icon {
+.status-warning .stat-status {
   color: var(--color-warning-text);
   background: var(--color-warning-soft);
 }
 
-.tone-danger .stat-icon {
+.status-danger .stat-status {
   color: var(--color-danger-text);
   background: var(--color-danger-soft);
 }
 
-.tone-violet .stat-icon {
-  color: var(--color-violet-text);
-  background: var(--color-violet-soft);
+.stat-body {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
 }
 
-.tone-neutral .stat-icon {
+.stat-body.is-side {
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 4px var(--space-3);
+}
+
+.stat-value {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  margin-top: 2px;
+  font-variant-numeric: tabular-nums;
+}
+
+.stat-number {
+  font-size: 28px;
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--color-text-heading);
+}
+
+.stat-unit {
+  font-size: var(--font-size-base);
+  color: var(--color-text-muted);
+}
+
+.status-warning .stat-number {
+  color: var(--color-warning-text);
+}
+
+.status-danger .stat-number {
+  color: var(--color-danger-text);
+}
+
+.stat-details {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px var(--space-4);
+  margin-left: auto;
+}
+
+.detail-item {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+  text-align: right;
+}
+
+.detail-label {
+  font-size: var(--font-size-xs);
+  color: var(--color-text-muted);
+  white-space: nowrap;
+}
+
+.detail-value {
+  font-size: var(--font-size-xl);
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--color-text-heading);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.detail-item.is-alert .detail-value {
+  color: var(--color-danger-text);
+}
+
+.stat-secondary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px var(--space-3);
+  margin-top: 2px;
+}
+
+.secondary-item {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.secondary-label {
+  color: var(--color-text-muted);
+  white-space: nowrap;
+}
+
+.secondary-value {
+  font-weight: 500;
   color: var(--color-text-secondary);
-  background: var(--color-bg-muted);
+  white-space: nowrap;
+}
+
+.secondary-item.is-alert .secondary-value {
+  color: var(--color-danger-text);
+}
+
+.stat-sparkline {
+  width: 100%;
+  margin-top: var(--space-2);
 }
 </style>

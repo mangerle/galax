@@ -23,6 +23,12 @@ pub struct SystemMetrics {
     pub cpu_seconds_total: f64,
     pub memory_resident_bytes: u64,
     pub memory_virtual_bytes: u64,
+    /// 网关宿主机总物理内存（字节），用于计算进程内存占系统比例；旧版本节点缺省为 0。
+    #[serde(default)]
+    pub system_memory_total_bytes: u64,
+    /// 网关宿主机可用逻辑 CPU 核数，用于将进程 CPU 占用折算为整机占比；旧版本节点缺省为 0。
+    #[serde(default)]
+    pub cpu_cores: u64,
     pub open_fds: u64,
     pub max_fds: u64,
 }
