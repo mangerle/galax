@@ -134,7 +134,11 @@ impl ActiveHealthTracker {
         } else {
             Some(&current.backends)
         };
-        let old_maps = Some((&current.health_map, &current.endpoints));
+        let old_maps = if rebuilt_hc {
+            None
+        } else {
+            Some((&current.health_map, &current.endpoints))
+        };
         let maps = build_initial_maps(nodes, hc_cfg.is_tls, old_maps, prev_backends);
         self.state.store(Arc::new(ActiveHealthState {
             config: hc_cfg,
@@ -158,10 +162,9 @@ impl ActiveHealthTracker {
                     .find_map(|n| n.instance.sni_host.as_deref());
                 let hc_runtime =
                     HealthCheckRuntimeConfig::from_config(Some(cfg), service_name, fallback_sni);
-                let current = self.state.load();
-                let old_maps = Some((&current.health_map, &current.endpoints));
-                let maps = build_initial_maps(all_nodes, hc_runtime.is_tls, old_maps, None);
-                drop(current);
+                // 配置热更新必须创建全新的 HealthState，不能复用旧配置的健康状态对象：
+                // 旧配置在途探针仍持有旧 Arc，完成后只会写入旧对象，不会污染新配置状态。
+                let maps = build_initial_maps(all_nodes, hc_runtime.is_tls, None, None);
                 *self.last_check_at.lock() = None;
                 self.state.store(Arc::new(ActiveHealthState {
                     config: hc_runtime,
@@ -598,5 +601,49 @@ mod tests {
             .cloned()
             .expect("新端点应建立独立状态");
         assert!(fresh.ready(), "端点变化必须重置继承的主动健康状态");
+    }
+
+    #[test]
+    fn test_reconfigure_uses_fresh_health_state_isolated_from_inflight_probes() {
+        let cfg = HealthCheckConfig {
+            check_type: HealthCheckType::Tcp,
+            path: "/health".to_string(),
+            interval_secs: 10,
+            timeout_ms: 100,
+            consecutive_success: 2,
+            consecutive_failure: 2,
+            parallel: false,
+        };
+        let nodes = vec![test_node("a")];
+        let tracker = ActiveHealthTracker::new("svc", &nodes, Some(&cfg));
+        let old_state = tracker
+            .state
+            .load_full()
+            .health_map
+            .get("a")
+            .cloned()
+            .expect("启用时应存在健康状态");
+
+        let updated = HealthCheckConfig {
+            interval_secs: 30,
+            ..cfg
+        };
+        tracker.reconfigure("svc", &nodes, Some(&updated));
+        let new_state = tracker
+            .state
+            .load_full()
+            .health_map
+            .get("a")
+            .cloned()
+            .expect("热更新后应存在新健康状态");
+        assert!(
+            !Arc::ptr_eq(&old_state, &new_state),
+            "配置热更新必须创建独立 HealthState，隔离旧配置在途探针结果"
+        );
+        assert!(old_state.observe_health(false, 2));
+        assert!(
+            new_state.ready(),
+            "旧 HealthState 状态变化不得影响新配置健康状态"
+        );
     }
 }
