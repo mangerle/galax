@@ -9,6 +9,52 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use tokio::sync::watch;
 
+/// 初始化期间订阅条目的 RAII 清理守卫。
+///
+/// 初始化被调用方超时/取消导致 Future 在中途 drop 时不会执行后续显式清理分支，
+/// 守卫自动取消条目、终止聚合任务并异步退订已建立的子源订阅，防止协程与订阅泄漏。
+struct PendingEntryGuard {
+    entry: Arc<ServiceWatchEntry>,
+    applicable: Vec<Arc<dyn DiscoveryClient>>,
+    service_name: String,
+    committed: bool,
+}
+
+impl PendingEntryGuard {
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for PendingEntryGuard {
+    fn drop(&mut self) {
+        if self.committed {
+            return;
+        }
+        self.entry.cancelled.store(true, Ordering::Release);
+        self.entry.abort_aggregator();
+        let applicable = std::mem::take(&mut self.applicable);
+        if applicable.is_empty() {
+            return;
+        }
+        let service_name = self.service_name.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                for child in applicable {
+                    if let Err(error) = child.unwatch_service(&service_name).await {
+                        log::debug!(
+                            "取消初始化后的子源退订失败 [service={}, child={}]: {:?}",
+                            service_name,
+                            child.client_id(),
+                            error
+                        );
+                    }
+                }
+            });
+        }
+    }
+}
+
 impl CompositeDiscoveryClient {
     /// 拒绝已停机复合客户端的后续数据面操作。
     fn ensure_active(&self) -> DiscoveryResult<()> {
@@ -176,6 +222,12 @@ impl DiscoveryClient for CompositeDiscoveryClient {
                             .collect(),
                     );
                     let entry = Arc::new(raw_entry);
+                    let init_guard = PendingEntryGuard {
+                        entry: Arc::clone(&entry),
+                        applicable: applicable.clone(),
+                        service_name: service_name.to_string(),
+                        committed: false,
+                    };
                     let agg_handle =
                         super::spawn_service_aggregator_task(super::AggregatorTaskParams {
                             clients_ref: self.clients.clone(),
@@ -212,6 +264,7 @@ impl DiscoveryClient for CompositeDiscoveryClient {
                     }
 
                     entry.publish();
+                    init_guard.commit();
                     Ok(entry)
                 })
                 .await
