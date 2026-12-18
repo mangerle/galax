@@ -1,6 +1,7 @@
 use super::*;
 use galax_model::{DiscoveryConfig, TimeoutConfig};
 use std::collections::HashMap;
+use std::fs;
 
 fn cfg_with_port(port: u16) -> GatewayConfig {
     GatewayConfig {
@@ -48,13 +49,31 @@ fn console_server_cfg() -> ConsoleServerConfig {
     }
 }
 
+fn secure_temp_key_path() -> String {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "galax-test-key-{}-{}.pem",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::write(&path, "test-key").expect("测试私钥文件应写入成功");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600))
+            .expect("测试私钥权限应设置成功");
+    }
+    path.to_string_lossy().into_owned()
+}
+
 fn cfg_with_tls_enabled() -> GatewayConfig {
     let existing = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
     let mut cfg = cfg_with_port(8000);
     cfg.tls.enabled = true;
     cfg.tls.port = 8443;
     cfg.tls.cert = existing.to_string();
-    cfg.tls.key = existing.to_string();
+    cfg.tls.key = secure_temp_key_path();
     cfg
 }
 
@@ -117,6 +136,21 @@ fn test_validate_rejects_no_listener() {
         "错误信息应提示至少启用一个监听端口,实际:{}",
         err
     );
+}
+
+#[test]
+fn test_validate_rejects_insecure_private_key_permissions() {
+    let mut cfg = cfg_with_tls_enabled();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let key = secure_temp_key_path();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o644))
+            .expect("测试私钥权限应设置成功");
+        cfg.tls.key = key;
+        let err = cfg.validate().expect_err("组可读私钥权限必须拒绝启动");
+        assert!(format!("{err:?}").contains("权限过于宽松"));
+    }
 }
 
 #[test]

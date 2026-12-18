@@ -5,7 +5,7 @@ use std::fs;
 use anyhow::Context;
 
 use super::super::models::GatewayConfig;
-use super::MIN_NODE_TOKEN_LEN;
+use super::{MIN_NODE_TOKEN_LEN, validate_private_key_permissions};
 
 impl GatewayConfig {
     /// 校验网关数据面启动配置语义。
@@ -76,6 +76,7 @@ impl GatewayConfig {
             .with_context(|| format!("tls.cert 文件不存在: {}", self.tls.cert))?;
         fs::metadata(&self.tls.key)
             .with_context(|| format!("tls.key 文件不存在: {}", self.tls.key))?;
+        validate_private_key_permissions(&self.tls.key, "tls.key")?;
         Ok(())
     }
 

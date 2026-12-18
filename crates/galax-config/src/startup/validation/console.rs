@@ -5,7 +5,7 @@ use std::path::Path;
 use base64::Engine;
 
 use super::super::models::{ConsoleAdminConfig, ConsoleServerConfig};
-use super::MIN_NODE_TOKEN_LEN;
+use super::{MIN_NODE_TOKEN_LEN, validate_private_key_permissions};
 
 impl ConsoleServerConfig {
     /// 校验独立管理端启动配置语义。
@@ -67,6 +67,7 @@ impl ConsoleAdminConfig {
                 if !Path::new(k).is_file() {
                     anyhow::bail!("console.tls_key 文件不存在: {k}");
                 }
+                validate_private_key_permissions(k, "console.tls_key")?;
             }
             (None, None) => {}
             (Some(_), None) => anyhow::bail!("console.tls_cert 已配置但 tls_key 缺失,须成对配置"),
