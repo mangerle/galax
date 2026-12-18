@@ -361,24 +361,31 @@ impl LoadBalancerRegistry {
         // 关键顺序：先 store 新策略快照，再遍历已有 cells 原位切换，
         // 确保并发冷路径懒加载不会读到旧策略。
         self.service_policies.store(Arc::new(new_policies));
-        let policies = self.service_policies.load();
+        let policies = self.service_policies.load_full();
+        // 先收集已就绪的 LB 句柄并释放 DashMap 分片读 Guard，再逐个执行可能涉及同步编译的
+        // reconfigure_policy，避免持分片锁编译阻塞同分片实例写入、GC 或其他策略切换。
+        let loaded: Vec<(String, Arc<ServiceLoadBalancer>)> = self
+            .inner
+            .cells
+            .iter()
+            .filter_map(|entry| match entry.value().get() {
+                Some(Ok((lb, _))) if !lb.is_watch_closed() => {
+                    Some((entry.key().clone(), lb.clone()))
+                }
+                _ => None,
+            })
+            .collect();
 
         let mut updated = 0usize;
-        for entry in self.inner.cells.iter() {
-            let svc = entry.key();
-            if let Some(Ok((lb, _))) = entry.value().get() {
-                if lb.is_watch_closed() {
-                    continue;
-                }
-                let target_policy = policies.get(svc).copied().unwrap_or(LbPolicy::RoundRobin);
-                if lb.reconfigure_policy(target_policy) {
-                    updated += 1;
-                    log::info!(
-                        "LB 策略原位热更新: 服务 [{}] 已切换为 {:?}",
-                        svc,
-                        target_policy
-                    );
-                }
+        for (svc, lb) in loaded {
+            let target_policy = policies.get(&svc).copied().unwrap_or(LbPolicy::RoundRobin);
+            if lb.reconfigure_policy(target_policy) {
+                updated += 1;
+                log::info!(
+                    "LB 策略原位热更新: 服务 [{}] 已切换为 {:?}",
+                    svc,
+                    target_policy
+                );
             }
         }
 
