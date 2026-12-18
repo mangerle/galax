@@ -126,7 +126,7 @@ impl McpControlPlane {
             .resources
             .metrics
             .mcp_requests
-            .with_label_values(&[&svc_label, &method_label, transport_label])
+            .with_label_values(&[svc_label, method_label, transport_label])
             .inc();
 
         match outcome {
@@ -291,12 +291,13 @@ impl McpControlPlane {
         let max_body_size: usize = 10 * 1024 * 1024; // 10MB 请求体防 DoS 熔断 (§3.12)
 
         // 前置检查 Content-Length：已知超限时直接 413 拒绝，无需开启 retry_buffering 或读取流
-        if let Some(content_len) = session
+        let content_length_hint = session
             .req_header()
             .headers
             .get(http::header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<usize>().ok())
+            .and_then(|s| s.trim().parse::<usize>().ok());
+        if let Some(content_len) = content_length_hint
             && content_len > max_body_size
         {
             Self::reject_payload_too_large(session, ctx).await?;
@@ -308,7 +309,13 @@ impl McpControlPlane {
         // 只能拿到 retry buffer 捕获的 body。不开则 Forward 路径上游收到
         // Content-Length: N 却 0 字节请求体,必现 504(见 forward_with_body_guard)。
         session.enable_retry_buffering();
-        let mut raw_body = Vec::new();
+        // 按已声明的 Content-Length 预分配但设置上限，避免恶意超大声明触发单请求巨量预分配。
+        const INITIAL_BODY_CAPACITY_LIMIT: usize = 64 * 1024;
+        let initial_capacity = content_length_hint
+            .unwrap_or(0)
+            .min(INITIAL_BODY_CAPACITY_LIMIT)
+            .min(max_body_size);
+        let mut raw_body = Vec::with_capacity(initial_capacity);
         let mut request_reservation =
             galax_mcp::McpMemoryReservation::new(gateway.resources.mcp_request_budget.clone());
 
@@ -333,7 +340,8 @@ impl McpControlPlane {
         let mut filtered_body = Some(bytes::Bytes::from(raw_body));
         crate::proxy::request_body::run_request_body_stage(session, &mut filtered_body, true, ctx)
             .await?;
-        let raw_body = filtered_body.map(|body| body.to_vec()).unwrap_or_default();
+        // 直接保留 Bytes 所有权，避免再次整段复制；解析阶段仅借用切片。
+        let raw_body = filtered_body.unwrap_or_default();
         if raw_body.len() > max_body_size {
             Self::reject_payload_too_large(session, ctx).await?;
             return Ok(None);

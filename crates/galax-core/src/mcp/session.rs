@@ -31,10 +31,7 @@ impl SseSessionGuard {
         metrics: Arc<GatewayMetrics>,
     ) -> Self {
         if !reused {
-            metrics
-                .mcp_active_sessions
-                .with_label_values(&["sse"])
-                .inc();
+            metrics.mcp_active_sessions_sse.inc();
         }
         Self {
             session_registry,
@@ -54,10 +51,7 @@ impl Drop for SseSessionGuard {
             .session_registry
             .remove_if_generation(&self.session_id, self.generation)
         {
-            self.metrics
-                .mcp_active_sessions
-                .with_label_values(&["sse"])
-                .dec();
+            self.metrics.mcp_active_sessions_sse.dec();
         }
         // debug 而非 info:高并发 SSE 场景下每会话断连一条 info 会刷屏
         log::debug!(

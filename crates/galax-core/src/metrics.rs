@@ -10,7 +10,7 @@
 use std::sync::{Arc, OnceLock};
 
 use prometheus::{
-    Histogram, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Registry,
+    Histogram, HistogramVec, IntCounter, IntCounterVec, IntGauge, Registry,
     register_histogram_vec_with_registry, register_int_counter_vec_with_registry,
     register_int_counter_with_registry, register_int_gauge_vec_with_registry,
     register_int_gauge_with_registry,
@@ -53,8 +53,8 @@ pub(crate) struct GatewayMetrics {
     pub(crate) mcp_tool_calls: IntCounterVec,
     /// MCP 工具调用耗时。
     pub(crate) mcp_tool_call_duration: HistogramVec,
-    /// 当前活跃 SSE 会话数。
-    pub(crate) mcp_active_sessions: IntGaugeVec,
+    /// 预绑定 `transport="sse"` 标签的活跃 SSE 会话 Gauge，避免建连/断连路径重复查标签表。
+    pub(crate) mcp_active_sessions_sse: IntGauge,
     /// SSE 事件丢弃累计数。
     pub(crate) mcp_sse_dropped: IntCounter,
 }
@@ -145,12 +145,14 @@ impl GatewayMetrics {
             ],
             &registry
         )?;
-        let mcp_active_sessions = register_int_gauge_vec_with_registry!(
+        let mcp_active_sessions_vec = register_int_gauge_vec_with_registry!(
             "galax_mcp_active_sessions",
             "当前活跃 SSE 会话数",
             &["transport"],
             &registry
         )?;
+        let mcp_active_sessions_sse = mcp_active_sessions_vec.with_label_values(&["sse"]);
+        drop(mcp_active_sessions_vec);
         let mcp_sse_dropped = register_int_counter_with_registry!(
             "galax_mcp_sse_dropped_total",
             "SSE 通道积压/关闭导致被丢弃的事件累计数",
@@ -174,7 +176,7 @@ impl GatewayMetrics {
             mcp_requests,
             mcp_tool_calls,
             mcp_tool_call_duration,
-            mcp_active_sessions,
+            mcp_active_sessions_sse,
             mcp_sse_dropped,
         })
     }

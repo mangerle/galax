@@ -9,7 +9,7 @@ use dashmap::DashMap;
 use parking_lot::Mutex;
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::Notify;
 
 use crate::budget::{McpMemoryBudget, McpMemoryReservation};
@@ -146,6 +146,10 @@ struct SessionQueue {
     notify: Notify,
     /// 当前会话独立字节预算（复用 `McpMemoryBudget`，消除重复 CAS 代码）。
     session_budget: McpMemoryBudget,
+    /// 关闭状态的无锁快照，供投递前快速拒绝避免无谓序列化与预算预留。
+    closed: AtomicBool,
+    /// 队列长度的无锁快照，供投递前快速判断满队列（最终一致性校验仍在互斥锁内完成）。
+    queued: AtomicUsize,
 }
 
 impl SessionQueue {
@@ -159,6 +163,8 @@ impl SessionQueue {
             }),
             notify: Notify::new(),
             session_budget: McpMemoryBudget::new(MAX_SSE_SESSION_QUEUE_BYTES),
+            closed: AtomicBool::new(false),
+            queued: AtomicUsize::new(0),
         }
     }
 
@@ -166,9 +172,10 @@ impl SessionQueue {
         self.service_name.as_deref() == expected
     }
 
+    /// 无锁预检查队列是否已关闭或已满，避免每次投递先获取互斥锁。
     fn is_closed_or_full(&self) -> bool {
-        let state = self.state.lock();
-        state.closed || state.queue.len() >= MAX_SSE_SESSION_QUEUE_LEN
+        self.closed.load(Ordering::Acquire)
+            || self.queued.load(Ordering::Relaxed) >= MAX_SSE_SESSION_QUEUE_LEN
     }
 
     fn try_push(&self, event: SseEvent) -> Result<(), &'static str> {
@@ -180,6 +187,7 @@ impl SessionQueue {
             return Err("full");
         }
         state.queue.push_back(event);
+        self.queued.store(state.queue.len(), Ordering::Relaxed);
         drop(state);
         self.notify.notify_one();
         Ok(())
@@ -189,6 +197,8 @@ impl SessionQueue {
         let mut state = self.state.lock();
         state.closed = true;
         state.queue.clear();
+        self.queued.store(0, Ordering::Relaxed);
+        self.closed.store(true, Ordering::Release);
         drop(state);
         self.notify.notify_waiters();
     }
@@ -211,6 +221,9 @@ impl SseReceiver {
                     return None;
                 }
                 if let Some(ev) = state.queue.pop_front() {
+                    self.queue
+                        .queued
+                        .store(state.queue.len(), Ordering::Relaxed);
                     return Some(ev);
                 }
             }
@@ -224,7 +237,11 @@ impl SseReceiver {
         if state.closed || state.generation != self.generation {
             return Err(());
         }
-        state.queue.pop_front().ok_or(())
+        let event = state.queue.pop_front().ok_or(())?;
+        self.queue
+            .queued
+            .store(state.queue.len(), Ordering::Relaxed);
+        Ok(event)
     }
 }
 
@@ -294,7 +311,7 @@ impl SessionRegistry {
     pub fn contains_for_service(&self, session_id: &str, service_name: Option<&str>) -> bool {
         self.sessions.get(session_id).is_some_and(|entry| {
             let queue = entry.value();
-            queue.matches_service(service_name) && !queue.state.lock().closed
+            queue.matches_service(service_name) && !queue.closed.load(Ordering::Acquire)
         })
     }
 

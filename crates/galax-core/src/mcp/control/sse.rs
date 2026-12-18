@@ -4,7 +4,7 @@ use super::{
 };
 use crate::ProxyCtx;
 use crate::mcp::SseSessionGuard;
-use crate::proxy::metrics_labels::record_request;
+use crate::proxy::metrics_labels::record_request_for_ctx;
 use crate::proxy::plugin_runner::run_local_response_filters;
 use bytes::Bytes;
 use galax_mcp::{SseEndpointMode, SseEvent};
@@ -124,7 +124,7 @@ impl McpControlPlane {
         // REQUESTS 计数,不补记则连接建立完全不可见——监控双重盲区)。
         // 重连复用不重复计数:同一会话断线重连不应被计为两笔新连接。
         if !reused {
-            record_request(&ctx.metrics, ctx.route_id(), "GET", 200);
+            record_request_for_ctx(ctx, "GET", 200);
         }
 
         let ping_interval = Duration::from_secs(15);

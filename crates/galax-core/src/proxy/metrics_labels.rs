@@ -67,17 +67,17 @@ pub(crate) fn metric_status_label(status: u16) -> &'static str {
     }
 }
 
-pub(crate) fn record_request(
-    metrics: &crate::metrics::GatewayMetrics,
-    route: &str,
-    method: &str,
-    status: u16,
-) {
-    let status_str = metric_status_label(status);
-    metrics
-        .requests
-        .with_label_values(&[route, metric_method_label(method), status_str])
-        .inc();
+/// 通过代理上下文的预绑定路由指标槽位记录请求计数，避免 MCP 控制面热路径
+/// 每请求执行 Prometheus 标签哈希查找与全局锁竞争。
+pub(crate) fn record_request_for_ctx(ctx: &crate::ProxyCtx, method: &str, status: u16) {
+    let route = ctx.route_id();
+    let metric_cache = ctx
+        .matched_entry
+        .as_ref()
+        .map_or(&ctx.metrics.unmatched_metrics, |entry| {
+            &entry.payload.metrics
+        });
+    metric_cache.record_request(&ctx.metrics, route, method, status);
 }
 
 #[cfg(test)]

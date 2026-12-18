@@ -110,15 +110,17 @@ impl RequestBuilder {
                     }
                     let value = value_to_str(val);
                     validate_path_parameter(&pm.name, &value)?;
-                    path_params.push((pm.name.as_str(), percent_encode(&value)));
+                    let mut encoded = String::with_capacity(value.len());
+                    append_percent_encoded(&mut encoded, &value);
+                    path_params.push((pm.name.as_str(), encoded));
                 }
                 ParamLocation::Query => {
                     if !query.is_empty() {
                         query.push('&');
                     }
-                    query.push_str(&percent_encode(&pm.name));
+                    append_percent_encoded(&mut query, &pm.name);
                     query.push('=');
-                    query.push_str(&percent_encode(&value_to_str(val)));
+                    append_percent_encoded(&mut query, &value_to_str(val));
                 }
                 ParamLocation::Header => {
                     let v = value_to_str(val);
@@ -270,24 +272,36 @@ fn validate_path_parameter(parameter: &str, raw_value: &str) -> Result<(), Reque
 /// 百分号编码的 hex 大写字符表,按字节值索引(高 4 位 / 低 4 位各查一次)。
 const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 
-/// RFC 3986 unreserved 字符集之外的字符做百分号编码。
-fn percent_encode(input: &str) -> String {
-    // 预分配上界:最坏情况下每个字节都需编码为 3 字符(%XX),
-    // 避免逐字节 format! 的重复堆分配
-    let mut out = String::with_capacity(input.len() * 3);
+/// 将 RFC 3986 unreserved 字符集之外的字节百分号编码后追加到目标缓冲。
+///
+/// 通过一次统计需编码字节数精确预留容量，避免统一按 3 倍上界分配造成常规参数内存浪费，
+/// 同时直接写入调用方缓冲，消除 query 拼接过程中的多个临时字符串分配。
+fn append_percent_encoded(out: &mut String, input: &str) {
+    let mut extra = 0usize;
     for b in input.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            _ => {
-                out.push('%');
-                out.push(HEX_UPPER[(b >> 4) as usize] as char);
-                out.push(HEX_UPPER[(b & 0x0F) as usize] as char);
-            }
+        if !is_unreserved_byte(b) {
+            extra = extra.saturating_add(2);
         }
     }
-    out
+    out.reserve(input.len().saturating_add(extra));
+    for b in input.bytes() {
+        if is_unreserved_byte(b) {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX_UPPER[(b >> 4) as usize] as char);
+            out.push(HEX_UPPER[(b & 0x0F) as usize] as char);
+        }
+    }
+}
+
+/// 判断字节是否属于 RFC 3986 unreserved 字符集。
+#[inline]
+fn is_unreserved_byte(b: u8) -> bool {
+    matches!(
+        b,
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~'
+    )
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@ mod jsonrpc;
 mod sse;
 
 use crate::ProxyCtx;
-use crate::proxy::metrics_labels::record_request;
+use crate::proxy::metrics_labels::record_request_for_ctx;
 use crate::proxy::short_circuit::respond_decorated_short_circuit;
 use galax_mcp::{McpGatewaySnapshot, McpRegistry, SessionRegistry};
 use galax_plugin::ShortCircuitHeaders;
@@ -24,21 +24,17 @@ pub(super) struct McpDispatchContext<'a> {
 
 /// MCP 指标 service 标签降基数:注册表中的服务 id 与聚合入口的固定标签
 /// ("aggregate")保留原名,其余(客户端伪造路径段)统一归并为 "unknown"。
-pub(super) fn metric_service_label(registry: &McpRegistry, name: &str) -> String {
+pub(super) fn metric_service_label<'a>(registry: &McpRegistry, name: &'a str) -> &'a str {
     if name == "aggregate" || registry.get(name).is_some() {
-        name.to_string()
+        name
     } else {
-        "unknown".to_string()
+        "unknown"
     }
 }
 
 /// MCP 指标 method 标签降基数:协议白名单内保留原名,未知方法归并为 "other"。
-pub(super) fn metric_method_label(method: &str) -> String {
-    if galax_mcp::protocol::is_known_method(method) {
-        method.to_string()
-    } else {
-        "other".to_string()
-    }
+pub(super) fn metric_method_label(method: &str) -> &'static str {
+    galax_mcp::protocol::known_method_label(method).unwrap_or("other")
 }
 
 /// 从 query 串解析 `?session_id=` 参数。
@@ -78,7 +74,7 @@ pub(super) async fn respond_mcp_short_circuit(
     ctx.plugin.mark_short_circuit(status, Some("MCP"), None);
     // 控制面请求在 request_filter 阶段短路,此时 method 未改写,直接取原始值
     let method = session.req_header().method.as_str();
-    record_request(&ctx.metrics, ctx.route_id(), method, status);
+    record_request_for_ctx(ctx, method, status);
     respond_decorated_short_circuit(session, ctx, status, body, headers.as_deref()).await?;
     Ok(true)
 }

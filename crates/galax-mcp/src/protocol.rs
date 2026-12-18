@@ -57,6 +57,15 @@ pub fn is_known_method(method_name: &str) -> bool {
     KNOWN_JSONRPC_METHODS.contains(&method_name)
 }
 
+/// 返回协议白名单方法的静态标签切片；未知方法返回 `None`，供指标标签零分配复用。
+#[inline]
+pub fn known_method_label(method_name: &str) -> Option<&'static str> {
+    KNOWN_JSONRPC_METHODS
+        .iter()
+        .copied()
+        .find(|candidate| *candidate == method_name)
+}
+
 /// 端点识别结果:由请求路径决定走哪个传输层处理器。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EndpointMatch {
