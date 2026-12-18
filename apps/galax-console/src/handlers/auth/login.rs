@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use axum::{
-    Extension, Json,
+    Extension,
     extract::{ConnectInfo, Query, State},
 };
 
@@ -20,7 +20,7 @@ use galax_common::SystemInfo;
 pub async fn login_handler(
     State(state): State<Arc<AppState>>,
     ConnectInfo(addr): ConnectInfo<std::net::SocketAddr>,
-    Json(payload): Json<LoginRequest>,
+    ApiJson(payload): ApiJson<LoginRequest>,
 ) -> ApiResult<LoginResponse> {
     // argon2 输入长度上限 72 字节:超长密码直接 400,不进入哈希/限流流程
     if payload.password.len() > 72 {

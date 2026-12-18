@@ -6,7 +6,7 @@
 use std::sync::Arc;
 
 use axum::{
-    Extension, Json,
+    Extension,
     extract::{Path, State},
 };
 
@@ -23,7 +23,7 @@ pub async fn list_users(State(state): State<Arc<AppState>>) -> ApiResult<Vec<Use
 /// 创建用户（201 Created + 标准 JSON 响应体）。
 pub async fn create_user(
     State(state): State<Arc<AppState>>,
-    Json(payload): Json<CreateUserRequest>,
+    ApiJson(payload): ApiJson<CreateUserRequest>,
 ) -> ApiCreated<()> {
     state
         .user_app()
@@ -36,7 +36,7 @@ pub async fn create_user(
 pub async fn update_user(
     State(state): State<Arc<AppState>>,
     Path(username): Path<String>,
-    Json(payload): Json<UpdateUserRequest>,
+    ApiJson(payload): ApiJson<UpdateUserRequest>,
 ) -> ApiResult<()> {
     state
         .user_app()
@@ -62,7 +62,7 @@ pub async fn delete_user(
 pub async fn change_own_password_handler(
     State(state): State<Arc<AppState>>,
     Extension(current): Extension<CurrentUser>,
-    Json(payload): Json<ChangeOwnPasswordRequest>,
+    ApiJson(payload): ApiJson<ChangeOwnPasswordRequest>,
 ) -> ApiResult<()> {
     state
         .user_app()

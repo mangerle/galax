@@ -1,8 +1,5 @@
 use super::common::*;
-use axum::{
-    Json,
-    extract::{Path as AxumPath, State},
-};
+use axum::extract::{Path as AxumPath, State};
 use std::sync::Arc;
 
 use crate::application::CertificateSummary;
@@ -36,7 +33,7 @@ pub async fn get_tls_certificates(
 /// 严格新建 TLS 证书（201 Created，重名返回 409 Conflict）。
 pub async fn create_tls_certificate(
     State(state): State<Arc<AppState>>,
-    Json(payload): Json<CertificateConfig>,
+    ApiJson(payload): ApiJson<CertificateConfig>,
 ) -> ApiCreated<()> {
     state.certificate_app().create(payload).await?;
     created_json(())
@@ -46,7 +43,7 @@ pub async fn create_tls_certificate(
 pub async fn update_tls_certificate(
     State(state): State<Arc<AppState>>,
     AxumPath(id): AxumPath<String>,
-    Json(payload): Json<CertificateConfig>,
+    ApiJson(payload): ApiJson<CertificateConfig>,
 ) -> ApiResult<()> {
     if payload.id != id {
         return Err(ApiError::bad_request(format!(

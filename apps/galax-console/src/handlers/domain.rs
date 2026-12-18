@@ -1,8 +1,5 @@
 use super::common::*;
-use axum::{
-    Json,
-    extract::{Path as AxumPath, State},
-};
+use axum::extract::{Path as AxumPath, State};
 use galax_model::DomainConfig;
 use std::sync::Arc;
 
@@ -21,7 +18,7 @@ pub async fn get_domains(State(state): State<Arc<AppState>>) -> ApiResult<Vec<Do
 /// 严格新建域名配置（201 Created，重名返回 409 Conflict）。
 pub async fn create_domain(
     State(state): State<Arc<AppState>>,
-    Json(payload): Json<DomainConfig>,
+    ApiJson(payload): ApiJson<DomainConfig>,
 ) -> ApiCreated<()> {
     state.domain_app().create(payload).await?;
     created_json(())
@@ -31,7 +28,7 @@ pub async fn create_domain(
 pub async fn update_domain(
     State(state): State<Arc<AppState>>,
     AxumPath(name): AxumPath<String>,
-    Json(payload): Json<DomainConfig>,
+    ApiJson(payload): ApiJson<DomainConfig>,
 ) -> ApiResult<()> {
     if !payload.host.eq_ignore_ascii_case(&name) {
         return Err(ApiError::bad_request(format!(

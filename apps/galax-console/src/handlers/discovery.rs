@@ -1,8 +1,5 @@
 use super::common::*;
-use axum::{
-    Json,
-    extract::{Path as AxumPath, Query, State},
-};
+use axum::extract::{Path as AxumPath, Query, State};
 use std::sync::Arc;
 
 use crate::application::DiscoverySourceSummary;
@@ -31,7 +28,7 @@ pub struct ToggleSourcePayload {
 pub async fn toggle_discovery_source(
     State(state): State<Arc<AppState>>,
     AxumPath(source_id): AxumPath<String>,
-    Json(payload): Json<ToggleSourcePayload>,
+    ApiJson(payload): ApiJson<ToggleSourcePayload>,
 ) -> ApiResult<()> {
     state
         .discovery_app()
@@ -43,7 +40,7 @@ pub async fn toggle_discovery_source(
 /// 新建服务发现源（201 Created），重复 ID 返回 409 Conflict。
 pub async fn create_discovery_source(
     State(state): State<Arc<AppState>>,
-    Json(payload): Json<DiscoveryConfig>,
+    ApiJson(payload): ApiJson<DiscoveryConfig>,
 ) -> ApiCreated<()> {
     state.discovery_app().create(payload).await?;
     created_json(())
@@ -53,7 +50,7 @@ pub async fn create_discovery_source(
 pub async fn update_discovery_source(
     State(state): State<Arc<AppState>>,
     AxumPath(source_id): AxumPath<String>,
-    Json(payload): Json<DiscoveryConfig>,
+    ApiJson(payload): ApiJson<DiscoveryConfig>,
 ) -> ApiResult<()> {
     state.discovery_app().update(&source_id, payload).await?;
     ok_json(())

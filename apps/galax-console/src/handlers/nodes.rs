@@ -1,4 +1,4 @@
-use axum::{Json, extract::State, http::HeaderMap};
+use axum::{extract::State, http::HeaderMap};
 use serde::Serialize;
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ use crate::server::AppState;
 pub async fn node_heartbeat_handler(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    Json(payload): Json<NodeHeartbeat>,
+    ApiJson(payload): ApiJson<NodeHeartbeat>,
 ) -> ApiResult<()> {
     let provided = headers
         .get(NODE_TOKEN_HEADER)

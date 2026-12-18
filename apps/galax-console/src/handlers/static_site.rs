@@ -1,8 +1,5 @@
 use super::common::*;
-use axum::{
-    Json,
-    extract::{Path as AxumPath, State},
-};
+use axum::extract::{Path as AxumPath, State};
 use galax_model::StaticSiteConfig;
 use std::sync::Arc;
 
@@ -33,7 +30,7 @@ pub async fn get_static_site_names(State(state): State<Arc<AppState>>) -> ApiRes
 /// 严格新建静态站点配置（201 Created，重复 ID 返回 409 Conflict）。
 pub async fn create_static_site(
     State(state): State<Arc<AppState>>,
-    Json(payload): Json<StaticSiteConfig>,
+    ApiJson(payload): ApiJson<StaticSiteConfig>,
 ) -> ApiCreated<()> {
     state.static_site_app().create(payload).await?;
     created_json(())
@@ -43,7 +40,7 @@ pub async fn create_static_site(
 pub async fn update_static_site(
     State(state): State<Arc<AppState>>,
     AxumPath(site_id): AxumPath<String>,
-    Json(payload): Json<StaticSiteConfig>,
+    ApiJson(payload): ApiJson<StaticSiteConfig>,
 ) -> ApiResult<()> {
     state.static_site_app().update(&site_id, payload).await?;
     ok_json(())

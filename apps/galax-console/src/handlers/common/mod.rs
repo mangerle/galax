@@ -2,6 +2,7 @@
 
 mod audit;
 mod error;
+mod json;
 mod plugin_policy;
 mod plugin_view;
 
@@ -13,6 +14,7 @@ pub(crate) use audit::audit_action_for_mutation;
 pub(crate) use error::{
     ApiCreated, ApiError, ApiResult, created_json, error_response, ok_json, unauthorized,
 };
+pub(crate) use json::ApiJson;
 pub(crate) use plugin_policy::{
     ensure_admin, ensure_plugin_mutation_allowed, ensure_route_plugins_allowed,
 };

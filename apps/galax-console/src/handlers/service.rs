@@ -1,8 +1,5 @@
 use super::common::*;
-use axum::{
-    Json,
-    extract::{Path as AxumPath, Query, State},
-};
+use axum::extract::{Path as AxumPath, Query, State};
 use std::sync::Arc;
 
 use crate::server::AppState;
@@ -58,7 +55,7 @@ pub async fn get_services(
 pub async fn update_service_config(
     State(state): State<Arc<AppState>>,
     AxumPath(service_name): AxumPath<String>,
-    Json(payload): Json<ServiceConfig>,
+    ApiJson(payload): ApiJson<ServiceConfig>,
 ) -> ApiResult<()> {
     state.service_app().update(&service_name, payload).await?;
     ok_json(())

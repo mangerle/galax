@@ -1,8 +1,5 @@
 use super::common::*;
-use axum::{
-    Json,
-    extract::{Extension, Path as AxumPath, Query, State},
-};
+use axum::extract::{Extension, Path as AxumPath, Query, State};
 use std::sync::Arc;
 
 use crate::server::AppState;
@@ -40,7 +37,7 @@ pub async fn get_mcp_services(
 pub async fn create_mcp_service(
     State(state): State<Arc<AppState>>,
     Extension(current): Extension<CurrentUser>,
-    Json(payload): Json<galax_model::McpServiceConfig>,
+    ApiJson(payload): ApiJson<galax_model::McpServiceConfig>,
 ) -> ApiCreated<()> {
     ensure_local_source_allowed(&current, &payload.openapi.source)?;
     state.mcp_app().create(payload).await?;
@@ -52,7 +49,7 @@ pub async fn update_mcp_service(
     State(state): State<Arc<AppState>>,
     Extension(current): Extension<CurrentUser>,
     AxumPath(service_id): AxumPath<String>,
-    Json(payload): Json<galax_model::McpServiceConfig>,
+    ApiJson(payload): ApiJson<galax_model::McpServiceConfig>,
 ) -> ApiResult<()> {
     ensure_local_source_allowed(&current, &payload.openapi.source)?;
     state.mcp_app().update(&service_id, payload).await?;

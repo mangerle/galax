@@ -1,8 +1,5 @@
 use super::common::*;
-use axum::{
-    Json,
-    extract::{Extension, Path as AxumPath, Query, State},
-};
+use axum::extract::{Extension, Path as AxumPath, Query, State};
 use galax_model::{PluginDefinition, RouteDefinition};
 use std::sync::Arc;
 
@@ -22,7 +19,7 @@ pub async fn get_routes(State(state): State<Arc<AppState>>) -> ApiResult<Vec<Rou
 pub async fn create_route(
     State(state): State<Arc<AppState>>,
     Extension(current): Extension<CurrentUser>,
-    Json(payload): Json<RouteDefinition>,
+    ApiJson(payload): ApiJson<RouteDefinition>,
 ) -> ApiCreated<()> {
     ensure_route_plugins_allowed(&current, &payload.plugins)?;
     state.route_app().create(payload).await?;
@@ -33,7 +30,7 @@ pub async fn create_route(
 pub async fn update_route(
     State(state): State<Arc<AppState>>,
     AxumPath(route_id): AxumPath<String>,
-    Json(payload): Json<RouteDefinition>,
+    ApiJson(payload): ApiJson<RouteDefinition>,
 ) -> ApiResult<()> {
     if payload.id != route_id {
         return Err(ApiError::bad_request(format!(
@@ -81,7 +78,7 @@ pub async fn update_route_plugin(
     State(state): State<Arc<AppState>>,
     Extension(current): Extension<CurrentUser>,
     AxumPath((route_id, plugin_name)): AxumPath<(String, String)>,
-    Json(payload): Json<PluginConfigPayload>,
+    ApiJson(payload): ApiJson<PluginConfigPayload>,
 ) -> ApiResult<()> {
     ensure_plugin_mutation_allowed(&current, &plugin_name)?;
     let args = parse_plugin_yaml_args(&payload.config_yaml).map_err(ApiError::bad_request)?;

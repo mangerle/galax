@@ -230,6 +230,47 @@ async fn create_admin_and_user_tokens(base: &str, client: &reqwest::Client) -> (
 mod static_sites;
 
 #[tokio::test]
+async fn console_json_extractor_rejections_use_unified_api_response() {
+    let (_dir, addr, server_handle) = spawn_test_console().await;
+    let base = format!("http://{addr}/api");
+    let client = reqwest::Client::new();
+    let (admin_token, _) = create_admin_and_user_tokens(&base, &client).await;
+
+    let resp = client
+        .post(format!("{base}/routes"))
+        .bearer_auth(&admin_token)
+        .json(&serde_json::json!({
+            "id": "bad",
+            "uri": "lb://svc",
+            "unknown_field_probe": true
+        }))
+        .send()
+        .await
+        .expect("非法 JSON 载荷请求应完成");
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    assert!(
+        content_type.contains("application/json"),
+        "错误响应必须为 JSON，实际: {content_type}"
+    );
+    let body: serde_json::Value = resp.json().await.expect("错误响应应为统一 JSON 结构");
+    assert_eq!(body["code"], 422);
+    assert!(
+        body["message"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("请求体格式非法") && msg.contains("unknown field")),
+        "错误信息应包含具体反序列化原因: {body}"
+    );
+
+    server_handle.abort();
+}
+
+#[tokio::test]
 async fn console_plugin_mutations_enforce_admin_for_security_sensitive_plugins() {
     let (_dir, addr, server_handle) = spawn_test_console().await;
     let base = format!("http://{addr}/api");

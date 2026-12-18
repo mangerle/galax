@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use axum::{Json, extract::State};
+use axum::extract::State;
 
 use super::super::common::*;
 use super::{
@@ -26,7 +26,7 @@ pub async fn setup_status_handler(
 /// 首次初始化:设置首个管理员密码。仅管理端用户表为空时可调，否则 409。
 pub async fn setup_init_handler(
     State(state): State<Arc<AppState>>,
-    Json(payload): Json<SetupRequest>,
+    ApiJson(payload): ApiJson<SetupRequest>,
 ) -> ApiResult<LoginResponse> {
     let app = state.user_app();
     let initialized = state
