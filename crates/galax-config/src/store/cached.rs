@@ -52,6 +52,8 @@ pub struct CachedConfigStore {
     backend: Arc<dyn ConfigBackend>,
     change_subscription: ChangeSubscription,
     snapshot: Arc<ArcSwap<DynamicConfig>>,
+    /// 与 `snapshot` 同步更新的成对视图，保证读者原子读取配置与对应本地修订号。
+    consistent_snapshot: ArcSwap<(Arc<DynamicConfig>, u64)>,
     event_tx: broadcast::Sender<ConfigNotification>,
     /// 只保护内存快照安装与修订号推进的短临界区异步锁，不跨越外部 I/O 或 CPU 密集 diff。
     commit_lock: AsyncMutex<()>,
@@ -82,10 +84,12 @@ impl CachedConfigStore {
         let metrics = Arc::new(ConfigStoreMetrics::new()?);
         metrics.record_success();
         let (event_tx, _) = broadcast::channel(64);
+        let initial_config = initial.config;
         let store = Arc::new(Self {
             backend,
             change_subscription,
-            snapshot: Arc::new(ArcSwap::from(initial.config)),
+            snapshot: Arc::new(ArcSwap::from(initial_config.clone())),
+            consistent_snapshot: ArcSwap::from_pointee((initial_config, 0)),
             event_tx,
             commit_lock: AsyncMutex::new(()),
             modify_lock: AsyncMutex::new(()),
@@ -284,8 +288,10 @@ impl CachedConfigStore {
             self.metrics.record_success();
             return;
         }
-        self.snapshot.store(config.clone());
         let local_revision = self.local_revision.fetch_add(1, Ordering::AcqRel) + 1;
+        self.snapshot.store(config.clone());
+        self.consistent_snapshot
+            .store(Arc::new((config.clone(), local_revision)));
         let _ = self.event_tx.send(ConfigNotification {
             local_revision,
             config,
@@ -330,6 +336,11 @@ impl ConfigView for CachedConfigStore {
 
     fn current_local_revision(&self) -> u64 {
         self.local_revision.load(Ordering::Acquire)
+    }
+
+    fn snapshot_with_revision(&self) -> (Arc<DynamicConfig>, u64) {
+        let pair = self.consistent_snapshot.load_full();
+        (Arc::clone(&pair.0), pair.1)
     }
 
     fn metric_families(&self) -> Vec<prometheus::proto::MetricFamily> {

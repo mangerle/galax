@@ -99,7 +99,7 @@ pub(crate) async fn init_config_runtime(
         store.subscribe().await.map_err(anyhow::Error::from)
     })
     .await?;
-    let initial = store.snapshot();
+    let (initial, initial_local_revision) = store.snapshot_with_revision();
 
     log::info!(
         "初始动态配置已就绪 [routes={}, global_plugins={}, services={}]",
@@ -107,7 +107,6 @@ pub(crate) async fn init_config_runtime(
         initial.global_plugins.len(),
         initial.services.len()
     );
-    let initial_local_revision = store.current_local_revision();
     cancellable_startup(
         shutdown,
         "应用初始配置",
@@ -199,10 +198,10 @@ async fn recover_from_lag(
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> bool {
     log::warn!("配置事件落后 {} 批，尝试全量恢复", skipped);
-    let config = store.snapshot();
+    let (config, local_revision) = store.snapshot_with_revision();
     let applied = cancellable_control(
         shutdown,
-        runtime.apply_dynamic(config.runtime_snapshot(), store.current_local_revision()),
+        runtime.apply_dynamic(config.runtime_snapshot(), local_revision),
     )
     .await;
     match applied {
@@ -227,14 +226,14 @@ async fn retry_pending_changes(
     shutdown: &tokio_util::sync::CancellationToken,
 ) -> bool {
     log::warn!("检测到配置重建脏维度，开始定时对账重试");
-    let config = store.snapshot();
+    let (config, local_revision) = store.snapshot_with_revision();
     let applied = cancellable_control(
         shutdown,
         runtime.apply_config_events(
             config.runtime_snapshot(),
             ChangeMask::EMPTY,
             &DiscoveryDiff::default(),
-            store.current_local_revision(),
+            local_revision,
         ),
     )
     .await;

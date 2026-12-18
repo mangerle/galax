@@ -266,6 +266,14 @@ pub trait ConfigView: Send + Sync {
     /// 返回当前配置仓库实例的本地修订号，仅在本实例生命周期内单调递增。
     fn current_local_revision(&self) -> u64;
 
+    /// 原子返回同一时刻的权威配置快照与本地修订号。
+    ///
+    /// # 设计原理（Why）
+    /// 分两次调用 `snapshot()` 与 `current_local_revision()` 期间可能插入新提交，
+    /// 导致应用旧配置却标记新修订号，进而把后续新快照误判为陈旧事件丢弃。
+    /// 需要成对消费快照与修订号的恢复/重试路径必须使用本接口。
+    fn snapshot_with_revision(&self) -> (Arc<DynamicConfig>, u64);
+
     /// 返回当前配置仓库实例的 Prometheus 指标快照。
     fn metric_families(&self) -> Vec<prometheus::proto::MetricFamily>;
 }
