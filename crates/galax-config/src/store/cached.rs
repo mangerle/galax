@@ -109,7 +109,10 @@ impl CachedConfigStore {
     }
 
     fn start_listener(self: &Arc<Self>, mut rx: broadcast::Receiver<ConfigChange>) {
-        let store = self.clone();
+        // 监听任务只持有 Weak 引用，避免「任务持 Arc 持有者、持有者又持任务 JoinHandle」
+        // 的引用环导致外部释放最后一个 Arc 时 Drop 永不执行、后台任务与订阅永久泄漏。
+        let weak = Arc::downgrade(self);
+        let shutdown = self.shutdown_token.clone();
         let handle = tokio::spawn(async move {
             let mut pending_reload = false;
             let mut retry_delay = Duration::from_secs(1);
@@ -118,8 +121,9 @@ impl CachedConfigStore {
 
             loop {
                 let received = tokio::select! {
-                    _ = store.shutdown_token.cancelled() => break,
+                    _ = shutdown.cancelled() => break,
                     _ = tokio::time::sleep(retry_delay), if pending_reload => {
+                        let Some(store) = weak.upgrade() else { break; };
                         store.metrics.reload_retries.inc();
                         match store.reload_pending().await {
                             Ok(()) => {
@@ -138,6 +142,9 @@ impl CachedConfigStore {
                         continue;
                     }
                     received = rx.recv() => received,
+                };
+                let Some(store) = weak.upgrade() else {
+                    break;
                 };
                 match received {
                     Ok(ConfigChange::Snapshot { config, revision }) => {

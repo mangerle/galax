@@ -706,3 +706,26 @@ async fn startup_window_push_event_is_not_dropped() {
     .expect("启动窗口期内推送的配置变更事件不得被 resubscribe 丢弃");
     assert_eq!(store.applied_revision.load(Ordering::Acquire), 2);
 }
+
+#[tokio::test]
+async fn dropped_store_releases_listener_task_without_arc_cycle() {
+    let path = std::env::temp_dir().join(format!(
+        "galax-cached-drop-test-{}.yaml",
+        std::process::id()
+    ));
+    std::fs::write(&path, "{}\n").expect("配置写入成功");
+    let backend = std::sync::Arc::new(
+        crate::store::FileConfigStore::new(path.clone()).expect("文件配置仓库应创建成功"),
+    );
+    let source = backend.change_source();
+    let store = CachedConfigStore::new(backend, std::sync::Arc::new(source))
+        .await
+        .expect("构造缓存仓库应成功");
+    let weak = std::sync::Arc::downgrade(&store);
+    drop(store);
+    assert!(
+        weak.upgrade().is_none(),
+        "监听任务不得持有 CachedConfigStore 强引用形成引用环"
+    );
+    let _ = std::fs::remove_file(&path);
+}
