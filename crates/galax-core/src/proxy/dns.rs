@@ -19,7 +19,10 @@ use crate::engine::{CompiledDirectTarget, ProxyEngine};
 pub(crate) fn parse_direct_target(host: &str, is_tls: bool) -> CompiledDirectTarget {
     let default_port: u16 = if is_tls { 443 } else { 80 };
     if let Ok(addr) = SocketAddr::from_str(host) {
-        return CompiledDirectTarget::SocketAddr(addr);
+        return CompiledDirectTarget::SocketAddr {
+            addr,
+            tls_sni: Arc::from(addr.ip().to_string()),
+        };
     }
     let parsed = if host.starts_with('[') {
         // 带方括号的 IPv6: 如 "[::1]" 或 "[2001:db8::1]:8080"
@@ -64,7 +67,8 @@ pub(crate) fn parse_direct_target(host: &str, is_tls: bool) -> CompiledDirectTar
 /// Direct 域名解析缓存条目。
 #[derive(Clone)]
 pub(crate) struct DnsCacheEntry {
-    pub addrs: Vec<SocketAddr>,
+    /// 以共享切片保存解析结果，缓存命中时仅递增引用计数，避免每请求克隆地址列表。
+    pub addrs: Arc<[SocketAddr]>,
     /// 缓存到期时刻(单调时钟)
     pub expires_at: Instant,
 }
@@ -94,9 +98,9 @@ impl ProxyEngine {
         protocol: UpstreamProtocol,
     ) -> pingora::Result<(SocketAddr, String, UpstreamProtocol)> {
         match target {
-            CompiledDirectTarget::SocketAddr(addr) => {
+            CompiledDirectTarget::SocketAddr { addr, tls_sni } => {
                 let sni = if is_tls {
-                    addr.ip().to_string()
+                    tls_sni.to_string()
                 } else {
                     String::new()
                 };
@@ -128,7 +132,9 @@ impl ProxyEngine {
         protocol: UpstreamProtocol,
     ) -> pingora::Result<(SocketAddr, String, UpstreamProtocol)> {
         match parse_direct_target(host, is_tls) {
-            CompiledDirectTarget::SocketAddr(addr) => Ok((addr, addr.ip().to_string(), protocol)),
+            CompiledDirectTarget::SocketAddr { addr, tls_sni } => {
+                Ok((addr, tls_sni.to_string(), protocol))
+            }
             CompiledDirectTarget::Domain {
                 domain,
                 port,
@@ -213,17 +219,17 @@ impl ProxyEngine {
         )
         .await;
 
-        let (addrs, err_code) = match lookup_res {
+        let (addrs, err_code): (Arc<[SocketAddr]>, Option<&'static str>) = match lookup_res {
             Ok(Ok(iter)) => {
-                let collected: Vec<SocketAddr> = iter.collect();
+                let collected: Arc<[SocketAddr]> = iter.collect();
                 if collected.is_empty() {
                     (collected, Some(proxy_err::DNS_RESOLVE_FAILED))
                 } else {
                     (collected, None)
                 }
             }
-            Ok(Err(_)) => (Vec::new(), Some(proxy_err::DNS_RESOLVE_FAILED)),
-            Err(_) => (Vec::new(), Some(proxy_err::DNS_RESOLVE_TIMED_OUT)),
+            Ok(Err(_)) => (Arc::from([]), Some(proxy_err::DNS_RESOLVE_FAILED)),
+            Err(_) => (Arc::from([]), Some(proxy_err::DNS_RESOLVE_TIMED_OUT)),
         };
 
         let ttl = if err_code.is_some() {
@@ -234,7 +240,7 @@ impl ProxyEngine {
         self.dns_cache.insert(
             cache_key,
             DnsCacheEntry {
-                addrs: addrs.clone(),
+                addrs: Arc::clone(&addrs),
                 expires_at: Instant::now() + ttl,
             },
         );

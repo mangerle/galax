@@ -28,7 +28,11 @@ pub(crate) const MCP_ROUTE_ID: &str = "__mcp_servers__";
 /// 编译期预解析的直连目标，消除热路径 IPv6/端口解析与 `format!("{domain}:{port}")` 分配。
 #[derive(Clone)]
 pub enum CompiledDirectTarget {
-    SocketAddr(SocketAddr),
+    SocketAddr {
+        addr: SocketAddr,
+        /// TLS 握手所需的 SNI 文本（IP 字面量字符串化），编译期预格式化避免每请求重复格式化。
+        tls_sni: Arc<str>,
+    },
     Domain {
         domain: Arc<str>,
         port: u16,
