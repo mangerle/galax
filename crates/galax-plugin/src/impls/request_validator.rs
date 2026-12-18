@@ -204,6 +204,26 @@ impl GatewayPlugin for RequestValidatorPlugin {
         };
 
         let offload = full_bytes.len() > VALIDATE_OFFLOAD_THRESHOLD;
+        if !offload {
+            // 小请求体同步校验直接借用插件字段，避免为每个请求克隆 Arc 与构造闭包。
+            let validation = Self::validate_json_payload(
+                &self.validator,
+                self.selective_plan.as_deref(),
+                &full_bytes,
+                self.reject_status,
+                self.verbose_error,
+            );
+            return HookOutput::Ready(Ok(match validation {
+                Err(action) => action,
+                Ok(parsed_dom) => {
+                    if let Some(dom) = parsed_dom {
+                        ctx.set_cached_request_json(full_bytes.clone(), dom);
+                    }
+                    *body = Some(full_bytes);
+                    PluginAction::Continue
+                }
+            }));
+        }
         let validator = Arc::clone(&self.validator);
         let selective_plan = self.selective_plan.clone();
         let reject_status = self.reject_status;
@@ -211,7 +231,7 @@ impl GatewayPlugin for RequestValidatorPlugin {
         super::body_pipeline::run_with_offload(
             "RequestValidator",
             "等待请求体校验任务",
-            offload,
+            true,
             move || {
                 let validation = Self::validate_json_payload(
                     &validator,
