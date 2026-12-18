@@ -166,7 +166,7 @@ async fn new_store(
         .expect("构造快照仓库")
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn invalidated_backend_reload_retries_until_snapshot_committed() {
     let backend = Arc::new(MemoryStore::default());
     let source = Arc::new(ManualChangeSource::default());
@@ -181,7 +181,13 @@ async fn invalidated_backend_reload_retries_until_snapshot_committed() {
     backend.load_failures_remaining.store(1, Ordering::Release);
     source.emitter().emit_invalidated();
 
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while backend.load_failures_remaining.load(Ordering::Acquire) != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("首次重载失败应被监听任务消费");
     assert!(
         store.snapshot().routes.is_empty(),
         "首次重载失败时不得提前提交新快照"
@@ -192,7 +198,7 @@ async fn invalidated_backend_reload_retries_until_snapshot_committed() {
             if store.snapshot().routes.len() == 1 {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -472,7 +478,13 @@ async fn stale_external_snapshot_cannot_overwrite_newer_state() {
     source
         .emitter()
         .emit_versioned(VersionedConfig::new(stale, 3));
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while store.metrics.stale_snapshots.get() < stale_before + 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("旧快照应被监听任务处理并记录陈旧指标");
     assert_eq!(
         store.snapshot().routes[0].id,
         "initial-new",
@@ -519,10 +531,17 @@ async fn stale_external_snapshot_cannot_overwrite_newer_state() {
     same_revision
         .routes
         .push(RouteDefinition::new("same-rev-other", "lb://other"));
+    let stale_after_same_rev = store.metrics.stale_snapshots.get();
     source
         .emitter()
         .emit_versioned(VersionedConfig::new(same_revision, 6));
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while store.metrics.stale_snapshots.get() < stale_after_same_rev + 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("相同修订号的异常事件应被监听任务拒绝并记录陈旧指标");
     assert_eq!(store.snapshot().routes[0].id, "newer");
 }
 
