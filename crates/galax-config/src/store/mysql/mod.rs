@@ -176,6 +176,22 @@ impl ConfigBackend for MysqlConfigStore {
         })
         .await?;
 
+        // 首次写入时快照行尚不存在，直接 SELECT ... FOR UPDATE 无法锁定“未来插入的行”，
+        // 两个并发事务会各自基于空配置修改后互相覆盖。先在事务内确保占位行存在并取得行锁，
+        // 再读取最新内容，后续冲突插入会被该锁串行化。
+        with_timeout("确保 MySQL 配置快照占位行", QUERY_TIMEOUT, async {
+            sqlx::query(
+                "INSERT INTO config_snapshots (config_key, version, content)
+                 VALUES (?, 0, '{}')
+                 ON DUPLICATE KEY UPDATE config_key = VALUES(config_key)",
+            )
+            .bind(GLOBAL_CONFIG_KEY)
+            .execute(&mut *tx)
+            .await
+            .context("创建 MySQL 配置快照占位行失败")
+        })
+        .await?;
+
         let row: Option<(i64, String)> =
             with_timeout("锁定并读取 MySQL 配置快照", QUERY_TIMEOUT, async {
                 sqlx::query_as(
