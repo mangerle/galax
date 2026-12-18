@@ -210,8 +210,8 @@ impl PluginAction {
             error: &'a str,
             message: &'a str,
         }
-        let body = serde_json::to_string(&RejectBody { error, message })
-            .unwrap_or_else(|_| r#"{"error":"Internal Server Error","message":""}"#.to_string());
+        let body = serde_json::to_vec(&RejectBody { error, message })
+            .unwrap_or_else(|_| br#"{"error":"Internal Server Error","message":""}"#.to_vec());
         Bytes::from(body)
     }
 

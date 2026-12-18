@@ -14,7 +14,7 @@
 use std::borrow::Cow;
 
 use bytes::Bytes;
-use galax_plugin::{OutcomeInfo, PluginPhase};
+use galax_plugin::{OutcomeInfo, PluginPhase, RequestInfo};
 use pingora::proxy::Session;
 
 use super::plugin_runner::{
@@ -25,7 +25,6 @@ use super::short_circuit::{
     record_plugin_short_circuit, record_short_circuit, respond_decorated_short_circuit,
 };
 use crate::ProxyCtx;
-use crate::error::GatewayErrorResponse;
 
 /// 执行 `request_body_filter` 插件链并统一处理短路/Fail-Closed 结果。
 ///
@@ -78,7 +77,7 @@ async fn respond_request_body_short_circuit(
     ctx: &mut ProxyCtx,
     short_circuit: RequestPluginShortCircuit,
 ) -> pingora::Result<()> {
-    let plugin = ctx
+    let plugin_name = ctx
         .matched_entry
         .as_ref()
         .and_then(|matched| {
@@ -87,11 +86,11 @@ async fn respond_request_body_short_circuit(
                 .plugins
                 .phase_plugin(PluginPhase::RequestBodyFilter, short_circuit.index)
         })
-        .cloned()
+        .map(|plugin| plugin.name())
         .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
     ctx.plugin.mark_short_circuit(
         short_circuit.status,
-        Some(plugin.name()),
+        Some(plugin_name),
         short_circuit.reason,
     );
     respond_decorated_short_circuit(
@@ -102,15 +101,17 @@ async fn respond_request_body_short_circuit(
         short_circuit.headers.as_deref(),
     )
     .await?;
-    record_plugin_short_circuit(ctx, session, plugin.as_ref(), short_circuit.status);
+    record_plugin_short_circuit(ctx, session, plugin_name, short_circuit.status);
     *body = None;
-    let request_id = ctx.plugin.ensure_request_id().to_string();
+    let _ = ctx.plugin.ensure_request_id();
+    let request_id = ctx.plugin.request_id_str();
+    let reason = ctx.plugin.short_circuit_reason().unwrap_or("未提供详情");
     log::warn!(
         "[{}] 插件 [{}] 在请求体阶段短路 (status={}),已终止请求转发 | 原因: {}",
         request_id,
-        plugin.name(),
+        plugin_name,
         short_circuit.status,
-        ctx.plugin.short_circuit_reason().unwrap_or("未提供详情")
+        reason
     );
     Err(pingora::Error::new(pingora::ErrorType::ReadError))
 }
@@ -123,7 +124,7 @@ async fn respond_request_body_failure(
     index: usize,
     error: &anyhow::Error,
 ) -> pingora::Result<()> {
-    let plugin = ctx
+    let plugin_name = ctx
         .matched_entry
         .as_ref()
         .and_then(|matched| {
@@ -132,23 +133,31 @@ async fn respond_request_body_failure(
                 .plugins
                 .phase_plugin(PluginPhase::RequestBodyFilter, index)
         })
-        .cloned()
+        .map(|plugin| plugin.name())
         .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
+    let _ = ctx.plugin.ensure_request_id();
     log::error!(
         "[{}] 插件 [name={}] 执行 request_body_filter 异常: {:?}",
-        ctx.plugin.ensure_request_id(),
-        plugin.name(),
+        ctx.plugin.request_id_str(),
+        plugin_name,
         error
     );
     ctx.plugin.mark_short_circuit(
         500,
-        Some(plugin.name()),
+        Some(plugin_name),
         Some(Cow::Owned(format!("请求体插件执行异常: {error:?}"))),
     );
-    let error_body =
-        GatewayErrorResponse::new_json(None, "Internal Server Error", "网关内部插件请求体处理失败");
-    respond_decorated_short_circuit(session, ctx, 500, error_body, None).await?;
-    record_short_circuit(ctx, session, plugin.name(), 500);
+    const BODY_FAILURE_BODY: &str =
+        r#"{"error":"Internal Server Error","message":"网关内部插件请求体处理失败"}"#;
+    respond_decorated_short_circuit(
+        session,
+        ctx,
+        500,
+        bytes::Bytes::from_static(BODY_FAILURE_BODY.as_bytes()),
+        None,
+    )
+    .await?;
+    record_short_circuit(ctx, session, plugin_name, 500);
     *body = None;
     Err(pingora::Error::new(pingora::ErrorType::ReadError))
 }

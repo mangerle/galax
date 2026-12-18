@@ -56,7 +56,7 @@ async fn alias_mount_maps_prefix_to_site_root_and_preserves_client_redirect_loca
     assert_eq!(outside.status, 404);
     assert_eq!(
         outside.body,
-        r#"{"error":"Not Found","message":"请求匹配失败 path: /other"}"#.as_bytes()
+        r#"{"error":"Not Found","message":"请求匹配失败"}"#.as_bytes()
     );
 }
 

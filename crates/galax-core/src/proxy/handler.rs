@@ -185,7 +185,7 @@ impl HttpExecutor {
         let Some(failure) = failure else {
             return Ok(None);
         };
-        let plugin = ctx
+        let plugin_name = ctx
             .matched_entry
             .as_ref()
             .and_then(|matched| {
@@ -194,21 +194,23 @@ impl HttpExecutor {
                     .plugins
                     .phase_plugin(PluginPhase::ResponseBodyFilter, failure.plugin_index)
             })
-            .cloned()
+            .map(|plugin| plugin.name())
             .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
         *body = None;
         let status = ctx.plugin.upstream_status().unwrap_or(502);
         ctx.plugin
-            .mark_short_circuit(status, Some(plugin.name()), Some(failure.reason));
+            .mark_short_circuit(status, Some(plugin_name), Some(failure.reason));
         ctx.plugin.mark_response_body_truncated();
-        record_plugin_short_circuit(ctx, session, plugin.as_ref(), status);
-        let request_id = ctx.plugin.ensure_request_id().to_string();
+        record_plugin_short_circuit(ctx, session, plugin_name, status);
+        let _ = ctx.plugin.ensure_request_id();
+        let request_id = ctx.plugin.request_id_str();
+        let reason = ctx.plugin.short_circuit_reason().unwrap_or("未提供详情");
         log::warn!(
             "[{}] 插件 [{}] 在响应体阶段截断(status={}),已终止响应 | 原因: {}",
             request_id,
-            plugin.name(),
+            plugin_name,
             status,
-            ctx.plugin.short_circuit_reason().unwrap_or("未提供详情")
+            reason
         );
         Err(pingora::Error::new(pingora::ErrorType::ReadError))
     }
