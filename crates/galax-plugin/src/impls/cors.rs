@@ -6,8 +6,8 @@ use crate::traits::{
 use http::HeaderValue;
 use http::header::{
     ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
-    ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, ACCESS_CONTROL_MAX_AGE, HeaderName,
-    ORIGIN, VARY,
+    ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, ACCESS_CONTROL_MAX_AGE,
+    ACCESS_CONTROL_REQUEST_METHOD, HeaderName, ORIGIN, VARY,
 };
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
@@ -89,22 +89,26 @@ impl CorsPlugin {
         }
     }
 
-    fn resolve_allowed_origin(&self, request_origin: Option<&str>) -> Option<http::HeaderValue> {
+    fn resolve_allowed_origin(
+        &self,
+        request_origin: Option<&http::HeaderValue>,
+    ) -> Option<http::HeaderValue> {
         let is_wildcard = self.is_wildcard;
         let credentials_enabled = self.precompiled_allow_credentials.is_some();
 
         match request_origin {
-            Some(origin) => {
+            Some(origin_value) => {
+                let origin = origin_value.to_str().ok();
                 if is_wildcard {
                     if credentials_enabled {
                         // 规范合规要求：当 allow_credentials 为 true 时，Access-Control-Allow-Origin 不能是通配符 *
-                        // 必须返回当前请求的具体 origin
-                        http::HeaderValue::from_str(origin).ok()
+                        // 必须返回当前请求的具体 origin（直接复用请求头值，零分配克隆）
+                        Some(origin_value.clone())
                     } else {
                         Some(http::HeaderValue::from_static("*"))
                     }
-                } else if self.is_origin_allowed(origin) {
-                    http::HeaderValue::from_str(origin).ok()
+                } else if origin.is_some_and(|origin| self.is_origin_allowed(origin)) {
+                    Some(origin_value.clone())
                 } else {
                     None
                 }
@@ -160,13 +164,10 @@ impl GatewayPlugin for CorsPlugin {
             let is_preflight = method == "OPTIONS"
                 && req_header
                     .headers
-                    .contains_key("Access-Control-Request-Method");
+                    .contains_key(&ACCESS_CONTROL_REQUEST_METHOD);
 
             if is_preflight {
-                let request_origin = req_header
-                    .headers
-                    .get(&http::header::ORIGIN)
-                    .and_then(|v| v.to_str().ok());
+                let request_origin = req_header.headers.get(&ORIGIN);
                 let allowed_origin = self.resolve_allowed_origin(request_origin);
 
                 // 只有当跨域 Origin 被允许时，才下发 CORS 成功响应，否则拒绝
@@ -217,11 +218,7 @@ impl GatewayPlugin for CorsPlugin {
         upstream_response: &mut ResponseHeader,
         _ctx: &mut PluginCtx,
     ) -> crate::PluginResult<()> {
-        let request_origin = session
-            .req_header()
-            .headers
-            .get(&ORIGIN)
-            .and_then(|v| v.to_str().ok());
+        let request_origin = session.req_header().headers.get(&ORIGIN);
         let allowed_origin = self.resolve_allowed_origin(request_origin);
 
         // 网关是 CORS 响应头的唯一权威：

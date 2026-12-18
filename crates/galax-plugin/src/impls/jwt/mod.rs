@@ -140,7 +140,7 @@ impl GatewayPlugin for JwtPlugin {
             // 2. 逐个候选解码:任一通过即放行(重复参数/多来源下首个失效不再误拒)。
             //    快路径: 无 inject_claims 时用 IgnoredAny 零 JSON AST 堆内存分配验证;
             //    慢路径: 有 inject_claims 才反序列化 Payload。全部失败取最后一次错误。
-            let mut last_msg: Option<String> = None;
+            let mut last_msg: Option<&'static str> = None;
             for (token, source) in &candidates {
                 if self.inject_claims.is_empty() {
                     match decode::<serde::de::IgnoredAny>(
@@ -203,9 +203,9 @@ impl GatewayPlugin for JwtPlugin {
                 }
             }
 
-            let msg = last_msg.unwrap_or_else(|| "JWT 验证失败".to_string());
+            let msg = last_msg.unwrap_or("JWT 验证失败");
             log::debug!("Jwt 插件拦截: {}", msg);
-            Ok(PluginAction::reject(401, "Unauthorized", &msg))
+            Ok(PluginAction::reject(401, "Unauthorized", msg))
         })())
     }
 }
@@ -232,7 +232,7 @@ fn extract_token(
     token_prefix: &str,
     query_name: &Option<String>,
 ) -> Vec<(String, TokenSource)> {
-    let mut candidates = Vec::new();
+    let mut candidates = Vec::with_capacity(2);
     // header 优先
     if let Some(raw) = session
         .req_header()
@@ -288,20 +288,20 @@ fn claim_to_string(v: &Value) -> Option<String> {
     }
 }
 
-/// 将 jsonwebtoken 的错误类型映射为面向客户端的中文提示,避免暴露内部细节。
-fn jwt_error_message(kind: &ErrorKind) -> String {
+/// 将 jsonwebtoken 的错误类型映射为面向客户端的中文静态提示,避免暴露内部细节与分配 String。
+fn jwt_error_message(kind: &ErrorKind) -> &'static str {
     match kind {
-        ErrorKind::InvalidSignature => "JWT 签名验证不通过".to_string(),
-        ErrorKind::ExpiredSignature => "JWT 已过期".to_string(),
-        ErrorKind::InvalidIssuer => "JWT 签发者(iss)不匹配".to_string(),
-        ErrorKind::InvalidAudience => "JWT 受众(aud)不匹配".to_string(),
-        ErrorKind::ImmatureSignature => "JWT 尚未生效(nbf)".to_string(),
-        ErrorKind::InvalidAlgorithm => "JWT 签名算法不匹配".to_string(),
-        ErrorKind::InvalidClaimFormat(_) => "JWT 声明格式无效".to_string(),
-        ErrorKind::MissingRequiredClaim(_) => "JWT 缺少必需声明".to_string(),
-        ErrorKind::InvalidToken => "JWT 格式无效".to_string(),
+        ErrorKind::InvalidSignature => "JWT 签名验证不通过",
+        ErrorKind::ExpiredSignature => "JWT 已过期",
+        ErrorKind::InvalidIssuer => "JWT 签发者(iss)不匹配",
+        ErrorKind::InvalidAudience => "JWT 受众(aud)不匹配",
+        ErrorKind::ImmatureSignature => "JWT 尚未生效(nbf)",
+        ErrorKind::InvalidAlgorithm => "JWT 签名算法不匹配",
+        ErrorKind::InvalidClaimFormat(_) => "JWT 声明格式无效",
+        ErrorKind::MissingRequiredClaim(_) => "JWT 缺少必需声明",
+        ErrorKind::InvalidToken => "JWT 格式无效",
         // 其余错误类型不向客户端回显 Debug 串(可能泄露内部细节,如缺失的 claim 名)
-        _ => "JWT 验证失败".to_string(),
+        _ => "JWT 验证失败",
     }
 }
 

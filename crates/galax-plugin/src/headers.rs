@@ -22,6 +22,12 @@ pub const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for
 pub const X_REAL_IP: HeaderName = HeaderName::from_static("x-real-ip");
 /// API 签名请求体摘要头名。
 pub const X_BODY_SHA256: HeaderName = HeaderName::from_static("x-body-sha256");
+/// API 签名 AppKey 请求头名。
+pub const X_APP_KEY: HeaderName = HeaderName::from_static("x-app-key");
+/// API 签名值请求头名。
+pub const X_SIGNATURE: HeaderName = HeaderName::from_static("x-signature");
+/// API 签名时间戳请求头名。
+pub const X_TIMESTAMP: HeaderName = HeaderName::from_static("x-timestamp");
 /// 响应缓存命中状态头名。
 pub const X_CACHE: HeaderName = HeaderName::from_static("x-cache");
 

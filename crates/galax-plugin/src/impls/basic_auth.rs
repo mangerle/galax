@@ -71,8 +71,14 @@ impl BasicAuthPlugin {
         })
     }
 
-    /// 从 Session 提取并校验 Base64 账密，返回 (username, client_id)
-    fn authenticate<'a>(&'a self, session: &Session) -> Option<(String, Option<&'a str>)> {
+    /// 从 Session 提取并校验 Base64 账密，返回 (可选拥有型 username, client_id)。
+    ///
+    /// 未配置任何注入头时无需复制用户名，成功路径零额外分配。
+    fn authenticate<'a>(
+        &'a self,
+        session: &Session,
+        need_username: bool,
+    ) -> Option<(Option<String>, Option<&'a str>)> {
         let auth_val = session
             .req_header()
             .headers
@@ -111,7 +117,10 @@ impl BasicAuthPlugin {
         };
 
         if constant_time_eq_hash(expected_hash, password) {
-            return Some((username.to_string(), client_id.as_deref()));
+            return Some((
+                need_username.then(|| username.to_string()),
+                client_id.as_deref(),
+            ));
         }
 
         None
@@ -158,7 +167,9 @@ impl GatewayPlugin for BasicAuthPlugin {
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
         HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
-            let (username, client_id) = match self.authenticate(session) {
+            let need_username =
+                self.inject_user_header.is_some() || self.inject_client_header.is_some();
+            let (username, client_id) = match self.authenticate(session, need_username) {
                 Some(res) => {
                     ctx.set_has_auth_credentials(true);
                     res
@@ -180,11 +191,13 @@ impl GatewayPlugin for BasicAuthPlugin {
             }
 
             // 若配置了注入用户名 / Client ID Header，清除客户端可能伪造的同名头并安全注入
-            if let Some(ref hn) = self.inject_user_header {
-                super::inject_header_safely(session, hn, &username, "BasicAuth");
+            if let Some(ref hn) = self.inject_user_header
+                && let Some(username) = username.as_deref()
+            {
+                super::inject_header_safely(session, hn, username, "BasicAuth");
             }
             if let Some(ref hn) = self.inject_client_header {
-                let id_str = client_id.unwrap_or(&username);
+                let id_str = client_id.or(username.as_deref()).unwrap_or("");
                 super::inject_header_safely(session, hn, id_str, "BasicAuth");
             }
 

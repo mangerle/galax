@@ -1,12 +1,13 @@
 use crate::body_collector::BodyCollectStep;
 use crate::context::{PluginCtx, RequestInfo};
-use crate::headers::X_BODY_SHA256;
+use crate::headers::{X_APP_KEY, X_BODY_SHA256, X_SIGNATURE, X_TIMESTAMP};
 use crate::runtime::{BodyBudgetCell, PluginBuildContext};
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
 use galax_model::url_util::hex_val;
 use hmac::{Hmac, KeyInit, Mac};
+use http::header::HeaderName;
 use mini_moka::sync::Cache;
 use parking_lot::Mutex;
 use pingora::proxy::Session;
@@ -62,14 +63,14 @@ impl ReplayGuard {
 
 fn require_header<'a>(
     headers: &'a http::HeaderMap,
-    name: &str,
+    name: &HeaderName,
     missing_msg: &str,
 ) -> Result<&'a str, PluginAction> {
     headers
         .get(name)
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| {
-            log::debug!("ApiSignature 插件拦截: 缺少 [{}] 请求头", name);
+            log::debug!("ApiSignature 插件拦截: 缺少 [{}] 请求头", name.as_str());
             PluginAction::reject(401, "Unauthorized", missing_msg)
         })
 }
@@ -78,9 +79,9 @@ fn require_header<'a>(
 fn extract_signature_headers(
     headers: &http::HeaderMap,
 ) -> Result<(&str, &str, &str), PluginAction> {
-    let app_key = require_header(headers, "X-App-Key", "缺少 X-App-Key 标识")?;
-    let signature = require_header(headers, "X-Signature", "缺少 X-Signature 签名")?;
-    let timestamp_str = require_header(headers, "X-Timestamp", "缺少 X-Timestamp 时间戳")?;
+    let app_key = require_header(headers, &X_APP_KEY, "缺少 X-App-Key 标识")?;
+    let signature = require_header(headers, &X_SIGNATURE, "缺少 X-Signature 签名")?;
+    let timestamp_str = require_header(headers, &X_TIMESTAMP, "缺少 X-Timestamp 时间戳")?;
     Ok((app_key, signature, timestamp_str))
 }
 
@@ -205,10 +206,14 @@ impl ApiSignaturePlugin {
         }
     }
 
-    /// 防重放检查 + 记录(分片锁保护单次原子「查重 → 拒绝或记录」)。
-    /// 返回 `true` 表示命中窗口内重放,调用方应拒绝。
-    ///
-    /// 使用 SHA-256 摘要作为定长 32 字节缓存键，零堆分配。
+    /// 以已验签通过的签名字节摘要作为防重放键执行原子查重登记。
+    /// 返回 `true` 表示命中窗口内重放，调用方应拒绝。
+    fn check_and_record_replay_digest(&self, digest: [u8; 32]) -> bool {
+        self.replay_guard.check_and_record(digest)
+    }
+
+    /// 测试兼容入口：按 `(app_key, timestamp, signature)` 计算摘要并查重。
+    #[cfg(test)]
     fn check_and_record_replay(&self, app_key: &str, timestamp_str: &str, signature: &str) -> bool {
         let mut hasher = Sha256::new();
         hasher.update(app_key.as_bytes());
@@ -217,7 +222,7 @@ impl ApiSignaturePlugin {
         hasher.update(b"\n");
         hasher.update(signature.as_bytes());
         let key: [u8; 32] = hasher.finalize().into();
-        self.replay_guard.check_and_record(key)
+        self.check_and_record_replay_digest(key)
     }
 
     /// 构造请求头签名的 HMAC-SHA256 计算器（覆盖原始路径、原始 Query 与可选请求体摘要）。
@@ -302,7 +307,7 @@ impl ApiSignaturePlugin {
             log::debug!("ApiSignature 插件拦截: 签名不匹配 [app_key={}]", app_key);
             return PluginAction::reject(401, "Unauthorized", "API 签名验证不通过");
         }
-        if self.check_and_record_replay(app_key, timestamp_str, signature) {
+        if self.check_and_record_replay_digest(decoded_sig) {
             log::debug!(
                 "ApiSignature 插件拦截: 检测到窗口内重放请求 [app_key={}]",
                 app_key
@@ -348,6 +353,25 @@ impl ApiSignaturePlugin {
         PluginAction::Continue
     }
 }
+/// 在栈上按十六进制字符逐字节比较摘要与声明值，避免每请求分配 hex String。
+fn digest_matches_hex(digest: &[u8; 32], declared_hex: &str) -> bool {
+    let declared = declared_hex.as_bytes();
+    if declared.len() != 64 {
+        return false;
+    }
+    const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+    for (idx, byte) in digest.iter().enumerate() {
+        let hi = HEX_UPPER[(byte >> 4) as usize];
+        let lo = HEX_UPPER[(byte & 0x0F) as usize];
+        if !declared[idx * 2].eq_ignore_ascii_case(&hi)
+            || !declared[idx * 2 + 1].eq_ignore_ascii_case(&lo)
+        {
+            return false;
+        }
+    }
+    true
+}
+
 impl GatewayPlugin for ApiSignaturePlugin {
     fn name(&self) -> &'static str {
         META.name
@@ -422,8 +446,7 @@ impl GatewayPlugin for ApiSignaturePlugin {
                 log::warn!("ApiSignature 插件: 请求结束时请求体哈希器缺失,跳过摘要校验");
                 return Ok(PluginAction::Continue);
             };
-            let digest = state.hasher.finalize();
-            let actual = galax_model::url_util::bytes_to_hex(&digest);
+            let digest: [u8; 32] = state.hasher.finalize().into();
             let declared = session
                 .req_header()
                 .headers
@@ -431,7 +454,7 @@ impl GatewayPlugin for ApiSignaturePlugin {
                 .and_then(|v| v.to_str().ok())
                 .map(str::trim)
                 .unwrap_or("");
-            if !actual.eq_ignore_ascii_case(declared) {
+            if !digest_matches_hex(&digest, declared) {
                 log::warn!("ApiSignature 插件拦截: 请求体摘要不匹配 [app_key 已验签通过]");
                 return Ok(PluginAction::reject(
                     401,
