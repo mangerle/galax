@@ -1,7 +1,7 @@
 <template>
   <div>
     <a-form-item label="API Key 规则列表">
-      <div v-for="(item, index) in formState.keys" :key="index" style="display: flex; gap: 8px; margin-bottom: 8px">
+      <div v-for="(item, index) in formState.keys" :key="index" class="inline-item-row">
         <a-input v-model:value="item.key" placeholder="API Key 密钥 (例如 sk-live-9876543210)" @change="syncFormToYaml" />
         <a-input v-model:value="item.client_id" placeholder="Client ID (例如 partner-app-01)" @change="syncFormToYaml" />
         <a-button danger type="text" @click="removeKey(index)">删除</a-button>
@@ -10,11 +10,11 @@
     </a-form-item>
 
     <a-form-item label="Header 提取键列表">
-      <a-select v-model:value="formState.header_names" mode="tags" style="width: 100%" placeholder="默认: X-API-Key, api-key" @change="syncFormToYaml" />
+      <a-select v-model:value="formState.header_names" mode="tags" placeholder="默认: X-API-Key, api-key" @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
 
     <a-form-item label="Query 提取参数名列表">
-      <a-select v-model:value="formState.query_names" mode="tags" style="width: 100%" placeholder="默认: api_key, apikey" @change="syncFormToYaml" />
+      <a-select v-model:value="formState.query_names" mode="tags" placeholder="默认: api_key, apikey" @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
 
     <a-form-item label="注入下游 Consumer Header">
@@ -23,7 +23,7 @@
 
     <a-form-item label="剥离请求中的凭证">
       <a-switch v-model:checked="formState.hide_credentials" @change="syncFormToYaml" />
-      <span style="margin-left: 8px; color: rgba(0,0,0,0.45)">转发给上游服务前自动从 Header 中剥离 API Key</span>
+      <span class="form-hint">转发给上游服务前自动从 Header 中剥离 API Key</span>
     </a-form-item>
   </div>
 </template>

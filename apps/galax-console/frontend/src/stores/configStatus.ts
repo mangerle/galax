@@ -1,8 +1,15 @@
 import { defineStore } from 'pinia';
-import { ref } from 'vue';
+import { computed, ref } from 'vue';
 import { systemApi } from '../api/console';
 import type { ConfigStatusReport } from '../types/console';
+import {
+  buildNodeStatusLines,
+  configAlertLevel,
+  configShortState,
+  configSummaryMessage,
+} from '../utils/configStatus';
 import { createConfigStatusCoordinator } from '../utils/configStatusCoordinator';
+import { isNoOnlineNodeError } from '../utils/runtimeErrors';
 import { getErrorMessage } from '../utils/request';
 
 /**
@@ -16,7 +23,16 @@ export const useConfigStatusStore = defineStore('configStatus', () => {
   const queryError = ref('');
   const loaded = ref(false);
   const coordinator = createConfigStatusCoordinator(
-    () => systemApi.getConfigStatus(),
+    async () => {
+      try {
+        return await systemApi.getConfigStatus();
+      } catch (error) {
+        if (isNoOnlineNodeError(error)) {
+          return { nodes: [] };
+        }
+        throw error;
+      }
+    },
     getErrorMessage,
     {
       setReport: (next) => {
@@ -39,5 +55,20 @@ export const useConfigStatusStore = defineStore('configStatus', () => {
     coordinator.reset();
   }
 
-  return { report, queryError, loaded, refresh, reset };
+  const alertLevel = computed(() => configAlertLevel(report.value, queryError.value));
+  const summaryMessage = computed(() => configSummaryMessage(report.value, queryError.value));
+  const shortState = computed(() => configShortState(report.value, queryError.value));
+  const statusLines = computed(() => buildNodeStatusLines(report.value, queryError.value));
+
+  return {
+    report,
+    queryError,
+    loaded,
+    alertLevel,
+    summaryMessage,
+    shortState,
+    statusLines,
+    refresh,
+    reset,
+  };
 });

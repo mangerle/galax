@@ -1,9 +1,9 @@
 <template>
-  <a-card class="info-card" :bordered="false">
+  <a-card class="mcp-card" :bordered="false">
     <template #title>
       <a-space>
         <span>工具</span>
-        <span>({{ tools.length }})</span>
+        <span class="tool-count">({{ tools.length }})</span>
       </a-space>
     </template>
 
@@ -13,24 +13,35 @@
       :columns="toolColumns"
       rowKey="name"
       bordered
+      :scroll="{ x: 640 }"
       :pagination="false"
     >
+      <template #emptyText>
+        <TableEmptyState
+          title="暂无工具"
+          description="当前 MCP 服务尚未加载到可用工具，请检查 OpenAPI 规范来源。"
+        />
+      </template>
+
       <template #bodyCell="{ column, record }">
-        <!-- 参数渲染 -->
-        <template v-if="column.key === 'args'">
+        <template v-if="column.key === 'description'">
+          <span v-if="record.description">{{ record.description }}</span>
+          <span v-else class="muted-text">-</span>
+        </template>
+        <template v-else-if="column.key === 'args'">
           <div v-if="getToolArgs(record.inputSchema ?? record.input_schema).length > 0">
             <div
               v-for="arg in getToolArgs(record.inputSchema ?? record.input_schema)"
               :key="arg.name"
-              style="margin-bottom: 6px; font-size: 13px;"
+              class="tool-arg"
             >
-              <code style="font-weight: bold; color: #c41d7f;">{{ arg.name }}</code>
-              <span style="color: #8c8c8c; margin: 0 4px;">({{ arg.type }})</span>
-              <a-tag v-if="arg.required" color="red" size="small" style="font-size: 10px; padding: 0 4px;">必填</a-tag>
-              <span style="margin-left: 8px; color: #595959;">{{ arg.description }}</span>
+              <code class="tool-arg-name">{{ arg.name }}</code>
+              <span class="tool-arg-type">({{ arg.type }})</span>
+              <StatusTag v-if="arg.required" tone="danger" class="tool-arg-required">必填</StatusTag>
+              <span v-if="arg.description" class="tool-arg-desc">{{ arg.description }}</span>
             </div>
           </div>
-          <span v-else style="color: #bfbfbf;">无参数</span>
+          <span v-else class="muted-text">无参数</span>
         </template>
       </template>
     </a-table>
@@ -38,6 +49,10 @@
 </template>
 
 <script setup lang="ts">
+import type { McpToolInputSchema, McpToolItem } from '../../../types/console';
+import StatusTag from '../../../components/StatusTag.vue';
+import TableEmptyState from '../../../components/TableEmptyState.vue';
+
 interface ToolArgItem {
   name: string;
   type: string;
@@ -47,43 +62,71 @@ interface ToolArgItem {
 
 defineProps<{
   loading: boolean;
-  tools: Record<string, any>[];
+  tools: McpToolItem[];
 }>();
 
 const toolColumns = [
-  { title: '工具名称', dataIndex: 'name', key: 'name', width: '200px' },
+  { title: '工具名称', dataIndex: 'name', key: 'name', width: 200 },
   { title: '描述', dataIndex: 'description', key: 'description' },
   { title: '参数', key: 'args' },
 ];
 
-// 解析 Tool 入参 Schema
-const getToolArgs = (inputSchema: any): ToolArgItem[] => {
-  if (!inputSchema || !inputSchema.properties) {
+function getToolArgs(inputSchema?: McpToolInputSchema): ToolArgItem[] {
+  if (!inputSchema?.properties) {
     return [];
   }
   const properties = inputSchema.properties;
   const requiredList = inputSchema.required || [];
   return Object.keys(properties).map((key) => {
-    const prop = properties[key];
+    const property = properties[key] ?? {};
     return {
       name: key,
-      type: prop.type || 'any',
+      type: property.type || 'any',
       required: requiredList.includes(key),
-      description: prop.description || '',
+      description: property.description || '',
     };
   });
-};
+}
 </script>
 
 <style scoped>
-.info-card {
-  border-radius: 8px;
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
-  margin-bottom: 16px;
+.mcp-card {
+  margin-bottom: var(--space-4);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-card);
 }
 
-.info-card :deep(.ant-card-head) {
-  border-bottom: 1px solid var(--color-border);
-  font-weight: bold;
+.tool-count {
+  color: var(--color-text-muted);
+}
+
+.tool-arg {
+  margin-bottom: var(--space-1);
+  font-size: var(--font-size-sm);
+  line-height: 1.6;
+}
+
+.tool-arg:last-child {
+  margin-bottom: 0;
+}
+
+.tool-arg-name {
+  font-weight: 600;
+  color: var(--color-violet);
+}
+
+.tool-arg-type {
+  margin: 0 var(--space-1);
+  color: var(--color-text-muted);
+}
+
+.tool-arg-required {
+  margin-inline-end: var(--space-1);
+  font-size: 11px;
+}
+
+.tool-arg-desc {
+  color: var(--color-text-secondary);
 }
 </style>

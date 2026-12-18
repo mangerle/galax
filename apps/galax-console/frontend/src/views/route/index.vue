@@ -7,58 +7,52 @@
     </PageHeader>
 
     <FilterBar
+      :show-search="false"
       :refresh-loading="loading"
-      @search="handleSearch"
       @reset="handleReset"
-      @refresh="fetchRoutes"
+      @refresh="refreshAll"
     >
-      <a-form :model="filterState" layout="vertical">
-        <a-row :gutter="[16, 12]">
-          <a-col :xs="24" :sm="12" :lg="8">
-            <a-form-item label="路由名称">
-              <a-select
-                v-model:value="filterState.names"
-                mode="multiple"
-                placeholder="请选择路由"
-                allow-clear
-                :options="nameOptions"
-              />
-            </a-form-item>
-          </a-col>
-          <a-col :xs="24" :sm="12" :lg="8">
-            <a-form-item label="关联域名">
-              <a-select
-                v-model:value="filterState.domains"
-                mode="multiple"
-                placeholder="请选择域名"
-                allow-clear
-                :options="domainOptions"
-              />
-            </a-form-item>
-          </a-col>
-          <a-col :xs="24" :sm="12" :lg="8">
-            <a-form-item label="目标服务">
-              <a-select
-                v-model:value="filterState.services"
-                mode="multiple"
-                placeholder="请选择服务"
-                allow-clear
-                :options="serviceOptions"
-              />
-            </a-form-item>
-          </a-col>
-        </a-row>
+      <a-form :model="filterState" layout="inline" @submit.prevent="applyFilter">
+        <a-form-item label="路由名称">
+          <a-select
+            v-model:value="filterState.names"
+            mode="multiple"
+            placeholder="请选择路由"
+            allow-clear
+            :options="nameOptions"
+            @change="applyFilter"
+          />
+        </a-form-item>
+        <a-form-item label="关联域名">
+          <a-select
+            v-model:value="filterState.domains"
+            mode="multiple"
+            placeholder="请选择域名"
+            allow-clear
+            :options="domainOptions"
+            @change="applyFilter"
+          />
+        </a-form-item>
+        <a-form-item label="目标服务">
+          <a-select
+            v-model:value="filterState.services"
+            mode="multiple"
+            placeholder="请选择服务"
+            allow-clear
+            :options="serviceOptions"
+            @change="applyFilter"
+          />
+        </a-form-item>
       </a-form>
     </FilterBar>
 
-    <LoadFailure v-if="loadError" :message="loadError" @retry="fetchRoutes" />
-    <!-- 路由展示表格 -->
+    <LoadFailure v-if="loadError" :message="loadError" @retry="reloadRoutes" />
     <a-table
       v-else
       :loading="loading"
       :dataSource="filteredDataSource"
       :columns="columns"
-      :pagination="tablePagination"
+      :pagination="pagination"
       :scroll="{ x: 1320 }"
       size="middle"
       row-key="name"
@@ -66,100 +60,99 @@
       bordered
       @expand="handleExpand"
     >
+      <template #emptyText>
+        <TableEmptyState
+          title="暂无路由配置"
+          description="创建路由或将筛选条件调整后重试。"
+          action-text="创建路由"
+          @action="showCreateDrawer"
+        />
+      </template>
+
       <template #expandedRowRender="{ record }">
-        <div style="padding: 8px 16px; background: #fafafa">
-          <h5 style="margin-bottom: 12px; font-weight: bold">已启用插件：</h5>
-          <a-table
-            :dataSource="routePluginsMap[record.name] || []"
-            :columns="pluginColumns"
-            :pagination="false"
-            :scroll="{ x: 640 }"
-            size="small"
-            bordered
-          >
-            <template #bodyCell="{ column, record: pluginRecord }">
-              <template v-if="column.key === 'action'">
-                <a-button
-                  type="link"
-                  size="small"
-                  @click="handleEditPlugin(record, pluginRecord)"
-                >配置</a-button>
-              </template>
-            </template>
-            <template #emptyText>
-              <span style="color: rgba(0, 0, 0, 0.45)">该路由暂未开启任何插件</span>
-            </template>
-          </a-table>
-        </div>
+        <RouteExpandedPlugins
+          :plugins="routePluginsMap[record.name] || []"
+          :loading="Boolean(routePluginsLoading[record.name])"
+          @configure="(plugin) => handleEditPlugin(record, plugin)"
+        />
       </template>
 
       <template #bodyCell="{ column, record }">
         <template v-if="column.key === 'order'">
-          <a-tag color="orange">{{ record.order ?? 0 }}</a-tag>
+          <StatusTag tone="neutral">{{ record.order ?? 0 }}</StatusTag>
         </template>
         <template v-else-if="column.key === 'domains'">
           <a-tooltip v-if="record.domains?.length" :title="record.domains.join(', ')">
-            <span class="cell-ellipsis">{{ record.domains.join(', ') }}</span>
+            <span class="cell-ellipsis domain-ellipsis">{{ record.domains.join(', ') }}</span>
           </a-tooltip>
           <span v-else>-</span>
         </template>
         <template v-else-if="column.key === 'paths'">
           <a-space v-if="record.paths?.length" size="small" wrap>
-            <a-tag v-for="path in record.paths" :key="path" color="blue">{{ path }}</a-tag>
+            <StatusTag v-for="path in record.paths" :key="path" tone="primary">{{ path }}</StatusTag>
           </a-space>
           <span v-else>-</span>
         </template>
         <template v-else-if="column.key === 'methods'">
           <a-space v-if="record.methods?.length" size="small" wrap>
-            <a-tag v-for="method in record.methods" :key="method" color="purple">{{ method }}</a-tag>
+            <StatusTag v-for="method in record.methods" :key="method" tone="violet">{{ method }}</StatusTag>
           </a-space>
-          <a-tag v-else color="default">ALL</a-tag>
+          <StatusTag v-else tone="neutral">ALL</StatusTag>
         </template>
         <template v-else-if="column.key === 'queries'">
           <a-space v-if="record.queries?.length" size="small" wrap>
-            <a-tag v-for="(q, idx) in record.queries" :key="idx" color="cyan">
+            <StatusTag v-for="(q, idx) in record.queries" :key="idx" tone="info">
               {{ q.key }} ({{ q.matchType }}): {{ q.matchValue }}
-            </a-tag>
+            </StatusTag>
           </a-space>
           <span v-else>-</span>
         </template>
         <template v-else-if="column.key === 'services'">
           <span v-if="record.upstreamType === 'static'">
-            <a-tag color="green">静态站点</a-tag>
-            <a-tag v-if="record.staticMount === 'alias'" color="blue" style="margin-left: 4px">Alias</a-tag>
-            <a-tag v-else color="default" style="margin-left: 4px">Root</a-tag>
+            <StatusTag tone="success">静态站点</StatusTag>
+            <StatusTag :tone="record.staticMount === 'alias' ? 'info' : 'neutral'" class="tag-spacing">
+              {{ record.staticMount === 'alias' ? 'Alias' : 'Root' }}
+            </StatusTag>
             {{ record.staticSiteName }}
           </span>
           <template v-else>
-            <a-tag :color="record.tls ? 'purple' : 'blue'" style="margin-right: 4px">
+            <StatusTag :tone="record.tls ? 'violet' : 'primary'" class="tag-spacing">
               {{ (record.scheme || 'http').toUpperCase() }}{{ record.tls ? ' (TLS)' : ' (明文)' }}
-            </a-tag>
+            </StatusTag>
             <span v-if="record.upstreamType === 'lb'">
-              <a-tag color="cyan">负载均衡</a-tag> {{ record.serviceName }}
+              <StatusTag tone="info">负载均衡</StatusTag> {{ record.serviceName }}
             </span>
             <span v-else-if="record.upstreamType === 'direct'">
-              <a-tag color="orange">静态直连</a-tag> {{ record.directHost }}
+              <StatusTag tone="warning">静态直连</StatusTag> {{ record.directHost }}
             </span>
           </template>
         </template>
         <template v-else-if="column.key === 'action'">
-          <a-space>
-            <a-button type="link" size="small" @click="showEditDrawer(record)">编辑</a-button>
-            <a-button type="link" size="small" @click="showRoutePluginDrawer(record)">插件</a-button>
+          <a-space size="small">
+            <a-button type="link" size="small" class="action-link" @click="showEditDrawer(record)">
+              编辑
+            </a-button>
+            <a-button
+              type="link"
+              size="small"
+              class="action-link"
+              @click="showRoutePluginDrawer(record)"
+            >
+              插件
+            </a-button>
             <a-popconfirm
-              title="确定删除此路由吗？"
-              ok-text="确认"
+              title="确定删除该路由吗？"
+              ok-text="删除"
               cancel-text="取消"
               @confirm="handleDelete(record.name)"
             >
-              <a-button type="link" size="small" danger>删除</a-button>
+              <a-button type="link" size="small" class="action-link" danger>删除</a-button>
             </a-popconfirm>
           </a-space>
         </template>
       </template>
     </a-table>
 
-    <!-- 路由创建/编辑抽屉 -->
     <RouteFormDrawer
       :open="routeDrawer.visible"
       :is-edit="routeDrawer.isEdit"
@@ -172,7 +165,6 @@
       @submit="handleRouteSubmit"
     />
 
-    <!-- 路由级插件清单抽屉 -->
     <RoutePluginDrawer
       :open="pluginListDrawer.visible"
       :route-name="pluginListDrawer.routeName"
@@ -182,12 +174,11 @@
       @configure="openPluginConfigDrawer"
     />
 
-    <!-- 公共插件配置抽屉（复用统一注册表） -->
     <PluginConfigDrawer
       :open="pluginConfigDrawer.visible"
       :plugin="pluginConfigDrawer.plugin"
       :route-name="pluginListDrawer.routeName"
-      :submitting="pluginConfigDrawer.saving"
+      :submitting="pluginSaving"
       scope="route"
       @close="pluginConfigDrawer.visible = false"
       @submit="handleRoutePluginConfigSubmit"
@@ -196,51 +187,79 @@
 </template>
 
 <script lang="ts" setup>
-import { onMounted, reactive, ref } from 'vue';
+import { computed, onMounted, reactive, ref } from 'vue';
 import { message } from 'ant-design-vue';
 import { domainApi, routeApi, serviceApi, staticSiteApi } from '../../api/console';
-import { useConfigStatusStore } from '../../stores/configStatus';
 import { getErrorMessage } from '../../utils/request';
 import { routeDefToView, type RouteDefinitionDto, type RouteView } from '../../utils/routeCodec';
+import { readQueryStringList } from '../../utils/queryParams';
 import type {
   PluginConfigPayload,
   PluginViewItem,
   ServiceNameItem,
 } from '../../types/console';
+import { useSyncedListFilter } from '../../composables/useSyncedListFilter';
+import { useMutationFeedback } from '../../composables/useMutationFeedback';
+import { useResourceList } from '../../composables/useResourceList';
 import PluginConfigDrawer from '../../components/PluginConfigDrawer.vue';
 import PageHeader from '../../components/PageHeader.vue';
 import FilterBar from '../../components/FilterBar.vue';
 import LoadFailure from '../../components/LoadFailure.vue';
+import StatusTag from '../../components/StatusTag.vue';
+import TableEmptyState from '../../components/TableEmptyState.vue';
 import RouteFormDrawer from './components/RouteFormDrawer.vue';
 import RoutePluginDrawer from './components/RoutePluginDrawer.vue';
+import RouteExpandedPlugins from './components/RouteExpandedPlugins.vue';
 
-const configStatusStore = useConfigStatusStore();
-const loading = ref(false);
-const loadError = ref('');
-const routeSubmitting = ref(false);
-const rawDataSource = ref<RouteView[]>([]);
-const filteredDataSource = ref<RouteView[]>([]);
+interface RouteListFilter {
+  names: string[];
+  domains: string[];
+  services: string[];
+}
+
+const {
+  draft: filterState,
+  applied: appliedFilter,
+  apply: applyFilter,
+  reset: handleReset,
+  pagination,
+} = useSyncedListFilter<RouteListFilter>({
+  initial: { names: [], domains: [], services: [] },
+  codec: {
+    decode: (query) => ({
+      names: readQueryStringList(query, 'names'),
+      domains: readQueryStringList(query, 'domains'),
+      services: readQueryStringList(query, 'services'),
+    }),
+    encode: (filter) => ({
+      names: filter.names,
+      domains: filter.domains,
+      services: filter.services,
+    }),
+    keys: ['names', 'domains', 'services'],
+  },
+});
+
+const {
+  loading,
+  loadError,
+  items: rawDataSource,
+  load: loadRouteList,
+} = useResourceList<RouteView>({
+  fetchList: async () => ((await routeApi.list()) || []).map(routeDefToView),
+  errorMessage: '加载路由列表失败',
+});
+
+const { submitting: routeSubmitting, runAction: runRouteMutation } = useMutationFeedback();
+const { submitting: pluginSaving, runAction: runPluginMutation } = useMutationFeedback();
+
 const allServices = ref<ServiceNameItem[]>([]);
 const staticSiteNames = ref<string[]>([]);
 const domainListOptions = ref<Array<{ label: string; value: string }>>([]);
 
-const filterState = reactive({
-  names: [] as string[],
-  domains: [] as string[],
-  services: [] as string[],
-});
-
-const nameOptions = ref<Array<{ label: string; value: string }>>([]);
-const domainOptions = ref<Array<{ label: string; value: string }>>([]);
-const serviceOptions = ref<Array<{ label: string; value: string }>>([]);
 const expandedRowKeys = ref<string[]>([]);
 const routePluginsMap = ref<Record<string, PluginViewItem[]>>({});
-const tablePagination = {
-  defaultPageSize: 20,
-  showSizeChanger: true,
-  pageSizeOptions: ['10', '20', '50', '100'],
-  hideOnSinglePage: true,
-};
+const routePluginsLoading = reactive<Record<string, boolean>>({});
 
 const columns = [
   { title: '路由名称', dataIndex: 'name', key: 'name', width: 140 },
@@ -248,17 +267,60 @@ const columns = [
   { title: '关联域名', dataIndex: 'domains', key: 'domains', width: 180 },
   { title: '匹配路径', dataIndex: 'paths', key: 'paths', width: 180 },
   { title: '方法', dataIndex: 'methods', key: 'methods', width: 120 },
-  { title: 'Query参数', dataIndex: 'queries', key: 'queries', width: 180 },
+  { title: 'Query 参数', dataIndex: 'queries', key: 'queries', width: 180 },
   { title: '目标服务', dataIndex: 'services', key: 'services', width: 180 },
   { title: '操作', key: 'action', width: 180, fixed: 'right' },
 ];
 
-const pluginColumns = [
-  { title: '插件名称', dataIndex: 'title', key: 'title', width: 180 },
-  { title: '分类', dataIndex: 'category', key: 'category', width: 120 },
-  { title: '优先级', dataIndex: 'priority', key: 'priority', width: 100 },
-  { title: '操作', key: 'action', width: 100 },
-];
+function routeTargetName(route: RouteView): string {
+  if (route.upstreamType === 'lb') return route.serviceName;
+  if (route.upstreamType === 'direct') return route.directHost;
+  if (route.upstreamType === 'static') return route.staticSiteName;
+  return '';
+}
+
+const nameOptions = computed(() =>
+  rawDataSource.value.map((item) => ({ label: item.name, value: item.name }))
+);
+
+const domainOptions = computed(() => {
+  const domains = new Set<string>();
+  for (const item of rawDataSource.value) {
+    item.domains?.forEach((domain) => domains.add(domain));
+  }
+  return Array.from(domains).map((domain) => ({ label: domain, value: domain }));
+});
+
+const serviceOptions = computed(() => {
+  const services = new Set<string>();
+  for (const item of rawDataSource.value) {
+    const target = routeTargetName(item);
+    if (target) services.add(target);
+  }
+  for (const service of allServices.value) {
+    if (service.name) services.add(service.name);
+  }
+  return Array.from(services).map((service) => ({ label: service, value: service }));
+});
+
+const filteredDataSource = computed(() => {
+  const filter = appliedFilter.value;
+  return rawDataSource.value.filter((route) => {
+    if (filter.names.length > 0 && !filter.names.includes(route.name)) {
+      return false;
+    }
+    if (filter.domains.length > 0 && !route.domains?.some((d) => filter.domains.includes(d))) {
+      return false;
+    }
+    if (filter.services.length > 0) {
+      const target = routeTargetName(route);
+      if (!target || !filter.services.includes(target)) {
+        return false;
+      }
+    }
+    return true;
+  });
+});
 
 const routeDrawer = reactive<{
   visible: boolean;
@@ -287,124 +349,70 @@ const pluginListDrawer = reactive<{
 const pluginConfigDrawer = reactive<{
   visible: boolean;
   plugin: PluginViewItem | null;
-  saving: boolean;
 }>({
   visible: false,
   plugin: null,
-  saving: false,
 });
 
-const fetchServices = async () => {
-  try {
-    allServices.value = (await serviceApi.listNames()) || [];
-  } catch {
-    // 非阻断式加载
+async function loadOptions(): Promise<void> {
+  const [servicesResult, sitesResult, domainsResult] = await Promise.allSettled([
+    serviceApi.listNames(),
+    staticSiteApi.listNames(),
+    domainApi.list(),
+  ]);
+  if (servicesResult.status === 'fulfilled') {
+    allServices.value = servicesResult.value || [];
   }
-};
-
-const fetchStaticSiteNames = async () => {
-  try {
-    staticSiteNames.value = (await staticSiteApi.listNames()) || [];
-  } catch {
-    // 非阻断式加载
+  if (sitesResult.status === 'fulfilled') {
+    staticSiteNames.value = sitesResult.value || [];
   }
-};
-
-const fetchDomainList = async () => {
-  try {
-    const res = (await domainApi.list()) || [];
-    domainListOptions.value = res.map((d) => ({ label: d.host, value: d.host }));
-  } catch {
-    // 非阻断式加载
+  if (domainsResult.status === 'fulfilled') {
+    domainListOptions.value = (domainsResult.value || []).map((domain) => ({
+      label: domain.host,
+      value: domain.host,
+    }));
   }
-};
+}
 
-const fetchRoutePlugins = async (routeName: string) => {
+async function fetchRoutePlugins(routeName: string): Promise<void> {
+  routePluginsLoading[routeName] = true;
   try {
     const plugins = (await routeApi.listPlugins(routeName, true)) || [];
-    routePluginsMap.value[routeName] = plugins
-      .filter((p) => p.enabled)
-      .sort((a, b) => (a.priority || 0) - (b.priority || 0));
+    routePluginsMap.value = {
+      ...routePluginsMap.value,
+      [routeName]: plugins
+        .filter((plugin) => plugin.enabled)
+        .sort((a, b) => (a.priority || 0) - (b.priority || 0)),
+    };
   } catch (error) {
     message.error(getErrorMessage(error, `加载路由 ${routeName} 的插件列表失败`));
-  }
-};
-
-const fetchRoutes = async () => {
-  loading.value = true;
-  loadError.value = '';
-  routePluginsMap.value = {};
-  try {
-    const [routesRes] = await Promise.all([routeApi.list(), fetchServices(), fetchStaticSiteNames()]);
-    rawDataSource.value = (routesRes || []).map(routeDefToView);
-
-    nameOptions.value = rawDataSource.value.map((item) => ({ label: item.name, value: item.name }));
-
-    const domains = new Set<string>();
-    const services = new Set<string>();
-    rawDataSource.value.forEach((item) => {
-      item.domains?.forEach((d) => domains.add(d));
-      if (item.upstreamType === 'lb' && item.serviceName) {
-        services.add(item.serviceName);
-      } else if (item.upstreamType === 'direct' && item.directHost) {
-        services.add(item.directHost);
-      } else if (item.upstreamType === 'static' && item.staticSiteName) {
-        services.add(item.staticSiteName);
-      }
-    });
-    allServices.value.forEach((s) => {
-      if (s.name) services.add(s.name);
-    });
-
-    domainOptions.value = Array.from(domains).map((d) => ({ label: d, value: d }));
-    serviceOptions.value = Array.from(services).map((s) => ({ label: s, value: s }));
-
-    handleSearch();
-    expandedRowKeys.value.forEach((name) => {
-      fetchRoutePlugins(name);
-    });
-  } catch (error) {
-    loadError.value = getErrorMessage(error, '加载路由列表失败');
   } finally {
-    loading.value = false;
+    routePluginsLoading[routeName] = false;
   }
-};
+}
 
-const handleSearch = () => {
-  let list = [...rawDataSource.value];
-  if (filterState.names.length > 0) {
-    list = list.filter((r) => filterState.names.includes(r.name));
-  }
-  if (filterState.domains.length > 0) {
-    list = list.filter((r) => r.domains?.some((d) => filterState.domains.includes(d)));
-  }
-  if (filterState.services.length > 0) {
-    list = list.filter((r) => {
-      if (r.upstreamType === 'lb' && r.serviceName) {
-        return filterState.services.includes(r.serviceName);
-      }
-      if (r.upstreamType === 'direct' && r.directHost) {
-        return filterState.services.includes(r.directHost);
-      }
-      if (r.upstreamType === 'static' && r.staticSiteName) {
-        return filterState.services.includes(r.staticSiteName);
-      }
-      return false;
-    });
-  }
-  filteredDataSource.value = list;
-};
+async function reloadExpandedPlugins(): Promise<void> {
+  await Promise.all(expandedRowKeys.value.map((name) => fetchRoutePlugins(name)));
+}
 
-const handleReset = () => {
-  filterState.names = [];
-  filterState.domains = [];
-  filterState.services = [];
-  handleSearch();
-};
+async function reloadRoutes(): Promise<void> {
+  routePluginsMap.value = {};
+  await loadRouteList();
+  if (!loadError.value) {
+    // 已删除路由的展开 key 需要清理，避免刷新后继续请求不存在的插件列表
+    const existingNames = new Set(rawDataSource.value.map((route) => route.name));
+    expandedRowKeys.value = expandedRowKeys.value.filter((name) => existingNames.has(name));
+    await reloadExpandedPlugins();
+  }
+}
+
+async function refreshAll(): Promise<void> {
+  await Promise.all([reloadRoutes(), loadOptions()]);
+}
 
 const handleExpand = (expanded: boolean, record: RouteView) => {
   if (expanded) {
-    fetchRoutePlugins(record.name);
+    void fetchRoutePlugins(record.name);
   }
 };
 
@@ -422,41 +430,36 @@ const showEditDrawer = (record: RouteView) => {
   routeDrawer.visible = true;
 };
 
-const handleRouteSubmit = async (payload: RouteDefinitionDto) => {
-  routeSubmitting.value = true;
-  try {
-    if (routeDrawer.isEdit) {
-      await routeApi.update(routeDrawer.editName, payload);
-      message.success('修改路由成功');
-    } else {
-      await routeApi.create(payload);
-      message.success('创建路由成功');
-    }
-    routeDrawer.visible = false;
-    await fetchRoutes();
-    void configStatusStore.refresh();
-  } catch (error) {
-    message.error(getErrorMessage(error, routeDrawer.isEdit ? '修改路由失败' : '创建路由失败'));
-  } finally {
-    routeSubmitting.value = false;
-  }
-};
+async function handleRouteSubmit(payload: RouteDefinitionDto): Promise<void> {
+  const editing = routeDrawer.isEdit;
+  await runRouteMutation({
+    action: () =>
+      editing ? routeApi.update(routeDrawer.editName, payload) : routeApi.create(payload),
+    successMessage: editing ? '修改路由成功' : '创建路由成功',
+    errorMessage: editing ? '修改路由失败' : '创建路由失败',
+    onSuccess: async () => {
+      routeDrawer.visible = false;
+      await reloadRoutes();
+    },
+    refreshConfigStatus: true,
+  });
+}
 
-const handleDelete = async (name: string) => {
-  try {
-    await routeApi.remove(name);
-    message.success('删除路由成功');
-    await fetchRoutes();
-    void configStatusStore.refresh();
-  } catch (error) {
-    message.error(getErrorMessage(error, '删除路由失败'));
-  }
-};
+async function handleDelete(name: string): Promise<void> {
+  await runRouteMutation({
+    action: () => routeApi.remove(name),
+    successMessage: '删除路由成功',
+    errorMessage: '删除路由失败',
+    onSuccess: reloadRoutes,
+    refreshConfigStatus: true,
+  });
+}
 
-const showRoutePluginDrawer = async (record: RouteView) => {
+async function showRoutePluginDrawer(record: RouteView): Promise<void> {
   pluginListDrawer.routeName = record.name;
   pluginListDrawer.visible = true;
   pluginListDrawer.loading = true;
+  pluginListDrawer.plugins = [];
   try {
     pluginListDrawer.plugins = (await routeApi.listPlugins(record.name)) || [];
   } catch (error) {
@@ -464,7 +467,7 @@ const showRoutePluginDrawer = async (record: RouteView) => {
   } finally {
     pluginListDrawer.loading = false;
   }
-};
+}
 
 const openPluginConfigDrawer = (plugin: PluginViewItem) => {
   pluginConfigDrawer.plugin = plugin;
@@ -476,38 +479,49 @@ const handleEditPlugin = (routeRecord: RouteView, pluginRecord: PluginViewItem) 
   openPluginConfigDrawer(pluginRecord);
 };
 
-const handleRoutePluginConfigSubmit = async (payload: PluginConfigPayload) => {
+async function refreshPluginListDrawer(routeName: string): Promise<void> {
+  if (!pluginListDrawer.visible) return;
+  try {
+    pluginListDrawer.plugins = (await routeApi.listPlugins(routeName)) || [];
+  } catch {
+    // 插件清单刷新失败不覆盖已保存结果提示
+  }
+}
+
+async function handleRoutePluginConfigSubmit(payload: PluginConfigPayload): Promise<void> {
   if (!pluginConfigDrawer.plugin) return;
   const routeName = pluginListDrawer.routeName;
-  pluginConfigDrawer.saving = true;
-  try {
-    await routeApi.updatePlugin(routeName, pluginConfigDrawer.plugin.name, payload);
-    message.success(payload.enabled ? '插件配置已保存' : '插件已禁用');
-    pluginConfigDrawer.visible = false;
-    await fetchRoutePlugins(routeName);
-    void configStatusStore.refresh();
-    if (pluginListDrawer.visible) {
-      pluginListDrawer.plugins = (await routeApi.listPlugins(routeName)) || [];
-    }
-  } catch (error) {
-    message.error(getErrorMessage(error, '保存插件配置失败'));
-  } finally {
-    pluginConfigDrawer.saving = false;
-  }
-};
+  await runPluginMutation({
+    action: () => routeApi.updatePlugin(routeName, pluginConfigDrawer.plugin!.name, payload),
+    successMessage: payload.enabled ? '插件配置已保存' : '插件已禁用',
+    errorMessage: '保存插件配置失败',
+    onSuccess: async () => {
+      pluginConfigDrawer.visible = false;
+      await Promise.allSettled([
+        fetchRoutePlugins(routeName),
+        refreshPluginListDrawer(routeName),
+      ]);
+    },
+    refreshConfigStatus: true,
+  });
+}
 
 onMounted(() => {
-  fetchRoutes();
-  fetchDomainList();
+  void loadOptions();
+  void reloadRoutes();
 });
 </script>
 
 <style scoped>
-.cell-ellipsis {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.domain-ellipsis {
   max-width: 180px;
+}
+
+.tag-spacing {
+  margin-right: var(--space-1);
+}
+
+.action-link {
+  padding: 0;
 }
 </style>

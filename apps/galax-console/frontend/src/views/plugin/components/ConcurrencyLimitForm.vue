@@ -4,9 +4,8 @@
       <a-input-number
         v-model:value="formState.max_concurrency"
         :min="1"
-        style="width: 100%"
-        @change="syncFormToYaml"
-      />
+
+        @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
 
     <a-form-item label="并发限制维度 (Key Type)" tooltip="Global 为网关当前路由下的总并发，Ip 为按每个客户端真实 IP 独立限制并发">
@@ -18,17 +17,16 @@
 
     <a-form-item v-if="formState.key_type === 'ip'" label="信任 X-Forwarded-For">
       <a-switch v-model:checked="formState.trust_x_forwarded_for" @change="syncFormToYaml" />
-      <span style="margin-left: 8px; color: rgba(0,0,0,0.45)">仅当直连对端命中可信代理列表时才采信 X-Forwarded-For / X-Real-IP</span>
+      <span class="form-hint">仅当直连对端命中可信代理列表时才采信 X-Forwarded-For / X-Real-IP</span>
     </a-form-item>
 
     <a-form-item v-if="formState.key_type === 'ip' && formState.trust_x_forwarded_for" label="可信代理列表 (Trusted Proxies)">
       <a-select
         v-model:value="formState.trusted_proxies"
         mode="tags"
-        style="width: 100%"
+
         placeholder="输入反代 IP 或网段并按回车，例如: 10.0.0.0/8"
-        @change="syncFormToYaml"
-      />
+        @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
 
     <a-form-item label="拒绝响应状态码" tooltip="超出并发上限时立即返回给客户端的 HTTP 状态码（默认 503 Service Unavailable）">
@@ -36,9 +34,8 @@
         v-model:value="formState.reject_status"
         :min="400"
         :max="599"
-        style="width: 100%"
-        @change="syncFormToYaml"
-      />
+
+        @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
 
     <a-form-item label="拒绝提示消息" tooltip="拦截时返回给客户端的错误描述文本">

@@ -4,17 +4,15 @@
       <a-input-number
         v-model:value="formState.max_request_size"
         :min="0"
-        style="width: 100%"
-        @change="syncFormToYaml"
-      />
+
+        @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
     <a-form-item label="响应体最大大小 (单位: 字节, 清空则不限)">
       <a-input-number
         v-model:value="formState.max_response_size"
         :min="0"
-        style="width: 100%"
-        @change="syncFormToYaml"
-      />
+
+        @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
   </div>
 </template>

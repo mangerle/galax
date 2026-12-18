@@ -4,36 +4,32 @@
       <a-input-number
         v-model:value="formState.min_concurrency"
         :min="1"
-        style="width: 100%"
-        @change="syncFormToYaml"
-      />
+
+        @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
 
     <a-form-item label="最大并发数 (Max Concurrency)" required tooltip="自适应并发调节的最大物理硬上限（默认 1000）">
       <a-input-number
         v-model:value="formState.max_concurrency"
         :min="formState.min_concurrency"
-        style="width: 100%"
-        @change="syncFormToYaml"
-      />
+
+        @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
 
     <a-form-item label="初始并发数 (Initial Concurrency)" required tooltip="网关刚启动或无统计数据时的初始并发配额（默认 20）">
       <a-input-number
         v-model:value="formState.initial_concurrency"
         :min="1"
-        style="width: 100%"
-        @change="syncFormToYaml"
-      />
+
+        @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
 
     <a-form-item label="采样请求窗口大小 (Sample Window Requests)" tooltip="触发一次 BBR 延迟梯度计算所需的样本请求数（默认 100）">
       <a-input-number
         v-model:value="formState.sample_window_requests"
         :min="5"
-        style="width: 100%"
-        @change="syncFormToYaml"
-      />
+
+        @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
 
     <a-row :gutter="16">
@@ -42,9 +38,8 @@
           <a-input-number
             v-model:value="formState.min_rtt_probe_interval_secs"
             :min="1"
-            style="width: 100%"
-            @change="syncFormToYaml"
-          />
+
+            @change="syncFormToYaml" class="field-full"/>
         </a-form-item>
       </a-col>
       <a-col :xs="24" :sm="12">
@@ -52,9 +47,8 @@
           <a-input-number
             v-model:value="formState.min_rtt_probe_duration_secs"
             :min="1"
-            style="width: 100%"
-            @change="syncFormToYaml"
-          />
+
+            @change="syncFormToYaml" class="field-full"/>
         </a-form-item>
       </a-col>
     </a-row>
@@ -64,9 +58,8 @@
         v-model:value="formState.headroom"
         :min="0.1"
         :step="0.5"
-        style="width: 100%"
-        @change="syncFormToYaml"
-      />
+
+        @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
 
     <a-form-item label="CPU 过载警戒水位 % (CPU Threshold)" tooltip="网关主机 CPU 使用率警戒线（如 85%），超过时触发分级丢弃；留空表示不联动 CPU 限制">
@@ -75,9 +68,8 @@
         :min="1"
         :max="100"
         placeholder="例如 85 (可为空)"
-        style="width: 100%"
-        @change="syncFormToYaml"
-      />
+
+        @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
 
     <a-form-item label="优先级请求头 (Priority Header)" tooltip="用于识别请求等级的 Header（默认 X-Request-Priority，支持 high/medium/low）">
@@ -93,9 +85,8 @@
         v-model:value="formState.reject_status"
         :min="400"
         :max="599"
-        style="width: 100%"
-        @change="syncFormToYaml"
-      />
+
+        @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
 
     <a-form-item label="拒绝提示消息" tooltip="拦截时返回的错误描述文本">

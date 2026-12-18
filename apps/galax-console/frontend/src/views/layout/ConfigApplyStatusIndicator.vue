@@ -8,7 +8,7 @@
           <a-button
             type="link"
             size="small"
-            :disabled="!hasCopyableContent"
+            :disabled="!hasDetail"
             @click="copyStatusDetail"
           >
             <template #icon><CopyOutlined /></template>
@@ -17,7 +17,12 @@
         </div>
         <div class="status-scroll">
           <div v-if="store.queryError" class="failure-detail">{{ store.queryError }}</div>
-          <div v-else-if="lines.length === 0" class="muted">暂无在线网关节点</div>
+          <div v-else-if="lines.length === 0" class="empty-block">
+            <div class="muted">暂无在线网关节点</div>
+            <div class="popover-hint">
+              启动数据面网关并配置 console.url 指向本控制台后，节点会自动注册并展示配置生效状态。
+            </div>
+          </div>
           <div v-for="line in lines" :key="line.nodeId" class="status-line">
             <div>{{ line.headline }}</div>
             <div v-if="line.failure" class="failure-detail">{{ line.failure }}</div>
@@ -40,28 +45,21 @@
 
 <script setup lang="ts">
 import { computed } from 'vue';
-import { message } from 'ant-design-vue';
 import { CopyOutlined } from '@ant-design/icons-vue';
-import { useConfigStatusStore } from '../../stores/configStatus';
-import {
-  buildNodeStatusLines,
-  configAlertLevel,
-  configShortState,
-  configSummaryMessage,
-} from '../../utils/configStatus';
+import { useClipboard } from '../../composables/useClipboard';
+import { useConfigStatusView } from '../../composables/useConfigStatusView';
 
-const store = useConfigStatusStore();
+const { store, alertLevel, summaryMessage, shortState, lines, hasDetail } =
+  useConfigStatusView();
+const { copy } = useClipboard();
 
-const alertLevel = computed(() => configAlertLevel(store.report, store.queryError));
-const summaryMessage = computed(() => configSummaryMessage(store.report, store.queryError));
-const shortState = computed(() => configShortState(store.report, store.queryError));
-const lines = computed(() => buildNodeStatusLines(store.report, store.queryError));
 const badgeStatus = computed(() => {
   if (alertLevel.value === 'error') return 'error';
   if (alertLevel.value === 'warning') return 'warning';
+  if (alertLevel.value === 'neutral') return 'default';
   return 'success';
 });
-const hasCopyableContent = computed(() => Boolean(store.queryError) || lines.value.length > 0);
+
 const copyText = computed(() => {
   const sections: string[] = [summaryMessage.value];
   if (store.queryError) {
@@ -74,16 +72,7 @@ const copyText = computed(() => {
 });
 
 async function copyStatusDetail(): Promise<void> {
-  if (!navigator.clipboard) {
-    message.warning('当前浏览器环境不支持自动复制，请手动选择文本复制');
-    return;
-  }
-  try {
-    await navigator.clipboard.writeText(copyText.value);
-    message.success('已复制状态详情');
-  } catch {
-    message.error('复制失败，请手动选择文本复制');
-  }
+  await copy(copyText.value);
 }
 </script>
 
@@ -94,18 +83,19 @@ async function copyStatusDetail(): Promise<void> {
   gap: 6px;
   height: 32px;
   padding: 0 10px;
-  border: none;
-  border-radius: 16px;
-  background: transparent;
   font: inherit;
-  font-size: 13px;
+  font-size: var(--font-size-sm);
+  color: var(--color-text);
   cursor: pointer;
   user-select: none;
-  transition: background-color 0.2s ease-in-out;
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-pill);
+  transition: background-color var(--transition-base);
 }
 
 .config-status-indicator:hover {
-  background-color: rgba(0, 0, 0, 0.04);
+  background-color: var(--color-bg-hover);
 }
 
 .config-status-indicator:focus-visible {
@@ -118,19 +108,23 @@ async function copyStatusDetail(): Promise<void> {
 }
 
 .config-status-indicator.level-warning {
-  color: #d46b08;
+  color: var(--color-warning-text);
 }
 
 .config-status-indicator.level-success {
   color: var(--color-text);
 }
 
+.config-status-indicator.level-neutral {
+  color: var(--color-text-tertiary);
+}
+
 .status-popover {
-  width: min(680px, calc(100vw - 48px));
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  font-size: 12px;
+  gap: var(--space-2);
+  width: min(680px, calc(100vw - 48px));
+  font-size: var(--font-size-xs);
   line-height: 1.6;
 }
 
@@ -138,8 +132,8 @@ async function copyStatusDetail(): Promise<void> {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding-bottom: 4px;
+  gap: var(--space-3);
+  padding-bottom: var(--space-1);
   border-bottom: 1px solid var(--color-border);
 }
 
@@ -148,12 +142,12 @@ async function copyStatusDetail(): Promise<void> {
 }
 
 .status-scroll {
-  max-height: min(60vh, 420px);
-  overflow-y: auto;
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  padding-right: 4px;
+  gap: var(--space-2);
+  max-height: min(60vh, 420px);
+  padding-right: var(--space-1);
+  overflow-y: auto;
   user-select: text;
 }
 
@@ -162,13 +156,19 @@ async function copyStatusDetail(): Promise<void> {
 }
 
 .failure-detail {
-  color: var(--color-danger-text);
   font-weight: 500;
+  color: var(--color-danger-text);
   word-break: break-word;
 }
 
 .muted {
   color: var(--color-text-tertiary);
+}
+
+.empty-block {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
 }
 
 @media (max-width: 768px) {

@@ -1,45 +1,61 @@
 <template>
   <AppDrawer
-    ref="drawerRef"
     :title="drawerTitle"
-    :width="640"
+    size="md"
     :open="open"
     :dirty="isDirty"
     :submitting="submitting"
+    submit-text="保存配置"
+    :submit-disabled="submitDisabled"
     @close="emit('close')"
+    @submit="handleSubmit"
   >
-    <div v-if="plugin" style="margin-bottom: 24px">
-      <h4 style="font-weight: bold; margin-bottom: 4px">{{ plugin.title }}</h4>
-      <p style="color: rgba(0, 0, 0, 0.45)">{{ plugin.description }}</p>
+    <div v-if="plugin" class="plugin-meta">
+      <h4 class="plugin-meta-title">{{ plugin.title }}</h4>
+      <p class="plugin-meta-desc">{{ plugin.description }}</p>
     </div>
 
     <a-form layout="vertical">
       <a-form-item label="插件启用状态">
-        <div style="display: flex; justify-content: space-between; align-items: center">
+        <div class="switch-row">
           <span>{{ enableSwitchDesc }}</span>
           <a-switch v-model:checked="formState.enabled" />
         </div>
       </a-form-item>
+      <a-alert
+        v-if="disabledWithoutConfig"
+        type="info"
+        show-icon
+        class="plugin-alert"
+        message="插件当前处于停用状态：开启「插件启用状态」后保存才会写入配置文件。"
+      />
+      <a-alert
+        v-else-if="disableOnSave"
+        type="warning"
+        show-icon
+        class="plugin-alert"
+        message="保存后将停用该插件，并从配置文件中移除其配置。"
+      />
 
       <a-form-item label="执行优先级 (order)" :tooltip="priorityTooltip">
         <a-input-number
           v-model:value="formState.priority"
-          style="width: 100%"
+          class="field-full"
           :placeholder="scope === 'global' ? '请输入优先级数值，例如 -100' : '请输入优先级数值，例如 0'"
         />
       </a-form-item>
 
-      <a-tabs v-model:activeKey="activeTabKey" @change="handleTabChange" style="margin-top: 16px">
+      <a-tabs v-model:activeKey="activeTabKey" class="plugin-tabs" @change="handleTabChange">
         <a-tab-pane key="form" tab="表单配置">
-          <div v-if="!isYamlValid" style="margin-bottom: 16px">
-            <a-alert
-              message="检测到当前 YAML 语法存在错误，请先切回“YAML配置”进行格式修复以生成表单。"
-              type="warning"
-              show-icon
-            />
-          </div>
+          <a-alert
+            v-if="!isYamlValid"
+            type="warning"
+            show-icon
+            class="plugin-alert"
+            message="检测到当前 YAML 语法存在错误，请先切回“YAML 配置”修复格式后再使用表单。"
+          />
 
-          <div v-else style="padding-top: 8px">
+          <div v-else class="plugin-form-body">
             <component
               v-if="activeFormComponent"
               :is="activeFormComponent"
@@ -47,39 +63,39 @@
             />
             <a-empty
               v-else
-              description="该自定义插件未定义表单 Schema，请使用“YAML配置”进行文本修改"
+              description="该自定义插件未定义表单 Schema，请使用“YAML 配置”进行文本编辑"
             />
           </div>
         </a-tab-pane>
 
-        <a-tab-pane key="yaml" tab="YAML配置">
+        <a-tab-pane key="yaml" tab="YAML 配置">
           <a-form-item label="YAML 参数">
             <template #extra>
-              请输入标准格式的 YAML 内容进行参数修改。
+              请输入标准格式的 YAML 内容进行参数修改，表单与 YAML 会保持双向同步。
             </template>
             <a-textarea
               v-model:value="formState.configYaml"
-              :rows="12"
-              style="font-family: monospace; font-size: 13px"
+              class="yaml-textarea"
+              :rows="14"
               placeholder="# 请输入 YAML 配置"
+              spellcheck="false"
               @blur="validateYamlSyntax"
             />
           </a-form-item>
+          <a-alert
+            v-if="!isYamlValid"
+            type="error"
+            show-icon
+            :message="`YAML 语法错误：${yamlError}`"
+          />
         </a-tab-pane>
       </a-tabs>
     </a-form>
-
-    <template #extra>
-      <a-space>
-        <a-button :disabled="submitting" @click="requestClose">取消</a-button>
-        <a-button type="primary" :loading="submitting" @click="handleSubmit">保存配置</a-button>
-      </a-space>
-    </template>
   </AppDrawer>
 </template>
 
 <script lang="ts" setup>
-import { computed, reactive, ref, watch } from 'vue';
+import { computed, onUnmounted, reactive, ref, watch } from 'vue';
 import { message } from 'ant-design-vue';
 import * as jsYaml from 'js-yaml';
 import type { PluginConfigPayload, PluginViewItem } from '../types/console';
@@ -108,17 +124,14 @@ const emit = defineEmits<{
 
 const activeTabKey = ref('form');
 const isYamlValid = ref(true);
+const yamlError = ref('');
 
 const formState = reactive({
   enabled: false,
   priority: 0,
   configYaml: '',
 });
-const drawerRef = ref<InstanceType<typeof AppDrawer> | null>(null);
 const { isDirty, resetBaseline } = useFormDirty(() => formState);
-const requestClose = () => {
-  drawerRef.value?.requestClose();
-};
 
 const defaultPriority = computed(() => (props.scope === 'global' ? -100 : 0));
 
@@ -143,19 +156,58 @@ const priorityTooltip = computed(() =>
 
 const activeFormComponent = computed(() => resolvePluginFormComponent(props.plugin?.name));
 
-const validateYamlSyntax = () => {
+// 插件目前处于停用状态且未开启：后端禁用语义会移除配置，禁止无意义保存并给出说明
+const disabledWithoutConfig = computed(
+  () => Boolean(props.plugin) && !formState.enabled && !props.plugin?.enabled
+);
+
+const disableOnSave = computed(
+  () => Boolean(props.plugin?.enabled) && !formState.enabled
+);
+
+const submitDisabled = computed(() => !props.plugin || !isYamlValid.value || disabledWithoutConfig.value);
+
+const validateYamlSyntax = (): boolean => {
   const yamlStr = formState.configYaml;
   if (!yamlStr || !yamlStr.trim()) {
     isYamlValid.value = true;
-    return;
+    yamlError.value = '';
+    return true;
   }
   try {
     jsYaml.load(yamlStr);
     isYamlValid.value = true;
-  } catch {
+    yamlError.value = '';
+    return true;
+  } catch (error) {
     isYamlValid.value = false;
+    const rawMessage = error instanceof Error ? error.message : 'YAML 解析失败';
+    yamlError.value = rawMessage.split('\n')[0];
+    return false;
   }
 };
+
+let yamlValidateTimer: ReturnType<typeof setTimeout> | null = null;
+
+watch(
+  () => formState.configYaml,
+  () => {
+    if (!props.open) return;
+    if (yamlValidateTimer !== null) {
+      clearTimeout(yamlValidateTimer);
+    }
+    yamlValidateTimer = setTimeout(() => {
+      yamlValidateTimer = null;
+      validateYamlSyntax();
+    }, 180);
+  }
+);
+
+onUnmounted(() => {
+  if (yamlValidateTimer !== null) {
+    clearTimeout(yamlValidateTimer);
+  }
+});
 
 watch(
   () => [props.open, props.plugin] as const,
@@ -184,8 +236,7 @@ const handleSubmit = () => {
     message.warning('请先开启「插件启用状态」，否则配置不会保存到配置文件');
     return;
   }
-  validateYamlSyntax();
-  if (!isYamlValid.value) {
+  if (!validateYamlSyntax()) {
     message.warning('YAML 语法有误，请修正后再保存');
     return;
   }
@@ -196,3 +247,55 @@ const handleSubmit = () => {
   });
 };
 </script>
+
+<style scoped>
+.plugin-meta {
+  margin-bottom: var(--space-5);
+}
+
+.plugin-meta-title {
+  margin: 0 0 var(--space-1);
+  font-size: var(--font-size-lg);
+  font-weight: 600;
+  color: var(--color-text-heading);
+}
+
+.plugin-meta-desc {
+  margin: 0;
+  font-size: var(--font-size-sm);
+  line-height: 1.6;
+  color: var(--color-text-tertiary);
+}
+
+.switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+}
+
+.plugin-alert {
+  margin-bottom: var(--space-4);
+}
+
+.field-full {
+  width: 100%;
+}
+
+.plugin-tabs {
+  margin-top: var(--space-4);
+}
+
+.plugin-tabs :deep(.ant-tabs-nav) {
+  margin-bottom: var(--space-4);
+}
+
+.plugin-form-body {
+  padding-top: var(--space-2);
+}
+
+.yaml-textarea {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-sm);
+}
+</style>

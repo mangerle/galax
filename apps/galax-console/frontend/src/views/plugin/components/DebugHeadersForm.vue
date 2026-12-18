@@ -13,7 +13,7 @@
       </a-col>
     </a-row>
 
-    <a-divider orientation="left" style="font-size: 14px">选择注入的调试响应头</a-divider>
+    <a-divider orientation="left" class="section-divider">选择注入的调试响应头</a-divider>
 
     <a-form-item label="注入网关总耗时 (X-Debug-Duration-Ms)" tooltip="注入从请求进入网关到响应完成的总毫秒耗时">
       <a-switch v-model:checked="formState.include_duration" @change="syncFormToYaml" />

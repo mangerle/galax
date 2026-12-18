@@ -8,45 +8,88 @@
     :closable="!submitting"
     :mask-closable="!submitting"
     :keyboard="!submitting"
+    class="app-drawer"
     @close="requestClose"
   >
     <template v-if="$slots.extra" #extra>
       <slot name="extra" />
     </template>
-    <slot />
-    <template v-if="$slots.footer" #footer>
-      <slot name="footer" />
+    <div class="app-drawer-body">
+      <slot />
+    </div>
+    <template v-if="showFooter" #footer>
+      <div class="app-drawer-footer">
+        <slot name="footer">
+          <a-space>
+            <a-button :disabled="submitting" @click="requestClose">{{ cancelText }}</a-button>
+            <a-button
+              type="primary"
+              :loading="submitting"
+              :disabled="submitDisabled"
+              title="快捷键：Ctrl / Cmd + Enter"
+              @click="emit('submit')"
+            >
+              {{ submitText }}
+            </a-button>
+          </a-space>
+        </slot>
+      </div>
     </template>
   </a-drawer>
 </template>
 
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, onBeforeUnmount, onMounted, useSlots } from 'vue';
 import { Modal } from 'ant-design-vue';
+
+/** 抽屉宽度档位：sm 用于紧凑表单，md 为标准编辑抽屉，lg 用于复杂规则配置。 */
+export type DrawerSize = 'sm' | 'md' | 'lg';
+
+const DRAWER_WIDTH_MAP: Record<DrawerSize, number> = {
+  sm: 480,
+  md: 640,
+  lg: 760,
+};
 
 const props = withDefaults(
   defineProps<{
     open: boolean;
     title: string;
+    size?: DrawerSize;
+    /** 可选像素宽度覆盖，默认使用 size 档位 */
     width?: number;
     destroyOnClose?: boolean;
     dirty?: boolean;
     submitting?: boolean;
+    /** 传入后自动渲染统一底部操作栏（取消 + 主操作按钮） */
+    submitText?: string;
+    submitDisabled?: boolean;
+    cancelText?: string;
   }>(),
   {
-    width: 640,
+    size: 'md',
     destroyOnClose: true,
     dirty: false,
     submitting: false,
+    submitDisabled: false,
+    cancelText: '取消',
   }
 );
 
 const emit = defineEmits<{
   (e: 'close'): void;
+  (e: 'submit'): void;
 }>();
 
+const slots = useSlots();
+
 // 使用 CSS min() 约束抽屉最大宽度，窄屏下贴合视口避免内容被裁剪
-const responsiveWidth = computed(() => `min(${props.width}px, 100vw)`);
+const responsiveWidth = computed(() => {
+  const resolved = props.width ?? DRAWER_WIDTH_MAP[props.size];
+  return `min(${resolved}px, 100vw)`;
+});
+
+const showFooter = computed(() => Boolean(props.submitText) || Boolean(slots.footer));
 
 /**
  * 统一关闭入口：提交中拒绝关闭，存在未保存修改时二次确认，确认后再通知父级关闭。
@@ -71,5 +114,59 @@ function requestClose(): void {
   });
 }
 
+function handleGlobalKeydown(event: KeyboardEvent): void {
+  if (!props.open || props.submitting || props.submitDisabled || !props.submitText) {
+    return;
+  }
+  if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+    event.preventDefault();
+    emit('submit');
+  }
+}
+
+onMounted(() => {
+  window.addEventListener('keydown', handleGlobalKeydown);
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', handleGlobalKeydown);
+});
+
 defineExpose({ requestClose });
 </script>
+
+<style scoped>
+.app-drawer-footer {
+  display: flex;
+  justify-content: flex-end;
+  width: 100%;
+}
+
+.app-drawer :deep(.ant-drawer-wrapper-body) {
+  display: flex;
+  flex-direction: column;
+}
+
+.app-drawer :deep(.ant-drawer-body) {
+  flex: 1;
+  padding: var(--space-5);
+  overflow-y: auto;
+}
+
+.app-drawer :deep(.ant-drawer-footer) {
+  flex: none;
+  padding: var(--space-3) var(--space-5);
+  border-top: 1px solid var(--color-border);
+  background: var(--color-bg-container);
+}
+
+@media (max-width: 768px) {
+  .app-drawer :deep(.ant-drawer-body) {
+    padding: var(--space-4);
+  }
+
+  .app-drawer :deep(.ant-drawer-footer) {
+    padding: var(--space-3) var(--space-4);
+  }
+}
+</style>

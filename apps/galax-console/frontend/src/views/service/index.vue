@@ -1,59 +1,64 @@
 <template>
   <div>
-    <PageHeader title="服务列表" />
+    <PageHeader title="服务列表" description="查看网关聚合服务、负载均衡策略与健康检查状态" />
 
     <FilterBar
+      :show-search="false"
       :refresh-loading="loading"
-      @search="handleSearch"
       @reset="handleReset"
       @refresh="fetchServices"
     >
-      <a-form :model="filterState" layout="vertical">
-        <a-row :gutter="[16, 12]">
-          <a-col :xs="24" :sm="12" :lg="8">
-            <a-form-item label="服务名称">
-              <a-input
-                v-model:value="filterState.name"
-                placeholder="请输入服务名称"
-                allow-clear
-                @pressEnter="handleSearch"
-              />
-            </a-form-item>
-          </a-col>
-          <a-col :xs="24" :sm="12" :lg="8">
-            <a-form-item label="服务发现类型">
-              <a-select
-                v-model:value="filterState.type"
-                placeholder="请选择服务发现类型"
-                allow-clear
-                :options="typeOptions"
-                @change="handleSearch"
-              />
-            </a-form-item>
-          </a-col>
-        </a-row>
+      <a-form :model="filterState" layout="inline" @submit.prevent="applyFilter">
+        <a-form-item label="服务名称">
+          <a-input
+            v-model:value="filterState.name"
+            placeholder="请输入服务名称"
+            allow-clear
+            @change="scheduleApply"
+            @pressEnter="applyFilter"
+          />
+        </a-form-item>
+        <a-form-item label="服务发现类型">
+          <a-select
+            v-model:value="filterState.type"
+            placeholder="请选择服务发现类型"
+            allow-clear
+            :options="typeOptions"
+            @change="applyFilter"
+          />
+        </a-form-item>
       </a-form>
     </FilterBar>
 
     <LoadFailure v-if="loadError" :message="loadError" @retry="fetchServices" />
-    <!-- 服务数据表格 (参考路由列表的原生前置折叠展开列布局) -->
+    <NoOnlineNodeState
+      v-else-if="noOnlineNode"
+      description="启动数据面网关后即可查看网关聚合服务、实例与健康检查状态。"
+      @retry="fetchServices"
+    />
     <a-table
       v-else
       :loading="loading"
       :dataSource="filteredDataSource"
       :columns="columns"
-      :pagination="{ defaultPageSize: 20, showSizeChanger: true, pageSizeOptions: ['10', '20', '50', '100'], hideOnSinglePage: true }"
-      rowKey="name"
+      :pagination="pagination"
+      row-key="name"
       :scroll="{ x: 1000 }"
       size="middle"
       bordered
     >
-      <!-- 展开子表格：服务实例详情 -->
+      <template #emptyText>
+        <TableEmptyState
+          title="暂无匹配的服务"
+          description="调整筛选条件，或等待服务发现源同步实例后重试。"
+          action-text="重置筛选"
+          @action="handleReset"
+        />
+      </template>
+
       <template #expandedRowRender="{ record }">
-        <div style="padding: 8px 16px; background: #fafafa">
-          <h5 style="margin-bottom: 12px; font-weight: bold; color: rgba(0, 0, 0, 0.85)">
-            服务实例列表
-          </h5>
+        <div class="nested-table-panel">
+          <h5 class="nested-table-title">服务实例列表</h5>
           <a-table
             :dataSource="record.instances || []"
             :columns="instanceColumns"
@@ -64,44 +69,49 @@
           >
             <template #bodyCell="{ column, record: instRecord }">
               <template v-if="column.key === 'healthy'">
-                <a-tag v-if="instRecord.healthy" color="green">Healthy</a-tag>
-                <a-tag v-else color="red">Unhealthy</a-tag>
+                <StatusTag v-if="instRecord.healthy" tone="success">Healthy</StatusTag>
+                <StatusTag v-else tone="danger">Unhealthy</StatusTag>
               </template>
               <template v-else-if="column.key === 'metadata'">
-                <a-space wrap v-if="instRecord.metadata && Object.keys(instRecord.metadata).length">
-                  <a-tag v-for="(v, k) in instRecord.metadata" :key="k" color="cyan">
+                <a-space v-if="instRecord.metadata && Object.keys(instRecord.metadata).length" wrap>
+                  <StatusTag v-for="(v, k) in instRecord.metadata" :key="k" tone="info">
                     {{ k }}: {{ v }}
-                  </a-tag>
+                  </StatusTag>
                 </a-space>
-                <span v-else style="color: rgba(0, 0, 0, 0.25)">-</span>
+                <span v-else class="muted-text">-</span>
               </template>
             </template>
           </a-table>
         </div>
       </template>
 
-      <!-- 服务类型 Tag 渲染与操作列 (与路由配置列表保持一致) -->
       <template #bodyCell="{ column, record }">
         <template v-if="column.key === 'serviceType'">
-          <a-tag :color="record.serviceType === 'Nacos' ? 'blue' : record.serviceType === 'Dns' ? 'purple' : record.serviceType === 'Eureka' ? 'green' : 'orange'">
+          <StatusTag :tone="serviceTypeTone(record.serviceType)">
             {{ record.serviceType || 'Static' }}
-          </a-tag>
+          </StatusTag>
         </template>
         <template v-else-if="column.key === 'lb_policy'">
           <a-badge status="processing" :text="record.lb_policy || 'round_robin'" />
         </template>
         <template v-else-if="column.key === 'protocol'">
-          <a-tag :color="record.tls ? 'purple' : 'blue'">
+          <StatusTag :tone="record.tls ? 'violet' : 'primary'">
             {{ (record.protocol || 'http').toUpperCase() }}{{ record.tls ? ' (TLS)' : ' (明文)' }}
-          </a-tag>
+          </StatusTag>
         </template>
         <template v-else-if="column.key === 'action'">
-          <a-button type="link" size="small" @click="showEditDrawer(record as ServiceSummary)">编辑</a-button>
+          <a-button
+            type="link"
+            size="small"
+            class="action-link"
+            @click="showEditDrawer(record as ServiceSummary)"
+          >
+            编辑
+          </a-button>
         </template>
       </template>
     </a-table>
 
-    <!-- 服务级配置编辑抽屉 -->
     <ServiceConfigDrawer
       :open="drawerVisible"
       :record="editingService"
@@ -112,140 +122,107 @@
 </template>
 
 <script lang="ts" setup>
-import { onMounted, reactive, ref } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import { serviceApi } from '../../api/console';
-import { getErrorMessage } from '../../utils/request';
 import type { ServiceSummary } from '../../types/console';
+import { readQueryOptionalString, readQueryString } from '../../utils/queryParams';
+import { useSyncedListFilter } from '../../composables/useSyncedListFilter';
+import { useResourceList } from '../../composables/useResourceList';
 import ServiceConfigDrawer from './components/ServiceConfigDrawer.vue';
 import PageHeader from '../../components/PageHeader.vue';
 import FilterBar from '../../components/FilterBar.vue';
 import LoadFailure from '../../components/LoadFailure.vue';
+import NoOnlineNodeState from '../../components/NoOnlineNodeState.vue';
+import StatusTag from '../../components/StatusTag.vue';
+import TableEmptyState from '../../components/TableEmptyState.vue';
 
-const loading = ref(false);
-const loadError = ref('');
-const rawDataSource = ref<ServiceSummary[]>([]);
-const filteredDataSource = ref<ServiceSummary[]>([]);
+interface ServiceListFilter {
+  name: string;
+  type: string | undefined;
+}
 
-const filterState = reactive({
-  name: '',
-  type: undefined as string | undefined,
+const {
+  draft: filterState,
+  applied: appliedFilter,
+  apply: applyFilter,
+  scheduleApply,
+  reset: handleReset,
+  pagination,
+} = useSyncedListFilter<ServiceListFilter>({
+  initial: { name: '', type: undefined },
+  codec: {
+    decode: (query) => ({
+      name: readQueryString(query, 'name'),
+      type: readQueryOptionalString(query, 'type'),
+    }),
+    encode: (filter) => ({
+      name: filter.name,
+      type: filter.type,
+    }),
+    keys: ['name', 'type'],
+  },
+});
+
+const {
+  loading,
+  loadError,
+  noOnlineNode,
+  items: rawDataSource,
+  load: fetchServices,
+} = useResourceList<ServiceSummary>({
+  fetchList: () => serviceApi.list(),
+  errorMessage: '加载服务列表失败',
+  nodeAware: true,
 });
 
 const typeOptions = [
   { label: 'Static (静态配置)', value: 'Static' },
-  { label: 'Nacos (Nacos服务发现)', value: 'Nacos' },
-  { label: 'Eureka (Eureka服务发现)', value: 'Eureka' },
-  { label: 'Dns (DNS域名发现)', value: 'Dns' },
+  { label: 'Nacos (Nacos 服务发现)', value: 'Nacos' },
+  { label: 'Eureka (Eureka 服务发现)', value: 'Eureka' },
+  { label: 'Dns (DNS 域名发现)', value: 'Dns' },
 ];
 
 const columns = [
-  {
-    title: '服务名称',
-    dataIndex: 'name',
-    key: 'name',
-  },
-  {
-    title: '服务类型',
-    dataIndex: 'serviceType',
-    key: 'serviceType',
-    width: 150,
-  },
-  {
-    title: '服务端口',
-    dataIndex: 'port',
-    key: 'port',
-    width: 100,
-  },
-  {
-    title: '负载均衡算法',
-    dataIndex: 'lb_policy',
-    key: 'lb_policy',
-    width: 200,
-  },
-  {
-    title: '兜底路由协议',
-    dataIndex: 'protocol',
-    key: 'protocol',
-    width: 180,
-  },
-  {
-    title: '操作',
-    key: 'action',
-    width: 150,
-    align: 'center',
-    fixed: 'right',
-  },
+  { title: '服务名称', dataIndex: 'name', key: 'name', ellipsis: true },
+  { title: '服务类型', dataIndex: 'serviceType', key: 'serviceType', width: 150 },
+  { title: '服务端口', dataIndex: 'port', key: 'port', width: 100 },
+  { title: '负载均衡算法', dataIndex: 'lb_policy', key: 'lb_policy', width: 200 },
+  { title: '兜底路由协议', dataIndex: 'protocol', key: 'protocol', width: 180 },
+  { title: '操作', key: 'action', width: 150, align: 'center', fixed: 'right' },
 ];
 
 const instanceColumns = [
-  {
-    title: '实例 IP',
-    dataIndex: 'ip',
-    key: 'ip',
-  },
-  {
-    title: '端口',
-    dataIndex: 'port',
-    key: 'port',
-    width: 90,
-  },
-  {
-    title: '权重',
-    dataIndex: 'weight',
-    key: 'weight',
-    width: 90,
-  },
-  {
-    title: '健康状态',
-    dataIndex: 'healthy',
-    key: 'healthy',
-    width: 110,
-  },
-  {
-    title: '协议',
-    dataIndex: 'protocol',
-    key: 'protocol',
-    width: 100,
-  },
-  {
-    title: '元数据',
-    dataIndex: 'metadata',
-    key: 'metadata',
-  },
+  { title: '实例 IP', dataIndex: 'ip', key: 'ip' },
+  { title: '端口', dataIndex: 'port', key: 'port', width: 90 },
+  { title: '权重', dataIndex: 'weight', key: 'weight', width: 90 },
+  { title: '健康状态', dataIndex: 'healthy', key: 'healthy', width: 110 },
+  { title: '协议', dataIndex: 'protocol', key: 'protocol', width: 100 },
+  { title: '元数据', dataIndex: 'metadata', key: 'metadata' },
 ];
 
 const drawerVisible = ref(false);
 const editingService = ref<ServiceSummary | null>(null);
 
-const fetchServices = async () => {
-  loading.value = true;
-  loadError.value = '';
-  try {
-    rawDataSource.value = (await serviceApi.list()) || [];
-    handleSearch();
-  } catch (error) {
-    loadError.value = getErrorMessage(error, '加载服务列表失败');
-  } finally {
-    loading.value = false;
-  }
-};
+const filteredDataSource = computed(() => {
+  const keyword = appliedFilter.value.name.trim().toLowerCase();
+  const type = appliedFilter.value.type;
+  return rawDataSource.value.filter((svc) => {
+    if (keyword && !svc.name.toLowerCase().includes(keyword)) {
+      return false;
+    }
+    if (type && svc.serviceType !== type) {
+      return false;
+    }
+    return true;
+  });
+});
 
-const handleSearch = () => {
-  let list = [...rawDataSource.value];
-  if (filterState.name) {
-    list = list.filter((svc) => svc.name.toLowerCase().includes(filterState.name.toLowerCase()));
-  }
-  if (filterState.type) {
-    list = list.filter((svc) => svc.serviceType === filterState.type);
-  }
-  filteredDataSource.value = list;
-};
-
-const handleReset = () => {
-  filterState.name = '';
-  filterState.type = undefined;
-  handleSearch();
-};
+function serviceTypeTone(type?: string): 'primary' | 'violet' | 'success' | 'warning' {
+  if (type === 'Nacos') return 'primary';
+  if (type === 'Dns') return 'violet';
+  if (type === 'Eureka') return 'success';
+  return 'warning';
+}
 
 const showEditDrawer = (record: ServiceSummary) => {
   editingService.value = record;
@@ -257,7 +234,16 @@ const closeDrawer = () => {
 };
 
 onMounted(() => {
-  fetchServices();
+  void fetchServices();
 });
 </script>
 
+<style scoped>
+.muted-text {
+  color: var(--color-text-disabled);
+}
+
+.action-link {
+  padding: 0;
+}
+</style>

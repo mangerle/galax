@@ -1,7 +1,7 @@
 <template>
   <div>
     <a-form-item label="允许的时钟偏差 (单位: 秒)">
-      <a-input-number v-model:value="formState.clock_skew_seconds" :min="1" style="width: 100%" @change="syncFormToYaml" />
+      <a-input-number v-model:value="formState.clock_skew_seconds" :min="1" @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
     <a-row :gutter="16">
       <a-col :xs="24" :sm="12">
@@ -11,16 +11,16 @@
       </a-col>
       <a-col :xs="24" :sm="12">
         <a-form-item label="请求体摘要缓冲上限 (字节)" tooltip="声明 X-Body-Sha256 时请求体的最大内存缓冲大小（默认 10MiB = 10485760）">
-          <a-input-number v-model:value="formState.max_body_buffer_bytes" :min="1" style="width: 100%" @change="syncFormToYaml" />
+          <a-input-number v-model:value="formState.max_body_buffer_bytes" :min="1" @change="syncFormToYaml" class="field-full"/>
         </a-form-item>
       </a-col>
     </a-row>
-    <div style="font-weight: bold; margin-bottom: 12px">App Key 与 Secret 映射：</div>
+    <div class="form-section-title">App Key 与 Secret 映射：</div>
     <div class="factor-table">
       <a-row class="factor-header" :gutter="8">
         <a-col :span="10">App Key</a-col>
         <a-col :span="11">Secret</a-col>
-        <a-col :span="3" style="text-align: center">操作</a-col>
+        <a-col :span="3" class="col-center">操作</a-col>
       </a-row>
       <div v-if="formState.app_secrets.length === 0" class="factor-empty">
         <a-empty :image="Empty.PRESENTED_IMAGE_SIMPLE" description="暂无数据" />
@@ -32,14 +32,14 @@
         <a-col :span="11">
           <a-input v-model:value="item.value" placeholder="例如: my_app_secret" @change="syncFormToYaml" />
         </a-col>
-        <a-col :span="3" style="text-align: center">
-          <a-button type="link" danger @click="removeAppSecretItem(index)" style="padding: 0">
+        <a-col :span="3" class="col-center">
+          <a-button type="link" danger @click="removeAppSecretItem(index)" class="row-delete">
             <template #icon><DeleteOutlined /></template>
           </a-button>
         </a-col>
       </a-row>
     </div>
-    <div style="margin-top: 8px">
+    <div>
       <a-button
             type="dashed"
             block
@@ -125,44 +125,3 @@ const removeAppSecretItem = (index: number) => {
   syncFormToYaml();
 };
 </script>
-
-<style scoped>
-.factor-table {
-  border: 1px solid var(--color-border);
-  border-radius: 4px;
-  overflow: hidden;
-  margin-bottom: 8px;
-}
-
-.factor-header {
-  background: var(--color-bg-subtle);
-  padding: 8px 12px;
-  font-weight: bold;
-  border-bottom: 1px solid var(--color-border-strong);
-  font-size: 13px;
-  color: rgba(0, 0, 0, 0.85);
-}
-
-.factor-row {
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--color-border);
-  align-items: center;
-}
-
-.factor-row:last-child {
-  border-bottom: none;
-}
-
-.factor-empty {
-  padding: 16px 0;
-  text-align: center;
-  background: var(--color-bg-container);
-}
-
-.factor-empty :deep(.ant-empty-image) {
-  height: 40px;
-  margin-bottom: 8px;
-}
-
-
-</style>

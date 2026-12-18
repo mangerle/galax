@@ -16,35 +16,41 @@
         <!-- 未初始化：首次设置管理员账户 -->
         <template v-else-if="!initialized">
           <div class="setup-title">首次使用，请设置管理员账户</div>
-          <a-form :model="setupForm" :rules="setupRules" layout="vertical" @finish="handleSetup">
-            <a-form-item name="username">
+          <a-form
+            :model="setupForm"
+            :rules="setupRules"
+            layout="vertical"
+            scroll-to-first-error
+            @finish="handleSetup"
+          >
+            <a-form-item label="管理员用户名" name="username">
               <a-input
                 v-model:value="setupForm.username"
-                placeholder="管理员用户名（3-32 位字母、数字、下划线或中划线）"
+                placeholder="3-32 位字母、数字、下划线或中划线"
                 size="large"
                 autocomplete="off"
               >
-                <template #prefix><UserOutlined style="color: rgba(0, 0, 0, 0.25)" /></template>
+                <template #prefix><UserOutlined class="input-prefix-icon" /></template>
               </a-input>
             </a-form-item>
-            <a-form-item name="password">
+            <a-form-item label="密码" name="password">
               <a-input-password
                 v-model:value="setupForm.password"
-                placeholder="密码（8-72 位，同时包含字母和数字）"
+                placeholder="8-72 位，同时包含字母和数字"
                 size="large"
                 autocomplete="new-password"
               >
-                <template #prefix><LockOutlined style="color: rgba(0, 0, 0, 0.25)" /></template>
+                <template #prefix><LockOutlined class="input-prefix-icon" /></template>
               </a-input-password>
             </a-form-item>
-            <a-form-item name="confirmPassword">
+            <a-form-item label="确认密码" name="confirmPassword">
               <a-input-password
                 v-model:value="setupForm.confirmPassword"
-                placeholder="确认密码"
+                placeholder="请再次输入管理员密码"
                 size="large"
                 autocomplete="new-password"
               >
-                <template #prefix><LockOutlined style="color: rgba(0, 0, 0, 0.25)" /></template>
+                <template #prefix><LockOutlined class="input-prefix-icon" /></template>
               </a-input-password>
             </a-form-item>
             <a-form-item>
@@ -57,25 +63,30 @@
 
         <!-- 已初始化：正常登录 -->
         <template v-else>
-          <a-form :model="loginForm" layout="vertical" @finish="handleLogin">
-            <a-form-item name="username" :rules="[{ required: true, message: '请输入用户名' }]">
+          <a-form
+            :model="loginForm"
+            layout="vertical"
+            scroll-to-first-error
+            @finish="handleLogin"
+          >
+            <a-form-item label="用户名" name="username" :rules="[{ required: true, message: '请输入用户名' }]">
               <a-input
                 v-model:value="loginForm.username"
-                placeholder="用户名"
+                placeholder="请输入用户名"
                 size="large"
                 autocomplete="username"
               >
-                <template #prefix><UserOutlined style="color: rgba(0, 0, 0, 0.25)" /></template>
+                <template #prefix><UserOutlined class="input-prefix-icon" /></template>
               </a-input>
             </a-form-item>
-            <a-form-item name="password" :rules="[{ required: true, message: '请输入密码' }]">
+            <a-form-item label="密码" name="password" :rules="[{ required: true, message: '请输入密码' }]">
               <a-input-password
                 v-model:value="loginForm.password"
-                placeholder="密码"
+                placeholder="请输入密码"
                 size="large"
                 autocomplete="current-password"
               >
-                <template #prefix><LockOutlined style="color: rgba(0, 0, 0, 0.25)" /></template>
+                <template #prefix><LockOutlined class="input-prefix-icon" /></template>
               </a-input-password>
             </a-form-item>
             <a-form-item>
@@ -95,7 +106,7 @@
 
 <script lang="ts" setup>
 import { onMounted, reactive, ref } from 'vue';
-import { useRouter } from 'vue-router';
+import { useRoute, useRouter } from 'vue-router';
 import { message } from 'ant-design-vue';
 import { UserOutlined, LockOutlined } from '@ant-design/icons-vue';
 import { authApi } from '../../api/console';
@@ -107,6 +118,7 @@ import {
 } from '../../utils/passwordValidation';
 import BrandLogo from '../../components/BrandLogo.vue';
 
+const route = useRoute();
 const router = useRouter();
 const userStore = useUserStore();
 const loading = ref(false);
@@ -140,6 +152,15 @@ const setupRules = {
   confirmPassword: [createConfirmPasswordRule(() => setupForm.password)],
 };
 
+/** 解析登录后的安全站内跳转地址，拒绝协议相对路径等外部重定向。 */
+function resolveRedirectTarget(): string {
+  const raw = route.query.redirect;
+  if (typeof raw === 'string' && /^\/(?!\/)/.test(raw)) {
+    return raw;
+  }
+  return '/';
+}
+
 // 挂载时检查初始化状态
 onMounted(async () => {
   try {
@@ -159,7 +180,7 @@ const handleLogin = async () => {
     localStorage.setItem('token', res.token);
     userStore.initialized = true;
     message.success('登录成功');
-    router.push('/');
+    await router.push(resolveRedirectTarget());
   } catch (error) {
     message.error(getErrorMessage(error, '登录失败，请检查账号密码'));
   } finally {
@@ -178,7 +199,7 @@ const handleSetup = async () => {
     localStorage.setItem('token', res.token);
     userStore.initialized = true;
     message.success('初始化成功，已自动登录');
-    router.push('/');
+    await router.push(resolveRedirectTarget());
   } catch (error) {
     message.error(getErrorMessage(error, '初始化失败'));
   } finally {
@@ -191,43 +212,42 @@ const handleSetup = async () => {
 .login-container {
   display: flex;
   flex-direction: column;
-  min-height: 100vh;
-  padding: 24px 16px;
-  box-sizing: border-box;
-  overflow: auto;
-  background: radial-gradient(circle at top, #eef4ff 0, #f0f2f5 42%, #eef1f6 100%);
-  justify-content: center;
   align-items: center;
+  justify-content: center;
+  min-height: 100vh;
+  padding: var(--space-6) var(--space-4);
+  overflow: auto;
+  background:
+    radial-gradient(circle at 50% 0, var(--color-primary-soft) 0, transparent 46%),
+    var(--color-bg-page);
 }
 
 .login-content {
-  width: min(368px, 100%);
+  width: min(380px, 100%);
   margin: 0 auto;
 }
 
 .login-header {
+  margin-bottom: var(--space-7);
   text-align: center;
-  margin-bottom: 32px;
 }
 
 .login-brand {
-  margin-bottom: 12px;
+  margin-bottom: var(--space-3);
 }
 
 .logo-desc {
-  font-size: 14px;
+  margin-top: var(--space-3);
+  font-size: var(--font-size-base);
   color: var(--color-text-tertiary);
-  margin-top: 12px;
 }
 
 .login-form-wrapper {
+  padding: var(--space-7) var(--space-6);
   background: var(--color-bg-container);
-  padding: 32px 24px;
-  border-radius: 12px;
-  border: 1px solid rgba(15, 23, 42, 0.04);
-  box-shadow:
-    0 12px 32px rgba(15, 23, 42, 0.08),
-    0 2px 8px rgba(15, 23, 42, 0.04);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-xl);
+  box-shadow: var(--shadow-popover);
 }
 
 .setup-status {
@@ -235,16 +255,20 @@ const handleSetup = async () => {
   flex-direction: column;
   align-items: center;
   gap: 14px;
-  padding: 32px 0;
-  font-size: 14px;
+  padding: var(--space-7) 0;
+  font-size: var(--font-size-base);
   color: var(--color-text-tertiary);
 }
 
 .setup-title {
-  text-align: center;
-  font-size: 16px;
+  margin-bottom: var(--space-6);
+  font-size: var(--font-size-lg);
   font-weight: 600;
   color: var(--color-text-heading);
-  margin-bottom: 24px;
+  text-align: center;
+}
+
+.input-prefix-icon {
+  color: var(--color-text-disabled);
 }
 </style>

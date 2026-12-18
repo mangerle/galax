@@ -1,6 +1,6 @@
 <template>
   <div>
-    <PageHeader title="证书管理">
+    <PageHeader title="证书管理" description="维护 TLS 证书公钥与私钥，供域名 HTTPS 绑定使用">
       <template #extra>
         <a-button type="primary" @click="showCreateDrawer">创建证书</a-button>
         <RefreshButton :loading="loading" @click="fetchCerts" />
@@ -8,7 +8,6 @@
     </PageHeader>
 
     <LoadFailure v-if="loadError" :message="loadError" @retry="fetchCerts" />
-    <!-- 证书列表展示 -->
     <a-table
       v-else
       :loading="loading"
@@ -17,41 +16,51 @@
       rowKey="id"
       size="middle"
       :scroll="{ x: 900 }"
-      :pagination="{ defaultPageSize: 20, showSizeChanger: true, pageSizeOptions: ['10', '20', '50', '100'], hideOnSinglePage: true }"
+      :pagination="pagination"
       bordered
     >
+      <template #emptyText>
+        <TableEmptyState
+          title="暂无 TLS 证书"
+          description="创建证书并填写 PEM 公钥与私钥后，可在域名管理中绑定使用。"
+          action-text="创建证书"
+          @action="showCreateDrawer"
+        />
+      </template>
+
       <template #bodyCell="{ column, record }">
         <template v-if="column.key === 'domains'">
           <span>{{ record.domains || '-' }}</span>
         </template>
         <template v-else-if="column.key === 'action'">
-          <a-space>
-            <a-button type="link" size="small" @click="showEditDrawer(record)">编辑</a-button>
+          <a-space size="small">
+            <a-button type="link" size="small" class="action-link" @click="showEditDrawer(record)">
+              编辑
+            </a-button>
             <a-popconfirm
-              title="确定删除此证书吗？"
-              ok-text="确认"
+              title="确定删除该证书吗？"
+              ok-text="删除"
               cancel-text="取消"
               @confirm="handleDelete(record.id)"
             >
-              <a-button type="link" size="small" danger>删除</a-button>
+              <a-button type="link" size="small" class="action-link" danger>删除</a-button>
             </a-popconfirm>
           </a-space>
         </template>
       </template>
     </a-table>
 
-    <!-- 创建/编辑证书 Drawer-->
     <AppDrawer
-      ref="drawerRef"
       :title="drawerState.isEdit ? '编辑证书' : '创建证书'"
-      :width="560"
+      size="md"
       :open="drawerState.visible"
       :dirty="isDirty"
       :submitting="submitting"
+      :submit-text="drawerState.isEdit ? '保存' : '创建'"
       @close="closeDrawer"
+      @submit="handleDrawerSubmit"
     >
-      <a-form :model="formState" ref="formRef" layout="vertical">
-        <!-- 证书名称 -->
+      <a-form ref="formRef" :model="formState" layout="vertical" scroll-to-first-error>
         <a-form-item
           name="name"
           label="证书名称"
@@ -61,14 +70,21 @@
             { pattern: /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/, message: '仅支持小写英文、数字、中划线和点号，且不能以中划线或点号开头/结尾' }
           ]"
         >
-          <a-input v-model:value="formState.name" placeholder="请输入证书名称，如 console-ssl-cert" :disabled="drawerState.isEdit" />
+          <a-input
+            v-model:value="formState.name"
+            placeholder="请输入证书名称，如 console-ssl-cert"
+            :disabled="drawerState.isEdit"
+          />
         </a-form-item>
 
-        <div v-if="drawerState.isEdit" style="margin-bottom: 16px; color: rgba(0,0,0,0.45)">
-          注：出于信息安全考虑，不回显已保存的私钥内容。如果重新关联，请重新填写证书和私钥。
-        </div>
+        <a-alert
+          v-if="drawerState.isEdit"
+          type="info"
+          show-icon
+          class="cert-note"
+          message="出于信息安全考虑，不回显已保存的私钥内容；如需重新关联，请重新填写证书和私钥。"
+        />
 
-        <!-- 证书内容 (PEM 格式) -->
         <a-form-item
           name="cert"
           label="证书内容 (Public Key / Certificate PEM)"
@@ -76,12 +92,12 @@
         >
           <a-textarea
             v-model:value="formState.cert"
+            class="pem-textarea"
             :rows="6"
             placeholder="-----BEGIN CERTIFICATE-----&#10;请输入您的 PEM 编码证书公钥内容...&#10;-----END CERTIFICATE-----"
           />
         </a-form-item>
 
-        <!-- 私钥内容 (PEM 格式) -->
         <a-form-item
           name="key"
           label="私钥内容 (Private Key PEM)"
@@ -89,28 +105,25 @@
         >
           <a-textarea
             v-model:value="formState.key"
+            class="pem-textarea"
             :rows="6"
             placeholder="-----BEGIN PRIVATE KEY-----&#10;请输入您的 PEM 编码证书私钥内容...&#10;-----END PRIVATE KEY-----"
           />
         </a-form-item>
       </a-form>
-      <template #extra>
-        <a-space>
-          <a-button :disabled="submitting" @click="requestClose">取消</a-button>
-          <a-button type="primary" :loading="submitting" @click="handleDrawerSubmit">确认</a-button>
-        </a-space>
-      </template>
     </AppDrawer>
   </div>
 </template>
 
 <script lang="ts" setup>
+import { message } from 'ant-design-vue';
 import { onMounted, reactive, ref } from 'vue';
 import AppDrawer from '../../components/AppDrawer.vue';
 import { useFormDirty } from '../../composables/useFormDirty';
-import { message } from 'ant-design-vue';
+import { useMutationFeedback } from '../../composables/useMutationFeedback';
+import { useResourceList } from '../../composables/useResourceList';
+import { useTablePaginationQuery } from '../../composables/useTablePaginationQuery';
 import { certificateApi } from '../../api/console';
-import { getErrorMessage } from '../../utils/request';
 import type { CertificateSummary } from '../../types/console';
 import PageHeader from '../../components/PageHeader.vue';
 import RefreshButton from '../../components/RefreshButton.vue';
@@ -118,77 +131,73 @@ import LoadFailure from '../../components/LoadFailure.vue';
 
 type CertificateRow = Omit<CertificateSummary, 'domains'> & { domains: string };
 
-const loading = ref(false);
-const loadError = ref('');
-const submitting = ref(false);
-const dataSource = ref<CertificateRow[]>([]);
+const { pagination } = useTablePaginationQuery();
+
+const {
+  loading,
+  loadError,
+  items: dataSource,
+  load: fetchCerts,
+} = useResourceList<CertificateRow>({
+  fetchList: async () => {
+    const list = (await certificateApi.list()) || [];
+    return list.map((cert) => ({
+      ...cert,
+      domains: Array.isArray(cert.domains) ? cert.domains.join(', ') : String(cert.domains || ''),
+      validityStart: cert.validityStart || '',
+      validityEnd: cert.validityEnd || '',
+    }));
+  },
+  errorMessage: '加载证书列表失败',
+});
+
+const { submitting, runAction } = useMutationFeedback();
 
 const columns = [
   { title: '证书名称', dataIndex: 'id', key: 'id', width: 180 },
   { title: '关联域名', dataIndex: 'domains', key: 'domains' },
   { title: '有效期开始', dataIndex: 'validityStart', key: 'validityStart', width: 180 },
   { title: '有效期结束', dataIndex: 'validityEnd', key: 'validityEnd', width: 180 },
-  { title: '操作', key: 'action', width: 120, fixed: 'right' }
+  { title: '操作', key: 'action', width: 120, fixed: 'right' },
 ];
 
 const drawerState = reactive({
   visible: false,
   isEdit: false,
-  editName: ''
+  editName: '',
 });
 
 const formRef = ref();
 const formState = reactive({
   name: '',
   cert: '',
-  key: ''
+  key: '',
 });
-const drawerRef = ref<InstanceType<typeof AppDrawer> | null>(null);
 const { isDirty, resetBaseline } = useFormDirty(() => formState);
-const requestClose = () => {
-  drawerRef.value?.requestClose();
-};
 
 // 私钥校验:编辑模式私钥不回显,留空表示保持不变(后端保留原值)。
-// 模板内联函数不支持 TS 类型注解与 Promise 全局解析(vue-tsc 报错),定义在 script 中。
-const validateKey = (_: any, value: any): Promise<void> => {
+// 模板内联函数不支持 TS 类型注解与 Promise 全局解析(vue-tsc 报错),定义在脚本中。
+function validateKey(_rule: unknown, value?: string): Promise<void> {
   if (drawerState.isEdit && !value) {
     return Promise.resolve();
   }
   if (!value) {
-    return Promise.reject('请输入证书私钥内容');
+    return Promise.reject(new Error('请输入证书私钥内容'));
   }
   return Promise.resolve();
-};
-
-const fetchCerts = async () => {
-  loading.value = true;
-  loadError.value = '';
-  try {
-    const res = (await certificateApi.list()) || [];
-    dataSource.value = res.map((c) => ({
-      ...c,
-      domains: Array.isArray(c.domains) ? c.domains.join(', ') : String(c.domains || ''),
-      validityStart: c.validityStart || '',
-      validityEnd: c.validityEnd || ''
-    }));
-  } catch (error) {
-    loadError.value = getErrorMessage(error, '加载证书列表失败');
-  } finally {
-    loading.value = false;
-  }
-};
+}
 
 const showCreateDrawer = () => {
   drawerState.visible = true;
   drawerState.isEdit = false;
+  drawerState.editName = '';
   formState.name = '';
   formState.cert = '';
   formState.key = '';
   resetBaseline();
 };
 
-const showEditDrawer = (record: any) => {
+const showEditDrawer = (record: CertificateRow) => {
   drawerState.visible = true;
   drawerState.isEdit = true;
   drawerState.editName = record.id;
@@ -204,48 +213,58 @@ const closeDrawer = () => {
   drawerState.visible = false;
 };
 
-const handleDelete = async (name: string) => {
-  try {
-    await certificateApi.remove(name);
-    message.success('删除证书成功');
-    fetchCerts();
-  } catch (error) {
-    message.error(getErrorMessage(error, '删除证书失败'));
-  }
-};
+async function handleDelete(name: string): Promise<void> {
+  await runAction({
+    action: () => certificateApi.remove(name),
+    successMessage: '删除证书成功',
+    errorMessage: '删除证书失败',
+    onSuccess: fetchCerts,
+    refreshConfigStatus: true,
+  });
+}
 
-const handleDrawerSubmit = async () => {
+async function handleDrawerSubmit(): Promise<void> {
   try {
     await formRef.value.validate();
   } catch {
+    message.warning('请检查表单中标红项，修正后再提交');
     return;
   }
 
   const payload = {
     id: formState.name,
     cert: formState.cert,
-    key: formState.key
+    key: formState.key,
   };
+  const editing = drawerState.isEdit;
 
-  submitting.value = true;
-  try {
-    if (drawerState.isEdit) {
-      await certificateApi.update(drawerState.editName, payload);
-    } else {
-      await certificateApi.create(payload);
-    }
-
-    message.success(drawerState.isEdit ? '修改证书配置成功' : '证书关联成功');
-    closeDrawer();
-    fetchCerts();
-  } catch (err) {
-    message.error(getErrorMessage(err, '保存证书失败'));
-  } finally {
-    submitting.value = false;
-  }
-};
+  await runAction({
+    action: () =>
+      editing
+        ? certificateApi.update(drawerState.editName, payload)
+        : certificateApi.create(payload),
+    successMessage: editing ? '修改证书配置成功' : '证书关联成功',
+    errorMessage: '保存证书失败',
+    onSuccess: async () => {
+      closeDrawer();
+      await fetchCerts();
+    },
+    refreshConfigStatus: true,
+  });
+}
 
 onMounted(() => {
-  fetchCerts();
+  void fetchCerts();
 });
 </script>
+
+<style scoped>
+.cert-note {
+  margin-bottom: var(--space-4);
+}
+
+.pem-textarea {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-xs);
+}
+</style>

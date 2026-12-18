@@ -5,9 +5,8 @@
         v-model:value="formState.reject_status"
         :min="200"
         :max="599"
-        style="width: 100%"
-        @change="syncFormToYaml"
-      />
+
+        @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
 
     <a-form-item label="返回详细错误信息 (Verbose Error)" tooltip="开启后将在响应体中返回每个校验失败字段的具体 JSON 路径与错误说明">
@@ -21,19 +20,17 @@
       <a-input-number
         v-model:value="formState.max_body_size"
         :min="1"
-        style="width: 100%"
-        @change="syncFormToYaml"
-      />
+
+        @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
 
     <a-form-item label="JSON Schema 定义 (YAML/JSON 格式)" required tooltip="定义标准的 JSON Schema 规范">
       <a-textarea
         v-model:value="schemaText"
         :rows="10"
-        style="font-family: monospace; font-size: 13px"
+
         placeholder="type: object&#10;required: [name, age]&#10;properties:&#10;  name:&#10;    type: string&#10;  age:&#10;    type: integer"
-        @blur="handleSchemaBlur"
-      />
+        @blur="handleSchemaBlur" class="mono-textarea"/>
     </a-form-item>
   </div>
 </template>

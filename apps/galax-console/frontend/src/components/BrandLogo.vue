@@ -28,13 +28,13 @@ withDefaults(
 .brand-logo-icon {
   flex: none;
   border-radius: 7px;
-  box-shadow: 0 2px 6px rgba(37, 99, 235, 0.18);
+  box-shadow: 0 2px 6px var(--color-primary-border);
 }
 
 .brand-logo-text {
   font-weight: 700;
   color: var(--color-text-heading);
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  font-family: var(--font-sans);
   letter-spacing: 0.1px;
 }
 
@@ -52,13 +52,13 @@ withDefaults(
 }
 
 .size-large {
-  gap: 12px;
+  gap: var(--space-3);
 }
 
 .size-large .brand-logo-icon {
   width: 40px;
   height: 40px;
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
 }
 
 .size-large .brand-logo-text {

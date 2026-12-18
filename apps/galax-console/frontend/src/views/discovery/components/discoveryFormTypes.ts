@@ -1,4 +1,4 @@
-import type { DiscoverySourceSummary, DiscoverySourceType } from '../../../types/console';
+import type { DiscoverySourceSummary, DiscoverySourceType } from '../../../types/console.ts';
 
 /** 静态服务实例表单项 */
 export interface InstanceForm {
@@ -66,6 +66,41 @@ interface CommonSourceFields {
   enabled: boolean;
 }
 
+interface RawInstance {
+  ip?: string;
+  port?: number;
+  weight?: number;
+  metadata?: Record<string, unknown>;
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function hydrateServiceForms(rawServices: unknown): ServiceForm[] {
+  const serviceMap = asRecord(rawServices);
+  return Object.entries(serviceMap).map(([name, rawInstances]) => {
+    const list = Array.isArray(rawInstances) ? rawInstances : [];
+    return {
+      name,
+      instances: list.map((rawInstance) => {
+        const inst = asRecord(rawInstance) as RawInstance;
+        return {
+          ip: typeof inst.ip === 'string' ? inst.ip : '',
+          port: typeof inst.port === 'number' ? inst.port : undefined,
+          weight: typeof inst.weight === 'number' ? inst.weight : 100,
+          metadata: Object.entries(asRecord(inst.metadata)).map(([key, value]) => ({
+            key,
+            value: String(value ?? ''),
+          })),
+        };
+      }),
+    };
+  });
+}
+
 /** 创建空静态实例项 */
 export const createEmptyInstance = (): InstanceForm => ({
   ip: '',
@@ -124,22 +159,11 @@ export const createEmptyDiscoveryForm = (): DiscoveryFormState => ({
 
 /** 从后端摘要记录回填发现源表单状态 */
 export const hydrateDiscoveryForm = (record: DiscoverySourceSummary): DiscoveryFormState => {
-  const c = (record.config || {}) as Record<string, any>;
-  const services: ServiceForm[] = c.services
-    ? Object.entries(c.services).map(([name, insts]: [string, any]) => ({
-        name,
-        instances: (insts || []).map((inst: any) => ({
-          ip: inst.ip || '',
-          port: inst.port,
-          weight: inst.weight ?? 100,
-          metadata: Object.entries(inst.metadata || {}).map(([k, v]: [string, any]) => ({
-            key: k,
-            value: String(v ?? ''),
-          })),
-        })),
-      }))
-    : [];
-  const eurekaUrls = (c.service_urls || []).map((u: string) => ({ url: u }));
+  const c = asRecord(record.config);
+  const services = hydrateServiceForms(c.services);
+  const rawEurekaUrls = Array.isArray(c.service_urls) ? c.service_urls : [];
+  const eurekaUrls = rawEurekaUrls.map((url) => ({ url: String(url ?? '') }));
+  const password = typeof c.password === 'string' ? c.password : '';
 
   return {
     type: record.type,
@@ -149,24 +173,24 @@ export const hydrateDiscoveryForm = (record: DiscoverySourceSummary): DiscoveryF
       services: services.length ? services : [createEmptyService()],
     },
     nacosConfig: {
-      server_addr: c.server_addr || '',
-      namespace: c.namespace || '',
-      group: c.group || '',
-      username: c.username || '',
-      password: record.type === 'Nacos' && c.password === '******' ? '******' : '',
+      server_addr: typeof c.server_addr === 'string' ? c.server_addr : '',
+      namespace: typeof c.namespace === 'string' ? c.namespace : '',
+      group: typeof c.group === 'string' ? c.group : '',
+      username: typeof c.username === 'string' ? c.username : '',
+      password: record.type === 'Nacos' && password === '******' ? '******' : '',
     },
     eurekaConfig: {
       service_urls: eurekaUrls.length ? eurekaUrls : [{ url: '' }],
-      refresh_interval_secs: c.refresh_interval_secs ?? 5,
-      username: c.username || '',
-      password: record.type === 'Eureka' && c.password === '******' ? '******' : '',
+      refresh_interval_secs: typeof c.refresh_interval_secs === 'number' ? c.refresh_interval_secs : 5,
+      username: typeof c.username === 'string' ? c.username : '',
+      password: record.type === 'Eureka' && password === '******' ? '******' : '',
     },
     dnsConfig: {
-      service_name: c.service_name || '',
-      domain: c.domain || '',
-      port: c.port ?? undefined,
-      resolve_interval_secs: c.resolve_interval_secs ?? 30,
-      ip_version: c.ip_version || 'ipv4',
+      service_name: typeof c.service_name === 'string' ? c.service_name : '',
+      domain: typeof c.domain === 'string' ? c.domain : '',
+      port: typeof c.port === 'number' ? c.port : undefined,
+      resolve_interval_secs: typeof c.resolve_interval_secs === 'number' ? c.resolve_interval_secs : 30,
+      ip_version: typeof c.ip_version === 'string' ? c.ip_version : 'ipv4',
     },
   };
 };

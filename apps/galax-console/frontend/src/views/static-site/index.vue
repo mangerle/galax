@@ -1,30 +1,27 @@
 <template>
   <div>
-    <PageHeader title="静态站点">
+    <PageHeader title="静态站点" description="维护静态资源站点根目录、缓存规则与响应头配置">
       <template #extra>
         <a-button type="primary" @click="showCreateDrawer">新增静态站点</a-button>
       </template>
     </PageHeader>
 
     <FilterBar
+      :show-search="false"
       :refresh-loading="loading"
-      @search="handleSearch"
       @reset="handleReset"
       @refresh="fetchSites"
     >
-      <a-form layout="vertical" @submit.prevent="handleSearch">
-        <a-row :gutter="[16, 12]">
-          <a-col :xs="24" :sm="12" :lg="8">
-            <a-form-item label="关键字">
-              <a-input
-                v-model:value="keyword"
-                placeholder="站点 ID / 根目录 / 首页文件"
-                allow-clear
-                @pressEnter="handleSearch"
-              />
-            </a-form-item>
-          </a-col>
-        </a-row>
+      <a-form layout="inline" @submit.prevent="applyFilter">
+        <a-form-item label="关键字">
+          <a-input
+            v-model:value="filterState.keyword"
+            placeholder="站点 ID / 根目录 / 首页文件"
+            allow-clear
+            @change="scheduleApply"
+            @pressEnter="applyFilter"
+          />
+        </a-form-item>
       </a-form>
     </FilterBar>
 
@@ -38,24 +35,33 @@
       size="middle"
       :scroll="{ x: 960 }"
       bordered
-      :pagination="tablePagination"
+      :pagination="pagination"
     >
+      <template #emptyText>
+        <TableEmptyState
+          title="暂无静态站点"
+          description="新增静态站点后，可在路由配置中通过 static://<站点 ID> 引用。"
+          action-text="新增静态站点"
+          @action="showCreateDrawer"
+        />
+      </template>
+
       <template #bodyCell="{ column, record }">
         <template v-if="column.key === 'root'">
           <a-tooltip :title="record.root">
-            <span class="cell-ellipsis">{{ record.root }}</span>
+            <span class="cell-ellipsis root-ellipsis">{{ record.root }}</span>
           </a-tooltip>
         </template>
         <template v-else-if="column.key === 'spa'">
-          <a-tag :color="record.spa_fallback ? 'green' : 'default'">
+          <StatusTag :tone="record.spa_fallback ? 'success' : 'neutral'">
             {{ record.spa_fallback ? '开启' : '关闭' }}
-          </a-tag>
+          </StatusTag>
         </template>
         <template v-else-if="column.key === 'precompressed'">
           <a-space v-if="record.precompressed?.length" size="small" wrap>
-            <a-tag v-for="encoding in record.precompressed" :key="encoding" color="blue">
+            <StatusTag v-for="encoding in record.precompressed" :key="encoding" tone="primary">
               {{ encoding }}
-            </a-tag>
+            </StatusTag>
           </a-space>
           <span v-else>-</span>
         </template>
@@ -63,15 +69,17 @@
           <span>{{ (record.cache_control ?? []).length }} 条</span>
         </template>
         <template v-else-if="column.key === 'action'">
-          <a-space>
-            <a-button type="link" size="small" @click="showEditDrawer(record)">编辑</a-button>
+          <a-space size="small">
+            <a-button type="link" size="small" class="action-link" @click="showEditDrawer(record)">
+              编辑
+            </a-button>
             <a-popconfirm
-              title="确定要删除这个静态站点吗？仍被路由引用时将无法删除"
-              ok-text="确定"
+              title="确定删除该静态站点吗？仍被路由引用时将无法删除"
+              ok-text="删除"
               cancel-text="取消"
               @confirm="handleDelete(record.id)"
             >
-              <a-button type="link" danger size="small">删除</a-button>
+              <a-button type="link" danger size="small" class="action-link">删除</a-button>
             </a-popconfirm>
           </a-space>
         </template>
@@ -91,30 +99,53 @@
 
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
-import { message } from 'ant-design-vue';
 import { staticSiteApi } from '../../api/console';
-import { useConfigStatusStore } from '../../stores/configStatus';
-import { getErrorMessage } from '../../utils/request';
 import type { StaticSiteConfig } from '../../types/console';
+import { readQueryString } from '../../utils/queryParams';
+import { useSyncedListFilter } from '../../composables/useSyncedListFilter';
+import { useMutationFeedback } from '../../composables/useMutationFeedback';
+import { useResourceList } from '../../composables/useResourceList';
 import StaticSiteFormDrawer from './components/StaticSiteFormDrawer.vue';
 import PageHeader from '../../components/PageHeader.vue';
 import FilterBar from '../../components/FilterBar.vue';
 import LoadFailure from '../../components/LoadFailure.vue';
+import StatusTag from '../../components/StatusTag.vue';
+import TableEmptyState from '../../components/TableEmptyState.vue';
 
-const configStatusStore = useConfigStatusStore();
-const loading = ref(false);
-const loadError = ref('');
-const submitting = ref(false);
-const dataSource = ref<StaticSiteConfig[]>([]);
-const keyword = ref('');
-const appliedKeyword = ref('');
+const {
+  draft: filterState,
+  applied: appliedFilter,
+  apply: applyFilter,
+  scheduleApply,
+  reset: handleReset,
+  pagination,
+} = useSyncedListFilter<{ keyword: string }>({
+  initial: { keyword: '' },
+  codec: {
+    decode: (query) => ({ keyword: readQueryString(query, 'keyword') }),
+    encode: (filter) => ({ keyword: filter.keyword }),
+    keys: ['keyword'],
+  },
+});
+
+const {
+  loading,
+  loadError,
+  items: dataSource,
+  load: fetchSites,
+} = useResourceList<StaticSiteConfig>({
+  fetchList: () => staticSiteApi.list(),
+  errorMessage: '加载静态站点失败',
+});
+
+const { submitting, runAction } = useMutationFeedback();
 const drawerVisible = ref(false);
 const drawerMode = ref<'add' | 'edit'>('add');
 const editingId = ref('');
 const editingRecord = ref<StaticSiteConfig | null>(null);
 
 const columns = [
-  { title: '站点 ID', dataIndex: 'id', key: 'id', width: 160 },
+  { title: '站点 ID', dataIndex: 'id', key: 'id', width: 160, ellipsis: true },
   { title: '根目录 (root)', dataIndex: 'root', key: 'root' },
   { title: '首页文件', dataIndex: 'index', key: 'index', width: 130 },
   { title: 'SPA 回退', key: 'spa', width: 100 },
@@ -123,15 +154,8 @@ const columns = [
   { title: '操作', key: 'action', width: 140, fixed: 'right' },
 ];
 
-const tablePagination = {
-  defaultPageSize: 20,
-  showSizeChanger: true,
-  pageSizeOptions: ['10', '20', '50', '100'],
-  hideOnSinglePage: true,
-};
-
 const filteredDataSource = computed(() => {
-  const query = appliedKeyword.value.trim().toLowerCase();
+  const query = appliedFilter.value.keyword.trim().toLowerCase();
   if (!query) return dataSource.value;
   return dataSource.value.filter((site) => {
     const id = (site.id ?? '').toLowerCase();
@@ -140,27 +164,6 @@ const filteredDataSource = computed(() => {
     return id.includes(query) || root.includes(query) || index.includes(query);
   });
 });
-
-const handleSearch = () => {
-  appliedKeyword.value = keyword.value;
-};
-
-const handleReset = () => {
-  keyword.value = '';
-  appliedKeyword.value = '';
-};
-
-const fetchSites = async () => {
-  loading.value = true;
-  loadError.value = '';
-  try {
-    dataSource.value = (await staticSiteApi.list()) || [];
-  } catch (error) {
-    loadError.value = getErrorMessage(error, '加载静态站点失败');
-  } finally {
-    loading.value = false;
-  }
-};
 
 const showCreateDrawer = () => {
   drawerMode.value = 'add';
@@ -176,48 +179,38 @@ const showEditDrawer = (record: StaticSiteConfig) => {
   drawerVisible.value = true;
 };
 
-const handleSubmit = async (payload: StaticSiteConfig) => {
-  submitting.value = true;
-  try {
-    if (drawerMode.value === 'add') {
-      await staticSiteApi.create(payload);
-      message.success('创建静态站点成功');
-    } else {
-      await staticSiteApi.update(editingId.value, payload);
-      message.success('更新静态站点成功');
-    }
-    drawerVisible.value = false;
-    await fetchSites();
-    void configStatusStore.refresh();
-  } catch (error) {
-    message.error(getErrorMessage(error, '保存静态站点失败'));
-  } finally {
-    submitting.value = false;
-  }
-};
+async function handleSubmit(payload: StaticSiteConfig): Promise<void> {
+  const adding = drawerMode.value === 'add';
+  await runAction({
+    action: () =>
+      adding ? staticSiteApi.create(payload) : staticSiteApi.update(editingId.value, payload),
+    successMessage: adding ? '创建静态站点成功' : '更新静态站点成功',
+    errorMessage: '保存静态站点失败',
+    onSuccess: async () => {
+      drawerVisible.value = false;
+      await fetchSites();
+    },
+    refreshConfigStatus: true,
+  });
+}
 
-const handleDelete = async (id: string) => {
-  try {
-    await staticSiteApi.remove(id);
-    message.success('删除静态站点成功');
-    await fetchSites();
-    void configStatusStore.refresh();
-  } catch (error) {
-    message.error(getErrorMessage(error, '删除静态站点失败'));
-  }
-};
+async function handleDelete(id: string): Promise<void> {
+  await runAction({
+    action: () => staticSiteApi.remove(id),
+    successMessage: '删除静态站点成功',
+    errorMessage: '删除静态站点失败',
+    onSuccess: fetchSites,
+    refreshConfigStatus: true,
+  });
+}
 
 onMounted(() => {
-  fetchSites();
+  void fetchSites();
 });
 </script>
 
 <style scoped>
-.cell-ellipsis {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.root-ellipsis {
   max-width: 420px;
 }
 </style>

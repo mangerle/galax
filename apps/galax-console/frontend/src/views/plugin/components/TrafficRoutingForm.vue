@@ -1,48 +1,65 @@
 <template>
   <div>
-    <a-row :gutter="16">
+    <a-row :gutter="[16, 0]">
       <a-col :xs="24" :sm="12">
-        <a-form-item label="实例元数据标签键 (meta_key)" required tooltip="上游物理实例 metadata 中对应的流量标签键名，默认为 lane">
+        <a-form-item
+          label="实例元数据标签键 (meta_key)"
+          required
+          tooltip="上游物理实例 metadata 中对应的流量标签键名，默认为 lane"
+        >
           <a-input v-model:value="formState.meta_key" placeholder="默认: lane" @change="syncFormToYaml" />
         </a-form-item>
       </a-col>
       <a-col :xs="24" :sm="12">
-        <a-form-item label="默认流量标签 (default_tag)" tooltip="未命中任何染色规则时使用的默认标签，留空表示路由至基线无标签实例">
-          <a-input v-model:value="formState.default_tag" placeholder="留空表示基线节点" @change="syncFormToYaml" />
+        <a-form-item
+          label="默认流量标签 (default_tag)"
+          tooltip="未命中任何染色规则时使用的默认标签，留空表示路由至基线无标签实例"
+        >
+          <a-input
+            v-model:value="formState.default_tag"
+            placeholder="留空表示基线节点"
+            @change="syncFormToYaml"
+          />
         </a-form-item>
       </a-col>
     </a-row>
 
-    <a-form-item label="透传与提取请求头 (routing_headers)" tooltip="用于提取上游既有流量标签并向下游透传的请求头列表">
+    <a-form-item
+      label="透传与提取请求头 (routing_headers)"
+      tooltip="用于提取上游既有流量标签并向下游透传的请求头列表"
+    >
       <a-select
         v-model:value="formState.routing_headers"
         mode="tags"
-        style="width: 100%"
+        class="field-full"
         placeholder="默认: x-traffic-lane, x-traffic-color, x-gray-version, baggage"
         @change="syncFormToYaml"
       />
     </a-form-item>
 
-    <a-row :gutter="16">
+    <a-row :gutter="[16, 0]">
       <a-col :xs="24" :sm="12">
         <a-form-item label="自动注入透传头 (inject_headers)">
           <a-switch v-model:checked="formState.inject_headers" @change="syncFormToYaml" />
-          <span style="margin-left: 8px; color: rgba(0,0,0,0.45)">向转发请求注入染色头与 W3C Baggage</span>
+          <span class="form-hint">向转发请求注入染色头与 W3C Baggage</span>
         </a-form-item>
       </a-col>
       <a-col :xs="24" :sm="12">
         <a-form-item label="无可用节点自动兜底 (auto_fallback)">
           <a-switch v-model:checked="formState.auto_fallback" @change="syncFormToYaml" />
-          <span style="margin-left: 8px; color: rgba(0,0,0,0.45)">关闭时回退链全空将返回 503</span>
+          <span class="form-hint">关闭时回退链全空将返回 503</span>
         </a-form-item>
       </a-col>
     </a-row>
 
-    <a-form-item label="全局默认级联回退链 (default_fallback_chain)" tooltip="当前标签未命中可用实例且未配置专属回退链时的降级标签顺序">
+    <a-form-item
+      label="全局默认级联回退链 (default_fallback_chain)"
+      tooltip="当前标签未命中可用实例且未配置专属回退链时的降级标签顺序"
+    >
       <a-select
         v-model:value="formState.default_fallback_chain"
         mode="tags"
-        style="width: 100%"
+        class="field-full"
         placeholder="输入降级标签并回车，如 staging、baseline"
         @change="syncFormToYaml"
       />
@@ -52,125 +69,114 @@
       <div
         v-for="(item, idx) in formState.fallbackChains"
         :key="idx"
-        style="display: flex; gap: 8px; margin-bottom: 8px; align-items: center"
+        class="inline-item-row"
       >
         <a-input
           v-model:value="item.source"
+          class="chain-source-input"
           placeholder="源标签 (如 dev-a)"
-          style="width: 160px"
           @change="syncFormToYaml"
         />
         <a-select
           v-model:value="item.targets"
           mode="tags"
-          style="flex: 1"
+          class="flex-fill"
           placeholder="降级顺序标签列表"
           @change="syncFormToYaml"
         />
         <a-button danger type="text" @click="removeFallbackChain(idx)">删除</a-button>
       </div>
-      <a-button type="dashed" block @click="addFallbackChain">+ 添加专属回退链</a-button>
+      <a-button type="dashed" block class="add-rule-button" @click="addFallbackChain">
+        <template #icon><PlusOutlined /></template>
+        添加专属回退链
+      </a-button>
     </a-form-item>
 
     <a-form-item label="流量染色与路由规则 (rules)">
-      <div
-        v-for="(rule, rIdx) in formState.rules"
-        :key="rIdx"
-        style="border: 1px solid #f0f0f0; border-radius: 6px; padding: 12px; margin-bottom: 12px; background: #fafafa"
-      >
-        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px">
-          <span style="font-weight: 500">规则 #{{ rIdx + 1 }}</span>
-          <a-button danger type="link" size="small" @click="removeRule(rIdx)">删除规则</a-button>
+      <div v-for="(rule, rIdx) in formState.rules" :key="rIdx" class="rule-card route-rule-card">
+        <div class="rule-card-header">
+          <span class="rule-card-title">规则 #{{ rIdx + 1 }}</span>
+          <a-button danger type="link" size="small" class="row-delete" @click="removeRule(rIdx)">
+            删除规则
+          </a-button>
         </div>
 
-        <a-row :gutter="12">
+        <a-row :gutter="[12, 0]">
           <a-col :xs="24" :sm="12">
-            <a-input v-model:value="rule.name" placeholder="规则名称 (可选)" @change="syncFormToYaml" />
+            <a-form-item label="规则名称">
+              <a-input
+                v-model:value="rule.name"
+                placeholder="可选，如灰度环境规则"
+                @change="syncFormToYaml"
+              />
+            </a-form-item>
           </a-col>
           <a-col :xs="24" :sm="12">
-            <a-input v-model:value="rule.target_tag" placeholder="目标标签 (必填，如 canary)" @change="syncFormToYaml" />
+            <a-form-item label="目标标签" required>
+              <a-input
+                v-model:value="rule.target_tag"
+                placeholder="必填，如 canary"
+                @change="syncFormToYaml"
+              />
+            </a-form-item>
           </a-col>
           <a-col :xs="24" :sm="12">
-            <a-input-number v-model:value="rule.order" placeholder="优先级" style="width: 100%" @change="syncFormToYaml" />
+            <a-form-item label="优先级 (order)">
+              <a-input-number
+                v-model:value="rule.order"
+                class="field-full"
+                placeholder="数值越小越优先"
+                @change="syncFormToYaml"
+              />
+            </a-form-item>
           </a-col>
           <a-col :xs="24" :sm="12">
-            <a-input-number
-              v-model:value="rule.percentage"
-              :min="0"
-              :max="100"
-              placeholder="比例%"
-              style="width: 100%"
-              @change="syncFormToYaml"
-            />
+            <a-form-item label="命中比例 (%)">
+              <a-input-number
+                v-model:value="rule.percentage"
+                class="field-full"
+                :min="0"
+                :max="100"
+                placeholder="留空表示全量命中"
+                @change="syncFormToYaml"
+              />
+            </a-form-item>
           </a-col>
         </a-row>
 
-        <div style="margin-top: 8px">
-          <div style="font-size: 12px; color: rgba(0,0,0,0.55); margin-bottom: 4px">Header 匹配条件 (AND)</div>
-          <div
-            v-for="(cond, cIdx) in rule.headers"
-            :key="cIdx"
-            style="display: flex; gap: 6px; margin-bottom: 6px"
-          >
-            <a-input v-model:value="cond.key" placeholder="Header 名" style="width: 35%" @change="syncFormToYaml" />
-            <a-select v-model:value="cond.match" style="width: 105px" @change="syncFormToYaml">
-              <a-select-option value="exact">精确</a-select-option>
-              <a-select-option value="prefix">前缀</a-select-option>
-              <a-select-option value="regex">正则</a-select-option>
-            </a-select>
-            <a-input v-model:value="cond.value" placeholder="匹配值" style="flex: 1" @change="syncFormToYaml" />
-            <a-button danger type="text" @click="removeCondition(rule.headers, cIdx)">删</a-button>
-          </div>
-          <a-button type="dashed" size="small" @click="addCondition(rule.headers)">+ 添加 Header 条件</a-button>
-        </div>
-
-        <div style="margin-top: 8px">
-          <div style="font-size: 12px; color: rgba(0,0,0,0.55); margin-bottom: 4px">Query 匹配条件 (AND)</div>
-          <div
-            v-for="(cond, cIdx) in rule.query"
-            :key="cIdx"
-            style="display: flex; gap: 6px; margin-bottom: 6px"
-          >
-            <a-input v-model:value="cond.key" placeholder="Query 参数名" style="width: 35%" @change="syncFormToYaml" />
-            <a-select v-model:value="cond.match" style="width: 105px" @change="syncFormToYaml">
-              <a-select-option value="exact">精确</a-select-option>
-              <a-select-option value="prefix">前缀</a-select-option>
-              <a-select-option value="regex">正则</a-select-option>
-            </a-select>
-            <a-input v-model:value="cond.value" placeholder="匹配值" style="flex: 1" @change="syncFormToYaml" />
-            <a-button danger type="text" @click="removeCondition(rule.query, cIdx)">删</a-button>
-          </div>
-          <a-button type="dashed" size="small" @click="addCondition(rule.query)">+ 添加 Query 条件</a-button>
-        </div>
-
-        <div style="margin-top: 8px">
-          <div style="font-size: 12px; color: rgba(0,0,0,0.55); margin-bottom: 4px">Cookie 匹配条件 (AND)</div>
-          <div
-            v-for="(cond, cIdx) in rule.cookies"
-            :key="cIdx"
-            style="display: flex; gap: 6px; margin-bottom: 6px"
-          >
-            <a-input v-model:value="cond.key" placeholder="Cookie 名" style="width: 35%" @change="syncFormToYaml" />
-            <a-select v-model:value="cond.match" style="width: 105px" @change="syncFormToYaml">
-              <a-select-option value="exact">精确</a-select-option>
-              <a-select-option value="prefix">前缀</a-select-option>
-              <a-select-option value="regex">正则</a-select-option>
-            </a-select>
-            <a-input v-model:value="cond.value" placeholder="匹配值" style="flex: 1" @change="syncFormToYaml" />
-            <a-button danger type="text" @click="removeCondition(rule.cookies, cIdx)">删</a-button>
-          </div>
-          <a-button type="dashed" size="small" @click="addCondition(rule.cookies)">+ 添加 Cookie 条件</a-button>
-        </div>
+        <MatchConditionList
+          title="Header 匹配条件 (AND)"
+          key-placeholder="Header 名"
+          :items="rule.headers"
+          @change="syncFormToYaml"
+        />
+        <MatchConditionList
+          title="Query 匹配条件 (AND)"
+          key-placeholder="Query 参数名"
+          :items="rule.query"
+          @change="syncFormToYaml"
+        />
+        <MatchConditionList
+          title="Cookie 匹配条件 (AND)"
+          key-placeholder="Cookie 名"
+          :items="rule.cookies"
+          @change="syncFormToYaml"
+        />
       </div>
 
-      <a-button type="dashed" block @click="addRule">+ 添加流量路由规则</a-button>
+      <a-button type="dashed" block class="add-rule-button" @click="addRule">
+        <template #icon><PlusOutlined /></template>
+        添加流量路由规则
+      </a-button>
     </a-form-item>
   </div>
 </template>
 
 <script lang="ts" setup>
 import { reactive } from 'vue';
+import { PlusOutlined } from '@ant-design/icons-vue';
 import { usePluginYamlForm } from '../../../composables/usePluginYamlForm';
+import MatchConditionList from './MatchConditionList.vue';
 
 const props = defineProps<{ modelValue: string }>();
 const emit = defineEmits<{ (e: 'update:modelValue', value: string): void }>();
@@ -222,7 +228,9 @@ function parseMatchMap(raw: unknown): MatchConditionItem[] {
   return list;
 }
 
-function serializeMatchMap(items: MatchConditionItem[]): Record<string, { match: string; value: string }> | undefined {
+function serializeMatchMap(
+  items: MatchConditionItem[]
+): Record<string, { match: string; value: string }> | undefined {
   const result: Record<string, { match: string; value: string }> = {};
   for (const item of items) {
     const key = item.key.trim();
@@ -263,7 +271,11 @@ const { syncFormToYaml } = usePluginYamlForm(
         ? (obj.default_fallback_chain as string[])
         : [];
       const chains: FallbackChainItem[] = [];
-      if (obj.fallback_chains && typeof obj.fallback_chains === 'object' && !Array.isArray(obj.fallback_chains)) {
+      if (
+        obj.fallback_chains &&
+        typeof obj.fallback_chains === 'object' &&
+        !Array.isArray(obj.fallback_chains)
+      ) {
         for (const [source, targets] of Object.entries(obj.fallback_chains as Record<string, unknown>)) {
           chains.push({
             source,
@@ -323,7 +335,9 @@ const { syncFormToYaml } = usePluginYamlForm(
             order: r.order || 0,
           };
           if (r.name.trim()) ruleObj.name = r.name.trim();
-          if (r.percentage !== undefined && r.percentage !== null) ruleObj.percentage = r.percentage;
+          if (r.percentage !== undefined && r.percentage !== null) {
+            ruleObj.percentage = r.percentage;
+          }
           const headers = serializeMatchMap(r.headers);
           if (headers) ruleObj.headers = headers;
           const query = serializeMatchMap(r.query);
@@ -367,14 +381,20 @@ const removeRule = (idx: number) => {
   formState.rules.splice(idx, 1);
   syncFormToYaml();
 };
-
-const addCondition = (target: MatchConditionItem[]) => {
-  target.push({ key: '', match: 'exact', value: '' });
-  syncFormToYaml();
-};
-
-const removeCondition = (target: MatchConditionItem[], idx: number) => {
-  target.splice(idx, 1);
-  syncFormToYaml();
-};
 </script>
+
+<style scoped>
+.chain-source-input {
+  flex: none;
+  width: 160px;
+}
+
+.flex-fill {
+  flex: 1;
+  min-width: 0;
+}
+
+.route-rule-card {
+  background: var(--color-bg-container);
+}
+</style>

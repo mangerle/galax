@@ -7,8 +7,9 @@ import type {
   ConfigStatusReport,
   NodeConfigApplyStatus,
 } from './configStatusTypes.ts';
+import { formatDateTimeMs } from './dateFormat.ts';
 
-export type ConfigAlertLevel = 'error' | 'warning' | 'success';
+export type ConfigAlertLevel = 'error' | 'warning' | 'success' | 'neutral';
 
 export interface ConfigStatusLine {
   nodeId: string;
@@ -65,8 +66,7 @@ export function stateLabel(state: ConfigApplyState | undefined): string {
 }
 
 export function formatConfigTime(ms: number | null | undefined): string {
-  if (!ms) return '-';
-  return new Date(ms).toLocaleString('zh-CN', { hour12: false });
+  return formatDateTimeMs(ms);
 }
 
 function entityLabel(entity: ConfigApplyEntityFailure): string {
@@ -137,7 +137,7 @@ export function configAlertLevel(
 ): ConfigAlertLevel {
   if (queryError) return 'error';
   const nodes = report?.nodes ?? [];
-  if (nodes.length === 0) return 'warning';
+  if (nodes.length === 0) return 'neutral';
   if (nodes.some((node) => Boolean(node.error) || node.status?.state === 'failed')) {
     return 'error';
   }
@@ -161,7 +161,7 @@ export function configSummaryMessage(
 ): string {
   if (queryError) return '无法获取节点配置生效状态';
   const nodes = report?.nodes ?? [];
-  if (nodes.length === 0) return '当前没有在线的网关节点可查询配置生效状态';
+  if (nodes.length === 0) return '暂无在线网关节点';
   const level = configAlertLevel(report, queryError);
   if (level === 'error') return '配置发布失败，网关已保留最后一次成功代际继续服务';
   if (level === 'warning') {
@@ -180,7 +180,7 @@ export function configShortState(
 ): string {
   if (queryError) return '配置状态未知';
   const nodes = report?.nodes ?? [];
-  if (nodes.length === 0) return '无在线节点';
+  if (nodes.length === 0) return '暂无在线节点';
   const level = configAlertLevel(report, queryError);
   if (level === 'error') return '配置发布失败';
   if (level === 'warning') {

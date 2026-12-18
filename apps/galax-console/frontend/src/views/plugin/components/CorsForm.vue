@@ -1,10 +1,10 @@
 <template>
   <div>
     <a-form-item label="允许的 Origin (跨域源)">
-      <a-select v-model:value="formState.allow_origins" mode="tags" style="width: 100%" placeholder="输入域名并按回车，例如: https://example.com" @change="syncFormToYaml" />
+      <a-select v-model:value="formState.allow_origins" mode="tags" placeholder="输入域名并按回车，例如: https://example.com" @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
     <a-form-item label="允许的 HTTP 请求方法">
-      <a-select v-model:value="formState.allow_methods" mode="multiple" style="width: 100%" placeholder="请选择或输入允许的 HTTP 方法" @change="syncFormToYaml">
+      <a-select v-model:value="formState.allow_methods" mode="multiple" placeholder="请选择或输入允许的 HTTP 方法" @change="syncFormToYaml" class="field-full">
         <a-select-option value="GET">GET</a-select-option>
         <a-select-option value="POST">POST</a-select-option>
         <a-select-option value="PUT">PUT</a-select-option>
@@ -14,16 +14,16 @@
       </a-select>
     </a-form-item>
     <a-form-item label="允许的 HTTP 请求头">
-      <a-select v-model:value="formState.allow_headers" mode="tags" style="width: 100%" placeholder="输入 Header 键并按回车" @change="syncFormToYaml" />
+      <a-select v-model:value="formState.allow_headers" mode="tags" placeholder="输入 Header 键并按回车" @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
     <a-form-item label="允许携带凭证 (Credentials)">
-      <div style="display: flex; justify-content: space-between; align-items: center">
+      <div class="switch-row">
         <span>Access-Control-Allow-Credentials 是否设为 true</span>
         <a-switch v-model:checked="formState.allow_credentials" @change="syncFormToYaml" />
       </div>
     </a-form-item>
     <a-form-item label="预检缓存最大时间 (Max Age, 秒)">
-      <a-input-number v-model:value="formState.max_age" :min="0" style="width: 100%" @change="syncFormToYaml" />
+      <a-input-number v-model:value="formState.max_age" :min="0" @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
   </div>
 </template>

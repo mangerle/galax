@@ -3,7 +3,7 @@
     <a-row :gutter="16">
       <a-col :xs="24" :sm="12">
         <a-form-item label="响应状态码">
-          <a-input-number v-model:value="formState.status" :min="200" :max="599" style="width: 100%" @change="syncFormToYaml" />
+          <a-input-number v-model:value="formState.status" :min="200" :max="599" @change="syncFormToYaml" class="field-full"/>
         </a-form-item>
       </a-col>
       <a-col :xs="24" :sm="12">
@@ -15,12 +15,12 @@
     <a-form-item label="响应体">
       <a-textarea v-model:value="formState.body" :rows="4" placeholder='例如: {"code":0,"msg":"ok"}' @change="syncFormToYaml" />
     </a-form-item>
-    <div style="font-weight: bold; margin-bottom: 12px">额外响应头：</div>
+    <div class="form-section-title">额外响应头：</div>
     <div class="factor-table">
       <a-row class="factor-header" :gutter="8">
         <a-col :span="10">Header 键</a-col>
         <a-col :span="11">Header 值</a-col>
-        <a-col :span="3" style="text-align: center">操作</a-col>
+        <a-col :span="3" class="col-center">操作</a-col>
       </a-row>
       <div v-if="formState.headers.length === 0" class="factor-empty">
         <a-empty :image="Empty.PRESENTED_IMAGE_SIMPLE" description="暂无数据" />
@@ -32,14 +32,14 @@
         <a-col :span="11">
           <a-input v-model:value="item.value" placeholder="例如: true" @change="syncFormToYaml" />
         </a-col>
-        <a-col :span="3" style="text-align: center">
-          <a-button type="link" danger @click="removeMockHeader(index)" style="padding: 0">
+        <a-col :span="3" class="col-center">
+          <a-button type="link" danger @click="removeMockHeader(index)" class="row-delete">
             <template #icon><DeleteOutlined /></template>
           </a-button>
         </a-col>
       </a-row>
     </div>
-    <div style="margin-top: 8px">
+    <div>
       <a-button
             type="dashed"
             block
@@ -50,26 +50,26 @@
             添加响应头
           </a-button>
     </div>
-    <a-form-item label="响应延迟" style="margin-top: 16px">
-      <a-radio-group v-model:value="formState.delay_mode" button-style="solid" @change="syncFormToYaml" style="width: 100%">
-        <a-radio-button value="none" style="width: 33.33%; text-align: center">不延迟</a-radio-button>
-        <a-radio-button value="fixed" style="width: 33.33%; text-align: center">固定延迟</a-radio-button>
-        <a-radio-button value="random" style="width: 33.34%; text-align: center">随机延迟</a-radio-button>
+    <a-form-item label="响应延迟" class="top-gap">
+      <a-radio-group v-model:value="formState.delay_mode" button-style="solid" @change="syncFormToYaml" class="delay-radio-group">
+        <a-radio-button value="none" class="delay-radio-button">不延迟</a-radio-button>
+        <a-radio-button value="fixed" class="delay-radio-button">固定延迟</a-radio-button>
+        <a-radio-button value="random" class="delay-radio-button">随机延迟</a-radio-button>
       </a-radio-group>
     </a-form-item>
     <a-form-item v-if="formState.delay_mode === 'fixed'" label="延迟时间 (毫秒)">
-      <a-input-number v-model:value="formState.delay_ms" :min="0" style="width: 100%" @change="syncFormToYaml" />
+      <a-input-number v-model:value="formState.delay_ms" :min="0" @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
     <div v-else-if="formState.delay_mode === 'random'">
       <a-row :gutter="16">
         <a-col :xs="24" :sm="12">
           <a-form-item label="最小延迟 (毫秒)">
-            <a-input-number v-model:value="formState.delay_min_ms" :min="0" style="width: 100%" @change="syncFormToYaml" />
+            <a-input-number v-model:value="formState.delay_min_ms" :min="0" @change="syncFormToYaml" class="field-full"/>
           </a-form-item>
         </a-col>
         <a-col :xs="24" :sm="12">
           <a-form-item label="最大延迟 (毫秒)">
-            <a-input-number v-model:value="formState.delay_max_ms" :min="0" style="width: 100%" @change="syncFormToYaml" />
+            <a-input-number v-model:value="formState.delay_max_ms" :min="0" @change="syncFormToYaml" class="field-full"/>
           </a-form-item>
         </a-col>
       </a-row>
@@ -176,43 +176,15 @@ const removeMockHeader = (index: number) => {
 };
 </script>
 
+
 <style scoped>
-.factor-table {
-  border: 1px solid var(--color-border);
-  border-radius: 4px;
-  overflow: hidden;
-  margin-bottom: 8px;
+.delay-radio-group {
+  display: flex;
+  width: 100%;
 }
 
-.factor-header {
-  background: var(--color-bg-subtle);
-  padding: 8px 12px;
-  font-weight: bold;
-  border-bottom: 1px solid var(--color-border-strong);
-  font-size: 13px;
-  color: rgba(0, 0, 0, 0.85);
-}
-
-.factor-row {
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--color-border);
-  align-items: center;
-}
-
-.factor-row:last-child {
-  border-bottom: none;
-}
-
-.factor-empty {
-  padding: 16px 0;
+.delay-radio-button {
+  flex: 1;
   text-align: center;
-  background: var(--color-bg-container);
 }
-
-.factor-empty :deep(.ant-empty-image) {
-  height: 40px;
-  margin-bottom: 8px;
-}
-
-
 </style>

@@ -1,6 +1,6 @@
 <template>
   <div>
-    <PageHeader title="用户管理">
+    <PageHeader title="用户管理" description="管理控制台登录账号与角色权限">
       <template #extra>
         <a-button type="primary" @click="showCreateDrawer">
           <template #icon><PlusOutlined /></template>
@@ -19,31 +19,39 @@
       size="middle"
       :scroll="{ x: 820 }"
       bordered
-      :pagination="{
-        defaultPageSize: 20,
-        showSizeChanger: true,
-        pageSizeOptions: ['10', '20', '50', '100'],
-        hideOnSinglePage: true,
-      }"
+      :pagination="pagination"
     >
+      <template #emptyText>
+        <TableEmptyState
+          title="暂无用户"
+          description="新增用户后，可分配管理员或普通用户角色。"
+          action-text="新增用户"
+          @action="showCreateDrawer"
+        />
+      </template>
+
       <template #bodyCell="{ column, record }">
         <template v-if="column.key === 'role'">
-          <a-tag :color="record.role === 'admin' ? 'red' : 'blue'">
+          <StatusTag :tone="record.role === 'admin' ? 'warning' : 'primary'">
             {{ record.role === 'admin' ? '管理员' : '普通用户' }}
-          </a-tag>
+          </StatusTag>
         </template>
         <template v-else-if="column.key === 'createdAt'">
-          {{ formatTime(record.createdAt) }}
+          {{ formatDateTimeSeconds(record.createdAt) }}
         </template>
         <template v-else-if="column.key === 'updatedAt'">
-          {{ formatTime(record.updatedAt) }}
+          {{ formatDateTimeSeconds(record.updatedAt) }}
         </template>
         <template v-else-if="column.key === 'action'">
-          <a-space>
-            <a-button type="link" size="small" @click="showEditDrawer(record)">编辑</a-button>
+          <a-space size="small">
+            <a-button type="link" size="small" class="action-link" @click="showEditDrawer(record)">
+              编辑
+            </a-button>
             <a-tooltip v-if="record.username === currentUsername" title="不能删除当前登录用户">
               <span class="disabled-action">
-                <a-button type="link" size="small" danger disabled>删除</a-button>
+                <a-button type="link" size="small" class="action-link" danger disabled>
+                  删除
+                </a-button>
               </span>
             </a-tooltip>
             <a-popconfirm
@@ -53,7 +61,7 @@
               cancel-text="取消"
               @confirm="handleDelete(record)"
             >
-              <a-button type="link" size="small" danger>删除</a-button>
+              <a-button type="link" size="small" class="action-link" danger>删除</a-button>
             </a-popconfirm>
           </a-space>
         </template>
@@ -76,22 +84,35 @@ import { computed, onMounted, ref } from 'vue';
 import { message } from 'ant-design-vue';
 import { PlusOutlined } from '@ant-design/icons-vue';
 import { userApi } from '../../api/console';
-import { getErrorMessage } from '../../utils/request';
 import type { UserView } from '../../types/console';
+import { formatDateTimeSeconds } from '../../utils/dateFormat';
+import { useMutationFeedback } from '../../composables/useMutationFeedback';
+import { useResourceList } from '../../composables/useResourceList';
+import { useTablePaginationQuery } from '../../composables/useTablePaginationQuery';
 import { useUserStore } from '../../stores/user';
 import PageHeader from '../../components/PageHeader.vue';
 import LoadFailure from '../../components/LoadFailure.vue';
+import StatusTag from '../../components/StatusTag.vue';
+import TableEmptyState from '../../components/TableEmptyState.vue';
 import UserFormDrawer, {
   type UserFormSubmission,
 } from './components/UserFormDrawer.vue';
 
 const userStore = useUserStore();
 const currentUsername = computed(() => userStore.currentUser.username);
+const { pagination } = useTablePaginationQuery();
 
-const loading = ref(false);
-const loadError = ref('');
-const submitting = ref(false);
-const users = ref<UserView[]>([]);
+const {
+  loading,
+  loadError,
+  items: users,
+  load: fetchUsers,
+} = useResourceList<UserView>({
+  fetchList: () => userApi.list(),
+  errorMessage: '加载用户列表失败',
+});
+
+const { submitting, runAction } = useMutationFeedback();
 const drawerVisible = ref(false);
 const drawerMode = ref<'create' | 'edit'>('create');
 const editingUser = ref<UserView | null>(null);
@@ -103,23 +124,6 @@ const columns = [
   { title: '最后修改', dataIndex: 'updatedAt', key: 'updatedAt' },
   { title: '操作', key: 'action', width: 160, fixed: 'right' },
 ];
-
-const formatTime = (ts: number) => {
-  if (!ts) return '-';
-  return new Date(ts * 1000).toLocaleString('zh-CN');
-};
-
-const fetchUsers = async () => {
-  loading.value = true;
-  loadError.value = '';
-  try {
-    users.value = (await userApi.list()) || [];
-  } catch (error) {
-    loadError.value = getErrorMessage(error, '加载用户列表失败');
-  } finally {
-    loading.value = false;
-  }
-};
 
 const showCreateDrawer = () => {
   drawerMode.value = 'create';
@@ -133,57 +137,61 @@ const showEditDrawer = (record: UserView) => {
   drawerVisible.value = true;
 };
 
-const handleSave = async (payload: UserFormSubmission) => {
-  submitting.value = true;
-  try {
-    if (payload.mode === 'create') {
-      await userApi.create({
-        username: payload.username,
-        password: payload.password,
-        role: payload.role,
-      });
-      message.success('用户创建成功');
-    } else {
-      // 仅发送变更字段，避免未改 role 时误刷 updated_at
-      const update: { password?: string; role?: 'admin' | 'user' } = {};
-      if (payload.password) update.password = payload.password;
-      if (editingUser.value && payload.role !== editingUser.value.role) {
-        update.role = payload.role;
-      }
-      if (!update.password && !update.role) {
-        message.info('未做任何修改');
-        return;
-      }
-      await userApi.update(payload.username, update);
-      message.success('用户更新成功');
-    }
-    drawerVisible.value = false;
-    await fetchUsers();
-  } catch (error) {
-    message.error(
-      getErrorMessage(error, payload.mode === 'create' ? '创建用户失败' : '更新用户失败')
-    );
-  } finally {
-    submitting.value = false;
+async function handleSave(payload: UserFormSubmission): Promise<void> {
+  if (payload.mode === 'create') {
+    await runAction({
+      action: () =>
+        userApi.create({
+          username: payload.username,
+          password: payload.password,
+          role: payload.role,
+        }),
+      successMessage: '用户创建成功',
+      errorMessage: '创建用户失败',
+      onSuccess: async () => {
+        drawerVisible.value = false;
+        await fetchUsers();
+      },
+    });
+    return;
   }
-};
 
-const handleDelete = async (record: UserView) => {
+  // 仅发送变更字段，避免未改 role 时误刷 updated_at
+  const update: { password?: string; role?: 'admin' | 'user' } = {};
+  if (payload.password) update.password = payload.password;
+  if (editingUser.value && payload.role !== editingUser.value.role) {
+    update.role = payload.role;
+  }
+  if (!update.password && !update.role) {
+    message.info('未做任何修改');
+    return;
+  }
+  await runAction({
+    action: () => userApi.update(payload.username, update),
+    successMessage: '用户更新成功',
+    errorMessage: '更新用户失败',
+    onSuccess: async () => {
+      drawerVisible.value = false;
+      await fetchUsers();
+    },
+  });
+}
+
+async function handleDelete(record: UserView): Promise<void> {
   if (record.username === currentUsername.value) {
     message.warning('不能删除当前登录用户');
     return;
   }
-  try {
-    await userApi.remove(record.username);
-    message.success('用户已删除');
-    await fetchUsers();
-  } catch (error) {
-    message.error(getErrorMessage(error, '删除用户失败'));
-  }
-};
+  await runAction({
+    action: () => userApi.remove(record.username),
+    successMessage: '用户已删除',
+    errorMessage: '删除用户失败',
+    onSuccess: fetchUsers,
+  });
+}
 
 onMounted(() => {
-  fetchUsers();
+  void fetchUsers();
 });
 </script>
 

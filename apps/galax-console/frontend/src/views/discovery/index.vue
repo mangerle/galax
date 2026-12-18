@@ -1,6 +1,6 @@
 <template>
   <div>
-    <PageHeader title="服务来源">
+    <PageHeader title="服务来源" description="管理静态实例、Nacos、Eureka 与 DNS 等服务发现来源">
       <template #extra>
         <a-button type="primary" @click="showAddDrawer">新增服务来源</a-button>
         <RefreshButton :loading="loading" @click="fetchSources" />
@@ -8,6 +8,11 @@
     </PageHeader>
 
     <LoadFailure v-if="loadError" :message="loadError" @retry="fetchSources" />
+    <NoOnlineNodeState
+      v-else-if="noOnlineNode"
+      description="启动数据面网关后即可查看服务来源运行状态并执行启停操作。"
+      @retry="fetchSources"
+    />
     <a-table
       v-else
       :loading="loading"
@@ -19,12 +24,21 @@
       bordered
       :pagination="false"
     >
+      <template #emptyText>
+        <TableEmptyState
+          title="暂无服务来源"
+          description="新增服务来源后，网关会自动同步其服务列表并生成动态路由。"
+          action-text="新增服务来源"
+          @action="showAddDrawer"
+        />
+      </template>
+
       <template #bodyCell="{ column, record }">
         <template v-if="column.key === 'type'">
-          <a-tag :color="typeColor(record.type)">{{ record.type }}</a-tag>
+          <StatusTag :tone="typeTone(record.type)">{{ record.type }}</StatusTag>
         </template>
         <template v-else-if="column.key === 'detail'">
-          <span class="cell-ellipsis" :title="sourceDetail(record)">
+          <span class="cell-ellipsis detail-ellipsis" :title="sourceDetail(record)">
             {{ sourceDetail(record) }}
           </span>
         </template>
@@ -36,20 +50,32 @@
           />
         </template>
         <template v-else-if="column.key === 'active'">
-          <a-tag v-if="record.enabled === false" color="default">已停用</a-tag>
-          <a-tag v-else-if="record.active" color="green">已生效</a-tag>
-          <a-tag v-else color="warning">未生效</a-tag>
+          <StatusTag v-if="record.enabled === false" tone="neutral">已停用</StatusTag>
+          <a-tooltip
+            v-else
+            :title="
+              record.active
+                ? '当前查询节点的运行态已加载该服务来源'
+                : '配置已保存，当前节点运行态尚未加载（可能正在热更新，稍后自动刷新）'
+            "
+          >
+            <StatusTag :tone="record.active ? 'success' : 'warning'">
+              {{ record.active ? '已生效' : '未生效' }}
+            </StatusTag>
+          </a-tooltip>
         </template>
         <template v-else-if="column.key === 'action'">
-          <a-space>
-            <a-button type="link" size="small" @click="showEditDrawer(record)">编辑</a-button>
+          <a-space size="small">
+            <a-button type="link" size="small" class="action-link" @click="showEditDrawer(record)">
+              编辑
+            </a-button>
             <a-popconfirm
-              title="确定要删除这个服务来源吗？"
-              ok-text="确定"
+              title="确定删除该服务来源吗？"
+              ok-text="删除"
               cancel-text="取消"
               @confirm="handleDelete(record.id)"
             >
-              <a-button type="link" danger size="small">删除</a-button>
+              <a-button type="link" danger size="small" class="action-link">删除</a-button>
             </a-popconfirm>
           </a-space>
         </template>
@@ -68,20 +94,37 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref } from 'vue';
+import { onMounted, onUnmounted, reactive, ref } from 'vue';
 import { message } from 'ant-design-vue';
 import { discoveryApi } from '../../api/console';
 import { getErrorMessage } from '../../utils/request';
+import { useConfigStatusStore } from '../../stores/configStatus';
 import type { DiscoverySourceSummary } from '../../types/console';
+import { useMutationFeedback } from '../../composables/useMutationFeedback';
+import { useResourceList } from '../../composables/useResourceList';
 import DiscoveryFormDrawer from './components/DiscoveryFormDrawer.vue';
 import PageHeader from '../../components/PageHeader.vue';
 import RefreshButton from '../../components/RefreshButton.vue';
 import LoadFailure from '../../components/LoadFailure.vue';
+import NoOnlineNodeState from '../../components/NoOnlineNodeState.vue';
+import StatusTag from '../../components/StatusTag.vue';
+import TableEmptyState from '../../components/TableEmptyState.vue';
 
-const loading = ref(false);
-const loadError = ref('');
-const submitting = ref(false);
-const dataSource = ref<DiscoverySourceSummary[]>([]);
+const {
+  loading,
+  loadError,
+  noOnlineNode,
+  items: dataSource,
+  load: fetchSources,
+} = useResourceList<DiscoverySourceSummary>({
+  fetchList: () => discoveryApi.list(),
+  errorMessage: '加载服务来源失败',
+  nodeAware: true,
+});
+
+const configStatusStore = useConfigStatusStore();
+const { submitting, runAction } = useMutationFeedback();
+let activeRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 const togglingMap = reactive<Record<string, boolean>>({});
 const drawerVisible = ref(false);
 const drawerMode = ref<'add' | 'edit'>('add');
@@ -106,51 +149,59 @@ const sourceDetail = (record: DiscoverySourceSummary): string => {
     return `${String(config.domain ?? '')}:${String(config.port ?? '80/443')}`;
   }
   if (record.type === 'Eureka') {
-    const urls = (config.service_urls as string[]) || [];
-    return urls.join(', ');
+    const urls = Array.isArray(config.service_urls) ? config.service_urls : [];
+    return urls.map((url) => String(url)).join(', ');
   }
-  const services = (config.services as Record<string, unknown>) || {};
+  const services =
+    config.services && typeof config.services === 'object'
+      ? (config.services as Record<string, unknown>)
+      : {};
   return `服务数: ${Object.keys(services).length}`;
 };
 
-const typeColor = (type: string): string => {
+// 配置写入后网关热更新存在短暂延迟，稍后再刷新一次以同步运行态生效状态
+function scheduleActiveRefresh(): void {
+  if (activeRefreshTimer !== null) {
+    clearTimeout(activeRefreshTimer);
+  }
+  activeRefreshTimer = setTimeout(() => {
+    activeRefreshTimer = null;
+    void fetchSources();
+  }, 800);
+}
+
+const typeTone = (type: string): 'primary' | 'violet' | 'success' | 'warning' => {
   switch (type) {
     case 'Nacos':
-      return 'blue';
+      return 'primary';
     case 'Dns':
-      return 'purple';
+      return 'violet';
     case 'Eureka':
-      return 'green';
+      return 'success';
     default:
-      return 'orange';
+      return 'warning';
   }
 };
 
-const fetchSources = async () => {
-  loading.value = true;
-  loadError.value = '';
-  try {
-    dataSource.value = (await discoveryApi.list()) || [];
-  } catch (error) {
-    loadError.value = getErrorMessage(error, '加载服务来源失败');
-  } finally {
-    loading.value = false;
-  }
-};
-
-const handleToggle = async (record: DiscoverySourceSummary, checked: boolean) => {
+// 启停开关采用乐观更新：先切换界面状态，失败时回滚并提示
+async function handleToggle(record: DiscoverySourceSummary, checked: boolean): Promise<void> {
+  if (togglingMap[record.id]) return;
+  const previousEnabled = record.enabled !== false;
+  record.enabled = checked;
   togglingMap[record.id] = true;
   try {
     await discoveryApi.toggle(record.id, checked);
-    record.enabled = checked;
     message.success(`已${checked ? '启用' : '停用'}服务来源 [${record.id}]`);
+    void configStatusStore.refresh();
     await fetchSources();
+    scheduleActiveRefresh();
   } catch (error) {
+    record.enabled = previousEnabled;
     message.error(getErrorMessage(error, '切换状态失败'));
   } finally {
     togglingMap[record.id] = false;
   }
-};
+}
 
 const showAddDrawer = () => {
   drawerMode.value = 'add';
@@ -166,46 +217,48 @@ const showEditDrawer = (record: DiscoverySourceSummary) => {
   drawerVisible.value = true;
 };
 
-const handleSubmit = async (payload: Record<string, unknown>) => {
-  submitting.value = true;
-  try {
-    if (drawerMode.value === 'add') {
-      await discoveryApi.create(payload);
-      message.success('添加成功');
-    } else {
-      await discoveryApi.update(editingId.value, payload);
-      message.success('更新成功');
-    }
-    drawerVisible.value = false;
-    await fetchSources();
-  } catch (error) {
-    message.error(getErrorMessage(error, '保存失败'));
-  } finally {
-    submitting.value = false;
-  }
-};
+async function handleSubmit(payload: Record<string, unknown>): Promise<void> {
+  const adding = drawerMode.value === 'add';
+  await runAction({
+    action: () =>
+      adding ? discoveryApi.create(payload) : discoveryApi.update(editingId.value, payload),
+    successMessage: adding ? '添加服务来源成功' : '更新服务来源成功',
+    errorMessage: adding ? '添加服务来源失败' : '更新服务来源失败',
+    onSuccess: async () => {
+      drawerVisible.value = false;
+      await fetchSources();
+      scheduleActiveRefresh();
+    },
+    refreshConfigStatus: true,
+  });
+}
 
-const handleDelete = async (id: string) => {
-  try {
-    await discoveryApi.remove(id);
-    message.success('删除成功');
-    await fetchSources();
-  } catch (error) {
-    message.error(getErrorMessage(error, '删除失败'));
-  }
-};
+async function handleDelete(id: string): Promise<void> {
+  await runAction({
+    action: () => discoveryApi.remove(id),
+    successMessage: '删除服务来源成功',
+    errorMessage: '删除服务来源失败',
+    onSuccess: async () => {
+      await fetchSources();
+      scheduleActiveRefresh();
+    },
+    refreshConfigStatus: true,
+  });
+}
 
 onMounted(() => {
-  fetchSources();
+  void fetchSources();
+});
+
+onUnmounted(() => {
+  if (activeRefreshTimer !== null) {
+    clearTimeout(activeRefreshTimer);
+  }
 });
 </script>
 
 <style scoped>
-.cell-ellipsis {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+.detail-ellipsis {
   max-width: 420px;
 }
 </style>

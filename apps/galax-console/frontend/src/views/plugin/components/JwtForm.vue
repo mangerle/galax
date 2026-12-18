@@ -1,7 +1,7 @@
 <template>
   <div>
     <a-form-item label="签名算法">
-      <a-select v-model:value="formState.algorithm" style="width: 100%" @change="syncFormToYaml">
+      <a-select v-model:value="formState.algorithm" @change="syncFormToYaml" class="field-full">
         <a-select-option value="HS256">HS256 (HMAC + SHA256, 对称)</a-select-option>
         <a-select-option value="HS384">HS384 (HMAC + SHA384, 对称)</a-select-option>
         <a-select-option value="HS512">HS512 (HMAC + SHA512, 对称)</a-select-option>
@@ -20,7 +20,7 @@
       <a-input-password v-model:value="formState.secret" placeholder="例如: your-shared-secret" @change="syncFormToYaml" />
     </a-form-item>
     <a-form-item v-else label="公钥 (PEM 格式)" tooltip="RS*/ES*/PS*/EdDSA 系列算法需配置 PEM 格式公钥">
-      <a-textarea v-model:value="formState.public_key" :rows="4" placeholder="-----BEGIN PUBLIC KEY-----&#10;...&#10;-----END PUBLIC KEY-----" style="font-family: monospace; font-size: 12px" @change="syncFormToYaml" />
+      <a-textarea v-model:value="formState.public_key" :rows="4" placeholder="-----BEGIN PUBLIC KEY-----&#10;...&#10;-----END PUBLIC KEY-----" @change="syncFormToYaml" class="mono-textarea"/>
     </a-form-item>
     <a-row :gutter="16">
       <a-col :xs="24" :sm="12">
@@ -53,7 +53,7 @@
       </a-col>
     </a-row>
     <a-form-item label="时钟偏差容忍 (秒)" tooltip="exp/nbf 校验的时钟偏差容忍秒数">
-      <a-input-number v-model:value="formState.leeway_seconds" :min="0" style="width: 100%" @change="syncFormToYaml" />
+      <a-input-number v-model:value="formState.leeway_seconds" :min="0" @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
     <a-row :gutter="16">
       <a-col :xs="24" :sm="12">
@@ -67,12 +67,12 @@
         </a-form-item>
       </a-col>
     </a-row>
-    <div style="font-weight: bold; margin-bottom: 12px">注入下游的 Claims：</div>
+    <div class="form-section-title">注入下游的 Claims：</div>
     <div class="factor-table">
       <a-row class="factor-header" :gutter="8">
         <a-col :span="10">Claim 名</a-col>
         <a-col :span="11">下游 Header 名</a-col>
-        <a-col :span="3" style="text-align: center">操作</a-col>
+        <a-col :span="3" class="col-center">操作</a-col>
       </a-row>
       <div v-if="formState.inject_claims.length === 0" class="factor-empty">
         <a-empty :image="Empty.PRESENTED_IMAGE_SIMPLE" description="暂无数据" />
@@ -84,14 +84,14 @@
         <a-col :span="11">
           <a-input v-model:value="item.value" placeholder="例如: X-Consumer" @change="syncFormToYaml" />
         </a-col>
-        <a-col :span="3" style="text-align: center">
-          <a-button type="link" danger @click="removeJwtClaim(index)" style="padding: 0">
+        <a-col :span="3" class="col-center">
+          <a-button type="link" danger @click="removeJwtClaim(index)" class="row-delete">
             <template #icon><DeleteOutlined /></template>
           </a-button>
         </a-col>
       </a-row>
     </div>
-    <div style="margin-top: 8px">
+    <div>
       <a-button
             type="dashed"
             block
@@ -217,44 +217,3 @@ const removeJwtClaim = (index: number) => {
   syncFormToYaml();
 };
 </script>
-
-<style scoped>
-.factor-table {
-  border: 1px solid var(--color-border);
-  border-radius: 4px;
-  overflow: hidden;
-  margin-bottom: 8px;
-}
-
-.factor-header {
-  background: var(--color-bg-subtle);
-  padding: 8px 12px;
-  font-weight: bold;
-  border-bottom: 1px solid var(--color-border-strong);
-  font-size: 13px;
-  color: rgba(0, 0, 0, 0.85);
-}
-
-.factor-row {
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--color-border);
-  align-items: center;
-}
-
-.factor-row:last-child {
-  border-bottom: none;
-}
-
-.factor-empty {
-  padding: 16px 0;
-  text-align: center;
-  background: var(--color-bg-container);
-}
-
-.factor-empty :deep(.ant-empty-image) {
-  height: 40px;
-  margin-bottom: 8px;
-}
-
-
-</style>

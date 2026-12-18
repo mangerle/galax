@@ -35,10 +35,10 @@ const emit = defineEmits<{
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  gap: 8px;
-  padding: 48px 24px;
+  gap: var(--space-2);
+  padding: var(--space-8) var(--space-6);
   border: 1px solid var(--color-border);
-  border-radius: 10px;
+  border-radius: var(--radius-lg);
   background: var(--color-bg-subtle);
   text-align: center;
 }
@@ -50,22 +50,22 @@ const emit = defineEmits<{
   width: 44px;
   height: 44px;
   border-radius: 50%;
-  background: #fff2e8;
+  background: var(--color-danger-soft);
   color: var(--color-danger-accent);
   font-size: 22px;
 }
 
 .load-failure-title {
-  margin-top: 4px;
-  font-size: 15px;
+  margin-top: var(--space-1);
+  font-size: var(--font-size-lg);
   font-weight: 600;
   color: var(--color-text-heading);
 }
 
 .load-failure-message {
   max-width: 560px;
-  margin-bottom: 8px;
-  font-size: 13px;
+  margin-bottom: var(--space-2);
+  font-size: var(--font-size-sm);
   line-height: 20px;
   color: var(--color-text-tertiary);
   word-break: break-word;

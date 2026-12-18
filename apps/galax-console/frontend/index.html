@@ -1,10 +1,38 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Galax 控制台</title>
+    <style>
+      /* 首屏关键背景色：在 JS 与样式表加载完成前避免深色主题出现白底闪烁 */
+      html,
+      body {
+        margin: 0;
+        background: #f5f7fa;
+      }
+      html[data-theme='dark'],
+      html[data-theme='dark'] body {
+        background: #0d1117;
+      }
+    </style>
+    <script>
+      // 首屏渲染前恢复主题，避免深色偏好下出现浅色闪烁
+      (function () {
+        try {
+          var stored = localStorage.getItem('galax-console-theme');
+          var dark =
+            stored === 'dark' ||
+            (!stored && window.matchMedia('(prefers-color-scheme: dark)').matches);
+          var mode = dark ? 'dark' : 'light';
+          document.documentElement.dataset.theme = mode;
+          document.documentElement.style.colorScheme = mode;
+        } catch (error) {
+          document.documentElement.dataset.theme = 'light';
+        }
+      })();
+    </script>
   </head>
   <body>
     <div id="app"></div>

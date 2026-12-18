@@ -25,6 +25,15 @@
     "src/utils/formSnapshot.ts",
     "src/utils/chartAxis.ts",
     "src/utils/staticSiteTypes.ts",
-    "src/views/static-site/components/staticSiteForm.ts"
+    "src/views/static-site/components/staticSiteForm.ts",
+    "src/utils/dateFormat.ts",
+    "src/utils/metricsMath.ts",
+    "src/utils/trendChart.ts",
+    "src/utils/upstreamTimeout.ts",
+    "src/composables/useListFilter.ts",
+    "src/views/route/components/routeFormState.ts",
+    "src/views/discovery/components/discoveryFormTypes.ts",
+    "src/utils/runtimeErrors.ts",
+    "src/utils/queryParams.ts"
   ]
 }

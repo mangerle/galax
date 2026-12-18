@@ -4,13 +4,13 @@
 
     <div v-for="(svc, sIdx) in modelValue.services" :key="sIdx" class="service-card">
       <div class="service-header">
-        <a-space align="center" style="width: 100%; justify-content: space-between;">
+        <a-space align="center" class="service-header-row">
           <a-input
             v-model:value="svc.name"
+            class="service-name-input"
             placeholder="服务名, 如 user-service"
-            style="width: 320px"
           >
-            <template #prefix><ApiOutlined style="color: #1677ff" /></template>
+            <template #prefix><ApiOutlined class="primary-icon" /></template>
           </a-input>
           <a-button
             type="text"
@@ -25,30 +25,30 @@
 
       <div class="instances-container">
         <div v-if="svc.instances.length > 0" class="instance-table-header">
-          <span style="flex: 2">IP 地址</span>
-          <span style="flex: 1">端口</span>
-          <span style="flex: 1">权重</span>
-          <span style="width: 60px; text-align: right">操作</span>
+          <span class="col-flex-wide">IP 地址</span>
+          <span class="col-flex">端口</span>
+          <span class="col-flex">权重</span>
+          <span class="col-action">操作</span>
         </div>
 
         <div v-for="(inst, iIdx) in svc.instances" :key="iIdx" class="instance-item">
           <div class="instance-row">
-            <a-input v-model:value="inst.ip" placeholder="例如 192.168.1.10" style="flex: 2" />
+            <a-input v-model:value="inst.ip" class="col-flex-wide" placeholder="例如 192.168.1.10" />
             <a-input-number
               v-model:value="inst.port"
+              class="col-flex"
               placeholder="端口"
               :min="1"
               :max="65535"
-              style="flex: 1"
             />
             <a-input-number
               v-model:value="inst.weight"
+              class="col-flex"
               placeholder="权重"
               :min="0"
               :max="1000"
-              style="flex: 1"
             />
-            <div style="width: 60px; text-align: right">
+            <div class="col-action">
               <a-button
                 type="text"
                 danger
@@ -77,16 +77,16 @@
               <div v-for="(m, mIdx) in inst.metadata" :key="mIdx" class="meta-item">
                 <a-input
                   v-model:value="m.key"
+                  class="flex-fill"
                   placeholder="Key (如 version)"
                   size="small"
-                  style="flex: 1"
                 />
                 <span class="meta-colon">:</span>
                 <a-input
                   v-model:value="m.value"
+                  class="flex-fill"
                   placeholder="Value (如 v1.0)"
                   size="small"
-                  style="flex: 1"
                 />
                 <a-button
                   type="text"
@@ -137,79 +137,97 @@ defineProps<{
 </script>
 
 <style scoped>
-.section-title {
-  font-weight: 600;
-  font-size: 14px;
-  color: #1e293b;
-  margin-top: 16px;
-  margin-bottom: 12px;
-}
-
 .service-card {
-  border: 1px solid #e2e8f0;
-  border-radius: 8px;
-  background: var(--color-bg-container);
-  margin-bottom: 16px;
+  margin-bottom: var(--space-4);
   overflow: hidden;
-  box-shadow: 0 1px 3px 0 rgba(0, 0, 0, 0.02);
+  background: var(--color-bg-container);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  box-shadow: var(--shadow-xs);
 }
 
 .service-header {
-  background: #f8fafc;
-  padding: 12px 16px;
-  border-bottom: 1px solid #e2e8f0;
+  padding: var(--space-3) var(--space-4);
+  background: var(--color-bg-subtle);
+  border-bottom: 1px solid var(--color-border);
+}
+
+.service-header-row {
+  width: 100%;
+  justify-content: space-between;
+}
+
+.service-name-input {
+  width: 320px;
+  max-width: 100%;
 }
 
 .instances-container {
-  padding: 16px;
+  padding: var(--space-4);
 }
 
 .instance-table-header {
   display: flex;
-  gap: 12px;
-  font-size: 12px;
+  gap: var(--space-3);
+  padding: 0 var(--space-2);
+  margin-bottom: var(--space-2);
+  font-size: var(--font-size-xs);
   font-weight: 500;
-  color: #64748b;
-  margin-bottom: 8px;
-  padding: 0 8px;
+  color: var(--color-text-tertiary);
+}
+
+.col-flex {
+  flex: 1;
+  min-width: 0;
+}
+
+.col-flex-wide {
+  flex: 2;
+  min-width: 0;
+}
+
+.col-action {
+  flex: none;
+  width: 60px;
+  text-align: right;
 }
 
 .instance-item {
-  background: #f8fafc;
-  border: 1px solid #f1f5f9;
-  border-radius: 6px;
-  padding: 12px;
-  margin-bottom: 12px;
+  padding: var(--space-3);
+  margin-bottom: var(--space-3);
+  background: var(--color-bg-subtle);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-sm);
 }
 
 .instance-row {
   display: flex;
-  gap: 12px;
   align-items: center;
+  gap: var(--space-3);
 }
 
 .metadata-section {
-  margin-top: 12px;
-  padding-top: 8px;
-  border-top: 1px dashed #e2e8f0;
+  padding-top: var(--space-2);
+  margin-top: var(--space-3);
+  border-top: 1px dashed var(--color-border-strong);
 }
 
 .meta-header {
   display: flex;
-  justify-content: space-between;
   align-items: center;
+  justify-content: space-between;
   margin-bottom: 6px;
 }
 
 .meta-title {
-  font-size: 12px;
-  color: #64748b;
+  font-size: var(--font-size-xs);
+  color: var(--color-text-tertiary);
 }
 
 .add-meta-btn {
-  padding: 0;
-  font-size: 12px;
   height: auto;
+  padding: 0;
+  font-size: var(--font-size-xs);
 }
 
 .meta-list {
@@ -220,20 +238,20 @@ defineProps<{
 
 .meta-item {
   display: flex;
-  gap: 8px;
   align-items: center;
+  gap: var(--space-2);
 }
 
 .meta-colon {
-  color: #94a3b8;
+  color: var(--color-text-muted);
 }
 
 .add-btn {
-  margin-top: 8px;
+  margin-top: var(--space-2);
 }
 
 .add-service-btn {
-  margin-top: 8px;
   height: 40px;
+  margin-top: var(--space-2);
 }
 </style>

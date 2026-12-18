@@ -1,7 +1,7 @@
 <template>
   <div>
     <a-form-item label="用户账号密码列表">
-      <div v-for="(item, index) in formState.users" :key="index" style="display: flex; gap: 8px; margin-bottom: 8px">
+      <div v-for="(item, index) in formState.users" :key="index" class="inline-item-row">
         <a-input v-model:value="item.username" placeholder="用户名 (例如 admin)" @change="syncFormToYaml" />
         <a-input-password v-model:value="item.password" placeholder="密码 (例如 securepass123)" @change="syncFormToYaml" />
         <a-input v-model:value="item.client_id" placeholder="Client ID (例如 user-01，可选)" @change="syncFormToYaml" />
@@ -24,7 +24,7 @@
 
     <a-form-item label="剥离 Authorization 头">
       <a-switch v-model:checked="formState.hide_credentials" @change="syncFormToYaml" />
-      <span style="margin-left: 8px; color: rgba(0,0,0,0.45)">转发给上游服务前自动从 Header 中剥离 Authorization 凭证</span>
+      <span class="form-hint">转发给上游服务前自动从 Header 中剥离 Authorization 凭证</span>
     </a-form-item>
   </div>
 </template>

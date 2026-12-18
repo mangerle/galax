@@ -21,33 +21,27 @@
 
 <script setup lang="ts">
 import { computed } from 'vue';
-import { useConfigStatusStore } from '../../stores/configStatus';
-import {
-  buildNodeStatusLines,
-  configAlertLevel,
-  configSummaryMessage,
-} from '../../utils/configStatus';
+import { useConfigStatusView } from '../../composables/useConfigStatusView';
 
-const store = useConfigStatusStore();
+const { store, alertLevel, summaryMessage, lines } = useConfigStatusView();
 
-const alertLevel = computed(() => configAlertLevel(store.report, store.queryError));
-// 正常生效状态不占用内容区；仅异常（失败/同步中/查询失败/无在线节点）才展示告警横幅。
-const visible = computed(() => store.loaded && alertLevel.value !== 'success');
+// 正常生效与暂无在线节点等中性状态不占用内容区；仅真实异常（失败/同步中/查询失败）展示告警横幅。
+const visible = computed(
+  () => store.loaded && (alertLevel.value === 'error' || alertLevel.value === 'warning')
+);
 const alertType = computed(() => (alertLevel.value === 'error' ? 'error' : 'warning'));
-const summaryMessage = computed(() => configSummaryMessage(store.report, store.queryError));
-const lines = computed(() => buildNodeStatusLines(store.report, store.queryError));
 </script>
 
 <style scoped>
 .config-failure-banner {
-  margin-bottom: 16px;
+  margin-bottom: var(--space-4);
 }
 
 .status-lines {
   display: flex;
   flex-direction: column;
-  gap: 4px;
-  font-size: 12px;
+  gap: var(--space-1);
+  font-size: var(--font-size-xs);
   line-height: 1.6;
 }
 
@@ -56,7 +50,8 @@ const lines = computed(() => buildNodeStatusLines(store.report, store.queryError
 }
 
 .failure-detail {
-  color: var(--color-danger-text);
   font-weight: 500;
+  color: var(--color-danger-text);
+  word-break: break-word;
 }
 </style>

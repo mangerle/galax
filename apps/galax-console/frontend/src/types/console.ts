@@ -1,4 +1,4 @@
-import type { RouteDefinitionDto, RouteTimeoutConfig } from '../utils/routeCodec';
+import type { RouteDefinitionDto, RouteTimeoutConfig } from '../utils/routeCodec.ts';
 
 /** 插件视图项（与后端 build_plugin_view_list 返回结构对齐） */
 export interface PluginViewItem {
@@ -122,6 +122,42 @@ export interface McpServiceSummary {
   errorMsg?: string | null;
 }
 
+/** MCP 服务提交载荷（与后端 McpServiceConfig 对齐） */
+export interface McpServicePayload {
+  id: string;
+  enabled: boolean;
+  description: string | null;
+  base_path: string | null;
+  openapi: {
+    source: OpenapiLocation;
+    include: string[];
+    exclude: string[];
+  };
+  upstream: string | null;
+}
+
+/** MCP 工具参数 JSON Schema 属性 */
+export interface McpToolSchemaProperty {
+  type?: string;
+  description?: string;
+  [key: string]: unknown;
+}
+
+/** MCP 工具入参 JSON Schema 摘要 */
+export interface McpToolInputSchema {
+  properties?: Record<string, McpToolSchemaProperty>;
+  required?: string[];
+  [key: string]: unknown;
+}
+
+/** MCP 工具项（兼容 camelCase 与 snake_case 字段） */
+export interface McpToolItem {
+  name: string;
+  description?: string;
+  inputSchema?: McpToolInputSchema;
+  input_schema?: McpToolInputSchema;
+}
+
 /** 用户列表项 */
 export interface UserView {
   username: string;
@@ -212,12 +248,12 @@ export type {
   ActiveStaticSite,
   NodeConfigApplyStatus,
   ConfigStatusReport,
-} from '../utils/configStatusTypes';
+} from '../utils/configStatusTypes.ts';
 export type {
   PrecompressedEncoding,
   StaticCacheRule,
   StaticSiteConfig,
-} from '../utils/staticSiteTypes';
+} from '../utils/staticSiteTypes.ts';
 
 export type { RouteDefinitionDto, RouteTimeoutConfig };
 

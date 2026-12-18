@@ -3,14 +3,13 @@
     <a-form-item label="启用的压缩算法与优先级" required tooltip="按选择顺序决定算法匹配优先级 (例如优先选用更高压缩比的 Brotli 或 Zstd)">
       <a-checkbox-group
         v-model:value="formState.algorithms"
-        style="width: 100%"
-        @change="syncFormToYaml"
-      >
+
+        @change="syncFormToYaml" class="field-full">
         <a-row :gutter="[12, 10]">
           <a-col v-for="opt in algorithmOptions" :key="opt.value" :span="24">
             <a-checkbox :value="opt.value">
-              <span style="font-weight: 500">{{ opt.label }}</span>
-              <span style="color: rgba(0,0,0,0.45); margin-left: 8px; font-size: 12px">{{ opt.desc }}</span>
+              <span class="strong-text">{{ opt.label }}</span>
+              <span class="form-hint">{{ opt.desc }}</span>
             </a-checkbox>
           </a-col>
         </a-row>
@@ -22,9 +21,8 @@
       <a-input-number
         v-model:value="formState.min_length"
         :min="0"
-        style="width: 100%"
-        @change="syncFormToYaml"
-      />
+
+        @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
 
     <a-form-item label="压缩级别 (Compression Level)" tooltip="压缩质量与 CPU 开销的权衡（统一限制 1-6，默认 4）">
@@ -32,9 +30,8 @@
         v-model:value="formState.level"
         :min="1"
         :max="6"
-        style="width: 100%"
-        @change="syncFormToYaml"
-      />
+
+        @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
 
     <a-form-item label="可压缩 Content-Type 前缀列表" tooltip="仅对匹配前缀的响应体执行动态压缩">
@@ -42,9 +39,8 @@
         v-model:value="formState.content_types"
         mode="tags"
         placeholder="请输入 Content-Type，例如 text/, application/json"
-        style="width: 100%"
-        @change="handleTypesChange"
-      />
+
+        @change="handleTypesChange" class="field-full"/>
     </a-form-item>
   </div>
 </template>

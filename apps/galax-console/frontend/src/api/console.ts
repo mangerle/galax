@@ -5,7 +5,9 @@ import type {
   DiscoverySourceSummary,
   DomainConfig,
   LoginResponse,
+  McpServicePayload,
   McpServiceSummary,
+  McpToolItem,
   NodeOptionsResponse,
   PluginConfigPayload,
   PluginViewItem,
@@ -96,11 +98,12 @@ export const certificateApi = {
 /** MCP 服务 API */
 export const mcpApi = {
   list: () => http.get<McpServiceSummary[]>('/mcp/services'),
-  create: (payload: Record<string, unknown>) => http.post('/mcp/services', payload),
-  update: (id: string, payload: Record<string, unknown>) =>
+  create: (payload: McpServicePayload) => http.post('/mcp/services', payload),
+  update: (id: string, payload: McpServicePayload) =>
     http.put(`/mcp/services/${encodeURIComponent(id)}`, payload),
   remove: (id: string) => http.delete(`/mcp/services/${encodeURIComponent(id)}`),
-  listTools: (id: string) => http.get<unknown[]>(`/mcp/services/${encodeURIComponent(id)}/tools`),
+  listTools: (id: string) =>
+    http.get<McpToolItem[]>(`/mcp/services/${encodeURIComponent(id)}/tools`),
 };
 
 /** 用户与监控 API */

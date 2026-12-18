@@ -1,17 +1,17 @@
 <template>
   <div>
     <a-form-item label="IP 白名单 (Allow List)">
-      <a-select v-model:value="formState.allow_list" mode="tags" style="width: 100%" placeholder="输入 IP 或网段并按回车，例如: 192.168.1.100 或 10.0.0.0/24" @change="syncFormToYaml" />
+      <a-select v-model:value="formState.allow_list" mode="tags" placeholder="输入 IP 或网段并按回车，例如: 192.168.1.100 或 10.0.0.0/24" @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
     <a-form-item label="IP 黑名单 (Deny List)">
-      <a-select v-model:value="formState.deny_list" mode="tags" style="width: 100%" placeholder="输入 IP 或网段并按回车" @change="syncFormToYaml" />
+      <a-select v-model:value="formState.deny_list" mode="tags" placeholder="输入 IP 或网段并按回车" @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
     <a-form-item label="信任 X-Forwarded-For">
       <a-switch v-model:checked="formState.trust_x_forwarded_for" @change="syncFormToYaml" />
-      <span style="margin-left: 8px; color: rgba(0,0,0,0.45)">仅当直连对端命中可信代理列表时才采信代理传递的客户端 IP</span>
+      <span class="form-hint">仅当直连对端命中可信代理列表时才采信代理传递的客户端 IP</span>
     </a-form-item>
     <a-form-item v-if="formState.trust_x_forwarded_for" label="可信代理列表 (Trusted Proxies)">
-      <a-select v-model:value="formState.trusted_proxies" mode="tags" style="width: 100%" placeholder="输入反代 IP 或网段并按回车，例如: 10.0.0.0/8" @change="syncFormToYaml" />
+      <a-select v-model:value="formState.trusted_proxies" mode="tags" placeholder="输入反代 IP 或网段并按回车，例如: 10.0.0.0/8" @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
   </div>
 </template>

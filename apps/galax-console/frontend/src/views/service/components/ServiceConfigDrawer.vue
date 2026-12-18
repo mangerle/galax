@@ -1,33 +1,34 @@
 <template>
   <!-- 编辑服务级配置抽屉表单 -->
   <AppDrawer
-    ref="drawerRef"
     title="编辑服务级配置"
-    :width="480"
+    size="sm"
     :open="open"
     :dirty="isDirty"
     :submitting="submitting"
+    submit-text="保存"
     @close="emit('close')"
+    @submit="handleSubmit"
   >
-    <a-form :model="formState" layout="vertical" ref="formRef">
-      <!-- 服务名称 -->
+    <a-form ref="formRef" :model="formState" layout="vertical" scroll-to-first-error>
       <a-form-item label="服务名称">
         <a-input v-model:value="formState.name" disabled />
       </a-form-item>
 
-      <!-- 服务发现类型 -->
       <a-form-item label="服务发现类型">
         <a-input v-model:value="formState.type" disabled />
       </a-form-item>
 
-      <!-- 服务端口 -->
       <a-form-item label="服务物理端口">
-        <a-input-number v-model:value="formState.port" style="width: 100%" disabled />
+        <a-input-number v-model:value="formState.port" class="field-full" disabled />
       </a-form-item>
 
-      <!-- 负载均衡策略 (lbPolicy) -->
-      <a-form-item label="负载均衡算法" name="lbPolicy" required>
-        <a-select v-model:value="formState.lbPolicy" placeholder="请选择负载均衡算法" style="width: 100%">
+      <a-form-item
+        label="负载均衡算法"
+        name="lbPolicy"
+        :rules="[{ required: true, message: '请选择负载均衡算法' }]"
+      >
+        <a-select v-model:value="formState.lbPolicy" class="field-full" placeholder="请选择负载均衡算法">
           <a-select-option value="round_robin">round_robin (普通轮询)</a-select-option>
           <a-select-option value="random">random (普通随机)</a-select-option>
           <a-select-option value="weighted_round_robin">weighted_round_robin (加权轮询)</a-select-option>
@@ -37,32 +38,30 @@
         </a-select>
       </a-form-item>
 
-      <!-- 兜底路由协议 (protocol) -->
       <a-form-item
         label="协议类型"
         name="protocol"
+        :rules="[{ required: true, message: '请选择协议' }]"
         tooltip="仅作用于由服务发现衍生出来的动态兜底路由。如果为显式自定义路由，协议直接由路由 URI 的前缀决定，不受此配置影响。"
       >
-        <a-select v-model:value="formState.protocol" placeholder="请选择协议" style="width: 100%">
+        <a-select v-model:value="formState.protocol" class="field-full" placeholder="请选择协议">
           <a-select-option value="http">http (HTTP/1.1 协议)</a-select-option>
           <a-select-option value="h2">h2 (HTTP/2 协议)</a-select-option>
           <a-select-option value="websocket">websocket (WebSocket 协议)</a-select-option>
         </a-select>
       </a-form-item>
 
-      <!-- 启用 TLS 加密 (tls) -->
       <a-form-item label="启用 TLS 加密" name="tls">
         <a-switch v-model:checked="formState.tls" />
       </a-form-item>
 
-      <!-- 健康检查配置 -->
-      <a-divider orientation="left">健康检查配置</a-divider>
+      <a-divider orientation="left" class="section-divider">健康检查配置</a-divider>
       <a-form-item label="是否启用健康检查">
         <a-switch v-model:checked="formState.healthEnabled" />
       </a-form-item>
       <template v-if="formState.healthEnabled">
         <a-form-item label="检查类型">
-          <a-select v-model:value="formState.healthCheck.type" placeholder="请选择检查类型" style="width: 100%">
+          <a-select v-model:value="formState.healthCheck.type" class="field-full" placeholder="请选择检查类型">
             <a-select-option value="tcp">TCP</a-select-option>
             <a-select-option value="http">HTTP</a-select-option>
             <a-select-option value="https">HTTPS</a-select-option>
@@ -75,20 +74,20 @@
           <a-input v-model:value="formState.healthCheck.path" placeholder="/health" />
         </a-form-item>
         <a-form-item label="探测间隔(秒)">
-          <a-input-number v-model:value="formState.healthCheck.interval_secs" :min="1" :max="120" style="width: 100%" />
+          <a-input-number v-model:value="formState.healthCheck.interval_secs" class="field-full" :min="1" :max="120" />
         </a-form-item>
         <a-form-item label="探测超时(毫秒)">
-          <a-input-number v-model:value="formState.healthCheck.timeout_ms" :min="500" :max="30000" style="width: 100%" />
+          <a-input-number v-model:value="formState.healthCheck.timeout_ms" class="field-full" :min="500" :max="30000" />
         </a-form-item>
         <a-row :gutter="16">
           <a-col :xs="24" :sm="12">
             <a-form-item label="连续成功次数">
-              <a-input-number v-model:value="formState.healthCheck.consecutive_success" :min="1" :max="10" style="width: 100%" />
+              <a-input-number v-model:value="formState.healthCheck.consecutive_success" class="field-full" :min="1" :max="10" />
             </a-form-item>
           </a-col>
           <a-col :xs="24" :sm="12">
             <a-form-item label="连续失败次数">
-              <a-input-number v-model:value="formState.healthCheck.consecutive_failure" :min="1" :max="10" style="width: 100%" />
+              <a-input-number v-model:value="formState.healthCheck.consecutive_failure" class="field-full" :min="1" :max="10" />
             </a-form-item>
           </a-col>
         </a-row>
@@ -97,7 +96,6 @@
         </a-form-item>
       </template>
 
-      <!-- 超时与保活配置 -->
       <UpstreamTimeoutForm
         v-model:enabled="enableTimeout"
         v-model:keepalive-enabled="enableKeepalive"
@@ -105,30 +103,28 @@
         enable-hint="开启后可针对建连、读写和空闲连接自定义超时阈值，留空将采用全局默认配置"
       />
     </a-form>
-
-    <template #extra>
-      <a-space>
-        <a-button :disabled="submitting" @click="requestClose">取消</a-button>
-        <a-button type="primary" :loading="submitting" @click="handleSubmit">确认</a-button>
-      </a-space>
-    </template>
   </AppDrawer>
 </template>
 
 <script lang="ts" setup>
 import { reactive, ref, watch } from 'vue';
-import AppDrawer from '../../../components/AppDrawer.vue';
-import { useFormDirty } from '../../../composables/useFormDirty';
 import { message } from 'ant-design-vue';
+import AppDrawer from '../../../components/AppDrawer.vue';
+import UpstreamTimeoutForm from '../../../components/UpstreamTimeoutForm.vue';
+import { useFormDirty } from '../../../composables/useFormDirty';
+import { useMutationFeedback } from '../../../composables/useMutationFeedback';
 import { serviceApi } from '../../../api/console';
-import { getErrorMessage } from '../../../utils/request';
-import type { ServiceSummary } from '../../../types/console';
-import UpstreamTimeoutForm, {
+import type {
+  HealthCheckConfig,
+  ServiceConfigPayload,
+  ServiceSummary,
+} from '../../../types/console';
+import {
   createEmptyTimeoutForm,
   hydrateTimeoutForm,
   serializeTimeoutForm,
   type TimeoutFormModel,
-} from '../../../components/UpstreamTimeoutForm.vue';
+} from '../../../utils/upstreamTimeout';
 
 const props = defineProps<{
   open: boolean;
@@ -140,12 +136,24 @@ const emit = defineEmits<{
   (e: 'saved'): void;
 }>();
 
-const submitting = ref(false);
+const { submitting, runAction } = useMutationFeedback();
 const enableTimeout = ref(false);
 const enableKeepalive = ref(false);
 const formRef = ref();
 
-const formState = reactive({
+interface ServiceConfigFormState {
+  name: string;
+  type: string;
+  port: number;
+  lbPolicy: string;
+  protocol: string;
+  tls: boolean;
+  healthEnabled: boolean;
+  healthCheck: HealthCheckConfig;
+  timeout: TimeoutFormModel;
+}
+
+const formState = reactive<ServiceConfigFormState>({
   name: '',
   type: 'Static',
   port: 80,
@@ -162,17 +170,13 @@ const formState = reactive({
     consecutive_failure: 3,
     parallel: false,
   },
-  timeout: createEmptyTimeoutForm() as TimeoutFormModel,
+  timeout: createEmptyTimeoutForm(),
 });
-const drawerRef = ref<InstanceType<typeof AppDrawer> | null>(null);
 const { isDirty, resetBaseline } = useFormDirty(() => ({
   form: formState,
   enableTimeout: enableTimeout.value,
   enableKeepalive: enableKeepalive.value,
 }));
-const requestClose = () => {
-  drawerRef.value?.requestClose();
-};
 
 watch(
   () => [props.open, props.record] as const,
@@ -211,38 +215,48 @@ watch(
   { immediate: true }
 );
 
-const handleSubmit = async () => {
+function buildHealthCheckPayload(): HealthCheckConfig | null {
+  if (!formState.healthEnabled) return null;
+  const hc = formState.healthCheck;
+  const base: HealthCheckConfig = {
+    type: hc.type,
+    interval_secs: hc.interval_secs,
+    timeout_ms: hc.timeout_ms,
+    consecutive_success: hc.consecutive_success,
+    consecutive_failure: hc.consecutive_failure,
+    parallel: hc.parallel,
+  };
+  // TCP 健康检查无需 path 字段，提交前剥离以避免后端校验冲突
+  if (hc.type === 'tcp') return base;
+  return { ...base, path: hc.path || '/health' };
+}
+
+async function handleSubmit(): Promise<void> {
   try {
     await formRef.value.validate();
   } catch {
+    message.warning('请检查表单中标红项，修正后再提交');
     return;
   }
 
-  let healthCheckPayload: Record<string, unknown> | null = null;
-  if (formState.healthEnabled) {
-    const { path, ...rest } = formState.healthCheck;
-    // TCP 健康检查无需 path 字段，提交前剥离以避免后端校验冲突
-    healthCheckPayload = formState.healthCheck.type === 'tcp' ? rest : { ...rest, path };
-  }
-
-  const payload = {
+  const payload: ServiceConfigPayload = {
     lb_policy: formState.lbPolicy,
     protocol: formState.protocol,
     tls: formState.tls,
-    health_check: healthCheckPayload,
-    timeout: serializeTimeoutForm(formState.timeout, enableTimeout.value, enableKeepalive.value) ?? null,
+    health_check: buildHealthCheckPayload(),
+    timeout:
+      serializeTimeoutForm(formState.timeout, enableTimeout.value, enableKeepalive.value) ?? null,
   };
 
-  submitting.value = true;
-  try {
-    await serviceApi.updateConfig(formState.name, payload as any);
-    message.success('服务级配置修改成功');
-    emit('close');
-    emit('saved');
-  } catch (err: unknown) {
-    message.error(getErrorMessage(err, '修改服务配置失败'));
-  } finally {
-    submitting.value = false;
-  }
-};
+  await runAction({
+    action: () => serviceApi.updateConfig(formState.name, payload),
+    successMessage: '服务级配置修改成功',
+    errorMessage: '修改服务配置失败',
+    onSuccess: () => {
+      emit('close');
+      emit('saved');
+    },
+    refreshConfigStatus: true,
+  });
+}
 </script>

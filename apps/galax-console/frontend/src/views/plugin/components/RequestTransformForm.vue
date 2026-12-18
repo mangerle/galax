@@ -4,18 +4,17 @@
       <a-input-number
         v-model:value="maxBodySize"
         :min="1"
-        style="width: 100%"
-        @change="syncFormToYaml"
-      />
+
+        @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
 
-    <div style="font-weight: bold; margin-bottom: 12px">字段级转换操作规则列表：</div>
+    <div class="form-section-title">字段级转换操作规则列表：</div>
     <div class="factor-table">
       <a-row class="factor-header" :gutter="8">
         <a-col :span="6">操作类型</a-col>
         <a-col :span="8">字段路径</a-col>
         <a-col :span="8">设定值 / 新路径</a-col>
-        <a-col :span="2" style="text-align: center">操作</a-col>
+        <a-col :span="2" class="col-center">操作</a-col>
       </a-row>
 
       <div v-if="operations.length === 0" class="factor-empty">
@@ -30,7 +29,7 @@
         :gutter="8"
       >
         <a-col :span="6">
-          <a-select v-model:value="op.action" style="width: 100%" @change="syncFormToYaml">
+          <a-select v-model:value="op.action" @change="syncFormToYaml" class="field-full">
             <a-select-option value="set">设置</a-select-option>
             <a-select-option value="remove">删除</a-select-option>
             <a-select-option value="rename">重命名</a-select-option>
@@ -72,15 +71,15 @@
           />
         </a-col>
 
-        <a-col :span="2" style="text-align: center">
-          <a-button type="link" danger @click="removeOperation(idx)" style="padding: 0">
+        <a-col :span="2" class="col-center">
+          <a-button type="link" danger @click="removeOperation(idx)" class="row-delete">
             <template #icon><DeleteOutlined /></template>
           </a-button>
         </a-col>
       </a-row>
     </div>
 
-    <div style="margin-top: 8px">
+    <div>
       <a-button
             type="dashed"
             block
@@ -209,44 +208,3 @@ const removeOperation = (idx: number) => {
   syncFormToYaml();
 };
 </script>
-
-<style scoped>
-.factor-table {
-  border: 1px solid var(--color-border);
-  border-radius: 4px;
-  overflow: hidden;
-  margin-bottom: 8px;
-}
-
-.factor-header {
-  background: var(--color-bg-subtle);
-  padding: 8px 12px;
-  font-weight: bold;
-  border-bottom: 1px solid var(--color-border-strong);
-  font-size: 13px;
-  color: rgba(0, 0, 0, 0.85);
-}
-
-.factor-row {
-  padding: 8px 12px;
-  border-bottom: 1px solid var(--color-border);
-  align-items: center;
-}
-
-.factor-row:last-child {
-  border-bottom: none;
-}
-
-.factor-empty {
-  padding: 16px 0;
-  text-align: center;
-  background: var(--color-bg-container);
-}
-
-.factor-empty :deep(.ant-empty-image) {
-  height: 40px;
-  margin-bottom: 8px;
-}
-
-
-</style>

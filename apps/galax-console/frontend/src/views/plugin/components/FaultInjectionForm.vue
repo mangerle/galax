@@ -1,24 +1,22 @@
 <template>
   <div>
     <!-- 1. 延迟注入设置 -->
-    <a-card size="small" style="margin-bottom: 16px">
-      <template #title>
-        <span style="font-weight: 600">延迟注入 (Delay Fault)</span>
-      </template>
-      <template #extra>
+    <div class="rule-card">
+      <div class="rule-card-header">
+        <span class="rule-card-title">延迟注入 (Delay Fault)</span>
         <a-switch v-model:checked="formState.enable_delay" @change="syncFormToYaml" />
-      </template>
+      </div>
 
-      <div v-if="formState.enable_delay">
-        <a-row :gutter="16">
+      <template v-if="formState.enable_delay">
+        <a-row :gutter="[16, 0]">
           <a-col :xs="24" :sm="12">
             <a-form-item label="触发概率 (%)">
               <a-input-number
                 v-model:value="formState.delay_percentage"
+                class="field-full"
                 :min="0"
                 :max="100"
                 :step="0.1"
-                style="width: 100%"
                 @change="syncFormToYaml"
               />
             </a-form-item>
@@ -28,11 +26,11 @@
               <a-radio-group
                 v-model:value="formState.delay_mode"
                 button-style="solid"
-                style="width: 100%"
+                class="half-radio"
                 @change="syncFormToYaml"
               >
-                <a-radio-button value="fixed" style="width: 50%; text-align: center">固定延迟</a-radio-button>
-                <a-radio-button value="random" style="width: 50%; text-align: center">随机区间</a-radio-button>
+                <a-radio-button value="fixed">固定延迟</a-radio-button>
+                <a-radio-button value="random">随机区间</a-radio-button>
               </a-radio-group>
             </a-form-item>
           </a-col>
@@ -41,19 +39,19 @@
         <a-form-item v-if="formState.delay_mode === 'fixed'" label="延迟时间 (毫秒)">
           <a-input-number
             v-model:value="formState.delay_ms"
+            class="field-full"
             :min="0"
-            style="width: 100%"
             placeholder="例如: 2000"
             @change="syncFormToYaml"
           />
         </a-form-item>
-        <a-row v-else :gutter="16">
+        <a-row v-else :gutter="[16, 0]">
           <a-col :xs="24" :sm="12">
             <a-form-item label="最小延迟 (毫秒)">
               <a-input-number
                 v-model:value="formState.delay_min_ms"
+                class="field-full"
                 :min="0"
-                style="width: 100%"
                 placeholder="例如: 500"
                 @change="syncFormToYaml"
               />
@@ -63,39 +61,35 @@
             <a-form-item label="最大延迟 (毫秒)">
               <a-input-number
                 v-model:value="formState.delay_max_ms"
+                class="field-full"
                 :min="0"
-                style="width: 100%"
                 placeholder="例如: 3000"
                 @change="syncFormToYaml"
               />
             </a-form-item>
           </a-col>
         </a-row>
-      </div>
-      <div v-else style="color: #8c8c8c; text-align: center; padding: 12px 0">
-        未开启延迟注入
-      </div>
-    </a-card>
+      </template>
+      <div v-else class="empty-hint">未开启延迟注入</div>
+    </div>
 
     <!-- 2. 错误中断设置 -->
-    <a-card size="small" style="margin-bottom: 16px">
-      <template #title>
-        <span style="font-weight: 600">错误中断短路 (Abort Fault)</span>
-      </template>
-      <template #extra>
+    <div class="rule-card">
+      <div class="rule-card-header">
+        <span class="rule-card-title">错误中断短路 (Abort Fault)</span>
         <a-switch v-model:checked="formState.enable_abort" @change="syncFormToYaml" />
-      </template>
+      </div>
 
-      <div v-if="formState.enable_abort">
-        <a-row :gutter="16">
+      <template v-if="formState.enable_abort">
+        <a-row :gutter="[16, 0]">
           <a-col :xs="24" :sm="12">
             <a-form-item label="触发概率 (%)">
               <a-input-number
                 v-model:value="formState.abort_percentage"
+                class="field-full"
                 :min="0"
                 :max="100"
                 :step="0.1"
-                style="width: 100%"
                 @change="syncFormToYaml"
               />
             </a-form-item>
@@ -104,7 +98,7 @@
             <a-form-item label="HTTP 状态码">
               <a-select
                 v-model:value="formState.abort_status"
-                style="width: 100%"
+                class="field-full"
                 @change="syncFormToYaml"
               >
                 <a-select-option :value="500">500 Internal Server Error</a-select-option>
@@ -125,23 +119,19 @@
             @change="syncFormToYaml"
           />
         </a-form-item>
-      </div>
-      <div v-else style="color: #8c8c8c; text-align: center; padding: 12px 0">
-        未开启错误中断短路
-      </div>
-    </a-card>
+      </template>
+      <div v-else class="empty-hint">未开启错误中断短路</div>
+    </div>
 
     <!-- 3. Header 匹配过滤条件 -->
-    <a-card size="small">
-      <template #title>
-        <span style="font-weight: 600">测试 Header 条件匹配 (Header Match)</span>
-      </template>
-      <template #extra>
+    <div class="rule-card">
+      <div class="rule-card-header">
+        <span class="rule-card-title">测试 Header 条件匹配 (Header Match)</span>
         <a-switch v-model:checked="formState.enable_match_header" @change="syncFormToYaml" />
-      </template>
+      </div>
 
-      <div v-if="formState.enable_match_header">
-        <a-row :gutter="16">
+      <template v-if="formState.enable_match_header">
+        <a-row :gutter="[16, 0]">
           <a-col :xs="24" :sm="12">
             <a-form-item label="Header 键名 (Key)">
               <a-input
@@ -155,17 +145,15 @@
             <a-form-item label="Header 期望值 (Value, 可选)">
               <a-input
                 v-model:value="formState.match_header_value"
-                placeholder="例如: true (留空则只要包含 Header 即匹配)"
+                placeholder="留空则只要包含 Header 即匹配"
                 @change="syncFormToYaml"
               />
             </a-form-item>
           </a-col>
         </a-row>
-      </div>
-      <div v-else style="color: #8c8c8c; text-align: center; padding: 12px 0">
-        对所有请求生效 (未限定 Header)
-      </div>
-    </a-card>
+      </template>
+      <div v-else class="empty-hint">对所有请求生效 (未限定 Header)</div>
+    </div>
   </div>
 </template>
 
@@ -292,7 +280,13 @@ const { syncFormToYaml } = usePluginYamlForm(
 </script>
 
 <style scoped>
-.ant-card :deep(.ant-card-head) {
-  background-color: var(--color-bg-subtle);
+.half-radio {
+  display: flex;
+  width: 100%;
+}
+
+.half-radio :deep(.ant-radio-button-wrapper) {
+  flex: 1;
+  text-align: center;
 }
 </style>

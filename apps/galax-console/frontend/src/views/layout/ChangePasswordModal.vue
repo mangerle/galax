@@ -3,6 +3,8 @@
   <a-modal
     v-model:open="open"
     title="修改密码"
+    ok-text="确认修改"
+    cancel-text="取消"
     :confirm-loading="passwordSubmitting"
     @ok="handlePasswordSubmit"
     @cancel="closePasswordModal"

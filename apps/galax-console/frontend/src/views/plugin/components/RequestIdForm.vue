@@ -4,7 +4,7 @@
       <a-input v-model:value="formState.header_name" placeholder="例如: X-Request-ID" @change="syncFormToYaml" />
     </a-form-item>
     <a-form-item label="ID 生成算法">
-      <a-select v-model:value="formState.algorithm" style="width: 100%" @change="syncFormToYaml">
+      <a-select v-model:value="formState.algorithm" @change="syncFormToYaml" class="field-full">
         <a-select-option value="uuid">标准 UUID v4 (带横杠)</a-select-option>
         <a-select-option value="short_uuid">短格式 UUID v4 (无横杠)</a-select-option>
       </a-select>

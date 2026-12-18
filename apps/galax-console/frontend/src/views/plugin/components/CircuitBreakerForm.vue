@@ -3,53 +3,53 @@
     <a-row :gutter="16">
       <a-col :xs="24" :sm="12">
         <a-form-item label="失败率触发阈值 (0 ~ 1)">
-          <a-input-number v-model:value="formState.failure_rate_threshold" :min="0" :max="1" :step="0.1" style="width: 100%" @change="syncFormToYaml" />
+          <a-input-number v-model:value="formState.failure_rate_threshold" :min="0" :max="1" :step="0.1" @change="syncFormToYaml" class="field-full"/>
         </a-form-item>
       </a-col>
       <a-col :xs="24" :sm="12">
         <a-form-item label="慢调用率触发阈值 (0 ~ 1)">
-          <a-input-number v-model:value="formState.slow_call_rate_threshold" :min="0" :max="1" :step="0.1" style="width: 100%" @change="syncFormToYaml" />
+          <a-input-number v-model:value="formState.slow_call_rate_threshold" :min="0" :max="1" :step="0.1" @change="syncFormToYaml" class="field-full"/>
         </a-form-item>
       </a-col>
     </a-row>
     <a-row :gutter="16">
       <a-col :xs="24" :sm="12">
         <a-form-item label="慢调用判定时间 (毫秒)">
-          <a-input-number v-model:value="formState.slow_call_duration_ms" :min="0" style="width: 100%" @change="syncFormToYaml" />
+          <a-input-number v-model:value="formState.slow_call_duration_ms" :min="0" @change="syncFormToYaml" class="field-full"/>
         </a-form-item>
       </a-col>
       <a-col :xs="24" :sm="12">
         <a-form-item label="滑动窗口记录大小">
-          <a-input-number v-model:value="formState.sliding_window_size" :min="1" style="width: 100%" @change="syncFormToYaml" />
+          <a-input-number v-model:value="formState.sliding_window_size" :min="1" @change="syncFormToYaml" class="field-full"/>
         </a-form-item>
       </a-col>
     </a-row>
     <a-row :gutter="16">
       <a-col :xs="24" :sm="12">
         <a-form-item label="最小触发熔断调用次数">
-          <a-input-number v-model:value="formState.minimum_number_of_calls" :min="1" style="width: 100%" @change="syncFormToYaml" />
+          <a-input-number v-model:value="formState.minimum_number_of_calls" :min="1" @change="syncFormToYaml" class="field-full"/>
         </a-form-item>
       </a-col>
       <a-col :xs="24" :sm="12">
         <a-form-item label="熔断打开等待恢复时长 (秒)">
-          <a-input-number v-model:value="formState.wait_duration_in_open_state" :min="1" style="width: 100%" @change="syncFormToYaml" />
+          <a-input-number v-model:value="formState.wait_duration_in_open_state" :min="1" @change="syncFormToYaml" class="field-full"/>
         </a-form-item>
       </a-col>
     </a-row>
     <a-row :gutter="16">
       <a-col :xs="24" :sm="12">
         <a-form-item label="半开状态探测超时时间 (毫秒)">
-          <a-input-number v-model:value="formState.probe_timeout_ms" :min="1" style="width: 100%" @change="syncFormToYaml" />
+          <a-input-number v-model:value="formState.probe_timeout_ms" :min="1" @change="syncFormToYaml" class="field-full"/>
         </a-form-item>
       </a-col>
       <a-col :xs="24" :sm="12">
         <a-form-item label="半开连续成功恢复阈值">
-          <a-input-number v-model:value="formState.half_open_success_threshold" :min="1" style="width: 100%" @change="syncFormToYaml" />
+          <a-input-number v-model:value="formState.half_open_success_threshold" :min="1" @change="syncFormToYaml" class="field-full"/>
         </a-form-item>
       </a-col>
     </a-row>
     <a-form-item label="降级 HTTP 状态码">
-      <a-input-number v-model:value="formState.fallback_status" :min="300" :max="599" style="width: 100%" @change="syncFormToYaml" />
+      <a-input-number v-model:value="formState.fallback_status" :min="300" :max="599" @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
     <a-form-item label="降级返回响应体 (JSON 字符串)">
       <a-textarea v-model:value="formState.fallback_body" :rows="3" placeholder='例如: {"error": "Service Unavailable"}' @change="syncFormToYaml" />

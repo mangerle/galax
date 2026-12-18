@@ -1,7 +1,7 @@
 <template>
   <div>
     <a-form-item label="重定向状态码 (HTTP Status)">
-      <a-select v-model:value="formState.status" style="width: 100%" @change="syncFormToYaml">
+      <a-select v-model:value="formState.status" @change="syncFormToYaml" class="field-full">
         <a-select-option :value="301">301 Moved Permanently</a-select-option>
         <a-select-option :value="302">302 Found</a-select-option>
         <a-select-option :value="307">307 Temporary Redirect</a-select-option>

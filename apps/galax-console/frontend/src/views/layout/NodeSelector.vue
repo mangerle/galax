@@ -5,6 +5,7 @@
       :value="nodeStore.selectedNodeId"
       size="small"
       class="node-select"
+      aria-label="运行态查询目标节点"
       :loading="nodeStore.loading"
       @change="handleNodeChange"
     >
@@ -37,8 +38,8 @@ const handleNodeChange = (value: unknown) => {
 .node-selector {
   display: flex;
   align-items: center;
-  min-width: 0;
   flex-shrink: 1;
+  min-width: 0;
 }
 
 .node-select {

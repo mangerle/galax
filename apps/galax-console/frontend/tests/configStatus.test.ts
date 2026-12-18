@@ -73,8 +73,9 @@ describe('configStatus 状态展示纯函数测试', () => {
 
     assert.equal(configAlertLevel(null, '节点查询失败'), 'error');
     assert.equal(configSummaryMessage(null, '节点查询失败'), '无法获取节点配置生效状态');
-    assert.equal(configAlertLevel(report([]), ''), 'warning');
-    assert.equal(configShortState(report([]), ''), '无在线节点');
+    assert.equal(configAlertLevel(report([]), ''), 'neutral');
+    assert.equal(configShortState(report([]), ''), '暂无在线节点');
+    assert.equal(configSummaryMessage(report([]), ''), '暂无在线网关节点');
   });
 
   it('节点详情格式化包含 pending 原因、首次未发布文案与失败实体', () => {

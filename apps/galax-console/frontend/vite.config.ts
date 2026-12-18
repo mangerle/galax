@@ -13,13 +13,14 @@ export default defineConfig({
     }
   },
   build: {
-    // antd 按需注册后 vendor-antd 约 800KB(minified)/240KB(gzip),属组件库固有体积,
+    // antd 按需注册后 vendor-antd 约 930KB(minified)/280KB(gzip),属组件库固有体积,
     // 阈值调高避免每次构建都输出无意义警告(CI 噪音)。
-    chunkSizeWarningLimit: 900,
+    chunkSizeWarningLimit: 950,
     rolldownOptions: {
       output: {
-        // 代码分割:把体积最大的第三方库拆成独立 chunk,避免单一 1.45MB bundle
-        // (gzip 444KB)拖慢首屏;页面级路由已按需懒加载,此处分 vendor 组。
+        // 代码分割:把体积最大的第三方库拆成独立 chunk,避免单一巨型 bundle 拖慢首屏;
+        // 页面级路由与图标按使用方懒加载,js-yaml 仅在插件抽屉/表单中使用,
+        // 单独成组避免随 axios 进入首屏预加载。
         codeSplitting: {
           groups: [
             {
@@ -39,7 +40,12 @@ export default defineConfig({
             },
             {
               name: 'vendor-http',
-              test: /node_modules[\\/](axios|js-yaml)/,
+              test: /node_modules[\\/]axios/,
+              priority: 20,
+            },
+            {
+              name: 'vendor-yaml',
+              test: /node_modules[\\/]js-yaml/,
               priority: 20,
             },
           ],

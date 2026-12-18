@@ -3,14 +3,13 @@
     <a-form-item label="启用的防护规则集" required tooltip="选择需要激活的 Web 攻击检测规则">
       <a-checkbox-group
         v-model:value="formState.rules"
-        style="width: 100%"
-        @change="syncFormToYaml"
-      >
+
+        @change="syncFormToYaml" class="field-full">
         <a-row :gutter="[12, 10]">
           <a-col v-for="opt in ruleOptions" :key="opt.value" :span="24">
             <a-checkbox :value="opt.value">
-              <span style="font-weight: 500">{{ opt.label }}</span>
-              <span style="color: rgba(0,0,0,0.45); margin-left: 8px; font-size: 12px">{{ opt.desc }}</span>
+              <span class="strong-text">{{ opt.label }}</span>
+              <span class="form-hint">{{ opt.desc }}</span>
             </a-checkbox>
           </a-col>
         </a-row>
@@ -34,9 +33,8 @@
         v-model:value="formState.reject_status"
         :min="200"
         :max="599"
-        style="width: 100%"
-        @change="syncFormToYaml"
-      />
+
+        @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
 
     <a-form-item label="是否深度扫描请求体 (Inspect Body)" tooltip="开启后将缓冲并扫描文本类请求体中的攻击特征">
@@ -50,9 +48,8 @@
       <a-input-number
         v-model:value="formState.body_limit"
         :min="1"
-        style="width: 100%"
-        @change="syncFormToYaml"
-      />
+
+        @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
   </div>
 </template>

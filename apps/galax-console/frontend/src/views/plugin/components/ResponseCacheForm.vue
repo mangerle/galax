@@ -4,47 +4,42 @@
       <a-input-number
         v-model:value="formState.default_ttl_secs"
         :min="1"
-        style="width: 100%"
-        @change="syncFormToYaml"
-      />
+
+        @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
 
     <a-form-item label="最大缓存条目数 (Max Entries)" tooltip="LRU 缓存允许存放的最大条目数量">
       <a-input-number
         v-model:value="formState.max_entries"
         :min="1"
-        style="width: 100%"
-        @change="syncFormToYaml"
-      />
+
+        @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
 
     <a-form-item label="缓存池最大内存上限 (单位: 字节)" tooltip="响应缓存占用的最大内存上限，默认 512MB (536870912 字节)">
       <a-input-number
         v-model:value="formState.max_memory_bytes"
         :min="1"
-        style="width: 100%"
-        @change="syncFormToYaml"
-      />
+
+        @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
 
     <a-form-item label="单条缓存响应体大小上限 (单位: 字节)" tooltip="超过该大小的响应体将跳过缓存直接下发，避免超大文件占用内存">
       <a-input-number
         v-model:value="formState.max_body_size"
         :min="1"
-        style="width: 100%"
-        @change="syncFormToYaml"
-      />
+
+        @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
 
     <a-form-item label="可缓存的 HTTP 方法" tooltip="允许命中并生成缓存的 HTTP 请求方法">
       <a-checkbox-group
         v-model:value="formState.cacheable_methods"
-        style="width: 100%"
-        @change="syncFormToYaml"
-      >
+
+        @change="syncFormToYaml" class="field-full">
         <a-space size="large">
           <a-checkbox v-for="opt in methodOptions" :key="opt.value" :value="opt.value">
-            <span style="font-weight: 500">{{ opt.label }}</span>
+            <span class="strong-text">{{ opt.label }}</span>
           </a-checkbox>
         </a-space>
       </a-checkbox-group>
@@ -56,9 +51,8 @@
         v-model:value="formState.cacheable_status"
         mode="tags"
         placeholder="请输入状态码，例如 200, 301"
-        style="width: 100%"
-        @change="handleStatusChange"
-      />
+
+        @change="handleStatusChange" class="field-full"/>
     </a-form-item>
 
     <a-form-item label="Query 参数区分维度 (Vary Query)" tooltip="开启后不同 Query 参数将生成独立缓存条目（自动按参数名排序规整化）">
@@ -73,9 +67,8 @@
         v-model:value="formState.vary_headers"
         mode="tags"
         placeholder="输入请求头名后回车，例如 X-User, Accept-Language"
-        style="width: 100%"
-        @change="syncFormToYaml"
-      />
+
+        @change="syncFormToYaml" class="field-full"/>
     </a-form-item>
   </div>
 </template>

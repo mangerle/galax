@@ -1,6 +1,6 @@
 <template>
   <div>
-    <PageHeader title="MCP 管理">
+    <PageHeader title="MCP 管理" description="将 OpenAPI 规范转换为 MCP 服务并管理工具暴露范围">
       <template #extra>
         <a-button type="primary" @click="showAddDrawer">添加 MCP 服务</a-button>
       </template>
@@ -12,44 +12,45 @@
       @reset="handleReset"
       @refresh="fetchMcpServices"
     >
-      <a-form :model="filterState" layout="vertical">
-        <a-row :gutter="[16, 12]">
-          <a-col :xs="24" :sm="12" :lg="8">
-            <a-form-item label="服务 ID">
-              <a-input
-                v-model:value="filterState.name"
-                placeholder="服务 ID（例：petstore）"
-                allow-clear
-              />
-            </a-form-item>
-          </a-col>
-          <a-col :xs="24" :sm="12" :lg="8">
-            <a-form-item label="上游服务">
-              <a-input
-                v-model:value="filterState.upstream"
-                placeholder="上游服务"
-                allow-clear
-              />
-            </a-form-item>
-          </a-col>
-          <a-col :xs="24" :sm="12" :lg="8">
-            <a-form-item label="是否启用">
-              <a-select
-                v-model:value="filterState.enabled"
-                placeholder="全部状态"
-                allow-clear
-              >
-                <a-select-option :value="true">启用</a-select-option>
-                <a-select-option :value="false">禁用</a-select-option>
-              </a-select>
-            </a-form-item>
-          </a-col>
-        </a-row>
+      <a-form :model="filterState" layout="inline" @submit.prevent="applyFilter">
+        <a-form-item label="服务 ID">
+          <a-input
+            v-model:value="filterState.name"
+            placeholder="服务 ID（例：petstore）"
+            allow-clear
+            @change="scheduleApply"
+            @pressEnter="applyFilter"
+          />
+        </a-form-item>
+        <a-form-item label="上游服务">
+          <a-input
+            v-model:value="filterState.upstream"
+            placeholder="上游服务"
+            allow-clear
+            @change="scheduleApply"
+            @pressEnter="applyFilter"
+          />
+        </a-form-item>
+        <a-form-item label="是否启用">
+          <a-select
+            v-model:value="filterState.enabled"
+            placeholder="全部状态"
+            allow-clear
+            @change="applyFilter"
+          >
+            <a-select-option :value="true">启用</a-select-option>
+            <a-select-option :value="false">禁用</a-select-option>
+          </a-select>
+        </a-form-item>
       </a-form>
     </FilterBar>
 
     <LoadFailure v-if="loadError" :message="loadError" @retry="fetchMcpServices" />
-    <!-- 列表数据表格 -->
+    <NoOnlineNodeState
+      v-else-if="noOnlineNode"
+      description="启动数据面网关后即可查看 MCP 服务的运行状态与工具能力。"
+      @retry="fetchMcpServices"
+    />
     <a-table
       v-else
       :loading="loading"
@@ -59,242 +60,270 @@
       size="middle"
       :scroll="{ x: 960 }"
       bordered
-      :pagination="{ defaultPageSize: 20, showSizeChanger: true, pageSizeOptions: ['10', '20', '50', '100'], hideOnSinglePage: true }"
+      :pagination="pagination"
     >
+      <template #emptyText>
+        <TableEmptyState
+          title="暂无 MCP 服务"
+          description="添加 MCP 服务并配置 OpenAPI 规范来源后，即可对外暴露工具能力。"
+          action-text="添加 MCP 服务"
+          @action="showAddDrawer"
+        />
+      </template>
+
       <template #bodyCell="{ column, record }">
-        <!-- 服务 ID 超链接跳转详情 -->
         <template v-if="column.key === 'id'">
           <a-button type="link" size="small" class="service-link" @click="goDetail(record.id)">
             {{ record.id }}
           </a-button>
         </template>
 
-        <!-- 启用状态开关（可直接切换） -->
         <template v-else-if="column.key === 'enabled'">
           <a-switch
             :checked="record.enabled"
             :loading="togglingIds.has(record.id)"
             :disabled="togglingIds.has(record.id)"
             size="small"
-            @change="(checked: boolean | string | number) => handleToggleEnabled(record, Boolean(checked))"
+            @change="(checked: boolean | string | number) => handleToggleEnabled(record as McpServiceSummary, Boolean(checked))"
           />
         </template>
 
-        <!-- 上游服务 -->
         <template v-else-if="column.key === 'upstream'">
           <span v-if="record.upstream">{{ record.upstream }}</span>
-          <span v-else style="color: #bfbfbf;">未关联</span>
+          <span v-else class="muted-text">未关联</span>
         </template>
 
-        <!-- 规范来源 -->
         <template v-else-if="column.key === 'source'">
           <span class="cell-ellipsis" :title="formatSource(record.openapi?.source)">
             {{ formatSource(record.openapi?.source) }}
           </span>
         </template>
 
-        <!-- 操作 -->
         <template v-else-if="column.key === 'action'">
-          <a-space>
-            <a-button type="link" size="small" @click="goDetail(record.id)">详情</a-button>
-            <a-button type="link" size="small" @click="showEditDrawer(record)">编辑</a-button>
+          <a-space size="small">
+            <a-button type="link" size="small" class="action-link" @click="goDetail(record.id)">
+              详情
+            </a-button>
+            <a-button
+              type="link"
+              size="small"
+              class="action-link"
+              @click="showEditDrawer(record as McpServiceSummary)"
+            >
+              编辑
+            </a-button>
             <a-popconfirm
-              title="确定要删除这个 MCP 服务吗？"
-              ok-text="确定"
+              title="确定删除该 MCP 服务吗？"
+              ok-text="删除"
               cancel-text="取消"
               @confirm="handleDelete(record.id)"
             >
-              <a-button type="link" danger size="small">删除</a-button>
+              <a-button type="link" danger size="small" class="action-link">删除</a-button>
             </a-popconfirm>
           </a-space>
         </template>
       </template>
     </a-table>
 
-    <!-- 新建/编辑侧边栏抽屉组件 -->
     <McpFormDrawer
-      :visible="drawerState.visible"
-      :mode="drawerState.mode"
-      :record="drawerState.record"
+      :open="drawerVisible"
+      :mode="drawerMode"
+      :record="editingRecord"
       :submitting="submitting"
-      @close="closeDrawer"
+      @close="drawerVisible = false"
       @submit="handleDrawerSubmit"
     />
   </div>
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted, computed } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { message } from 'ant-design-vue';
 import { mcpApi } from '../../api/console';
 import { getErrorMessage } from '../../utils/request';
-import type { McpServiceSummary } from '../../types/console';
+import { useConfigStatusStore } from '../../stores/configStatus';
+import type {
+  McpServicePayload,
+  McpServiceSummary,
+  OpenapiLocation,
+} from '../../types/console';
+import { readQueryBoolean, readQueryString } from '../../utils/queryParams';
+import { useSyncedListFilter } from '../../composables/useSyncedListFilter';
+import { useMutationFeedback } from '../../composables/useMutationFeedback';
+import { useResourceList } from '../../composables/useResourceList';
 import McpFormDrawer from './components/McpFormDrawer.vue';
 import PageHeader from '../../components/PageHeader.vue';
 import FilterBar from '../../components/FilterBar.vue';
 import LoadFailure from '../../components/LoadFailure.vue';
+import NoOnlineNodeState from '../../components/NoOnlineNodeState.vue';
+import TableEmptyState from '../../components/TableEmptyState.vue';
 
 const router = useRouter();
-const loading = ref(false);
-const loadError = ref('');
-const submitting = ref(false);
-const togglingIds = ref<Set<string>>(new Set());
-const dataSource = ref<McpServiceSummary[]>([]);
+const configStatusStore = useConfigStatusStore();
 
-// 搜索过滤状态
-const filterState = ref({
-  name: '',
-  enabled: undefined as boolean | undefined,
-  upstream: ''
+interface McpListFilter {
+  name: string;
+  upstream: string;
+  enabled: boolean | undefined;
+}
+
+const {
+  draft: filterState,
+  applied: appliedFilter,
+  apply: applyFilter,
+  scheduleApply,
+  reset: handleReset,
+  pagination,
+} = useSyncedListFilter<McpListFilter>({
+  initial: { name: '', upstream: '', enabled: undefined },
+  codec: {
+    decode: (query) => ({
+      name: readQueryString(query, 'name'),
+      upstream: readQueryString(query, 'upstream'),
+      enabled: readQueryBoolean(query, 'enabled'),
+    }),
+    encode: (filter) => ({
+      name: filter.name,
+      upstream: filter.upstream,
+      enabled: filter.enabled === undefined ? undefined : filter.enabled ? 'true' : 'false',
+    }),
+    keys: ['name', 'upstream', 'enabled'],
+  },
 });
 
-// 列表列定义
+const {
+  loading,
+  loadError,
+  noOnlineNode,
+  items: dataSource,
+  load: fetchMcpServices,
+} = useResourceList<McpServiceSummary>({
+  fetchList: () => mcpApi.list(),
+  errorMessage: '加载 MCP 服务列表失败',
+  nodeAware: true,
+});
+
+const { submitting, runAction } = useMutationFeedback();
+const togglingIds = ref<Set<string>>(new Set());
+const drawerVisible = ref(false);
+const drawerMode = ref<'create' | 'edit'>('create');
+const editingRecord = ref<McpServiceSummary | null>(null);
+
 const columns = [
-  { title: '服务 ID', dataIndex: 'id', key: 'id', width: '220px' },
-  { title: '上游服务', dataIndex: 'upstream', key: 'upstream', width: '220px' },
+  { title: '服务 ID', dataIndex: 'id', key: 'id', width: 220, ellipsis: true },
+  { title: '上游服务', dataIndex: 'upstream', key: 'upstream', width: 220, ellipsis: true },
   { title: '规范来源', key: 'source', ellipsis: true },
-  { title: '启用', dataIndex: 'enabled', key: 'enabled', width: '100px', align: 'center' },
-  { title: '操作', key: 'action', width: '220px', align: 'center', fixed: 'right' }
+  { title: '启用', dataIndex: 'enabled', key: 'enabled', width: 100, align: 'center' },
+  { title: '操作', key: 'action', width: 220, align: 'center', fixed: 'right' },
 ];
 
-// 抽屉侧边栏状态
-const drawerState = ref({
-  visible: false,
-  mode: 'create' as 'create' | 'edit',
-  record: null as any
-});
-
-// 计算根据搜索条件过滤后的数据源
 const filteredDataSource = computed(() => {
-  return dataSource.value.filter(item => {
-    const matchesName = !filterState.value.name || item.id.toLowerCase().includes(filterState.value.name.toLowerCase());
-    const matchesEnabled = filterState.value.enabled === undefined || item.enabled === filterState.value.enabled;
-    const matchesUpstream = !filterState.value.upstream || (item.upstream && item.upstream.toLowerCase().includes(filterState.value.upstream.toLowerCase()));
-    return matchesName && matchesEnabled && matchesUpstream;
+  const filter = appliedFilter.value;
+  const name = filter.name.trim().toLowerCase();
+  const upstream = filter.upstream.trim().toLowerCase();
+  return dataSource.value.filter((item) => {
+    if (name && !item.id.toLowerCase().includes(name)) return false;
+    if (upstream && !(item.upstream || '').toLowerCase().includes(upstream)) return false;
+    if (filter.enabled !== undefined && item.enabled !== filter.enabled) return false;
+    return true;
   });
 });
 
-// 规范来源格式化展示
-const formatSource = (source: any) => {
+function formatSource(source?: OpenapiLocation): string {
   if (!source) return '-';
   if (source.type === 'local') return `本地: ${source.path}`;
   if (source.type === 'remote') return `远程: ${source.url}`;
-  if (source.type === 'inline') return `内联文本 (${source.content?.length ?? 0} 字符)`;
-  return '-';
-};
+  return `内联文本 (${source.content.length} 字符)`;
+}
 
-// 获取 MCP 服务列表
-const fetchMcpServices = async () => {
-  loading.value = true;
-  loadError.value = '';
-  try {
-    dataSource.value = (await mcpApi.list()) || [];
-  } catch (e) {
-    loadError.value = getErrorMessage(e, '加载 MCP 服务列表失败');
-  } finally {
-    loading.value = false;
-  }
-};
-
-const handleReset = () => {
-  filterState.value = {
-    name: '',
-    enabled: undefined,
-    upstream: ''
+function buildPayloadFromRecord(
+  record: McpServiceSummary,
+  enabled: boolean
+): McpServicePayload {
+  return {
+    id: record.id,
+    enabled,
+    description: record.description ?? null,
+    base_path: record.base_path ?? null,
+    openapi: {
+      source: record.openapi.source,
+      include: record.openapi.include ?? [],
+      exclude: record.openapi.exclude ?? [],
+    },
+    upstream: record.upstream ?? null,
   };
-};
+}
 
-// 切换启用状态（直接调 update 接口，复用列表 record 中的完整配置）
-const handleToggleEnabled = async (record: any, checked: boolean) => {
+// 切换启用状态：先乐观更新界面，失败时回滚并提示
+async function handleToggleEnabled(
+  record: McpServiceSummary,
+  checked: boolean
+): Promise<void> {
   if (togglingIds.value.has(record.id)) return;
-  const nextSet = new Set(togglingIds.value);
-  nextSet.add(record.id);
-  togglingIds.value = nextSet;
+  const nextIds = new Set(togglingIds.value);
+  nextIds.add(record.id);
+  togglingIds.value = nextIds;
 
   const prevEnabled = record.enabled;
   record.enabled = checked;
-  const payload = {
-    id: record.id,
-    enabled: checked,
-    description: record.description ?? null,
-    base_path: record.base_path ?? null,
-    openapi: record.openapi,
-    upstream: record.upstream ?? null
-  };
   try {
-    await mcpApi.update(record.id, payload);
+    await mcpApi.update(record.id, buildPayloadFromRecord(record, checked));
     message.success(`已${checked ? '启用' : '禁用'} MCP 服务 [${record.id}]`);
-  } catch (e) {
+    void configStatusStore.refresh();
+  } catch (error) {
     record.enabled = prevEnabled;
-    message.error(getErrorMessage(e, '切换失败'));
+    message.error(getErrorMessage(error, '切换失败'));
   } finally {
     const cleaned = new Set(togglingIds.value);
     cleaned.delete(record.id);
     togglingIds.value = cleaned;
   }
-};
+}
 
-// 显示添加侧滑抽屉
 const showAddDrawer = () => {
-  drawerState.value = {
-    visible: true,
-    mode: 'create',
-    record: null
-  };
+  drawerMode.value = 'create';
+  editingRecord.value = null;
+  drawerVisible.value = true;
 };
 
-// 显示编辑侧滑抽屉
-const showEditDrawer = (record: any) => {
-  drawerState.value = {
-    visible: true,
-    mode: 'edit',
-    record
-  };
+const showEditDrawer = (record: McpServiceSummary) => {
+  drawerMode.value = 'edit';
+  editingRecord.value = record;
+  drawerVisible.value = true;
 };
 
-const closeDrawer = () => {
-  drawerState.value.visible = false;
-};
+async function handleDrawerSubmit(payload: McpServicePayload): Promise<void> {
+  const editing = drawerMode.value === 'edit';
+  await runAction({
+    action: () =>
+      editing ? mcpApi.update(payload.id, payload) : mcpApi.create(payload),
+    successMessage: editing ? '更新 MCP 服务成功' : '添加 MCP 服务成功',
+    errorMessage: editing ? '更新 MCP 服务失败' : '添加 MCP 服务失败',
+    onSuccess: async () => {
+      drawerVisible.value = false;
+      await fetchMcpServices();
+    },
+    refreshConfigStatus: true,
+  });
+}
 
-// 抽屉提交处理
-const handleDrawerSubmit = async (submitData: Record<string, unknown>) => {
-  submitting.value = true;
-  try {
-    if (drawerState.value.mode === 'edit') {
-      await mcpApi.update(String(submitData.id), submitData);
-      message.success('更新 MCP 服务成功');
-    } else {
-      await mcpApi.create(submitData);
-      message.success('添加 MCP 服务成功');
-    }
-    closeDrawer();
-    fetchMcpServices();
-  } catch (e) {
-    message.error(getErrorMessage(e, '保存失败'));
-  } finally {
-    submitting.value = false;
-  }
-};
+async function handleDelete(id: string): Promise<void> {
+  await runAction({
+    action: () => mcpApi.remove(id),
+    successMessage: `已删除 MCP 服务 [${id}]`,
+    errorMessage: '删除 MCP 服务失败',
+    onSuccess: fetchMcpServices,
+    refreshConfigStatus: true,
+  });
+}
 
-// 删除服务
-const handleDelete = async (id: string) => {
-  try {
-    await mcpApi.remove(id);
-    message.success(`已成功删除 MCP 服务 [${id}]`);
-    fetchMcpServices();
-  } catch (e) {
-    message.error(getErrorMessage(e, '删除失败'));
-  }
-};
-
-// 跳转到集成详情页
 const goDetail = (id: string) => {
   router.push({ path: '/mcp/detail', query: { id } });
 };
 
 onMounted(() => {
-  fetchMcpServices();
+  void fetchMcpServices();
 });
 </script>
 
@@ -302,12 +331,5 @@ onMounted(() => {
 .service-link {
   padding: 0;
   font-weight: 600;
-}
-
-.cell-ellipsis {
-  display: block;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 </style>

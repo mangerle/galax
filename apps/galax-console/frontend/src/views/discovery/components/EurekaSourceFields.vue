@@ -3,13 +3,11 @@
     <a-form-item label="服务器 URL" required>
       <div
         v-for="(item, idx) in modelValue.service_urls"
-        :key="idx"
-        style="display: flex; gap: 8px; margin-bottom: 8px"
-      >
+        :key="idx" class="inline-item-row">
         <a-input
           v-model:value="item.url"
           placeholder="如 http://127.0.0.1:8761/eureka"
-          style="flex: 1"
+          class="flex-fill"
         />
         <a-button
           type="text"
@@ -30,10 +28,8 @@
           <a-input-number
             v-model:value="modelValue.refresh_interval_secs"
             :min="1"
-            :max="3600"
-            style="width: 100%"
-          />
-          <span class="form-hint">默认 5 秒</span>
+            :max="3600" class="field-full"/>
+          <span class="field-hint">默认 5 秒</span>
         </a-form-item>
       </a-col>
       <a-col :xs="24" :sm="8">
@@ -63,18 +59,3 @@ defineProps<{
   mode: 'add' | 'edit';
 }>();
 </script>
-
-<style scoped>
-.source-config-card {
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
-  border-radius: 8px;
-  padding: 16px;
-  margin-top: 8px;
-}
-
-.form-hint {
-  font-size: 12px;
-  color: #94a3b8;
-}
-</style>

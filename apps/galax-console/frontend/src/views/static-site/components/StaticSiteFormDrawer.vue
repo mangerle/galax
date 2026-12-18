@@ -1,12 +1,13 @@
 <template>
   <AppDrawer
-    ref="drawerRef"
     :open="open"
     :title="mode === 'add' ? '新增静态站点' : '编辑静态站点'"
-    :width="740"
+    size="lg"
     :dirty="isDirty"
     :submitting="submitting"
+    :submit-text="mode === 'add' ? '创建' : '保存'"
     @close="emit('close')"
+    @submit="handleSubmit"
   >
     <a-form
       ref="formRef"
@@ -15,6 +16,7 @@
       layout="vertical"
       scroll-to-first-error
     >
+      <FormSection title="基础配置" description="站点标识、根目录与默认入口">
       <a-form-item
         name="id"
         label="站点 ID"
@@ -74,6 +76,9 @@
         />
       </a-form-item>
 
+      </FormSection>
+
+      <FormSection title="缓存与响应头规则" description="Cache-Control 前缀匹配与附加响应头">
       <a-form-item
         name="cacheRules"
         label="Cache-Control 规则 (cache_control)"
@@ -83,7 +88,7 @@
           <a-row class="rule-header" :gutter="8">
             <a-col :span="8">路径前缀</a-col>
             <a-col :span="13">Cache-Control 值</a-col>
-            <a-col :span="3" style="text-align: center">操作</a-col>
+            <a-col :span="3" class="col-center">操作</a-col>
           </a-row>
           <a-row
             v-for="(rule, index) in formState.cacheRules"
@@ -100,12 +105,13 @@
                 placeholder="如 public, max-age=31536000, immutable"
               />
             </a-col>
-            <a-col :span="3" style="text-align: center">
+            <a-col :span="3" class="col-center">
               <a-button
                 type="link"
                 danger
+                class="row-delete"
                 :disabled="formState.cacheRules.length === 1"
-                style="padding: 0"
+                aria-label="删除缓存规则"
                 @click="formState.cacheRules.splice(index, 1)"
               >
                 <template #icon><DeleteOutlined /></template>
@@ -113,17 +119,15 @@
             </a-col>
           </a-row>
         </div>
-        <div style="margin-top: 8px">
-          <a-button
-            type="dashed"
-            block
-            class="add-rule-button"
-            @click="formState.cacheRules.push({ prefix: '', value: '' })"
-          >
-            <template #icon><PlusOutlined /></template>
-            添加缓存规则
-          </a-button>
-        </div>
+        <a-button
+          type="dashed"
+          block
+          class="add-rule-button"
+          @click="formState.cacheRules.push({ prefix: '', value: '' })"
+        >
+          <template #icon><PlusOutlined /></template>
+          添加缓存规则
+        </a-button>
       </a-form-item>
 
       <a-form-item
@@ -135,7 +139,7 @@
           <a-row class="rule-header" :gutter="8">
             <a-col :span="10">Header 名称</a-col>
             <a-col :span="11">Header 值</a-col>
-            <a-col :span="3" style="text-align: center">操作</a-col>
+            <a-col :span="3" class="col-center">操作</a-col>
           </a-row>
           <a-row
             v-for="(header, index) in formState.headerRows"
@@ -149,12 +153,13 @@
             <a-col :span="11">
               <a-input v-model:value="header.value" placeholder="如 nosniff" />
             </a-col>
-            <a-col :span="3" style="text-align: center">
+            <a-col :span="3" class="col-center">
               <a-button
                 type="link"
                 danger
+                class="row-delete"
                 :disabled="formState.headerRows.length === 1"
-                style="padding: 0"
+                aria-label="删除响应头"
                 @click="formState.headerRows.splice(index, 1)"
               >
                 <template #icon><DeleteOutlined /></template>
@@ -162,28 +167,18 @@
             </a-col>
           </a-row>
         </div>
-        <div style="margin-top: 8px">
-          <a-button
-            type="dashed"
-            block
-            class="add-rule-button"
-            @click="formState.headerRows.push({ name: '', value: '' })"
-          >
-            <template #icon><PlusOutlined /></template>
-            添加响应头
-          </a-button>
-        </div>
-      </a-form-item>
-    </a-form>
-
-    <template #extra>
-      <a-space>
-        <a-button :disabled="submitting" @click="requestClose">取消</a-button>
-        <a-button type="primary" :loading="submitting" @click="handleSubmit">
-          保存配置
+        <a-button
+          type="dashed"
+          block
+          class="add-rule-button"
+          @click="formState.headerRows.push({ name: '', value: '' })"
+        >
+          <template #icon><PlusOutlined /></template>
+          添加响应头
         </a-button>
-      </a-space>
-    </template>
+      </a-form-item>
+      </FormSection>
+    </a-form>
   </AppDrawer>
 </template>
 
@@ -192,6 +187,7 @@ import { ref, watch } from 'vue';
 import { message } from 'ant-design-vue';
 import { DeleteOutlined, PlusOutlined } from '@ant-design/icons-vue';
 import AppDrawer from '../../../components/AppDrawer.vue';
+import FormSection from '../../../components/FormSection.vue';
 import { useFormDirty } from '../../../composables/useFormDirty';
 import type { StaticSiteConfig } from '../../../types/console';
 import {
@@ -275,11 +271,7 @@ const formRules = {
     },
   ],
 };
-const drawerRef = ref<InstanceType<typeof AppDrawer> | null>(null);
 const { isDirty, resetBaseline } = useFormDirty(() => formState.value);
-const requestClose = () => {
-  drawerRef.value?.requestClose();
-};
 
 watch(
   () => [props.open, props.mode, props.record] as const,
@@ -300,6 +292,7 @@ const handleSubmit = async () => {
   try {
     await formRef.value.validate();
   } catch {
+    message.warning('请检查表单中标红项，修正后再提交');
     return;
   }
   const result = buildStaticSitePayload(formState.value);
@@ -310,37 +303,3 @@ const handleSubmit = async () => {
   emit('submit', result.payload);
 };
 </script>
-
-<style scoped>
-.rule-table {
-  border: 1px solid var(--color-border);
-  border-radius: 6px;
-  overflow-x: auto;
-}
-
-.rule-header,
-.rule-row {
-  min-width: 560px;
-}
-
-.rule-header {
-  background: var(--color-bg-subtle);
-  padding: 8px 12px;
-  font-weight: 500;
-  font-size: 13px;
-  border-bottom: 1px solid var(--color-border);
-  margin: 0 !important;
-}
-
-.rule-row {
-  padding: 8px 12px;
-  align-items: center;
-  border-bottom: 1px solid var(--color-bg-muted);
-  margin: 0 !important;
-}
-
-.rule-row:last-child {
-  border-bottom: none;
-}
-
-</style>

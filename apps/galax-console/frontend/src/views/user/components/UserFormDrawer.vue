@@ -1,12 +1,13 @@
 <template>
   <AppDrawer
-    ref="drawerRef"
     :open="open"
     :title="mode === 'create' ? '新增用户' : '编辑用户'"
-    :width="480"
+    size="sm"
     :dirty="isDirty"
     :submitting="submitting"
+    :submit-text="mode === 'create' ? '创建' : '保存'"
     @close="emit('close')"
+    @submit="handleSubmit"
   >
     <a-form
       ref="formRef"
@@ -40,20 +41,12 @@
         </a-select>
       </a-form-item>
     </a-form>
-
-    <template #extra>
-      <a-space>
-        <a-button :disabled="submitting" @click="requestClose">取消</a-button>
-        <a-button type="primary" :loading="submitting" @click="handleSubmit">
-          {{ mode === 'create' ? '创建用户' : '保存修改' }}
-        </a-button>
-      </a-space>
-    </template>
   </AppDrawer>
 </template>
 
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue';
+import { message } from 'ant-design-vue';
 import AppDrawer from '../../../components/AppDrawer.vue';
 import { useFormDirty } from '../../../composables/useFormDirty';
 import {
@@ -85,7 +78,6 @@ const emit = defineEmits<{
 }>();
 
 const formRef = ref();
-const drawerRef = ref<InstanceType<typeof AppDrawer> | null>(null);
 const formState = reactive({
   username: '',
   password: '',
@@ -125,14 +117,11 @@ watch(
   { immediate: true }
 );
 
-const requestClose = () => {
-  drawerRef.value?.requestClose();
-};
-
-const handleSubmit = async () => {
+async function handleSubmit(): Promise<void> {
   try {
     await formRef.value.validate();
   } catch {
+    message.warning('请检查表单中标红项，修正后再提交');
     return;
   }
   emit('submit', {
@@ -141,5 +130,5 @@ const handleSubmit = async () => {
     password: formState.password,
     role: formState.role,
   });
-};
+}
 </script>

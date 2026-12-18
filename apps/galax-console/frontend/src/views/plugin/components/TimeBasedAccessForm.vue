@@ -1,84 +1,88 @@
 <template>
   <div>
     <!-- 1. 控制策略模式 -->
-    <a-form-item label="控制策略模式 (Policy)" tooltip="白名单模式仅在规则范围内开放；黑名单模式在规则范围内阻断访问（如停机维护或夜间封禁）">
-      <a-radio-group v-model:value="formState.policy" button-style="solid" @change="syncFormToYaml">
+    <a-form-item
+      label="控制策略模式 (Policy)"
+      tooltip="白名单模式仅在规则范围内开放；黑名单模式在规则范围内阻断访问（如停机维护或夜间封禁）"
+    >
+      <a-radio-group
+        v-model:value="formState.policy"
+        button-style="solid"
+        class="policy-radio"
+        @change="syncFormToYaml"
+      >
         <a-radio-button value="allow">允许访问模式 (白名单)</a-radio-button>
         <a-radio-button value="deny">禁止访问模式 (黑名单/维护期)</a-radio-button>
       </a-radio-group>
     </a-form-item>
 
     <!-- 2. 时间规则列表 -->
-    <div style="display: flex; justify-content: space-between; align-items: center; margin: 16px 0 10px 0">
-      <span style="font-weight: 600; font-size: 14px">时间匹配规则列表 (多条规则为 OR 关系)</span>
+    <div class="section-row">
+      <span class="section-row-title">时间匹配规则列表 (多条规则为 OR 关系)</span>
       <a-button type="primary" size="small" @click="addRule">
-        + 添加时间规则
+        <template #icon><PlusOutlined /></template>
+        添加时间规则
       </a-button>
     </div>
 
-    <div v-if="formState.rules.length === 0" style="margin-bottom: 16px">
-      <a-alert
-        message="黑名单模式未添加规则时允许所有访问；白名单模式必须至少添加一条规则，空规则列表会校验失败。"
-        type="info"
-        show-icon
-      />
-    </div>
+    <a-alert
+      v-if="formState.rules.length === 0"
+      class="rules-alert"
+      message="黑名单模式未添加规则时允许所有访问；白名单模式必须至少添加一条规则，空规则列表会校验失败。"
+      type="info"
+      show-icon
+    />
 
-    <div
-      v-for="(rule, idx) in formState.rules"
-      :key="idx"
-      style="background: #fafafa; border: 1px solid #e8e8e8; border-radius: 6px; padding: 14px; margin-bottom: 14px"
-    >
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px">
-        <span style="font-weight: 600; font-size: 13px; color: #1890ff">
-          规则 #{{ idx + 1 }}
-        </span>
-        <a-button type="link" danger size="small" @click="removeRule(idx)">删除此规则</a-button>
+    <div v-for="(rule, idx) in formState.rules" :key="idx" class="rule-card">
+      <div class="rule-card-header">
+        <span class="rule-card-title">规则 #{{ idx + 1 }}</span>
+        <a-button type="link" danger size="small" class="row-delete" @click="removeRule(idx)">
+          删除此规则
+        </a-button>
       </div>
 
-      <!-- 规则类型选择 -->
-      <a-form-item label="时间规则类型" style="margin-bottom: 10px">
+      <a-form-item label="时间规则类型" class="rule-type-item">
         <a-select
           v-model:value="rule.type"
+          class="field-full"
           :options="ruleTypeOptions"
-          style="width: 100%"
           @change="handleRuleTypeChange(rule)"
         />
       </a-form-item>
 
       <!-- 1. 周期性时段 (Weekly / Daily) -->
       <template v-if="rule.type === 'weekly'">
-        <a-form-item label="适用星期 (留空表示每天适用)" style="margin-bottom: 8px">
+        <a-form-item label="适用星期 (留空表示每天适用)" class="semi-tight-item">
           <a-select
             v-model:value="rule.days_of_week"
             mode="multiple"
+            class="field-full"
             placeholder="留空表示每天全天适用"
-            style="width: 100%"
             :options="weekdayOptions"
             @change="syncFormToYaml"
           />
         </a-form-item>
-        <a-row :gutter="12">
+        <a-row :gutter="[12, 0]">
           <a-col :xs="24" :sm="12">
-            <a-form-item label="每日开始时刻 (下拉选择)" style="margin-bottom: 0">
-              <a-time-picker
+            <a-form-item label="每日开始时刻" class="tight-item">
+              <TimePicker
                 v-model:value="rule.start_time"
                 value-format="HH:mm"
                 format="HH:mm"
                 placeholder="请选择开始时刻"
-                style="width: 100%"
+                class="field-full"
                 @change="syncFormToYaml"
               />
             </a-form-item>
           </a-col>
           <a-col :xs="24" :sm="12">
-            <a-form-item label="每日结束时刻 (下拉选择，支持跨午夜)" style="margin-bottom: 0">
-              <a-time-picker
+            <a-form-item label="每日结束时刻 (支持跨午夜)" class="tight-item">
+              <TimePicker
                 v-model:value="rule.end_time"
                 value-format="HH:mm"
                 format="HH:mm"
                 placeholder="请选择结束时刻"
-                style="width: 100%"
+                class="field-full"
                 @change="syncFormToYaml"
               />
             </a-form-item>
@@ -88,13 +92,13 @@
 
       <!-- 2. 某个具体日期时间段 (Date Range) -->
       <template v-else-if="rule.type === 'date_range'">
-        <a-form-item label="起止日期时间范围 (下拉日历选择)" style="margin-bottom: 0">
-          <a-range-picker
+        <a-form-item label="起止日期时间范围" class="tight-item">
+          <RangePicker
             v-model:value="rule.date_range"
             show-time
             value-format="YYYY-MM-DD HH:mm:ss"
             format="YYYY-MM-DD HH:mm:ss"
-            style="width: 100%"
+            class="field-full"
             @change="syncFormToYaml"
           />
         </a-form-item>
@@ -102,14 +106,14 @@
 
       <!-- 3. 某个具体时间之后 (After) -->
       <template v-else-if="rule.type === 'after'">
-        <a-form-item label="生效起始日期时间点 (在此时间之后生效)" style="margin-bottom: 0">
-          <a-date-picker
+        <a-form-item label="生效起始日期时间点 (在此时间之后生效)" class="tight-item">
+          <DatePicker
             v-model:value="rule.time"
             show-time
             value-format="YYYY-MM-DD HH:mm:ss"
             format="YYYY-MM-DD HH:mm:ss"
             placeholder="请在日历中选择起始时间点"
-            style="width: 100%"
+            class="field-full"
             @change="syncFormToYaml"
           />
         </a-form-item>
@@ -117,14 +121,14 @@
 
       <!-- 4. 某个具体时间之前 (Before) -->
       <template v-else-if="rule.type === 'before'">
-        <a-form-item label="失效截止日期时间点 (在此时间之前生效)" style="margin-bottom: 0">
-          <a-date-picker
+        <a-form-item label="失效截止日期时间点 (在此时间之前生效)" class="tight-item">
+          <DatePicker
             v-model:value="rule.time"
             show-time
             value-format="YYYY-MM-DD HH:mm:ss"
             format="YYYY-MM-DD HH:mm:ss"
             placeholder="请在日历中选择截止时间点"
-            style="width: 100%"
+            class="field-full"
             @change="syncFormToYaml"
           />
         </a-form-item>
@@ -132,37 +136,37 @@
 
       <!-- 5. 特定某一天的时段 (Specific Date) -->
       <template v-else-if="rule.type === 'specific_date'">
-        <a-form-item label="指定具体日期 (日历选择)" style="margin-bottom: 8px">
-          <a-date-picker
+        <a-form-item label="指定具体日期" class="semi-tight-item">
+          <DatePicker
             v-model:value="rule.date"
             value-format="YYYY-MM-DD"
             format="YYYY-MM-DD"
             placeholder="请选择日期"
-            style="width: 100%"
+            class="field-full"
             @change="syncFormToYaml"
           />
         </a-form-item>
-        <a-row :gutter="12">
+        <a-row :gutter="[12, 0]">
           <a-col :xs="24" :sm="12">
-            <a-form-item label="当天开始时刻" style="margin-bottom: 0">
-              <a-time-picker
+            <a-form-item label="当天开始时刻" class="tight-item">
+              <TimePicker
                 v-model:value="rule.start_time"
                 value-format="HH:mm"
                 format="HH:mm"
                 placeholder="请选择开始时刻"
-                style="width: 100%"
+                class="field-full"
                 @change="syncFormToYaml"
               />
             </a-form-item>
           </a-col>
           <a-col :xs="24" :sm="12">
-            <a-form-item label="当天结束时刻" style="margin-bottom: 0">
-              <a-time-picker
+            <a-form-item label="当天结束时刻" class="tight-item">
+              <TimePicker
                 v-model:value="rule.end_time"
                 value-format="HH:mm"
                 format="HH:mm"
                 placeholder="请选择结束时刻"
-                style="width: 100%"
+                class="field-full"
                 @change="syncFormToYaml"
               />
             </a-form-item>
@@ -172,11 +176,12 @@
     </div>
 
     <!-- 3. 拦截响应与时区设置 -->
-    <a-divider orientation="left" style="font-size: 13px; margin: 16px 0 12px 0">
-      拦截响应与时区设置
-    </a-divider>
+    <a-divider orientation="left" class="section-divider">拦截响应与时区设置</a-divider>
 
-    <a-form-item label="时区 (Timezone)" tooltip="计算访问时间所依据的标准时区，例如 Asia/Shanghai, UTC, America/New_York">
+    <a-form-item
+      label="时区 (Timezone)"
+      tooltip="计算访问时间所依据的标准时区，例如 Asia/Shanghai, UTC, America/New_York"
+    >
       <a-input
         v-model:value="formState.timezone"
         placeholder="Asia/Shanghai"
@@ -184,14 +189,14 @@
       />
     </a-form-item>
 
-    <a-row :gutter="16">
+    <a-row :gutter="[16, 0]">
       <a-col :xs="24" :sm="8">
         <a-form-item label="拒绝状态码" tooltip="被拦截时返回的 HTTP 状态码（默认 403 或 503）">
           <a-input-number
             v-model:value="formState.reject_status"
+            class="field-full"
             :min="400"
             :max="599"
-            style="width: 100%"
             @change="syncFormToYaml"
           />
         </a-form-item>
@@ -211,6 +216,8 @@
 
 <script lang="ts" setup>
 import { reactive } from 'vue';
+import { DatePicker, RangePicker, TimePicker } from 'ant-design-vue';
+import { PlusOutlined } from '@ant-design/icons-vue';
 import { usePluginYamlForm } from '../../../composables/usePluginYamlForm';
 
 const props = defineProps<{ modelValue: string }>();
@@ -410,3 +417,31 @@ const handleRuleTypeChange = (rule: RuleItem) => {
   syncFormToYaml();
 };
 </script>
+
+<style scoped>
+.policy-radio {
+  display: flex;
+  width: 100%;
+}
+
+.policy-radio :deep(.ant-radio-button-wrapper) {
+  flex: 1;
+  text-align: center;
+}
+
+.rules-alert {
+  margin-bottom: var(--space-4);
+}
+
+.rule-type-item {
+  margin-bottom: var(--space-3);
+}
+
+.semi-tight-item {
+  margin-bottom: var(--space-2);
+}
+
+.tight-item {
+  margin-bottom: 0;
+}
+</style>
