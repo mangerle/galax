@@ -1,5 +1,6 @@
 <template>
   <span class="status-tag" :class="`tone-${tone}`">
+    <span v-if="dot" class="status-tag-dot" aria-hidden="true"></span>
     <slot />
   </span>
 </template>
@@ -18,8 +19,10 @@ export type StatusTone =
 withDefaults(
   defineProps<{
     tone?: StatusTone;
+    /** 是否展示与文字同色的状态圆点，用于运行状态类标签提升扫描效率 */
+    dot?: boolean;
   }>(),
-  { tone: 'neutral' }
+  { tone: 'neutral', dot: false }
 );
 </script>
 
@@ -36,6 +39,14 @@ withDefaults(
   white-space: nowrap;
   border: 1px solid transparent;
   border-radius: var(--radius-pill);
+}
+
+.status-tag-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  background: currentColor;
+  border-radius: 50%;
 }
 
 .tone-success {

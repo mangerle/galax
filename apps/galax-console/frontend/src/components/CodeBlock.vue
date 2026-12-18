@@ -2,13 +2,24 @@
   <div class="code-block">
     <div class="code-block-header">
       <span class="code-block-label">{{ label }}</span>
-      <button type="button" class="code-block-copy" @click="handleCopy">{{ copyText }}</button>
+      <button
+        type="button"
+        class="code-block-copy"
+        :class="{ 'is-copied': copied }"
+        aria-live="polite"
+        @click="handleCopy"
+      >
+        <CheckOutlined v-if="copied" />
+        <CopyOutlined v-else />
+        <span>{{ copied ? '已复制' : copyText }}</span>
+      </button>
     </div>
     <pre class="code-block-content"><code>{{ code }}</code></pre>
   </div>
 </template>
 
 <script setup lang="ts">
+import { CheckOutlined, CopyOutlined } from '@ant-design/icons-vue';
 import { useClipboard } from '../composables/useClipboard';
 
 const props = withDefaults(
@@ -20,7 +31,7 @@ const props = withDefaults(
   { copyText: '复制' }
 );
 
-const { copy } = useClipboard();
+const { copy, copied } = useClipboard();
 
 function handleCopy(): void {
   void copy(props.code);
@@ -56,7 +67,10 @@ function handleCopy(): void {
 }
 
 .code-block-copy {
+  display: inline-flex;
+  align-items: center;
   flex: none;
+  gap: 4px;
   padding: var(--space-1) var(--space-2);
   font: inherit;
   color: var(--color-primary-hover);
@@ -64,7 +78,12 @@ function handleCopy(): void {
   border: 1px solid transparent;
   border-radius: var(--radius-xs);
   cursor: pointer;
-  transition: background-color var(--transition-fast), border-color var(--transition-fast);
+  transition: background-color var(--transition-fast), border-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.code-block-copy.is-copied {
+  color: var(--code-success);
 }
 
 .code-block-copy:hover {

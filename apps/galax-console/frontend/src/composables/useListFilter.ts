@@ -33,6 +33,7 @@ export interface ListPaginationConfig {
   showSizeChanger: boolean;
   pageSizeOptions: string[];
   hideOnSinglePage: boolean;
+  showTotal: (total: number, range: [number, number]) => string;
   current: number;
   pageSize: number;
   onChange: (page: number, size: number) => void;
@@ -62,6 +63,8 @@ export interface ListFilterState<T extends object> {
   reset: () => void;
   /** 从外部状态（如浏览器前进后退）回填筛选与分页，不触发 onChange */
   hydrate: (filter: T, pagination?: Partial<ListPaginationState>) => void;
+  /** 局部修改已生效筛选条件（如移除单个摘要标签），回到第一页并触发 onChange */
+  patchApplied: (patch: Partial<T>) => void;
   currentPage: Ref<number>;
   pageSize: Ref<number>;
   pagination: ComputedRef<ListPaginationConfig>;
@@ -145,6 +148,14 @@ export function useListFilter<T extends object>(
     }
   }
 
+  function patchApplied(patch: Partial<T>): void {
+    cancelPending();
+    Object.assign(draft, cloneFilterValue(patch));
+    applied.value = cloneFilterValue(draft);
+    currentPage.value = 1;
+    emitChange();
+  }
+
   const pagination = computed<ListPaginationConfig>(() => ({
     ...DEFAULT_TABLE_PAGINATION,
     current: currentPage.value,
@@ -167,6 +178,7 @@ export function useListFilter<T extends object>(
     scheduleApply,
     reset,
     hydrate,
+    patchApplied,
     currentPage,
     pageSize,
     pagination,

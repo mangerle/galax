@@ -54,9 +54,10 @@ const emit = defineEmits<{
   flex-wrap: wrap;
   padding: var(--space-3) var(--space-4);
   margin-bottom: var(--space-4);
-  background: var(--color-bg-subtle);
+  background: var(--color-bg-container);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-xs);
 }
 
 .filter-fields {

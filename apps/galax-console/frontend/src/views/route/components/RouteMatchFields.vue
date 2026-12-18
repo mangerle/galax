@@ -1,6 +1,6 @@
 <template>
   <div>
-    <FormSection title="基础信息" description="路由名称、优先级与关联域名">
+    <FormSection title="基础信息" description="路由名称、优先级与关联域名" storage-key="route-basic">
     <a-form-item
       name="name"
       label="路由名称"
@@ -48,7 +48,7 @@
 
     </FormSection>
 
-    <FormSection title="匹配规则" description="路径、方法、请求头、查询参数与前缀裁剪">
+    <FormSection title="匹配规则" description="路径、方法、请求头、查询参数与前缀裁剪" storage-key="route-match">
     <a-form-item
       name="paths"
       label="匹配路径 (支持多路径 OR 匹配)"

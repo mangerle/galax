@@ -16,7 +16,7 @@
       layout="vertical"
       scroll-to-first-error
     >
-      <FormSection title="基础配置" description="站点标识、根目录与默认入口">
+      <FormSection title="基础配置" description="站点标识、根目录与默认入口" storage-key="static-site-basic">
       <a-form-item
         name="id"
         label="站点 ID"
@@ -78,7 +78,7 @@
 
       </FormSection>
 
-      <FormSection title="缓存与响应头规则" description="Cache-Control 前缀匹配与附加响应头">
+      <FormSection title="缓存与响应头规则" description="Cache-Control 前缀匹配与附加响应头" storage-key="static-site-rules">
       <a-form-item
         name="cacheRules"
         label="Cache-Control 规则 (cache_control)"

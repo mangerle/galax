@@ -47,19 +47,30 @@
     </FilterBar>
 
     <LoadFailure v-if="loadError" :message="loadError" @retry="reloadRoutes" />
-    <a-table
-      v-else
-      :loading="loading"
-      :dataSource="filteredDataSource"
-      :columns="columns"
-      :pagination="pagination"
-      :scroll="{ x: 1320 }"
-      size="middle"
-      row-key="name"
-      v-model:expandedRowKeys="expandedRowKeys"
-      bordered
-      @expand="handleExpand"
-    >
+    <TableSkeleton
+      v-else-if="loading && rawDataSource.length === 0"
+      :columns="columns.length"
+      :rows="6"
+    />
+    <template v-else>
+      <ListSummaryBar
+        :count="filteredDataSource.length"
+        :filters="activeFilters"
+        @remove="handleRemoveFilter"
+        @clear="handleReset"
+      />
+      <a-table
+        :loading="loading"
+        :dataSource="filteredDataSource"
+        :columns="columns"
+        :pagination="pagination"
+        :scroll="{ x: 1320 }"
+        size="middle"
+        row-key="name"
+        v-model:expandedRowKeys="expandedRowKeys"
+        bordered
+        @expand="handleExpand"
+      >
       <template #emptyText>
         <TableEmptyState
           title="暂无路由配置"
@@ -78,18 +89,26 @@
       </template>
 
       <template #bodyCell="{ column, record }">
-        <template v-if="column.key === 'order'">
+        <template v-if="column.key === 'name'">
+          <EllipsisText :text="record.name" mono />
+        </template>
+        <template v-else-if="column.key === 'order'">
           <StatusTag tone="neutral">{{ record.order ?? 0 }}</StatusTag>
         </template>
         <template v-else-if="column.key === 'domains'">
-          <a-tooltip v-if="record.domains?.length" :title="record.domains.join(', ')">
-            <span class="cell-ellipsis domain-ellipsis">{{ record.domains.join(', ') }}</span>
-          </a-tooltip>
-          <span v-else>-</span>
+          <EllipsisText
+            :text="record.domains?.length ? record.domains.join(', ') : ''"
+            mono
+          />
         </template>
         <template v-else-if="column.key === 'paths'">
           <a-space v-if="record.paths?.length" size="small" wrap>
-            <StatusTag v-for="path in record.paths" :key="path" tone="primary">{{ path }}</StatusTag>
+            <StatusTag
+              v-for="path in record.paths"
+              :key="path"
+              tone="primary"
+              class="mono-text"
+            >{{ path }}</StatusTag>
           </a-space>
           <span v-else>-</span>
         </template>
@@ -101,7 +120,12 @@
         </template>
         <template v-else-if="column.key === 'queries'">
           <a-space v-if="record.queries?.length" size="small" wrap>
-            <StatusTag v-for="(q, idx) in record.queries" :key="idx" tone="info">
+            <StatusTag
+              v-for="(q, idx) in record.queries"
+              :key="idx"
+              tone="info"
+              class="mono-text"
+            >
               {{ q.key }} ({{ q.matchType }}): {{ q.matchValue }}
             </StatusTag>
           </a-space>
@@ -113,17 +137,19 @@
             <StatusTag :tone="record.staticMount === 'alias' ? 'info' : 'neutral'" class="tag-spacing">
               {{ record.staticMount === 'alias' ? 'Alias' : 'Root' }}
             </StatusTag>
-            {{ record.staticSiteName }}
+            <span class="mono-text">{{ record.staticSiteName }}</span>
           </span>
           <template v-else>
             <StatusTag :tone="record.tls ? 'violet' : 'primary'" class="tag-spacing">
               {{ (record.scheme || 'http').toUpperCase() }}{{ record.tls ? ' (TLS)' : ' (明文)' }}
             </StatusTag>
             <span v-if="record.upstreamType === 'lb'">
-              <StatusTag tone="info">负载均衡</StatusTag> {{ record.serviceName }}
+              <StatusTag tone="info">负载均衡</StatusTag>
+              <span class="mono-text">{{ record.serviceName }}</span>
             </span>
             <span v-else-if="record.upstreamType === 'direct'">
-              <StatusTag tone="warning">静态直连</StatusTag> {{ record.directHost }}
+              <StatusTag tone="warning">静态直连</StatusTag>
+              <span class="mono-text">{{ record.directHost }}</span>
             </span>
           </template>
         </template>
@@ -151,7 +177,8 @@
           </a-space>
         </template>
       </template>
-    </a-table>
+      </a-table>
+    </template>
 
     <RouteFormDrawer
       :open="routeDrawer.visible"
@@ -204,9 +231,12 @@ import { useResourceList } from '../../composables/useResourceList';
 import PluginConfigDrawer from '../../components/PluginConfigDrawer.vue';
 import PageHeader from '../../components/PageHeader.vue';
 import FilterBar from '../../components/FilterBar.vue';
+import EllipsisText from '../../components/EllipsisText.vue';
+import ListSummaryBar from '../../components/ListSummaryBar.vue';
 import LoadFailure from '../../components/LoadFailure.vue';
 import StatusTag from '../../components/StatusTag.vue';
 import TableEmptyState from '../../components/TableEmptyState.vue';
+import TableSkeleton from '../../components/TableSkeleton.vue';
 import RouteFormDrawer from './components/RouteFormDrawer.vue';
 import RoutePluginDrawer from './components/RoutePluginDrawer.vue';
 import RouteExpandedPlugins from './components/RouteExpandedPlugins.vue';
@@ -222,6 +252,7 @@ const {
   applied: appliedFilter,
   apply: applyFilter,
   reset: handleReset,
+  patchApplied,
   pagination,
 } = useSyncedListFilter<RouteListFilter>({
   initial: { names: [], domains: [], services: [] },
@@ -262,8 +293,8 @@ const routePluginsMap = ref<Record<string, PluginViewItem[]>>({});
 const routePluginsLoading = reactive<Record<string, boolean>>({});
 
 const columns = [
-  { title: '路由名称', dataIndex: 'name', key: 'name', width: 140 },
-  { title: 'Order', dataIndex: 'order', key: 'order', width: 80, align: 'center' },
+  { title: '路由名称', dataIndex: 'name', key: 'name', width: 160 },
+  { title: 'Order', dataIndex: 'order', key: 'order', width: 80, align: 'right' },
   { title: '关联域名', dataIndex: 'domains', key: 'domains', width: 180 },
   { title: '匹配路径', dataIndex: 'paths', key: 'paths', width: 180 },
   { title: '方法', dataIndex: 'methods', key: 'methods', width: 120 },
@@ -302,6 +333,35 @@ const serviceOptions = computed(() => {
   }
   return Array.from(services).map((service) => ({ label: service, value: service }));
 });
+
+const activeFilters = computed(() => {
+  const filter = appliedFilter.value;
+  const chips: Array<{ id: string; label: string; value: string }> = [];
+  for (const name of filter.names) {
+    chips.push({ id: `names:${name}`, label: '路由名称', value: name });
+  }
+  for (const domain of filter.domains) {
+    chips.push({ id: `domains:${domain}`, label: '关联域名', value: domain });
+  }
+  for (const service of filter.services) {
+    chips.push({ id: `services:${service}`, label: '目标服务', value: service });
+  }
+  return chips;
+});
+
+function handleRemoveFilter(id: string): void {
+  const separator = id.indexOf(':');
+  const field = separator === -1 ? id : id.slice(0, separator);
+  const value = separator === -1 ? '' : id.slice(separator + 1);
+  const filter = appliedFilter.value;
+  if (field === 'names') {
+    patchApplied({ names: filter.names.filter((item) => item !== value) });
+  } else if (field === 'domains') {
+    patchApplied({ domains: filter.domains.filter((item) => item !== value) });
+  } else if (field === 'services') {
+    patchApplied({ services: filter.services.filter((item) => item !== value) });
+  }
+}
 
 const filteredDataSource = computed(() => {
   const filter = appliedFilter.value;
@@ -513,9 +573,6 @@ onMounted(() => {
 </script>
 
 <style scoped>
-.domain-ellipsis {
-  max-width: 180px;
-}
 
 .tag-spacing {
   margin-right: var(--space-1);

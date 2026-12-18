@@ -18,7 +18,9 @@
       <a-layout class="app-main">
         <a-layout-content class="app-content">
           <ConfigApplyFailureBanner />
-          <router-view :key="routeViewKey" />
+          <router-view v-slot="{ Component }">
+            <component :is="Component" :key="routeViewKey" class="page-view" />
+          </router-view>
         </a-layout-content>
       </a-layout>
     </a-layout>
@@ -189,7 +191,7 @@ const handleLogout = async () => {
   margin: 0;
   padding: var(--page-padding);
   overflow-y: auto;
-  background: var(--color-bg-container);
+  background: var(--color-bg-page);
 }
 
 @media (max-width: 768px) {

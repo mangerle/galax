@@ -1,6 +1,6 @@
 <template>
   <div>
-    <PageHeader title="证书管理" description="维护 TLS 证书公钥与私钥，供域名 HTTPS 绑定使用">
+    <PageHeader title="证书管理">
       <template #extra>
         <a-button type="primary" @click="showCreateDrawer">创建证书</a-button>
         <RefreshButton :loading="loading" @click="fetchCerts" />
@@ -8,17 +8,23 @@
     </PageHeader>
 
     <LoadFailure v-if="loadError" :message="loadError" @retry="fetchCerts" />
-    <a-table
-      v-else
-      :loading="loading"
-      :dataSource="dataSource"
-      :columns="columns"
-      rowKey="id"
-      size="middle"
-      :scroll="{ x: 900 }"
-      :pagination="pagination"
-      bordered
-    >
+    <TableSkeleton
+      v-else-if="loading && dataSource.length === 0"
+      :columns="columns.length"
+      :rows="5"
+    />
+    <template v-else>
+      <ListSummaryBar :count="dataSource.length" />
+      <a-table
+        :loading="loading"
+        :dataSource="dataSource"
+        :columns="columns"
+        rowKey="id"
+        size="middle"
+        :scroll="{ x: 980 }"
+        :pagination="pagination"
+        bordered
+      >
       <template #emptyText>
         <TableEmptyState
           title="暂无 TLS 证书"
@@ -29,8 +35,17 @@
       </template>
 
       <template #bodyCell="{ column, record }">
-        <template v-if="column.key === 'domains'">
-          <span>{{ record.domains || '-' }}</span>
+        <template v-if="column.key === 'id'">
+          <div class="copy-cell">
+            <EllipsisText :text="record.id" mono />
+            <CopyButton :text="record.id" icon-only label="复制证书 ID" />
+          </div>
+        </template>
+        <template v-else-if="column.key === 'domains'">
+          <EllipsisText :text="record.domains" />
+        </template>
+        <template v-else-if="column.key === 'validityStart' || column.key === 'validityEnd'">
+          <span class="numeric-text">{{ record[column.key] || '-' }}</span>
         </template>
         <template v-else-if="column.key === 'action'">
           <a-space size="small">
@@ -48,7 +63,8 @@
           </a-space>
         </template>
       </template>
-    </a-table>
+      </a-table>
+    </template>
 
     <AppDrawer
       :title="drawerState.isEdit ? '编辑证书' : '创建证书'"
@@ -127,7 +143,12 @@ import { certificateApi } from '../../api/console';
 import type { CertificateSummary } from '../../types/console';
 import PageHeader from '../../components/PageHeader.vue';
 import RefreshButton from '../../components/RefreshButton.vue';
+import CopyButton from '../../components/CopyButton.vue';
+import EllipsisText from '../../components/EllipsisText.vue';
+import ListSummaryBar from '../../components/ListSummaryBar.vue';
 import LoadFailure from '../../components/LoadFailure.vue';
+import TableEmptyState from '../../components/TableEmptyState.vue';
+import TableSkeleton from '../../components/TableSkeleton.vue';
 
 type CertificateRow = Omit<CertificateSummary, 'domains'> & { domains: string };
 
@@ -154,7 +175,7 @@ const {
 const { submitting, runAction } = useMutationFeedback();
 
 const columns = [
-  { title: '证书名称', dataIndex: 'id', key: 'id', width: 180 },
+  { title: '证书名称', dataIndex: 'id', key: 'id', width: 220, ellipsis: true },
   { title: '关联域名', dataIndex: 'domains', key: 'domains' },
   { title: '有效期开始', dataIndex: 'validityStart', key: 'validityStart', width: 180 },
   { title: '有效期结束', dataIndex: 'validityEnd', key: 'validityEnd', width: 180 },

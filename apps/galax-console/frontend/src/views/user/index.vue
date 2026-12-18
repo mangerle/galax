@@ -1,6 +1,6 @@
 <template>
   <div>
-    <PageHeader title="用户管理" description="管理控制台登录账号与角色权限">
+    <PageHeader title="用户管理">
       <template #extra>
         <a-button type="primary" @click="showCreateDrawer">
           <template #icon><PlusOutlined /></template>
@@ -10,17 +10,23 @@
     </PageHeader>
 
     <LoadFailure v-if="loadError" :message="loadError" @retry="fetchUsers" />
-    <a-table
-      v-else
-      :columns="columns"
-      :data-source="users"
-      :loading="loading"
-      row-key="username"
-      size="middle"
-      :scroll="{ x: 820 }"
-      bordered
-      :pagination="pagination"
-    >
+    <TableSkeleton
+      v-else-if="loading && users.length === 0"
+      :columns="columns.length"
+      :rows="5"
+    />
+    <template v-else>
+      <ListSummaryBar :count="users.length" />
+      <a-table
+        :columns="columns"
+        :data-source="users"
+        :loading="loading"
+        row-key="username"
+        size="middle"
+        :scroll="{ x: 880 }"
+        bordered
+        :pagination="pagination"
+      >
       <template #emptyText>
         <TableEmptyState
           title="暂无用户"
@@ -31,16 +37,19 @@
       </template>
 
       <template #bodyCell="{ column, record }">
-        <template v-if="column.key === 'role'">
+        <template v-if="column.key === 'username'">
+          <EllipsisText :text="record.username" mono />
+        </template>
+        <template v-else-if="column.key === 'role'">
           <StatusTag :tone="record.role === 'admin' ? 'warning' : 'primary'">
             {{ record.role === 'admin' ? '管理员' : '普通用户' }}
           </StatusTag>
         </template>
         <template v-else-if="column.key === 'createdAt'">
-          {{ formatDateTimeSeconds(record.createdAt) }}
+          <span class="numeric-text">{{ formatDateTimeSeconds(record.createdAt) }}</span>
         </template>
         <template v-else-if="column.key === 'updatedAt'">
-          {{ formatDateTimeSeconds(record.updatedAt) }}
+          <span class="numeric-text">{{ formatDateTimeSeconds(record.updatedAt) }}</span>
         </template>
         <template v-else-if="column.key === 'action'">
           <a-space size="small">
@@ -66,7 +75,8 @@
           </a-space>
         </template>
       </template>
-    </a-table>
+      </a-table>
+    </template>
 
     <UserFormDrawer
       :open="drawerVisible"
@@ -91,9 +101,12 @@ import { useResourceList } from '../../composables/useResourceList';
 import { useTablePaginationQuery } from '../../composables/useTablePaginationQuery';
 import { useUserStore } from '../../stores/user';
 import PageHeader from '../../components/PageHeader.vue';
+import EllipsisText from '../../components/EllipsisText.vue';
+import ListSummaryBar from '../../components/ListSummaryBar.vue';
 import LoadFailure from '../../components/LoadFailure.vue';
 import StatusTag from '../../components/StatusTag.vue';
 import TableEmptyState from '../../components/TableEmptyState.vue';
+import TableSkeleton from '../../components/TableSkeleton.vue';
 import UserFormDrawer, {
   type UserFormSubmission,
 } from './components/UserFormDrawer.vue';
@@ -118,7 +131,7 @@ const drawerMode = ref<'create' | 'edit'>('create');
 const editingUser = ref<UserView | null>(null);
 
 const columns = [
-  { title: '用户名', dataIndex: 'username', key: 'username', width: 180 },
+  { title: '用户名', dataIndex: 'username', key: 'username', width: 200, ellipsis: true },
   { title: '角色', dataIndex: 'role', key: 'role', width: 120 },
   { title: '创建时间', dataIndex: 'createdAt', key: 'createdAt' },
   { title: '最后修改', dataIndex: 'updatedAt', key: 'updatedAt' },

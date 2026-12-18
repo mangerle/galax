@@ -9,10 +9,14 @@
             type="link"
             size="small"
             :disabled="!hasDetail"
+            aria-live="polite"
             @click="copyStatusDetail"
           >
-            <template #icon><CopyOutlined /></template>
-            复制详情
+            <template #icon>
+              <CheckOutlined v-if="copied" />
+              <CopyOutlined v-else />
+            </template>
+            {{ copied ? '已复制' : '复制详情' }}
           </a-button>
         </div>
         <div class="status-scroll">
@@ -45,13 +49,13 @@
 
 <script setup lang="ts">
 import { computed } from 'vue';
-import { CopyOutlined } from '@ant-design/icons-vue';
+import { CheckOutlined, CopyOutlined } from '@ant-design/icons-vue';
 import { useClipboard } from '../../composables/useClipboard';
 import { useConfigStatusView } from '../../composables/useConfigStatusView';
 
 const { store, alertLevel, summaryMessage, shortState, lines, hasDetail } =
   useConfigStatusView();
-const { copy } = useClipboard();
+const { copy, copied } = useClipboard();
 
 const badgeStatus = computed(() => {
   if (alertLevel.value === 'error') return 'error';

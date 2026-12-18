@@ -4,7 +4,7 @@
       type="button"
       class="form-section-header"
       :aria-expanded="open"
-      @click="open = !open"
+      @click="toggle"
     >
       <span class="form-section-heading">
         <span class="form-section-title">{{ title }}</span>
@@ -27,11 +27,43 @@ const props = withDefaults(
     title: string;
     description?: string;
     defaultOpen?: boolean;
+    /** 折叠状态持久化键，用于记住长表单各分区的展开状态 */
+    storageKey?: string;
   }>(),
-  { description: '', defaultOpen: true }
+  { description: '', defaultOpen: true, storageKey: '' }
 );
 
-const open = ref(props.defaultOpen);
+function storageName(): string {
+  return `galax-console-form-section:${props.storageKey}`;
+}
+
+function readInitialOpen(): boolean {
+  if (!props.storageKey) {
+    return props.defaultOpen;
+  }
+  try {
+    const stored = localStorage.getItem(storageName());
+    if (stored === '1') return true;
+    if (stored === '0') return false;
+  } catch {
+    // 存储不可用时回退默认状态
+  }
+  return props.defaultOpen;
+}
+
+const open = ref(readInitialOpen());
+
+function toggle(): void {
+  open.value = !open.value;
+  if (!props.storageKey) {
+    return;
+  }
+  try {
+    localStorage.setItem(storageName(), open.value ? '1' : '0');
+  } catch {
+    // 存储不可用时仅保留内存状态
+  }
+}
 </script>
 
 <style scoped>

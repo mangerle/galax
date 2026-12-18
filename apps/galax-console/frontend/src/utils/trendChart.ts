@@ -59,6 +59,40 @@ export function computeMaxValues(
   return result;
 }
 
+function roundCoordinate(value: number): number {
+  return Number(value.toFixed(2));
+}
+
+function clampChartY(value: number): number {
+  return Math.min(CHART_VIEW_HEIGHT - CHART_PADDING, Math.max(CHART_PADDING, value));
+}
+
+/**
+ * 生成平滑折线路径：两点数据保持直线，三点及以上使用 Catmull-Rom 转三次贝塞尔曲线，
+ * 并钳制控制点纵坐标在绘图区内，避免曲线过冲超出坐标网格。
+ */
+export function buildSmoothLinePath(points: Array<{ x: number; y: number }>): string {
+  if (points.length === 0) {
+    return '';
+  }
+  let path = `M ${roundCoordinate(points[0].x)} ${roundCoordinate(points[0].y)}`;
+  if (points.length === 2) {
+    return `${path} L ${roundCoordinate(points[1].x)} ${roundCoordinate(points[1].y)}`;
+  }
+  for (let index = 0; index < points.length - 1; index += 1) {
+    const previous = index > 0 ? points[index - 1] : points[index];
+    const current = points[index];
+    const next = points[index + 1];
+    const nextNext = index + 2 < points.length ? points[index + 2] : points[index + 1];
+    const cp1x = roundCoordinate(current.x + (next.x - previous.x) / 6);
+    const cp1y = roundCoordinate(clampChartY(current.y + (next.y - previous.y) / 6));
+    const cp2x = roundCoordinate(next.x - (nextNext.x - current.x) / 6);
+    const cp2y = roundCoordinate(clampChartY(next.y - (nextNext.y - current.y) / 6));
+    path += ` C ${cp1x} ${cp1y}, ${cp2x} ${cp2y}, ${roundCoordinate(next.x)} ${roundCoordinate(next.y)}`;
+  }
+  return path;
+}
+
 /** 构建所有序列的折线与面积路径。 */
 export function buildTrendPaths(
   points: TrendPoint[],
@@ -76,10 +110,7 @@ export function buildTrendPaths(
       x: getPointX(index, maxPoints),
       y: getPointY(Number(point[item.key] ?? 0), maxValues[item.key] ?? item.minMax),
     }));
-    let linePath = `M ${spaces[0].x} ${spaces[0].y}`;
-    for (let index = 1; index < spaces.length; index += 1) {
-      linePath += ` L ${spaces[index].x} ${spaces[index].y}`;
-    }
+    const linePath = buildSmoothLinePath(spaces);
     const lastIndex = spaces.length - 1;
     const baseline = CHART_VIEW_HEIGHT - CHART_PADDING;
     const areaPath = `${linePath} L ${spaces[lastIndex].x} ${baseline} L ${spaces[0].x} ${baseline} Z`;

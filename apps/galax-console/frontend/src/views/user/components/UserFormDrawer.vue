@@ -33,6 +33,7 @@
           :placeholder="passwordHint"
           autocomplete="new-password"
         />
+        <PasswordStrengthMeter :password="formState.password" />
       </a-form-item>
       <a-form-item label="角色" name="role">
         <a-select v-model:value="formState.role">
@@ -48,6 +49,7 @@
 import { computed, reactive, ref, watch } from 'vue';
 import { message } from 'ant-design-vue';
 import AppDrawer from '../../../components/AppDrawer.vue';
+import PasswordStrengthMeter from '../../../components/PasswordStrengthMeter.vue';
 import { useFormDirty } from '../../../composables/useFormDirty';
 import {
   createPasswordRule,

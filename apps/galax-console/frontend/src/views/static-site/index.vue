@@ -1,6 +1,6 @@
 <template>
   <div>
-    <PageHeader title="静态站点" description="维护静态资源站点根目录、缓存规则与响应头配置">
+    <PageHeader title="静态站点">
       <template #extra>
         <a-button type="primary" @click="showCreateDrawer">新增静态站点</a-button>
       </template>
@@ -26,17 +26,28 @@
     </FilterBar>
 
     <LoadFailure v-if="loadError" :message="loadError" @retry="fetchSites" />
-    <a-table
-      v-else
-      :loading="loading"
-      :dataSource="filteredDataSource"
-      :columns="columns"
-      rowKey="id"
-      size="middle"
-      :scroll="{ x: 960 }"
-      bordered
-      :pagination="pagination"
-    >
+    <TableSkeleton
+      v-else-if="loading && dataSource.length === 0"
+      :columns="columns.length"
+      :rows="5"
+    />
+    <template v-else>
+      <ListSummaryBar
+        :count="filteredDataSource.length"
+        :filters="activeFilters"
+        @remove="handleRemoveFilter"
+        @clear="handleReset"
+      />
+      <a-table
+        :loading="loading"
+        :dataSource="filteredDataSource"
+        :columns="columns"
+        rowKey="id"
+        size="middle"
+        :scroll="{ x: 1100 }"
+        bordered
+        :pagination="pagination"
+      >
       <template #emptyText>
         <TableEmptyState
           title="暂无静态站点"
@@ -47,13 +58,17 @@
       </template>
 
       <template #bodyCell="{ column, record }">
-        <template v-if="column.key === 'root'">
-          <a-tooltip :title="record.root">
-            <span class="cell-ellipsis root-ellipsis">{{ record.root }}</span>
-          </a-tooltip>
+        <template v-if="column.key === 'id'">
+          <EllipsisText :text="record.id" mono />
+        </template>
+        <template v-else-if="column.key === 'root'">
+          <EllipsisText :text="record.root" mono />
+        </template>
+        <template v-else-if="column.key === 'index'">
+          <span class="mono-text">{{ record.index }}</span>
         </template>
         <template v-else-if="column.key === 'spa'">
-          <StatusTag :tone="record.spa_fallback ? 'success' : 'neutral'">
+          <StatusTag :tone="record.spa_fallback ? 'success' : 'neutral'" :dot="record.spa_fallback">
             {{ record.spa_fallback ? '开启' : '关闭' }}
           </StatusTag>
         </template>
@@ -66,7 +81,7 @@
           <span v-else>-</span>
         </template>
         <template v-else-if="column.key === 'cacheRules'">
-          <span>{{ (record.cache_control ?? []).length }} 条</span>
+          <span class="numeric-text">{{ (record.cache_control ?? []).length }} 条</span>
         </template>
         <template v-else-if="column.key === 'action'">
           <a-space size="small">
@@ -84,7 +99,8 @@
           </a-space>
         </template>
       </template>
-    </a-table>
+      </a-table>
+    </template>
 
     <StaticSiteFormDrawer
       :open="drawerVisible"
@@ -108,9 +124,12 @@ import { useResourceList } from '../../composables/useResourceList';
 import StaticSiteFormDrawer from './components/StaticSiteFormDrawer.vue';
 import PageHeader from '../../components/PageHeader.vue';
 import FilterBar from '../../components/FilterBar.vue';
+import EllipsisText from '../../components/EllipsisText.vue';
+import ListSummaryBar from '../../components/ListSummaryBar.vue';
 import LoadFailure from '../../components/LoadFailure.vue';
 import StatusTag from '../../components/StatusTag.vue';
 import TableEmptyState from '../../components/TableEmptyState.vue';
+import TableSkeleton from '../../components/TableSkeleton.vue';
 
 const {
   draft: filterState,
@@ -118,6 +137,7 @@ const {
   apply: applyFilter,
   scheduleApply,
   reset: handleReset,
+  patchApplied,
   pagination,
 } = useSyncedListFilter<{ keyword: string }>({
   initial: { keyword: '' },
@@ -146,13 +166,24 @@ const editingRecord = ref<StaticSiteConfig | null>(null);
 
 const columns = [
   { title: '站点 ID', dataIndex: 'id', key: 'id', width: 160, ellipsis: true },
-  { title: '根目录 (root)', dataIndex: 'root', key: 'root' },
+  { title: '根目录 (root)', dataIndex: 'root', key: 'root', width: 300, ellipsis: true },
   { title: '首页文件', dataIndex: 'index', key: 'index', width: 130 },
   { title: 'SPA 回退', key: 'spa', width: 100 },
   { title: '预压缩', key: 'precompressed', width: 130 },
   { title: '缓存规则', key: 'cacheRules', width: 100 },
   { title: '操作', key: 'action', width: 140, fixed: 'right' },
 ];
+
+const activeFilters = computed(() => {
+  const keyword = appliedFilter.value.keyword.trim();
+  return keyword ? [{ id: 'keyword', label: '关键字', value: keyword }] : [];
+});
+
+function handleRemoveFilter(id: string): void {
+  if (id === 'keyword') {
+    patchApplied({ keyword: '' });
+  }
+}
 
 const filteredDataSource = computed(() => {
   const query = appliedFilter.value.keyword.trim().toLowerCase();
@@ -209,8 +240,3 @@ onMounted(() => {
 });
 </script>
 
-<style scoped>
-.root-ellipsis {
-  max-width: 420px;
-}
-</style>

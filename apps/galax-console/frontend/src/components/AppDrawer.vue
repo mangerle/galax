@@ -20,6 +20,9 @@
     <template v-if="showFooter" #footer>
       <div class="app-drawer-footer">
         <slot name="footer">
+          <span class="shortcut-hint" aria-hidden="true">
+            <kbd>Ctrl</kbd> / <kbd>Cmd</kbd> + <kbd>Enter</kbd> 提交
+          </span>
           <a-space>
             <a-button :disabled="submitting" @click="requestClose">{{ cancelText }}</a-button>
             <a-button
@@ -138,8 +141,30 @@ defineExpose({ requestClose });
 <style scoped>
 .app-drawer-footer {
   display: flex;
-  justify-content: flex-end;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
   width: 100%;
+}
+
+.shortcut-hint {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: var(--font-size-xs);
+  color: var(--color-text-tertiary);
+  white-space: nowrap;
+}
+
+.shortcut-hint kbd {
+  padding: 1px 5px;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 16px;
+  color: var(--color-text-secondary);
+  background: var(--color-bg-muted);
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-xs);
 }
 
 .app-drawer :deep(.ant-drawer-wrapper-body) {
@@ -158,6 +183,12 @@ defineExpose({ requestClose });
   padding: var(--space-3) var(--space-5);
   border-top: 1px solid var(--color-border);
   background: var(--color-bg-container);
+}
+
+@media (max-width: 560px) {
+  .shortcut-hint {
+    display: none;
+  }
 }
 
 @media (max-width: 768px) {

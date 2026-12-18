@@ -1,6 +1,6 @@
 <template>
   <div>
-    <PageHeader title="MCP 管理" description="将 OpenAPI 规范转换为 MCP 服务并管理工具暴露范围">
+    <PageHeader title="MCP 管理">
       <template #extra>
         <a-button type="primary" @click="showAddDrawer">添加 MCP 服务</a-button>
       </template>
@@ -49,19 +49,31 @@
     <NoOnlineNodeState
       v-else-if="noOnlineNode"
       description="启动数据面网关后即可查看 MCP 服务的运行状态与工具能力。"
+      :loading="loading"
       @retry="fetchMcpServices"
     />
-    <a-table
-      v-else
-      :loading="loading"
-      :dataSource="filteredDataSource"
-      :columns="columns"
-      rowKey="id"
-      size="middle"
-      :scroll="{ x: 960 }"
-      bordered
-      :pagination="pagination"
-    >
+    <TableSkeleton
+      v-else-if="loading && dataSource.length === 0"
+      :columns="columns.length"
+      :rows="5"
+    />
+    <template v-else>
+      <ListSummaryBar
+        :count="filteredDataSource.length"
+        :filters="activeFilters"
+        @remove="handleRemoveFilter"
+        @clear="handleReset"
+      />
+      <a-table
+        :loading="loading"
+        :dataSource="filteredDataSource"
+        :columns="columns"
+        rowKey="id"
+        size="middle"
+        :scroll="{ x: 960 }"
+        bordered
+        :pagination="pagination"
+      >
       <template #emptyText>
         <TableEmptyState
           title="暂无 MCP 服务"
@@ -73,7 +85,13 @@
 
       <template #bodyCell="{ column, record }">
         <template v-if="column.key === 'id'">
-          <a-button type="link" size="small" class="service-link" @click="goDetail(record.id)">
+          <a-button
+            type="link"
+            size="small"
+            class="service-link mono-text"
+            :title="record.id"
+            @click="goDetail(record.id)"
+          >
             {{ record.id }}
           </a-button>
         </template>
@@ -89,14 +107,11 @@
         </template>
 
         <template v-else-if="column.key === 'upstream'">
-          <span v-if="record.upstream">{{ record.upstream }}</span>
-          <span v-else class="muted-text">未关联</span>
+          <EllipsisText :text="record.upstream" mono fallback="未关联" />
         </template>
 
         <template v-else-if="column.key === 'source'">
-          <span class="cell-ellipsis" :title="formatSource(record.openapi?.source)">
-            {{ formatSource(record.openapi?.source) }}
-          </span>
+          <EllipsisText :text="formatSource(record.openapi?.source)" />
         </template>
 
         <template v-else-if="column.key === 'action'">
@@ -123,7 +138,8 @@
           </a-space>
         </template>
       </template>
-    </a-table>
+      </a-table>
+    </template>
 
     <McpFormDrawer
       :open="drawerVisible"
@@ -156,8 +172,11 @@ import McpFormDrawer from './components/McpFormDrawer.vue';
 import PageHeader from '../../components/PageHeader.vue';
 import FilterBar from '../../components/FilterBar.vue';
 import LoadFailure from '../../components/LoadFailure.vue';
+import EllipsisText from '../../components/EllipsisText.vue';
+import ListSummaryBar from '../../components/ListSummaryBar.vue';
 import NoOnlineNodeState from '../../components/NoOnlineNodeState.vue';
 import TableEmptyState from '../../components/TableEmptyState.vue';
+import TableSkeleton from '../../components/TableSkeleton.vue';
 
 const router = useRouter();
 const configStatusStore = useConfigStatusStore();
@@ -174,6 +193,7 @@ const {
   apply: applyFilter,
   scheduleApply,
   reset: handleReset,
+  patchApplied,
   pagination,
 } = useSyncedListFilter<McpListFilter>({
   initial: { name: '', upstream: '', enabled: undefined },
@@ -217,6 +237,31 @@ const columns = [
   { title: '启用', dataIndex: 'enabled', key: 'enabled', width: 100, align: 'center' },
   { title: '操作', key: 'action', width: 220, align: 'center', fixed: 'right' },
 ];
+
+const activeFilters = computed(() => {
+  const filter = appliedFilter.value;
+  const chips: Array<{ id: string; label: string; value: string }> = [];
+  if (filter.name.trim()) {
+    chips.push({ id: 'name', label: '服务 ID', value: filter.name.trim() });
+  }
+  if (filter.upstream.trim()) {
+    chips.push({ id: 'upstream', label: '上游服务', value: filter.upstream.trim() });
+  }
+  if (filter.enabled !== undefined) {
+    chips.push({ id: 'enabled', label: '启用状态', value: filter.enabled ? '启用' : '禁用' });
+  }
+  return chips;
+});
+
+function handleRemoveFilter(id: string): void {
+  if (id === 'name') {
+    patchApplied({ name: '' });
+  } else if (id === 'upstream') {
+    patchApplied({ upstream: '' });
+  } else if (id === 'enabled') {
+    patchApplied({ enabled: undefined });
+  }
+}
 
 const filteredDataSource = computed(() => {
   const filter = appliedFilter.value;
@@ -329,7 +374,13 @@ onMounted(() => {
 
 <style scoped>
 .service-link {
+  display: inline-block;
+  max-width: 100%;
   padding: 0;
+  overflow: hidden;
   font-weight: 600;
+  text-overflow: ellipsis;
+  vertical-align: bottom;
+  white-space: nowrap;
 }
 </style>

@@ -26,7 +26,7 @@
               </template>
             </a-card-meta>
             <div class="plugin-card-footer">
-              <StatusTag :tone="plugin.enabled ? 'success' : 'neutral'">
+              <StatusTag :tone="plugin.enabled ? 'success' : 'neutral'" :dot="plugin.enabled">
                 {{ plugin.enabled ? '已启用' : '未启用' }}
               </StatusTag>
               <a-button type="link" size="small" class="action-link" @click="emit('configure', plugin)">

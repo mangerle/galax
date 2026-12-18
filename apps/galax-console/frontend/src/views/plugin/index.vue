@@ -1,74 +1,114 @@
 <template>
   <div class="plugin-page-container">
-    <PageHeader title="插件配置" description="配置网关全局策略插件的启用状态、执行顺序与参数">
-    </PageHeader>
+    <PageHeader title="插件配置" />
     <FilterBar
       :show-search="false"
-      :show-reset="false"
       :refresh-loading="loading"
+      @reset="handleReset"
       @refresh="fetchPlugins"
     >
-      <a-radio-group v-model:value="activeCategory" button-style="solid">
-        <a-radio-button value="all">全部</a-radio-button>
-        <a-radio-button value="auth">认证授权</a-radio-button>
-        <a-radio-button value="security">安全防护</a-radio-button>
-        <a-radio-button value="traffic">流量控制</a-radio-button>
-      </a-radio-group>
+      <div class="plugin-filters">
+        <a-radio-group
+          v-model:value="filterState.category"
+          button-style="solid"
+          @change="applyFilter"
+        >
+          <a-radio-button value="all">全部</a-radio-button>
+          <a-radio-button value="auth">认证授权</a-radio-button>
+          <a-radio-button value="security">安全防护</a-radio-button>
+          <a-radio-button value="traffic">流量控制</a-radio-button>
+        </a-radio-group>
+        <a-input
+          v-model:value="filterState.keyword"
+          class="plugin-search"
+          placeholder="搜索插件名称或描述"
+          allow-clear
+          @change="scheduleApply"
+          @pressEnter="applyFilter"
+        >
+          <template #prefix><SearchOutlined /></template>
+        </a-input>
+        <span class="enabled-toggle">
+          <a-switch
+            v-model:checked="filterState.enabledOnly"
+            size="small"
+            @change="applyFilter"
+          />
+          <span>仅看已启用</span>
+        </span>
+      </div>
     </FilterBar>
 
     <LoadFailure v-if="loadError" :message="loadError" @retry="fetchPlugins" />
-    <div v-else class="plugin-list-scroll">
-      <a-spin :spinning="loading" wrapper-class-name="plugin-spin">
-        <a-empty
-          v-if="!loading && filteredPluginList.length === 0"
-          description="当前分类下暂无插件"
-        />
-        <a-row v-else :gutter="[16, 16]">
-          <a-col
-            v-for="plugin in filteredPluginList"
-            :key="plugin.name"
-            :xs="24"
-            :sm="12"
-            :lg="8"
-            :xl="6"
+    <template v-else>
+      <ListSummaryBar
+        :count="filteredPluginList.length"
+        unit="个插件"
+        :extra="`已启用 ${enabledCount} / 共 ${rawPluginList.length}`"
+        :filters="activeFilters"
+        @remove="handleRemoveFilter"
+        @clear="handleReset"
+      />
+      <div class="plugin-list-scroll">
+        <a-spin :spinning="loading" wrapper-class-name="plugin-spin">
+          <div
+            v-if="!loading && filteredPluginList.length === 0"
+            class="plugin-empty-panel"
           >
-            <a-card
-              hoverable
-              class="plugin-card"
-              :class="`tone-${resolvePluginTone(plugin.category)}`"
+            <TableEmptyState
+              :title="emptyTitle"
+              :description="emptyDescription"
+              :action-text="activeFilters.length > 0 ? '重置筛选' : ''"
+              @action="handleReset"
+            />
+          </div>
+          <a-row v-else :gutter="[16, 16]">
+            <a-col
+              v-for="plugin in filteredPluginList"
+              :key="plugin.name"
+              :xs="24"
+              :sm="12"
+              :lg="8"
+              :xl="6"
             >
-              <div class="card-header">
-                <div class="plugin-icon" aria-hidden="true">
-                  <component :is="resolvePluginIcon(plugin.name)" />
+              <a-card
+                hoverable
+                class="plugin-card"
+                :class="`tone-${resolvePluginTone(plugin.category)}`"
+              >
+                <div class="card-header">
+                  <div class="plugin-icon" aria-hidden="true">
+                    <component :is="resolvePluginIcon(plugin.name)" />
+                  </div>
+                  <StatusTag :tone="plugin.enabled ? 'success' : 'neutral'" :dot="plugin.enabled">
+                    {{ plugin.enabled ? '已启用' : '未启用' }}
+                  </StatusTag>
                 </div>
-                <StatusTag :tone="plugin.enabled ? 'success' : 'neutral'">
-                  {{ plugin.enabled ? '已启用' : '未启用' }}
-                </StatusTag>
-              </div>
 
-              <div class="plugin-title" :title="plugin.title || plugin.name">
-                {{ plugin.title || plugin.name }}
-              </div>
-              <div class="plugin-desc" :title="plugin.description">
-                {{ plugin.description }}
-              </div>
+                <div class="plugin-title" :title="plugin.title || plugin.name">
+                  {{ plugin.title || plugin.name }}
+                </div>
+                <div class="plugin-desc" :title="plugin.description">
+                  {{ plugin.description }}
+                </div>
 
-              <div class="card-footer">
-                <span class="priority-label">优先级: {{ plugin.priority ?? -100 }}</span>
-                <a-button
-                  type="link"
-                  size="small"
-                  class="config-link"
-                  @click="showConfigureDrawer(plugin)"
-                >
-                  配置
-                </a-button>
-              </div>
-            </a-card>
-          </a-col>
-        </a-row>
-      </a-spin>
-    </div>
+                <div class="card-footer">
+                  <span class="priority-label">优先级: {{ plugin.priority ?? -100 }}</span>
+                  <a-button
+                    type="link"
+                    size="small"
+                    class="config-link action-link"
+                    @click="showConfigureDrawer(plugin)"
+                  >
+                    配置
+                  </a-button>
+                </div>
+              </a-card>
+            </a-col>
+          </a-row>
+        </a-spin>
+      </div>
+    </template>
 
     <PluginConfigDrawer
       :open="drawerVisible"
@@ -83,18 +123,63 @@
 
 <script lang="ts" setup>
 import { computed, onMounted, ref } from 'vue';
+import { SearchOutlined } from '@ant-design/icons-vue';
 import { pluginApi } from '../../api/console';
 import type { PluginConfigPayload, PluginViewItem } from '../../types/console';
+import { readQueryBoolean, readQueryString } from '../../utils/queryParams';
 import { useMutationFeedback } from '../../composables/useMutationFeedback';
 import { useResourceList } from '../../composables/useResourceList';
+import { useSyncedListFilter } from '../../composables/useSyncedListFilter';
 import PluginConfigDrawer from '../../components/PluginConfigDrawer.vue';
 import PageHeader from '../../components/PageHeader.vue';
 import FilterBar from '../../components/FilterBar.vue';
+import ListSummaryBar from '../../components/ListSummaryBar.vue';
 import LoadFailure from '../../components/LoadFailure.vue';
 import StatusTag from '../../components/StatusTag.vue';
+import TableEmptyState from '../../components/TableEmptyState.vue';
 import { resolvePluginIcon, resolvePluginTone } from './pluginVisuals';
 
-const activeCategory = ref('all');
+interface PluginListFilter {
+  category: string;
+  keyword: string;
+  enabledOnly: boolean;
+}
+
+const PLUGIN_CATEGORY_LABELS: Record<string, string> = {
+  all: '全部',
+  auth: '认证授权',
+  security: '安全防护',
+  traffic: '流量控制',
+};
+
+function normalizeCategory(raw: string): string {
+  return raw in PLUGIN_CATEGORY_LABELS ? raw : 'all';
+}
+
+const {
+  draft: filterState,
+  applied: appliedFilter,
+  apply: applyFilter,
+  scheduleApply,
+  reset: handleReset,
+  patchApplied,
+} = useSyncedListFilter<PluginListFilter>({
+  initial: { category: 'all', keyword: '', enabledOnly: false },
+  codec: {
+    decode: (query) => ({
+      category: normalizeCategory(readQueryString(query, 'category')),
+      keyword: readQueryString(query, 'keyword'),
+      enabledOnly: readQueryBoolean(query, 'enabledOnly') ?? false,
+    }),
+    encode: (filter) => ({
+      category: filter.category === 'all' ? undefined : filter.category,
+      keyword: filter.keyword.trim() || undefined,
+      enabledOnly: filter.enabledOnly ? 'true' : undefined,
+    }),
+    keys: ['category', 'keyword', 'enabledOnly'],
+  },
+});
+
 const drawerVisible = ref(false);
 const selectedPlugin = ref<PluginViewItem | null>(null);
 
@@ -111,11 +196,65 @@ const {
 const { submitting, runAction } = useMutationFeedback();
 
 const filteredPluginList = computed(() => {
-  if (activeCategory.value === 'all') {
-    return rawPluginList.value;
-  }
-  return rawPluginList.value.filter((plugin) => plugin.category === activeCategory.value);
+  const filter = appliedFilter.value;
+  const keyword = filter.keyword.trim().toLowerCase();
+  return rawPluginList.value.filter((plugin) => {
+    if (filter.category !== 'all' && plugin.category !== filter.category) {
+      return false;
+    }
+    if (filter.enabledOnly && !plugin.enabled) {
+      return false;
+    }
+    if (keyword) {
+      const haystack = `${plugin.name} ${plugin.title} ${plugin.description}`.toLowerCase();
+      if (!haystack.includes(keyword)) {
+        return false;
+      }
+    }
+    return true;
+  });
 });
+
+const enabledCount = computed(() => rawPluginList.value.filter((plugin) => plugin.enabled).length);
+
+const activeFilters = computed(() => {
+  const filter = appliedFilter.value;
+  const list: Array<{ id: string; label: string; value: string }> = [];
+  if (filter.category !== 'all') {
+    list.push({
+      id: 'category',
+      label: '分类',
+      value: PLUGIN_CATEGORY_LABELS[filter.category] || filter.category,
+    });
+  }
+  if (filter.keyword.trim()) {
+    list.push({ id: 'keyword', label: '关键字', value: filter.keyword.trim() });
+  }
+  if (filter.enabledOnly) {
+    list.push({ id: 'enabledOnly', label: '状态', value: '仅看已启用' });
+  }
+  return list;
+});
+
+const emptyTitle = computed(() =>
+  rawPluginList.value.length === 0 ? '暂无插件' : '没有匹配的插件'
+);
+
+const emptyDescription = computed(() =>
+  rawPluginList.value.length === 0
+    ? '当前没有可配置的全局策略插件。'
+    : '调整搜索关键字、分类或启用状态后重试。'
+);
+
+function handleRemoveFilter(id: string): void {
+  if (id === 'category') {
+    patchApplied({ category: 'all' });
+  } else if (id === 'keyword') {
+    patchApplied({ keyword: '' });
+  } else if (id === 'enabledOnly') {
+    patchApplied({ enabledOnly: false });
+  }
+}
 
 const showConfigureDrawer = (plugin: PluginViewItem) => {
   selectedPlugin.value = plugin;
@@ -155,12 +294,47 @@ onMounted(() => {
   overflow: hidden;
 }
 
+.plugin-filters {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  flex-wrap: wrap;
+  width: 100%;
+}
+
+.plugin-search {
+  width: 240px;
+  max-width: 100%;
+}
+
+.enabled-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--font-size-sm);
+  color: var(--color-text-secondary);
+  white-space: nowrap;
+}
+
 .plugin-list-scroll {
   flex: 1;
   padding: var(--space-1) var(--space-2) var(--space-3) 2px;
   margin: 0 calc(var(--space-2) * -1) 0 -2px;
   overflow-x: hidden;
   overflow-y: auto;
+}
+
+.plugin-empty-panel {
+  padding: var(--space-6) var(--space-4);
+  background: var(--color-bg-container);
+  border: 1px dashed var(--color-border-strong);
+  border-radius: var(--radius-lg);
+}
+
+@media (max-width: 768px) {
+  .plugin-search {
+    width: 100%;
+  }
 }
 
 :deep(.plugin-spin) {

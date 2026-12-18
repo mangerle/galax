@@ -31,6 +31,7 @@
           :placeholder="passwordHint"
           autocomplete="new-password"
         />
+        <PasswordStrengthMeter :password="passwordForm.newPassword" />
       </a-form-item>
       <a-form-item
         label="确认新密码"
@@ -52,6 +53,7 @@ import { reactive, ref } from 'vue';
 import { useRouter } from 'vue-router';
 import { message } from 'ant-design-vue';
 import { userApi } from '../../api/console';
+import PasswordStrengthMeter from '../../components/PasswordStrengthMeter.vue';
 import { getErrorMessage } from '../../utils/request';
 import { useUserStore } from '../../stores/user';
 import {

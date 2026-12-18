@@ -5,27 +5,13 @@
       <a-descriptions-item label="SSE 接入点">
         <div class="endpoint-line">
           <code class="endpoint-url">{{ gatewayUrl }}/sse</code>
-          <a-button
-            type="link"
-            size="small"
-            class="copy-button"
-            @click="copyEndpoint(`${gatewayUrl}/sse`)"
-          >
-            复制
-          </a-button>
+          <CopyButton :text="`${gatewayUrl}/sse`" label="复制" />
         </div>
       </a-descriptions-item>
       <a-descriptions-item label="Streamable HTTP 接入点">
         <div class="endpoint-line">
           <code class="endpoint-url">{{ gatewayUrl }}</code>
-          <a-button
-            type="link"
-            size="small"
-            class="copy-button"
-            @click="copyEndpoint(gatewayUrl)"
-          >
-            复制
-          </a-button>
+          <CopyButton :text="gatewayUrl" label="复制" />
         </div>
       </a-descriptions-item>
     </a-descriptions>
@@ -78,7 +64,7 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import CodeBlock from '../../../components/CodeBlock.vue';
-import { useClipboard } from '../../../composables/useClipboard';
+import CopyButton from '../../../components/CopyButton.vue';
 
 type ClientId = 'vscode' | 'cursor' | 'claude-desktop';
 
@@ -94,7 +80,6 @@ const props = withDefaults(
 const activeTab = ref('sse');
 const sseClient = ref<ClientId>('vscode');
 const httpClient = ref<ClientId>('vscode');
-const { copy } = useClipboard();
 
 const clientMap: Record<ClientId, string> = {
   vscode: 'VSCode (Cline)',
@@ -108,9 +93,6 @@ const clientOptions: Array<{ label: string; value: ClientId }> = [
   { label: clientMap['claude-desktop'], value: 'claude-desktop' },
 ];
 
-function copyEndpoint(url: string): void {
-  void copy(url);
-}
 
 // 拼装 JSON 配置
 const sseJsonText = computed(() =>
@@ -183,10 +165,6 @@ const httpInstallCommand = computed(() => {
   font-size: var(--font-size-sm);
   color: var(--color-text-heading);
   word-break: break-all;
-}
-
-.copy-button {
-  padding: 0;
 }
 
 .guide-panel {

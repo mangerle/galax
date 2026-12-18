@@ -47,6 +47,35 @@ export function createPasswordRule(
   };
 }
 
+/** 密码强度评估结果。 */
+export type PasswordStrengthLevel = 'weak' | 'medium' | 'strong';
+
+export interface PasswordStrengthResult {
+  level: PasswordStrengthLevel;
+  label: string;
+  percent: number;
+}
+
+/** 综合长度、字符类别与符号评估密码强度，空密码返回 null。 */
+export function evaluatePasswordStrength(password: string): PasswordStrengthResult | null {
+  if (!password) {
+    return null;
+  }
+  const byteLength = new TextEncoder().encode(password).length;
+  let score = 0;
+  if (byteLength >= PASSWORD_MIN_BYTES) score += 1;
+  if (/\p{L}/u.test(password) && /\p{N}/u.test(password)) score += 1;
+  if (byteLength >= 12) score += 1;
+  if (/[^A-Za-z0-9]/.test(password)) score += 1;
+  if (score <= 1) {
+    return { level: 'weak', label: '弱', percent: 33 };
+  }
+  if (score === 2) {
+    return { level: 'medium', label: '中', percent: 66 };
+  }
+  return { level: 'strong', label: '强', percent: 100 };
+}
+
 /** 创建确认密码校验规则，始终读取当前最新密码值进行比对。 */
 export function createConfirmPasswordRule(
   getPassword: () => string,

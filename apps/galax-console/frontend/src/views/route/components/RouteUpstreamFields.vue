@@ -1,6 +1,6 @@
 <template>
   <div>
-    <FormSection title="超时与连接策略" description="覆写上游建连、读写、空闲超时与 TCP Keepalive">
+    <FormSection title="超时与连接策略" description="覆写上游建连、读写、空闲超时与 TCP Keepalive" storage-key="route-timeout">
       <UpstreamTimeoutForm
         v-model:enabled="form.timeoutEnabled"
         v-model:keepalive-enabled="form.keepaliveEnabled"
@@ -9,7 +9,7 @@
       />
     </FormSection>
 
-    <FormSection title="目标服务" description="选择服务发现、静态直连或静态站点上游">
+    <FormSection title="目标服务" description="选择服务发现、静态直连或静态站点上游" storage-key="route-upstream">
     <a-form-item label="目标服务类型">
       <a-radio-group v-model:value="form.upstreamType">
         <a-radio value="lb">服务发现 (负载均衡)</a-radio>

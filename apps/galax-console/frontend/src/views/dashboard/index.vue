@@ -1,7 +1,8 @@
 <template>
   <div class="dashboard-page">
-    <PageHeader title="监控面板" description="网关实时吞吐、请求质量与进程资源趋势">
+    <PageHeader title="监控面板">
       <template #extra>
+        <StatusTag v-if="paused" tone="warning" dot>已暂停</StatusTag>
         <span v-if="lastUpdateTime" class="update-time">上次更新：{{ lastUpdateTime }}</span>
         <a-select
           v-model:value="refreshInterval"
@@ -28,6 +29,7 @@
     <NoOnlineNodeState
       v-if="noOnlineNode"
       description="启动数据面网关并配置 console.url 指向本控制台后，节点会自动注册并开始采集实时指标。"
+      :loading="refreshing"
       @retry="refreshNow"
     />
 
@@ -60,7 +62,6 @@
 
       <div class="trend-heading">
         <h3 class="trend-heading-title">实时趋势</h3>
-        <span class="trend-heading-subtitle">点击图例可隐藏或显示对应曲线</span>
       </div>
       <a-row :gutter="[16, 16]" class="trend-row">
         <a-col :xs="24" :lg="12">
@@ -92,6 +93,7 @@
 import { computed, watch } from 'vue';
 import PageHeader from '../../components/PageHeader.vue';
 import NoOnlineNodeState from '../../components/NoOnlineNodeState.vue';
+import StatusTag from '../../components/StatusTag.vue';
 import { useMetricsPolling } from '../../composables/useMetricsPolling';
 import { useNodeChangeRefresh } from '../../composables/useNodeChangeRefresh';
 import { useConfigStatusStore } from '../../stores/configStatus';
@@ -197,10 +199,6 @@ watch(noOnlineNode, (next, previous) => {
 }
 
 .trend-heading {
-  display: flex;
-  align-items: baseline;
-  gap: var(--space-2);
-  flex-wrap: wrap;
   margin: var(--space-5) 0 var(--space-3);
 }
 
@@ -209,11 +207,6 @@ watch(noOnlineNode, (next, previous) => {
   font-size: var(--font-size-base);
   font-weight: 600;
   color: var(--color-text-heading);
-}
-
-.trend-heading-subtitle {
-  font-size: var(--font-size-xs);
-  color: var(--color-text-tertiary);
 }
 
 .trend-row {

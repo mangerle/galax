@@ -3,7 +3,6 @@
     <section class="overview-section">
       <div class="overview-section-header">
         <h3 class="overview-section-title">网关业务状态</h3>
-        <span class="overview-section-subtitle">实时吞吐、请求质量与路由配置</span>
       </div>
       <div class="metrics-grid business-grid">
         <div class="metric-cell">
@@ -87,7 +86,6 @@
     <section class="overview-section">
       <div class="overview-section-header">
         <h3 class="overview-section-title">网关系统资源</h3>
-        <span class="overview-section-subtitle">进程 CPU、常驻内存与文件描述符</span>
       </div>
       <div class="metrics-grid resource-grid">
         <div class="metric-cell">
@@ -199,10 +197,6 @@ const fdHint = computed(() => {
 }
 
 .overview-section-header {
-  display: flex;
-  align-items: baseline;
-  gap: var(--space-2);
-  flex-wrap: wrap;
   margin-bottom: var(--space-4);
 }
 
@@ -211,11 +205,6 @@ const fdHint = computed(() => {
   font-size: var(--font-size-base);
   font-weight: 600;
   color: var(--color-text-heading);
-}
-
-.overview-section-subtitle {
-  font-size: var(--font-size-xs);
-  color: var(--color-text-tertiary);
 }
 
 .metrics-grid {

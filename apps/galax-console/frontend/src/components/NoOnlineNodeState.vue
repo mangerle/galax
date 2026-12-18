@@ -5,23 +5,38 @@
     </div>
     <div class="no-node-title">{{ title }}</div>
     <p class="no-node-description">{{ description }}</p>
-    <a-button type="primary" @click="emit('retry')">{{ retryText }}</a-button>
+    <div class="node-guide">
+      <CodeBlock label="gateway.yaml 接入示例" :code="GUIDE_SNIPPET" copy-text="复制配置" />
+    </div>
+    <a-button type="primary" :loading="loading" @click="emit('retry')">{{ retryText }}</a-button>
   </div>
 </template>
 
 <script setup lang="ts">
 import { CloudServerOutlined } from '@ant-design/icons-vue';
+import CodeBlock from './CodeBlock.vue';
+
+const GUIDE_SNIPPET = `# 数据面网关 gateway.yaml
+observability:
+  enabled: true
+  port: 9000
+
+console:
+  url: "http://<控制台地址>:9001"
+  token: "<与 console.yaml 中 console.token 保持一致>"`;
 
 withDefaults(
   defineProps<{
     title?: string;
     description?: string;
     retryText?: string;
+    loading?: boolean;
   }>(),
   {
     title: '暂无在线网关节点',
     description: '启动数据面网关并配置 console.url 指向本控制台后，节点会自动注册并展示运行态数据。',
-    retryText: '重新加载',
+    retryText: '刷新检测',
+    loading: false,
   }
 );
 
@@ -37,9 +52,9 @@ const emit = defineEmits<{
   align-items: center;
   justify-content: center;
   gap: var(--space-2);
-  padding: var(--space-8) var(--space-6);
+  padding: var(--space-7) var(--space-6);
   text-align: center;
-  background: var(--color-bg-subtle);
+  background: var(--color-bg-container);
   border: 1px dashed var(--color-border-strong);
   border-radius: var(--radius-lg);
 }
@@ -65,9 +80,23 @@ const emit = defineEmits<{
 
 .no-node-description {
   max-width: 520px;
-  margin: 0 0 var(--space-2);
+  margin: 0;
   font-size: var(--font-size-sm);
   line-height: 20px;
   color: var(--color-text-tertiary);
+}
+
+.node-guide {
+  width: 100%;
+  max-width: 560px;
+  margin: var(--space-2) 0 var(--space-3);
+  text-align: left;
+}
+
+.node-guide :deep(.code-block-content) {
+  max-height: 190px;
+  padding: var(--space-3) var(--space-4);
+  overflow-y: auto;
+  font-size: var(--font-size-xs);
 }
 </style>

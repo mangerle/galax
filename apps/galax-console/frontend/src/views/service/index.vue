@@ -1,6 +1,6 @@
 <template>
   <div>
-    <PageHeader title="服务列表" description="查看网关聚合服务、负载均衡策略与健康检查状态" />
+    <PageHeader title="服务列表" />
 
     <FilterBar
       :show-search="false"
@@ -34,19 +34,31 @@
     <NoOnlineNodeState
       v-else-if="noOnlineNode"
       description="启动数据面网关后即可查看网关聚合服务、实例与健康检查状态。"
+      :loading="loading"
       @retry="fetchServices"
     />
-    <a-table
-      v-else
-      :loading="loading"
-      :dataSource="filteredDataSource"
-      :columns="columns"
-      :pagination="pagination"
-      row-key="name"
-      :scroll="{ x: 1000 }"
-      size="middle"
-      bordered
-    >
+    <TableSkeleton
+      v-else-if="loading && rawDataSource.length === 0"
+      :columns="columns.length"
+      :rows="5"
+    />
+    <template v-else>
+      <ListSummaryBar
+        :count="filteredDataSource.length"
+        :filters="activeFilters"
+        @remove="handleRemoveFilter"
+        @clear="handleReset"
+      />
+      <a-table
+        :loading="loading"
+        :dataSource="filteredDataSource"
+        :columns="columns"
+        :pagination="pagination"
+        row-key="name"
+        :scroll="{ x: 1000 }"
+        size="middle"
+        bordered
+      >
       <template #emptyText>
         <TableEmptyState
           title="暂无匹配的服务"
@@ -68,13 +80,24 @@
             bordered
           >
             <template #bodyCell="{ column, record: instRecord }">
-              <template v-if="column.key === 'healthy'">
-                <StatusTag v-if="instRecord.healthy" tone="success">Healthy</StatusTag>
-                <StatusTag v-else tone="danger">Unhealthy</StatusTag>
+              <template v-if="column.key === 'ip'">
+                <span class="mono-text">{{ instRecord.ip }}</span>
+              </template>
+              <template v-else-if="column.key === 'port' || column.key === 'weight'">
+                <span class="numeric-text">{{ instRecord[column.key] }}</span>
+              </template>
+              <template v-else-if="column.key === 'healthy'">
+                <StatusTag v-if="instRecord.healthy" tone="success" dot>Healthy</StatusTag>
+                <StatusTag v-else tone="danger" dot>Unhealthy</StatusTag>
               </template>
               <template v-else-if="column.key === 'metadata'">
                 <a-space v-if="instRecord.metadata && Object.keys(instRecord.metadata).length" wrap>
-                  <StatusTag v-for="(v, k) in instRecord.metadata" :key="k" tone="info">
+                  <StatusTag
+                    v-for="(v, k) in instRecord.metadata"
+                    :key="k"
+                    tone="info"
+                    class="mono-text"
+                  >
                     {{ k }}: {{ v }}
                   </StatusTag>
                 </a-space>
@@ -86,13 +109,21 @@
       </template>
 
       <template #bodyCell="{ column, record }">
-        <template v-if="column.key === 'serviceType'">
+        <template v-if="column.key === 'name'">
+          <EllipsisText :text="record.name" mono />
+        </template>
+        <template v-else-if="column.key === 'port'">
+          <span class="numeric-text">{{ record.port ?? '-' }}</span>
+        </template>
+        <template v-else-if="column.key === 'serviceType'">
           <StatusTag :tone="serviceTypeTone(record.serviceType)">
             {{ record.serviceType || 'Static' }}
           </StatusTag>
         </template>
         <template v-else-if="column.key === 'lb_policy'">
-          <a-badge status="processing" :text="record.lb_policy || 'round_robin'" />
+          <a-badge status="processing" class="mono-badge">
+            {{ record.lb_policy || 'round_robin' }}
+          </a-badge>
         </template>
         <template v-else-if="column.key === 'protocol'">
           <StatusTag :tone="record.tls ? 'violet' : 'primary'">
@@ -110,7 +141,8 @@
           </a-button>
         </template>
       </template>
-    </a-table>
+      </a-table>
+    </template>
 
     <ServiceConfigDrawer
       :open="drawerVisible"
@@ -132,9 +164,12 @@ import ServiceConfigDrawer from './components/ServiceConfigDrawer.vue';
 import PageHeader from '../../components/PageHeader.vue';
 import FilterBar from '../../components/FilterBar.vue';
 import LoadFailure from '../../components/LoadFailure.vue';
+import EllipsisText from '../../components/EllipsisText.vue';
+import ListSummaryBar from '../../components/ListSummaryBar.vue';
 import NoOnlineNodeState from '../../components/NoOnlineNodeState.vue';
 import StatusTag from '../../components/StatusTag.vue';
 import TableEmptyState from '../../components/TableEmptyState.vue';
+import TableSkeleton from '../../components/TableSkeleton.vue';
 
 interface ServiceListFilter {
   name: string;
@@ -147,6 +182,7 @@ const {
   apply: applyFilter,
   scheduleApply,
   reset: handleReset,
+  patchApplied,
   pagination,
 } = useSyncedListFilter<ServiceListFilter>({
   initial: { name: '', type: undefined },
@@ -183,9 +219,9 @@ const typeOptions = [
 ];
 
 const columns = [
-  { title: '服务名称', dataIndex: 'name', key: 'name', ellipsis: true },
+  { title: '服务名称', dataIndex: 'name', key: 'name', width: 260, ellipsis: true },
   { title: '服务类型', dataIndex: 'serviceType', key: 'serviceType', width: 150 },
-  { title: '服务端口', dataIndex: 'port', key: 'port', width: 100 },
+  { title: '服务端口', dataIndex: 'port', key: 'port', width: 100, align: 'right' },
   { title: '负载均衡算法', dataIndex: 'lb_policy', key: 'lb_policy', width: 200 },
   { title: '兜底路由协议', dataIndex: 'protocol', key: 'protocol', width: 180 },
   { title: '操作', key: 'action', width: 150, align: 'center', fixed: 'right' },
@@ -193,8 +229,8 @@ const columns = [
 
 const instanceColumns = [
   { title: '实例 IP', dataIndex: 'ip', key: 'ip' },
-  { title: '端口', dataIndex: 'port', key: 'port', width: 90 },
-  { title: '权重', dataIndex: 'weight', key: 'weight', width: 90 },
+  { title: '端口', dataIndex: 'port', key: 'port', width: 90, align: 'right' },
+  { title: '权重', dataIndex: 'weight', key: 'weight', width: 90, align: 'right' },
   { title: '健康状态', dataIndex: 'healthy', key: 'healthy', width: 110 },
   { title: '协议', dataIndex: 'protocol', key: 'protocol', width: 100 },
   { title: '元数据', dataIndex: 'metadata', key: 'metadata' },
@@ -202,6 +238,26 @@ const instanceColumns = [
 
 const drawerVisible = ref(false);
 const editingService = ref<ServiceSummary | null>(null);
+
+const activeFilters = computed(() => {
+  const filter = appliedFilter.value;
+  const chips: Array<{ id: string; label: string; value: string }> = [];
+  if (filter.name.trim()) {
+    chips.push({ id: 'name', label: '服务名称', value: filter.name.trim() });
+  }
+  if (filter.type) {
+    chips.push({ id: 'type', label: '服务发现类型', value: filter.type });
+  }
+  return chips;
+});
+
+function handleRemoveFilter(id: string): void {
+  if (id === 'name') {
+    patchApplied({ name: '' });
+  } else if (id === 'type') {
+    patchApplied({ type: undefined });
+  }
+}
 
 const filteredDataSource = computed(() => {
   const keyword = appliedFilter.value.name.trim().toLowerCase();

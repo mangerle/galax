@@ -60,6 +60,19 @@ describe('trendChart 趋势图几何计算测试', () => {
     });
   });
 
+  it('三点及以上数据生成平滑贝塞尔曲线并闭合面积路径', () => {
+    const points: TrendPoint[] = [
+      { time: 'a', qps: 0 },
+      { time: 'b', qps: 10 },
+      { time: 'c', qps: 4 },
+    ];
+    const maxValues = computeMaxValues(points, [series[0]]);
+    const paths = buildTrendPaths(points, [series[0]], maxValues, 3);
+    assert.match(paths.qps.line, /^M 10 170 C /);
+    assert.equal((paths.qps.line.match(/ C /g) || []).length, 2);
+    assert.match(paths.qps.area, /L 990 170 L 10 170 Z$/);
+  });
+
   it('指针位置与索引解析按下标区间正确取整并钳制边界', () => {
     assert.equal(resolveHoverIndex(0, 0, 1000, 20, 5), 0);
     assert.equal(resolveHoverIndex(1000, 0, 1000, 20, 5), 4);

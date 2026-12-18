@@ -1,6 +1,6 @@
 <template>
   <div>
-    <PageHeader title="服务来源" description="管理静态实例、Nacos、Eureka 与 DNS 等服务发现来源">
+    <PageHeader title="服务来源">
       <template #extra>
         <a-button type="primary" @click="showAddDrawer">新增服务来源</a-button>
         <RefreshButton :loading="loading" @click="fetchSources" />
@@ -11,19 +11,26 @@
     <NoOnlineNodeState
       v-else-if="noOnlineNode"
       description="启动数据面网关后即可查看服务来源运行状态并执行启停操作。"
+      :loading="loading"
       @retry="fetchSources"
     />
-    <a-table
-      v-else
-      :loading="loading"
-      :dataSource="dataSource"
-      :columns="columns"
-      rowKey="id"
-      size="middle"
-      :scroll="{ x: 840 }"
-      bordered
-      :pagination="false"
-    >
+    <TableSkeleton
+      v-else-if="loading && dataSource.length === 0"
+      :columns="columns.length"
+      :rows="4"
+    />
+    <template v-else>
+      <ListSummaryBar :count="dataSource.length" />
+      <a-table
+        :loading="loading"
+        :dataSource="dataSource"
+        :columns="columns"
+        rowKey="id"
+        size="middle"
+        :scroll="{ x: 840 }"
+        bordered
+        :pagination="pagination"
+      >
       <template #emptyText>
         <TableEmptyState
           title="暂无服务来源"
@@ -34,13 +41,14 @@
       </template>
 
       <template #bodyCell="{ column, record }">
-        <template v-if="column.key === 'type'">
+        <template v-if="column.key === 'id'">
+          <EllipsisText :text="record.id" mono />
+        </template>
+        <template v-else-if="column.key === 'type'">
           <StatusTag :tone="typeTone(record.type)">{{ record.type }}</StatusTag>
         </template>
         <template v-else-if="column.key === 'detail'">
-          <span class="cell-ellipsis detail-ellipsis" :title="sourceDetail(record)">
-            {{ sourceDetail(record) }}
-          </span>
+          <EllipsisText :text="sourceDetail(record)" mono />
         </template>
         <template v-else-if="column.key === 'enabled'">
           <a-switch
@@ -59,7 +67,7 @@
                 : '配置已保存，当前节点运行态尚未加载（可能正在热更新，稍后自动刷新）'
             "
           >
-            <StatusTag :tone="record.active ? 'success' : 'warning'">
+            <StatusTag :tone="record.active ? 'success' : 'warning'" dot>
               {{ record.active ? '已生效' : '未生效' }}
             </StatusTag>
           </a-tooltip>
@@ -80,7 +88,8 @@
           </a-space>
         </template>
       </template>
-    </a-table>
+      </a-table>
+    </template>
 
     <DiscoveryFormDrawer
       :open="drawerVisible"
@@ -102,13 +111,17 @@ import { useConfigStatusStore } from '../../stores/configStatus';
 import type { DiscoverySourceSummary } from '../../types/console';
 import { useMutationFeedback } from '../../composables/useMutationFeedback';
 import { useResourceList } from '../../composables/useResourceList';
+import { useTablePaginationQuery } from '../../composables/useTablePaginationQuery';
 import DiscoveryFormDrawer from './components/DiscoveryFormDrawer.vue';
 import PageHeader from '../../components/PageHeader.vue';
 import RefreshButton from '../../components/RefreshButton.vue';
 import LoadFailure from '../../components/LoadFailure.vue';
+import EllipsisText from '../../components/EllipsisText.vue';
+import ListSummaryBar from '../../components/ListSummaryBar.vue';
 import NoOnlineNodeState from '../../components/NoOnlineNodeState.vue';
 import StatusTag from '../../components/StatusTag.vue';
 import TableEmptyState from '../../components/TableEmptyState.vue';
+import TableSkeleton from '../../components/TableSkeleton.vue';
 
 const {
   loading,
@@ -123,6 +136,7 @@ const {
 });
 
 const configStatusStore = useConfigStatusStore();
+const { pagination } = useTablePaginationQuery();
 const { submitting, runAction } = useMutationFeedback();
 let activeRefreshTimer: ReturnType<typeof setTimeout> | null = null;
 const togglingMap = reactive<Record<string, boolean>>({});
@@ -132,7 +146,7 @@ const editingId = ref('');
 const editingRecord = ref<DiscoverySourceSummary | null>(null);
 
 const columns = [
-  { title: 'ID', dataIndex: 'id', key: 'id' },
+  { title: 'ID', dataIndex: 'id', key: 'id', width: 180, ellipsis: true },
   { title: '类型', dataIndex: 'type', key: 'type', width: 100 },
   { title: '详情', key: 'detail' },
   { title: '启用', key: 'enabled', width: 90 },
@@ -257,8 +271,3 @@ onUnmounted(() => {
 });
 </script>
 
-<style scoped>
-.detail-ellipsis {
-  max-width: 420px;
-}
-</style>

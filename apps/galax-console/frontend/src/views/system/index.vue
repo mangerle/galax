@@ -1,6 +1,6 @@
 <template>
   <div>
-    <PageHeader title="系统设置" description="查看当前查询节点的网关版本、监听端口与运行配置概览">
+    <PageHeader title="系统设置">
       <template #extra>
         <RefreshButton :loading="loading" @click="fetchInfo" />
       </template>
@@ -10,6 +10,7 @@
     <NoOnlineNodeState
       v-else-if="noOnlineNode"
       description="启动数据面网关后即可查看当前所选节点的网关版本、监听端口与运行配置。"
+      :loading="loading"
       @retry="fetchInfo"
     />
     <a-spin v-else :spinning="loading">
@@ -58,15 +59,15 @@
 
       <a-descriptions title="监听端口" bordered :column="2" class="system-section">
         <a-descriptions-item label="HTTP (明文)">
-          <StatusTag v-if="info?.http?.enabled" tone="success">{{ info.http.port }}</StatusTag>
+          <StatusTag v-if="info?.http?.enabled" tone="success" dot>{{ info.http.port }}</StatusTag>
           <StatusTag v-else tone="neutral">未启用</StatusTag>
         </a-descriptions-item>
         <a-descriptions-item label="HTTPS (TLS)">
-          <StatusTag v-if="info?.tls?.enabled" tone="success">{{ info.tls.port }}</StatusTag>
+          <StatusTag v-if="info?.tls?.enabled" tone="success" dot>{{ info.tls.port }}</StatusTag>
           <StatusTag v-else tone="neutral">未启用</StatusTag>
         </a-descriptions-item>
         <a-descriptions-item label="可观测性管理端口">
-          <StatusTag v-if="info?.observability?.enabled" tone="success">
+          <StatusTag v-if="info?.observability?.enabled" tone="success" dot>
             {{ info.observability.port }}
           </StatusTag>
           <StatusTag v-else tone="neutral">未启用</StatusTag>
@@ -79,7 +80,7 @@
           <span class="muted-inline">{{ info?.dynamicConfigDetail || '-' }}</span>
         </a-descriptions-item>
         <a-descriptions-item label="服务发现动态路由">
-          <StatusTag v-if="info?.dynamicRoute" tone="success">已启用</StatusTag>
+          <StatusTag v-if="info?.dynamicRoute" tone="success" dot>已启用</StatusTag>
           <StatusTag v-else tone="neutral">未启用</StatusTag>
         </a-descriptions-item>
         <a-descriptions-item label="服务发现源">

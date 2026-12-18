@@ -2,7 +2,6 @@
   <div>
     <PageHeader
       :title="`MCP 服务：${serviceId}`"
-      description="查看接入点、工具能力与客户端集成配置"
       back
       @back="goBack"
     >
@@ -29,6 +28,7 @@
     <NoOnlineNodeState
       v-else-if="noOnlineNode"
       description="启动数据面网关后即可查看该 MCP 服务的运行状态与工具能力。"
+      :loading="loading"
       @retry="loadAll"
     />
     <a-spin v-else :spinning="loading">

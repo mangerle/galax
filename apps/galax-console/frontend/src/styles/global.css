@@ -61,6 +61,7 @@
   --code-border: #273248;
   --code-text: #d6e0f0;
   --code-muted: #8b9bb4;
+  --code-success: #73d13d;
 
   /* 图表色 */
   --color-chart-1: #1677ff;
@@ -176,6 +177,7 @@ html[data-theme='dark'] {
   --code-border: #30363d;
   --code-text: #d6e0f0;
   --code-muted: #8b9bb4;
+  --code-success: #73d13d;
 
   --color-chart-1: #4da3ff;
   --color-chart-2: #b37feb;
@@ -243,6 +245,51 @@ html.theme-switching *::after {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.mono-text {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-sm);
+}
+
+.numeric-text {
+  font-variant-numeric: tabular-nums;
+}
+
+.copy-cell {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+}
+
+.copy-cell .cell-ellipsis {
+  flex: 1;
+  min-width: 0;
+}
+
+.mono-badge .ant-badge-status-text {
+  font-family: var(--font-mono);
+  font-size: var(--font-size-sm);
+}
+
+.ant-table-wrapper .ant-table-tbody > tr.ant-table-row {
+  transition: background-color var(--transition-fast);
+}
+
+@keyframes page-fade-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+.page-view {
+  animation: page-fade-in 0.18s ease;
 }
 
 .nested-table-panel {

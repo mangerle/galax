@@ -42,6 +42,7 @@
               >
                 <template #prefix><LockOutlined class="input-prefix-icon" /></template>
               </a-input-password>
+              <PasswordStrengthMeter :password="setupForm.password" />
             </a-form-item>
             <a-form-item label="确认密码" name="confirmPassword">
               <a-input-password
@@ -117,6 +118,7 @@ import {
   createPasswordRule,
 } from '../../utils/passwordValidation';
 import BrandLogo from '../../components/BrandLogo.vue';
+import PasswordStrengthMeter from '../../components/PasswordStrengthMeter.vue';
 
 const route = useRoute();
 const router = useRouter();

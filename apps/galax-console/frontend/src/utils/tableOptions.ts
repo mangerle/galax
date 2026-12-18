@@ -3,5 +3,7 @@ export const DEFAULT_TABLE_PAGINATION = {
   defaultPageSize: 20,
   showSizeChanger: true,
   pageSizeOptions: ['10', '20', '50', '100'],
-  hideOnSinglePage: true,
+  hideOnSinglePage: false,
+  showTotal: (total: number, range: [number, number]) =>
+    `第 ${range[0]}-${range[1]} 条 / 共 ${total} 条`,
 };

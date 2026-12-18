@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import {
   createConfirmPasswordRule,
   createPasswordRule,
+  evaluatePasswordStrength,
   validatePasswordStrength,
 } from '../src/utils/passwordValidation.ts';
 
@@ -27,6 +28,17 @@ describe('passwordValidation 密码规则契约测试', () => {
     await requiredRule.validator({}, 'Abcdef12');
     await optionalRule.validator({}, '');
     await assert.rejects(optionalRule.validator({}, 'abcdefgh'), /必须同时包含字母和数字/);
+  });
+
+  it('密码强度评估按长度、字符类别与符号分级', () => {
+    assert.equal(evaluatePasswordStrength(''), null);
+    assert.equal(evaluatePasswordStrength('abc')?.level, 'weak');
+    assert.equal(evaluatePasswordStrength('abcdefgh')?.level, 'weak');
+    assert.equal(evaluatePasswordStrength('Abcdef12')?.level, 'medium');
+    assert.equal(evaluatePasswordStrength('Abcdef12!')?.level, 'strong');
+    assert.equal(evaluatePasswordStrength('Abcdef123456')?.level, 'strong');
+    assert.equal(evaluatePasswordStrength('Abcdef12!')?.label, '强');
+    assert.equal(evaluatePasswordStrength('Abcdef12!')?.percent, 100);
   });
 
   it('确认密码规则能够识别空值与不一致', async () => {

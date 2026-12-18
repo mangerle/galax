@@ -61,6 +61,23 @@ describe('useListFilter 受控筛选与分页状态测试', () => {
     assert.equal(applied.value.enabled, true);
   });
 
+  it('patchApplied 局部更新生效筛选并回到第一页', () => {
+    const events: Array<{ names: string[]; page: number }> = [];
+    const { draft, patchApplied, pagination } = useListFilter(
+      { names: [] as string[] },
+      {
+        onChange: (filter, paging) => {
+          events.push({ names: [...filter.names], page: paging.page });
+        },
+      }
+    );
+    pagination.value.onChange(3, 20);
+    patchApplied({ names: ['route-a'] });
+    assert.deepEqual(draft.names, ['route-a']);
+    assert.deepEqual(events.at(-1), { names: ['route-a'], page: 1 });
+    assert.deepEqual(events.at(-1)?.names, ['route-a']);
+  });
+
   it('应用筛选回到第一页，分页变化触发回调并保持筛选条件', () => {
     const calls: Array<{ page: number; pageSize: number; name: string }> = [];
     const { draft, apply, pagination } = useListFilter(

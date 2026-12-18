@@ -1,6 +1,6 @@
 <template>
   <div>
-    <PageHeader title="域名管理" description="配置域名 HTTPS 模式与 TLS 证书绑定关系">
+    <PageHeader title="域名管理">
       <template #extra>
         <a-button type="primary" @click="showCreateDrawer">创建域名</a-button>
         <RefreshButton :loading="loading" @click="refreshAll" />
@@ -8,17 +8,23 @@
     </PageHeader>
 
     <LoadFailure v-if="loadError" :message="loadError" @retry="refreshAll" />
-    <a-table
-      v-else
-      :loading="loading"
-      :dataSource="dataSource"
-      :columns="columns"
-      rowKey="host"
-      size="middle"
-      :scroll="{ x: 820 }"
-      :pagination="pagination"
-      bordered
-    >
+    <TableSkeleton
+      v-else-if="loading && dataSource.length === 0"
+      :columns="columns.length"
+      :rows="5"
+    />
+    <template v-else>
+      <ListSummaryBar :count="dataSource.length" />
+      <a-table
+        :loading="loading"
+        :dataSource="dataSource"
+        :columns="columns"
+        rowKey="host"
+        size="middle"
+        :scroll="{ x: 880 }"
+        :pagination="pagination"
+        bordered
+      >
       <template #emptyText>
         <TableEmptyState
           title="暂无域名配置"
@@ -29,13 +35,19 @@
       </template>
 
       <template #bodyCell="{ column, record }">
-        <template v-if="column.key === 'https_mode'">
-          <StatusTag v-if="record.https_mode === 'force'" tone="danger">强制 HTTPS</StatusTag>
-          <StatusTag v-else-if="record.https_mode === 'on'" tone="success">HTTPS</StatusTag>
+        <template v-if="column.key === 'host'">
+          <div class="copy-cell">
+            <EllipsisText :text="record.host" mono />
+            <CopyButton :text="record.host" icon-only label="复制域名" />
+          </div>
+        </template>
+        <template v-else-if="column.key === 'https_mode'">
+          <StatusTag v-if="record.https_mode === 'force'" tone="danger" dot>强制 HTTPS</StatusTag>
+          <StatusTag v-else-if="record.https_mode === 'on'" tone="success" dot>HTTPS</StatusTag>
           <StatusTag v-else tone="primary">HTTP</StatusTag>
         </template>
         <template v-else-if="column.key === 'certStatus'">
-          <StatusTag v-if="record.https_mode !== 'off'" tone="success">
+          <StatusTag v-if="record.https_mode !== 'off'" tone="success" dot>
             已绑定: {{ record.certificate_id || '默认证书' }}
           </StatusTag>
           <StatusTag v-else tone="neutral">未绑定证书</StatusTag>
@@ -56,7 +68,8 @@
           </a-space>
         </template>
       </template>
-    </a-table>
+      </a-table>
+    </template>
 
     <AppDrawer
       :title="drawerState.isEdit ? '编辑域名' : '创建域名'"
@@ -141,9 +154,13 @@ import { certificateApi, domainApi } from '../../api/console';
 import type { DomainConfig } from '../../types/console';
 import PageHeader from '../../components/PageHeader.vue';
 import RefreshButton from '../../components/RefreshButton.vue';
+import CopyButton from '../../components/CopyButton.vue';
+import EllipsisText from '../../components/EllipsisText.vue';
+import ListSummaryBar from '../../components/ListSummaryBar.vue';
 import LoadFailure from '../../components/LoadFailure.vue';
 import StatusTag from '../../components/StatusTag.vue';
 import TableEmptyState from '../../components/TableEmptyState.vue';
+import TableSkeleton from '../../components/TableSkeleton.vue';
 
 const { pagination } = useTablePaginationQuery();
 
@@ -161,7 +178,7 @@ const { submitting, runAction } = useMutationFeedback();
 const certificateOptions = ref<{ label: string; value: string }[]>([]);
 
 const columns = [
-  { title: '域名', dataIndex: 'host', key: 'host', width: 240 },
+  { title: '域名', dataIndex: 'host', key: 'host', width: 260, ellipsis: true },
   { title: '协议', key: 'https_mode', width: 160 },
   { title: '证书绑定状态', key: 'certStatus' },
   { title: '操作', key: 'action', width: 150, fixed: 'right' },
