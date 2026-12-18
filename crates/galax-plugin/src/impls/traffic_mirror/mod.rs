@@ -41,6 +41,19 @@ fn shared_mirror_client() -> std::result::Result<&'static Client, MirrorHttpClie
         .map_err(MirrorHttpClientError::clone)
 }
 
+/// 单次镜像响应最多消费的字节数，超过后丢弃响应连接避免占用内存。
+const MAX_MIRROR_DRAIN_BYTES: usize = 64 * 1024;
+
+async fn drain_response_body(resp: &mut reqwest::Response) {
+    let mut consumed = 0usize;
+    while consumed < MAX_MIRROR_DRAIN_BYTES {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => consumed = consumed.saturating_add(chunk.len()),
+            Ok(None) | Err(_) => break,
+        }
+    }
+}
+
 /// 暂存在 PluginCtx 中的镜像请求上下文。
 pub(crate) struct MirrorPendingState {
     permit: OwnedSemaphorePermit,
@@ -83,11 +96,16 @@ pub struct TrafficMirrorPlugin {
     max_concurrent: usize,
     /// 惰性初始化的有界镜像请求分发通道，彻底消除热路径 `Mutex<JoinSet>` 全局锁争用。
     dispatch_tx: std::sync::OnceLock<tokio::sync::mpsc::Sender<MirrorSendRequest>>,
+    /// 后台分发协程句柄，随插件析构中止并回收，避免裸 spawn 丢弃句柄形成不可追踪任务。
+    dispatcher_handle: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl Drop for TrafficMirrorPlugin {
     fn drop(&mut self) {
         self.shutdown.cancel();
+        if let Some(handle) = self.dispatcher_handle.lock().take() {
+            handle.abort();
+        }
     }
 }
 
@@ -130,6 +148,7 @@ impl TrafficMirrorPlugin {
             body_budget: BodyBudgetCell::default(),
             max_concurrent,
             dispatch_tx: std::sync::OnceLock::new(),
+            dispatcher_handle: parking_lot::Mutex::new(None),
         })
     }
 
@@ -190,7 +209,7 @@ impl TrafficMirrorPlugin {
         self.dispatch_tx.get_or_init(|| {
             let (tx, mut rx) = tokio::sync::mpsc::channel::<MirrorSendRequest>(self.max_concurrent);
             let shutdown = self.shutdown.clone();
-            tokio::spawn(async move {
+            let handle = tokio::spawn(async move {
                 let mut tasks = tokio::task::JoinSet::new();
                 loop {
                     tokio::select! {
@@ -239,12 +258,19 @@ impl TrafficMirrorPlugin {
                                     }
                                     res = req.send() => {
                                         match res {
-                                            Ok(resp) => {
+                                            Ok(mut resp) => {
+                                                let status = resp.status();
                                                 log::debug!(
                                                     "流量镜像发送成功, target: {}, 影子响应码: {}",
                                                     target_url,
-                                                    resp.status()
+                                                    status
                                                 );
+                                                // 有界消费影子响应体以允许连接归还连接池；超限立即丢弃
+                                                // 响应并关闭连接，防止异常影子后端以大响应体拖垮内存。
+                                                tokio::select! {
+                                                    _ = shutdown.cancelled() => {}
+                                                    _ = tokio::time::timeout(timeout, drain_response_body(&mut resp)) => {}
+                                                }
                                             }
                                             Err(e) => {
                                                 let kind = if e.is_dns() {
@@ -268,6 +294,7 @@ impl TrafficMirrorPlugin {
                     }
                 }
             });
+            *self.dispatcher_handle.lock() = Some(handle);
             tx
         })
     }
