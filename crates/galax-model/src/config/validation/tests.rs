@@ -231,3 +231,48 @@ fn test_static_mount_validation_contract() {
             .expect_err("alias 路由所有 path 断言的前缀段数不一致必须拒绝"),
     );
 }
+
+#[test]
+fn test_domain_and_route_host_pattern_validation_rejects_malformed_values() {
+    let base = DomainConfig {
+        host: "api.example.com".to_string(),
+        certificate_id: None,
+        https_mode: HttpsMode::Off,
+    };
+    for invalid in [
+        " api.example.com",
+        "api.example.com ",
+        "api.example.com:443",
+        "api.example.com/path",
+        "foo*.example.com",
+        "*",
+        "*.example.com.",
+        "*.example.com",
+        "api..example.com",
+    ] {
+        let mut domain = base.clone();
+        domain.host = invalid.to_string();
+        let expected_ok = invalid == "*.example.com";
+        assert_eq!(
+            validate_domain_entity(&domain).is_ok(),
+            expected_ok,
+            "域名 [{}] 校验结果不符合预期",
+            invalid
+        );
+    }
+
+    let mut route = dummy_route("host-check", "/**");
+    route.predicates.host = Some(vec!["bad*.example.com".to_string()]);
+    assert!(validate_route_entity(&route).is_err());
+    route.predicates.host = Some(vec!["*".to_string()]);
+    assert!(validate_route_entity(&route).is_err());
+    route.predicates.host = Some(vec!["api.example.com".to_string()]);
+    assert!(validate_route_entity(&route).is_ok());
+
+    route.predicates.host = None;
+    route.predicates.header = Some(std::collections::HashMap::from([(
+        "Bad Header".to_string(),
+        crate::predicates::HeaderMatch::Exact("x".to_string()),
+    )]));
+    assert!(validate_route_entity(&route).is_err());
+}

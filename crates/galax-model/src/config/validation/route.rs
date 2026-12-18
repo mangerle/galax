@@ -1,6 +1,9 @@
 use std::collections::HashSet;
 
-use super::{ConfigValidationResult, validate_plugins, validation_err};
+use http::header::HeaderName;
+use std::str::FromStr;
+
+use super::{ConfigValidationResult, validate_host_pattern, validate_plugins, validation_err};
 use crate::route::{RouteDefinition, is_valid_wildcard_placement, static_alias_prefix_segments};
 use crate::static_site::StaticMountMode;
 use crate::upstream::UpstreamTarget;
@@ -114,6 +117,51 @@ pub fn validate_route_entity(route: &RouteDefinition) -> ConfigValidationResult<
         }
     }
 
+    if let Some(hosts) = route.predicates.host.as_deref() {
+        if hosts.is_empty() {
+            return Err(validation_err(format!(
+                "路由 [{}] 的 host 断言不能为空列表",
+                route.id
+            )));
+        }
+        for host in hosts {
+            if host == "*" {
+                return Err(validation_err(format!(
+                    "路由 [{}] 的 host 断言不得使用全局通配符 *，省略 host 即匹配任意主机",
+                    route.id
+                )));
+            }
+            validate_host_pattern(host).map_err(|error| {
+                validation_err(format!(
+                    "路由 [{}] 的 host 断言非法: {}",
+                    route.id,
+                    error.message()
+                ))
+            })?;
+        }
+    }
+    if let Some(headers) = route.predicates.header.as_ref() {
+        for (name, rule) in headers {
+            if HeaderName::from_str(name).is_err() {
+                return Err(validation_err(format!(
+                    "路由 [{}] 的 header 断言包含非法请求头名称 [{name}]",
+                    route.id
+                )));
+            }
+            match rule {
+                crate::predicates::HeaderMatch::Exact(value)
+                | crate::predicates::HeaderMatch::Prefix(value)
+                    if value.trim().is_empty() =>
+                {
+                    return Err(validation_err(format!(
+                        "路由 [{}] 的 header 断言 [{name}] 匹配值不能为空",
+                        route.id
+                    )));
+                }
+                _ => {}
+            }
+        }
+    }
     validate_plugins(&format!("路由 [{}]", route.id), &route.plugins)?;
     Ok(())
 }

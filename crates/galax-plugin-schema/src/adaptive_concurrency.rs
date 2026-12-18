@@ -119,6 +119,31 @@ pub fn validate_config_fields(config: &AdaptiveConcurrencyConfig) -> anyhow::Res
     if config.max_concurrency < config.min_concurrency {
         anyhow::bail!("max_concurrency 必须大于或等于 min_concurrency");
     }
+    if !(config.min_concurrency..=config.max_concurrency).contains(&config.initial_concurrency) {
+        anyhow::bail!(
+            "initial_concurrency({}) 必须在 min_concurrency({})..=max_concurrency({}) 范围内",
+            config.initial_concurrency,
+            config.min_concurrency,
+            config.max_concurrency
+        );
+    }
+    if config.sample_window_requests == 0 {
+        anyhow::bail!("sample_window_requests 必须大于 0");
+    }
+    if config.min_rtt_probe_interval_secs == 0 {
+        anyhow::bail!("min_rtt_probe_interval_secs 必须大于 0");
+    }
+    if config.min_rtt_probe_duration_secs == 0 {
+        anyhow::bail!("min_rtt_probe_duration_secs 必须大于 0");
+    }
+    if !config.headroom.is_finite() || config.headroom <= 0.0 {
+        anyhow::bail!("headroom 必须为大于 0 的有限数");
+    }
+    if let Some(threshold) = config.cpu_threshold
+        && (!threshold.is_finite() || !(1.0..=100.0).contains(&threshold))
+    {
+        anyhow::bail!("cpu_threshold 必须落在 1.0..=100.0 范围内");
+    }
     if !(400..=599).contains(&config.reject_status) {
         anyhow::bail!("reject_status 必须在 400..=599 之间");
     }

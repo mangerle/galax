@@ -123,7 +123,35 @@ pub fn validate_and_parse_headers(
 /// # Errors
 /// `meta_key` 为空、`routing_headers` 包含空名称或非法 HTTP 头名时返回错误。
 pub fn validate_traffic_routing_config(config: &TrafficRoutingConfig) -> anyhow::Result<()> {
-    validate_and_parse_headers(config).map(|_| ())
+    validate_and_parse_headers(config)?;
+    for (index, rule) in config.rules.iter().enumerate() {
+        if rule.target_tag.trim().is_empty() {
+            anyhow::bail!(
+                "TrafficRouting 第 {} 条规则的 target_tag 不能为空",
+                index + 1
+            );
+        }
+        if rule.percentage.is_some_and(|percentage| percentage > 100) {
+            anyhow::bail!(
+                "TrafficRouting 第 {} 条规则的 percentage 必须在 0..=100 范围内",
+                index + 1
+            );
+        }
+        for header_name in rule.headers.keys() {
+            parse_header_name(header_name, "TrafficRouting 规则 headers 键")?;
+        }
+        for query_key in rule.query.keys() {
+            if query_key.trim().is_empty() {
+                anyhow::bail!("TrafficRouting 规则 query 键不能为空");
+            }
+        }
+        for cookie_key in rule.cookies.keys() {
+            if cookie_key.trim().is_empty() {
+                anyhow::bail!("TrafficRouting 规则 cookies 键不能为空");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 从 JSON 参数解析并校验 TrafficRouting 插件配置。

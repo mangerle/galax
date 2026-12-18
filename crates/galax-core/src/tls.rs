@@ -63,12 +63,13 @@ impl TlsCertificateManager {
         let mut exact_cert_by_lower_domain = HashMap::new();
         for d in domains {
             if let Some(cert_id) = &d.certificate_id {
-                if d.host.contains('*') {
+                let normalized_host = d.host.trim().to_ascii_lowercase();
+                if normalized_host.contains('*') {
                     // 通配符条目进独立表:握手路径的全表迭代只遍历它(通常个位数)
-                    wildcard_cert_by_pattern.insert(d.host.clone(), cert_id.clone());
+                    wildcard_cert_by_pattern.insert(normalized_host, cert_id.clone());
                 } else {
                     // 精确域名走小写化索引 O(1) 直查,不进迭代表
-                    exact_cert_by_lower_domain.insert(d.host.to_ascii_lowercase(), cert_id.clone());
+                    exact_cert_by_lower_domain.insert(normalized_host, cert_id.clone());
                 }
             }
         }

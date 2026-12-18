@@ -87,6 +87,12 @@ pub fn validate_compression_config(config: &CompressionConfig) -> anyhow::Result
     if config.algorithms.is_empty() {
         anyhow::bail!("algorithms 列表不能为空");
     }
+    if !(1..=6).contains(&config.level) {
+        anyhow::bail!(
+            "Compression level 必须在 1..=6 范围内, 当前: {}",
+            config.level
+        );
+    }
     Ok(())
 }
 

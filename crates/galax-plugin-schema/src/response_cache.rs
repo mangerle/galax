@@ -111,6 +111,39 @@ pub fn parse_vary_headers(raw_headers: &[String]) -> anyhow::Result<Vec<HeaderNa
 /// # Errors
 /// `vary_headers` 包含非法 HTTP 头名时返回中文错误。
 pub fn validate_response_cache_config(config: &ResponseCacheConfig) -> anyhow::Result<()> {
+    if config.default_ttl_secs == 0 {
+        anyhow::bail!("ResponseCache default_ttl_secs 必须大于 0");
+    }
+    if config.max_entries == 0 {
+        anyhow::bail!("ResponseCache max_entries 必须大于 0");
+    }
+    if config.max_memory_bytes == 0 {
+        anyhow::bail!("ResponseCache max_memory_bytes 必须大于 0");
+    }
+    if config.max_body_size == 0 {
+        anyhow::bail!("ResponseCache max_body_size 必须大于 0");
+    }
+    if config.cacheable_status.is_empty()
+        || config
+            .cacheable_status
+            .iter()
+            .any(|status| !(100..=599).contains(status))
+    {
+        anyhow::bail!("ResponseCache cacheable_status 必须为非空且落在 100..=599 的状态码列表");
+    }
+    if config.cacheable_methods.is_empty() {
+        anyhow::bail!("ResponseCache cacheable_methods 不能为空");
+    }
+    for method in &config.cacheable_methods {
+        let trimmed = method.trim();
+        if trimmed.is_empty()
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_lowercase())
+        {
+            anyhow::bail!("ResponseCache cacheable_methods 包含非法方法名 [{method}]");
+        }
+    }
     parse_vary_headers(&config.vary_headers)?;
     Ok(())
 }

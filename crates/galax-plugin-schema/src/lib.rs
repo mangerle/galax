@@ -297,3 +297,43 @@ mod tests {
         assert!(validate_plugin_config("Cors", Some(&valid)).is_ok());
     }
 }
+
+#[cfg(test)]
+mod schema_range_validation_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn plugin_schema_rejects_runtime_silently_clamped_values() {
+        let cases = [
+            ("ResponseCache", json!({ "max_memory_bytes": 0 })),
+            (
+                "TrafficRouting",
+                json!({ "rules": [{ "target_tag": "gray", "percentage": 101 }] }),
+            ),
+            (
+                "TrafficRouting",
+                json!({ "rules": [{ "target_tag": "gray", "headers": { "Bad Header": { "match": "exact", "value": "x" } } }] }),
+            ),
+            (
+                "AdaptiveConcurrency",
+                json!({ "sample_window_requests": 0 }),
+            ),
+            (
+                "AdaptiveConcurrency",
+                json!({ "initial_concurrency": 2000, "max_concurrency": 1000 }),
+            ),
+            ("Compression", json!({ "level": 7 })),
+            (
+                "TrafficMirror",
+                json!({ "target": "http://shadow:8080", "timeout_secs": 0 }),
+            ),
+        ];
+        for (plugin, args) in cases {
+            assert!(
+                validate_plugin_config(plugin, Some(&args)).is_err(),
+                "插件 [{plugin}] 非法参数 [{args}] 必须在 schema 校验阶段拒绝"
+            );
+        }
+    }
+}
