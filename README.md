@@ -78,7 +78,7 @@
 ```bash
 # 按目标架构选择 amd64 或 arm64
 ARCH=amd64
-TAG=v1.2.1
+TAG=v1.3.0
 
 curl -fSLO "https://github.com/mangerle/galax/releases/download/${TAG}/galax-${TAG}-linux-${ARCH}.tar.gz"
 curl -fSLO "https://github.com/mangerle/galax/releases/download/${TAG}/SHA256SUMS.txt"
