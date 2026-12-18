@@ -15,7 +15,7 @@ use galax_mcp::McpGatewaySnapshot;
 use galax_model::{RuntimeConfig, TimeoutConfig};
 use galax_plugin::{PluginBuildContext, ServiceEndpointResolver};
 
-use coordinator::ControlPlaneCoordinator;
+use coordinator::{ControlPlaneCoordinator, LockedCommitOutcome};
 
 use crate::proxy::timeout::GlobalTimeouts;
 use crate::resources::GatewayResources;
@@ -230,24 +230,41 @@ impl Gateway {
     /// # Errors
     /// 策略补丁编译任务异常退出时保留旧超时基线与旧状态。
     pub(crate) async fn update_global_timeouts(&self, tc: &TimeoutConfig) -> Result<()> {
-        let _guard = self.control.lock_state().await;
         let new_global = GlobalTimeouts::from_config(tc);
-        let current = self.engine.state.load_full();
-        let current_for_derive = current.clone();
-        let rebuild_result = tokio::task::spawn_blocking(move || {
-            builder::build_timeout_update_patch(&current, new_global)
-        })
-        .await;
-        let patch = match rebuild_result {
-            Ok(patch) => patch,
-            Err(error) => {
-                return Err(anyhow::anyhow!("全局超时策略编译任务 join 失败: {error}"));
+        // 策略编译在状态锁外执行，提交时通过乐观基础代际校验 + 冲突重试，
+        // 避免大路由表编译期间长期阻塞配置提交与发现路由更新。
+        for attempt in 0..3 {
+            let current = self.engine.state.load_full();
+            let compile_base = Arc::clone(&current);
+            let compile_global = new_global.clone();
+            let patch = tokio::task::spawn_blocking(move || {
+                builder::build_timeout_update_patch(&compile_base, compile_global)
+            })
+            .await
+            .map_err(|error| anyhow::anyhow!("全局超时策略编译任务 join 失败: {error}"))?;
+            let outcome = self
+                .control
+                .commit_if_base_current(&self.engine.state, &current, |base| {
+                    self.engine.state.store(Arc::new(base.derive(patch)));
+                    LockedCommitOutcome::Committed(())
+                })
+                .await;
+            match outcome {
+                LockedCommitOutcome::Committed(()) => return Ok(()),
+                LockedCommitOutcome::Conflict => {
+                    log::debug!(
+                        "全局超时策略提交期间代际已更新，重新编译并提交 [attempt={}]",
+                        attempt + 1
+                    );
+                }
+                LockedCommitOutcome::Stale => {
+                    return Err(anyhow::anyhow!("全局超时策略提交被判定为陈旧事件"));
+                }
             }
-        };
-        self.engine
-            .state
-            .store(Arc::new(current_for_derive.derive(patch)));
-        Ok(())
+        }
+        Err(anyhow::anyhow!(
+            "全局超时策略提交连续遇到并发代际更新，请稍后重试"
+        ))
     }
 
     /// 是否存在等待下一次配置事件驱动重试的脏维度。
