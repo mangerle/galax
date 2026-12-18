@@ -355,4 +355,29 @@ mod tests {
         site.headers = headers;
         assert!(validate_static_sites(&[site]).is_ok());
     }
+
+    #[test]
+    fn reserved_headers_match_frontend_form_contract() {
+        use std::collections::HashSet;
+
+        // 前端表单保留头清单需与后端权威清单保持一致，防止任一侧新增头名后静默漂移。
+        const FRONTEND_FORM: &str = include_str!(
+            "../../../../../apps/galax-console/frontend/src/views/static-site/components/staticSiteForm.ts"
+        );
+        let start = FRONTEND_FORM
+            .find("export const RESERVED_STATIC_RESPONSE_HEADERS")
+            .expect("前端应导出保留响应头清单");
+        let block = &FRONTEND_FORM[start..];
+        let block = &block[..block.find("]);").expect("前端清单应以 Set 结束")];
+        let frontend: HashSet<&str> = block
+            .split('\'')
+            .enumerate()
+            .filter_map(|(index, part)| (index % 2 == 1).then_some(part))
+            .collect();
+        let backend: HashSet<&str> = RESERVED_STATIC_RESPONSE_HEADERS.iter().copied().collect();
+        assert_eq!(
+            frontend, backend,
+            "前后端静态保留响应头清单必须一致，避免前端放行后端拒绝或反之"
+        );
+    }
 }
