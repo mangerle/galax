@@ -90,7 +90,7 @@ const formState = reactive<{
   rules: [...DEFAULT_RULES],
   mode: 'Block',
   reject_status: 403,
-  inspect_body: false,
+  inspect_body: true,
   body_limit: 65536,
 });
 
@@ -104,7 +104,7 @@ const { syncFormToYaml } = usePluginYamlForm(
       formState.rules = Array.isArray(obj.rules) ? obj.rules.map(String) : [...DEFAULT_RULES];
       formState.mode = typeof obj.mode === 'string' && obj.mode ? obj.mode : 'Block';
       formState.reject_status = Number(obj.reject_status ?? 403);
-      formState.inspect_body = obj.inspect_body === true;
+      formState.inspect_body = obj.inspect_body !== false;
       formState.body_limit = Number(obj.body_limit ?? 65536);
     },
     toObject: () => ({

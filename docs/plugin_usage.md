@@ -684,7 +684,7 @@ AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n" + Path + "\n" + Q
 | `rules` | Array<String> | 否 | 全部规则 | 启用的规则集,取值为 `SqlInjection`、`Xss`、`PathTraversal`、`CommandInjection`、`ProtocolViolation`(大小写敏感)。 |
 | `mode` | String | 否 | `Block` | 检测模式:`Block`(拦截)或 `Detect`(仅告警放行)。 |
 | `reject_status` | u16 | 否 | `403` | 拦截时的 HTTP 响应状态码(200..=599)。 |
-| `inspect_body` | Boolean | 否 | `false` | 是否开启请求体扫描(需缓冲 Body)。 |
+| `inspect_body` | Boolean | 否 | `true` | 是否开启请求体扫描(需缓冲 Body);默认开启，且不会因客户端声明的 `Content-Type`(如 multipart、octet-stream、图片/音视频)跳过扫描。 |
 | `body_limit` | usize | 否 | `65536` | 请求体扫描上限(字节,必须大于 0),超出部分不缓冲。 |
 
 **配置示例**:

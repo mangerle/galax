@@ -83,8 +83,8 @@ pub struct WafLiteConfig {
     /// 拦截时的 HTTP 状态码，默认 403
     #[serde(default = "default_403")]
     pub reject_status: u16,
-    /// 是否检查请求体，默认 false（仅检查 URL + Headers）
-    #[serde(default)]
+    /// 是否检查请求体，默认 true（请求体是常见攻击面，默认仅检查 URL + Headers 会留下绕过空间）
+    #[serde(default = "crate::default_true")]
     pub inspect_body: bool,
     /// 请求体检查的最大大小（字节），默认 64KB
     #[serde(default = "default_64kb")]

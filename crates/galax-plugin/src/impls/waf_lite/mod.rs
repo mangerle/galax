@@ -265,31 +265,19 @@ impl GatewayPlugin for WafLitePlugin {
             }
 
             // 4. 请求体检查初始化
+            // Content-Type 完全由客户端控制，不得据此跳过请求体扫描：无论声明为
+            // multipart、octet-stream 还是图片/音视频，均按实际字节内容执行 WAF 检查，
+            // 具体缓冲上限由 body_limit 与全局 BodyMemoryBudget 统一约束。
             if self.inspect_body {
                 let content_type = req_header
                     .headers
                     .get(http::header::CONTENT_TYPE)
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or_default();
-
-                // 二进制与文件上传跳过请求体扫描 (问题 14)，零堆分配 ASCII 忽略大小写匹配
-                let starts_ci = |prefix: &str| {
-                    content_type.len() >= prefix.len()
-                        && content_type.as_bytes()[..prefix.len()]
-                            .eq_ignore_ascii_case(prefix.as_bytes())
-                };
-                let is_binary = starts_ci("multipart/")
-                    || starts_ci("application/octet-stream")
-                    || starts_ci("image/")
-                    || starts_ci("audio/")
-                    || starts_ci("video/");
-
-                if !is_binary {
-                    if let Some(hint) = crate::parse_content_length(&req_header.headers) {
-                        ctx.hint_request_body_capacity(hint);
-                    }
-                    ctx.set_state(WafBodyState(select_body_decode_mode(content_type)));
+                if let Some(hint) = crate::parse_content_length(&req_header.headers) {
+                    ctx.hint_request_body_capacity(hint);
                 }
+                ctx.set_state(WafBodyState(select_body_decode_mode(content_type)));
             }
 
             Ok(PluginAction::Continue)

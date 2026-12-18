@@ -21,6 +21,57 @@ fn test_waf_lite_config_deserialization() {
 }
 
 #[test]
+fn test_waf_lite_default_inspects_body() {
+    let config: WafLiteConfig = serde_json::from_value(serde_json::json!({})).unwrap();
+    assert!(
+        config.inspect_body,
+        "WafLite 默认应启用请求体扫描，避免默认配置遗漏请求体攻击面"
+    );
+}
+
+#[tokio::test]
+async fn test_waf_lite_scans_body_regardless_of_client_content_type() {
+    use crate::traits::GatewayPlugin;
+
+    for content_type in [
+        "application/octet-stream",
+        "multipart/form-data; boundary=abc",
+        "image/png",
+    ] {
+        let plugin = WafLitePlugin::new(WafLiteConfig {
+            rules: vec![WafRule::SqlInjection],
+            mode: WafMode::Block,
+            reject_status: 403,
+            inspect_body: true,
+            body_limit: 4096,
+        })
+        .unwrap();
+        let raw = format!(
+            "POST /upload HTTP/1.1\r\nHost: example.com\r\nContent-Type: {content_type}\r\nContent-Length: 25\r\n\r\n"
+        );
+        let mut session = crate::impls::test_support::mock_session(raw.as_bytes()).await;
+        let mut ctx = PluginCtx::with_active_slot(0);
+        let action = plugin
+            .request_filter(&mut session, &mut ctx)
+            .resolve()
+            .await
+            .expect("请求头阶段不应异常");
+        assert_eq!(action, PluginAction::Continue);
+
+        let mut body = Some(Bytes::from_static(b"id=1' OR 1=1 -- payload"));
+        let action = plugin
+            .request_body_filter(&mut session, &mut body, true, &mut ctx)
+            .resolve()
+            .await
+            .expect("请求体阶段不应异常");
+        assert!(
+            matches!(action, PluginAction::ShortCircuit { status: 403, .. }),
+            "伪造 Content-Type [{content_type}] 不得绕过 WAF 请求体扫描"
+        );
+    }
+}
+
+#[test]
 fn test_waf_lite_detect_sqli() {
     let config = WafLiteConfig {
         rules: vec![WafRule::SqlInjection],
