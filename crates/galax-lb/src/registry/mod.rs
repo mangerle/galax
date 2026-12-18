@@ -319,12 +319,15 @@ impl LoadBalancerRegistry {
             return 0;
         }
         let mut removed = Vec::new();
+        let mut aborted_tasks = Vec::new();
         for key in stale_keys {
             if !active_services.contains(&key)
                 && let Some((_, cell)) = self.inner.cells.remove(&key)
             {
-                if let Some(Ok((_, handle))) = cell.get() {
-                    handle.abort();
+                if let Some(Ok((_, handle))) = cell.get()
+                    && let Some(join_handle) = handle.take_aborted()
+                {
+                    aborted_tasks.push(join_handle);
                 }
                 removed.push(key);
             }
@@ -338,6 +341,11 @@ impl LoadBalancerRegistry {
                 let mut tasks = self.maintenance_tasks.lock();
                 while tasks.try_join_next().is_some() {}
                 tasks.spawn(async move {
+                    // 先等待 watch 任务真正退出（释放其持有的发现快照接收端），再退订发现源；
+                    // 否则 abort 尚未被调度时 receiver_count 仍大于 0，unwatch 会被跳过并遗留死通道。
+                    for join_handle in aborted_tasks {
+                        let _ = join_handle.await;
+                    }
                     for svc in removed {
                         if let Err(e) = dc.unwatch_service(&svc).await {
                             log::warn!("服务 [{}] 订阅回收失败: {:?}", svc, e);

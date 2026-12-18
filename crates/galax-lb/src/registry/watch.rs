@@ -27,22 +27,36 @@ pub(super) type LoadBalancerCell =
 /// 将 `JoinHandle` 封装为 RAII 句柄后，无论 cell 被 GC 回收、初始化失败还是等待者被取消，
 /// 只要 cell 结果被释放就会终止对应任务，不依赖手工清理路径覆盖所有分支。
 pub(super) struct LbWatchTaskHandle {
-    handle: JoinHandle<()>,
+    handle: parking_lot::Mutex<Option<JoinHandle<()>>>,
 }
 
 impl LbWatchTaskHandle {
     pub(super) fn new(handle: JoinHandle<()>) -> Self {
-        Self { handle }
+        Self {
+            handle: parking_lot::Mutex::new(Some(handle)),
+        }
     }
 
     pub(super) fn abort(&self) {
-        self.handle.abort();
+        if let Some(handle) = self.handle.lock().as_ref() {
+            handle.abort();
+        }
+    }
+
+    /// 中止并取出任务句柄，供调用方等待其完全退出后再执行下游退订。
+    pub(super) fn take_aborted(&self) -> Option<JoinHandle<()>> {
+        let mut guard = self.handle.lock();
+        let handle = guard.take()?;
+        handle.abort();
+        Some(handle)
     }
 }
 
 impl Drop for LbWatchTaskHandle {
     fn drop(&mut self) {
-        self.handle.abort();
+        if let Some(handle) = self.handle.lock().take() {
+            handle.abort();
+        }
     }
 }
 
