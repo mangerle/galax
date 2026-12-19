@@ -351,7 +351,8 @@ pub(super) fn evaluate_auth_cache_policy(
     ctx: &PluginCtx,
     runtime: &ResponseCacheRuntime,
 ) -> AuthCachePolicy {
-    if ctx.has_custom_auth_credentials() || ctx.original_query().is_some() {
+    if crate::impls::has_custom_auth_credentials(ctx) || crate::impls::original_query(ctx).is_some()
+    {
         return AuthCachePolicy::NeverCache;
     }
     let has_authorization = request.headers.contains_key(http::header::AUTHORIZATION);

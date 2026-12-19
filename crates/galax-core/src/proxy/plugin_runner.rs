@@ -36,7 +36,7 @@ pub(crate) enum RequestPluginOutcome {
 pub(crate) async fn run_request_filters(
     session: &mut Session,
     pipeline: &CompiledPluginPipeline,
-    ctx: &mut PluginCtx,
+    ctx: &mut PluginCtx<'_>,
 ) -> RequestPluginOutcome {
     for (index, (slot, plugin)) in pipeline
         .phase_plugins(PluginPhase::RequestFilter)
@@ -90,7 +90,7 @@ pub(crate) async fn run_request_body_filters(
     body: &mut Option<Bytes>,
     end_of_stream: bool,
     pipeline: &CompiledPluginPipeline,
-    ctx: &mut PluginCtx,
+    ctx: &mut PluginCtx<'_>,
 ) -> RequestPluginOutcome {
     for (index, (slot, plugin)) in pipeline
         .phase_plugins(PluginPhase::RequestBodyFilter)
@@ -143,7 +143,7 @@ pub(crate) fn run_response_filters(
     session: &mut Session,
     upstream_response: &mut ResponseHeader,
     pipeline: &CompiledPluginPipeline,
-    ctx: &mut PluginCtx,
+    ctx: &mut PluginCtx<'_>,
 ) -> pingora::Result<()> {
     run_response_filter_slots(
         session,
@@ -158,7 +158,7 @@ pub(crate) fn run_local_response_filters(
     session: &mut Session,
     local_response: &mut ResponseHeader,
     pipeline: &CompiledPluginPipeline,
-    ctx: &mut PluginCtx,
+    ctx: &mut PluginCtx<'_>,
 ) -> pingora::Result<()> {
     run_response_filter_slots(
         session,
@@ -173,7 +173,7 @@ fn run_response_filter_slots<'a>(
     session: &mut Session,
     response_header: &mut ResponseHeader,
     plugins: impl Iterator<Item = (usize, &'a std::sync::Arc<dyn galax_plugin::GatewayPlugin>)>,
-    ctx: &mut PluginCtx,
+    ctx: &mut PluginCtx<'_>,
 ) -> pingora::Result<()> {
     for (slot, plugin) in plugins {
         ctx.set_active_slot(slot);
@@ -215,7 +215,7 @@ pub(crate) fn run_response_body_filters(
     body: &mut Option<Bytes>,
     end_of_stream: bool,
     pipeline: &CompiledPluginPipeline,
-    ctx: &mut PluginCtx,
+    ctx: &mut PluginCtx<'_>,
 ) -> Option<ResponseBodyFailure> {
     for (index, (slot, plugin)) in pipeline
         .phase_plugins(PluginPhase::ResponseBodyFilter)

@@ -1,4 +1,7 @@
-use super::body_pipeline::{SharedBodyChunkOutcome, drive_shared_body_chunk, run_with_offload};
+use super::body_pipeline::{
+    SharedBodyChunkOutcome, drive_shared_body_chunk, drive_shared_request_body,
+    hint_request_body_capacity, run_with_offload,
+};
 use crate::context::PluginCtx;
 use crate::runtime::{BodyBudgetCell, PluginBuildContext};
 use crate::traits::{
@@ -55,7 +58,7 @@ fn select_body_decode_mode(content_type: &str) -> DecodeMode {
     }
 }
 
-/// 暂存在 PluginCtx 中的 WAF 请求体状态与解码语义（仅 1 字节，按请求槽位隔离存储）
+/// 暂存在插件槽位状态中的 WAF 请求体状态与解码语义（仅 1 字节，按请求槽位隔离存储）
 #[derive(Clone, Copy)]
 pub(crate) struct WafBodyState(DecodeMode);
 
@@ -151,7 +154,8 @@ impl WafLitePlugin {
             return Ok(PluginAction::Continue);
         };
 
-        let full_bytes = match ctx.drive_shared_request_body(
+        let full_bytes = match drive_shared_request_body(
+            ctx,
             "WafLite",
             self.body_limit,
             self.body_budget.get(),
@@ -276,7 +280,7 @@ impl GatewayPlugin for WafLitePlugin {
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or_default();
                 if let Some(hint) = crate::parse_content_length(&req_header.headers) {
-                    ctx.hint_request_body_capacity(hint);
+                    hint_request_body_capacity(ctx, hint);
                 }
                 ctx.set_state(WafBodyState(select_body_decode_mode(content_type)));
             }

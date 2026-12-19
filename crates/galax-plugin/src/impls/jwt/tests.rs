@@ -1,4 +1,5 @@
 use super::*;
+use crate::context::{PluginState, RequestCoreView};
 
 fn parse_query_value(query: &str, name: &str) -> Option<String> {
     query_values(query, name, false)
@@ -216,7 +217,9 @@ async fn test_jwt_inject_non_ascii_claims() {
     );
     let mut session = crate::impls::test_support::mock_session(req_str.as_bytes()).await;
 
-    let mut ctx = PluginCtx::with_active_slot(0);
+    let mut ctx_state = PluginState::with_active_slot(0);
+
+    let mut ctx = PluginCtx::new(RequestCoreView::default(), &mut ctx_state);
 
     let act = plugin
         .request_filter(&mut session, &mut ctx)
@@ -269,7 +272,9 @@ async fn test_extract_token_caps_query_candidates_to_prevent_dos() {
         "候选令牌数应被严格截断为 MAX_TOKEN_CANDIDATES"
     );
 
-    let mut ctx = PluginCtx::with_active_slot(0);
+    let mut ctx_state = PluginState::with_active_slot(0);
+
+    let mut ctx = PluginCtx::new(RequestCoreView::default(), &mut ctx_state);
     let act = plugin
         .request_filter(&mut session, &mut ctx)
         .resolve()
@@ -320,7 +325,8 @@ async fn test_jwt_rejects_unknown_crit_header_and_type_confused_claims() {
         "GET /test HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {crit_token}\r\n\r\n"
     );
     let mut session = crate::impls::test_support::mock_session(req_crit.as_bytes()).await;
-    let mut ctx = PluginCtx::with_active_slot(0);
+    let mut ctx_state = PluginState::with_active_slot(0);
+    let mut ctx = PluginCtx::new(RequestCoreView::default(), &mut ctx_state);
     let act = plugin
         .request_filter(&mut session, &mut ctx)
         .resolve()
@@ -347,7 +353,8 @@ async fn test_jwt_rejects_unknown_crit_header_and_type_confused_claims() {
         "GET /test HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {confused_token}\r\n\r\n"
     );
     let mut session = crate::impls::test_support::mock_session(req_confused.as_bytes()).await;
-    let mut ctx = PluginCtx::with_active_slot(0);
+    let mut ctx_state = PluginState::with_active_slot(0);
+    let mut ctx = PluginCtx::new(RequestCoreView::default(), &mut ctx_state);
     let act = plugin
         .request_filter(&mut session, &mut ctx)
         .resolve()

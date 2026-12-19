@@ -1,9 +1,82 @@
-use crate::body_collector::BodyCollectStep;
-use crate::context::{PluginCtx, UpstreamInfo};
-use crate::runtime::BodyBudgetCell;
+use crate::body_collector::{BodyCollectStep, SharedRequestBody};
+use crate::context::PluginCtx;
+use crate::runtime::{BodyBudgetCell, BodyMemoryBudget};
 use crate::traits::{HookOutput, PluginAction};
 use bytes::Bytes;
 use pingora::proxy::Session;
+
+/// 请求级共享请求体管线状态（类型化扩展，消除框架对具体请求体插件的字段硬编码）。
+#[derive(Default)]
+pub(crate) struct SharedBodyPipelineState {
+    /// 来自请求头预检 `Content-Length` 的容量提示。
+    capacity_hint: usize,
+    /// 请求级共享完整请求体缓冲器。
+    shared_request_body: Option<SharedRequestBody>,
+    /// 已解析 JSON DOM 缓存及对应原始字节句柄。
+    cached_request_json: Option<(Bytes, serde_json::Value)>,
+}
+
+/// 记录请求体容量提示，供共享缓冲器按需一次性预分配。
+pub(crate) fn hint_request_body_capacity(ctx: &mut PluginCtx, hint: usize) {
+    let state = ctx.extension_or_insert_with(SharedBodyPipelineState::default);
+    if hint > state.capacity_hint {
+        state.capacity_hint = hint;
+    }
+}
+
+/// 驱动请求级共享完整 Body 收集器；跨插件复用同一份底层缓冲与全局内存配额。
+pub(crate) fn drive_shared_request_body(
+    ctx: &mut PluginCtx,
+    plugin_name: &str,
+    max_size: usize,
+    budget: BodyMemoryBudget,
+    body: &mut Option<Bytes>,
+    end_of_stream: bool,
+) -> BodyCollectStep {
+    let state = ctx.extension_or_insert_with(SharedBodyPipelineState::default);
+    let hint = state.capacity_hint;
+    let shared = state
+        .shared_request_body
+        .get_or_insert_with(|| SharedRequestBody::new(max_size, budget, hint));
+    shared.drive_or_reject(plugin_name, max_size, body, end_of_stream)
+}
+
+/// 缓存当前请求体对应的已解析 JSON DOM，供后续插件免重复反序列化复用。
+pub(crate) fn set_cached_request_json(ctx: &mut PluginCtx, raw: Bytes, value: serde_json::Value) {
+    let state = ctx.extension_or_insert_with(SharedBodyPipelineState::default);
+    state.cached_request_json = Some((raw, value));
+}
+
+/// 若缓存命中且原始字节切片未变化，则取出 JSON DOM 所有权。
+pub(crate) fn take_cached_request_json_if_matches(
+    ctx: &mut PluginCtx,
+    body: &Bytes,
+) -> Option<serde_json::Value> {
+    let state = ctx.extension_mut::<SharedBodyPipelineState>()?;
+    let (cached_bytes, _) = state.cached_request_json.as_ref()?;
+    if cached_bytes.as_ptr() == body.as_ptr() && cached_bytes.len() == body.len() {
+        state.cached_request_json.take().map(|(_, val)| val)
+    } else {
+        None
+    }
+}
+
+/// 标记发往上游前需要移除 `Content-Length`。
+pub(crate) fn mark_strip_upstream_content_length(ctx: &mut PluginCtx) {
+    ctx.upstream_header_directives_mut()
+        .mark_strip_content_length();
+}
+
+/// 标记发往上游前需要移除 `Content-Encoding`。
+pub(crate) fn mark_strip_upstream_content_encoding(ctx: &mut PluginCtx) {
+    ctx.upstream_header_directives_mut()
+        .mark_strip_content_encoding();
+}
+
+/// 当前请求是否已由解压插件登记剥离上游 `Content-Encoding`。
+pub(crate) fn strips_upstream_content_encoding(ctx: &PluginCtx) -> bool {
+    ctx.upstream_header_directives().strip_content_encoding()
+}
 
 /// JSON 请求体流式收集前置预检参数。
 pub(super) struct JsonBodyPreflightOptions {
@@ -20,7 +93,7 @@ pub(super) struct JsonBodyPreflightOptions {
 /// - 严禁按 HTTP 方法或客户端 `Content-Type` 跳过请求体插件：`DELETE` 等方法允许携带
 ///   请求体，伪造 `Content-Type: text/plain` 更不能成为绕过 Schema 校验/转换的手段，
 ///   是否真正有请求体由后续 `request_body_filter` 的实际数据块决定；
-/// - 仅在 `PluginCtx` 记录容量提示与 `strip_upstream_content_length` 延迟标记，严禁直接从
+/// - 仅通过请求级类型化扩展记录容量提示与上游头剥离指令，严禁直接从
 ///   下游 `session.req_header_mut()` 移除 `Content-Length`——否则 Pingora 会延迟初始化
 ///   `BodyReader(0)` 并以 `Sent data after end of body` 拒绝后续分块。
 pub(super) fn prepare_json_body_pipeline(
@@ -30,7 +103,7 @@ pub(super) fn prepare_json_body_pipeline(
 ) -> Result<bool, PluginAction> {
     let req_header = session.req_header();
     if opts.skip_non_identity_encoding
-        && !ctx.strip_upstream_content_encoding()
+        && !strips_upstream_content_encoding(ctx)
         && crate::is_non_identity_content_encoding(&req_header.headers)
     {
         return Ok(false);
@@ -47,10 +120,10 @@ pub(super) fn prepare_json_body_pipeline(
     }
 
     if let Some(hint) = content_length {
-        ctx.hint_request_body_capacity(hint);
+        hint_request_body_capacity(ctx, hint);
     }
     if opts.strip_content_length {
-        ctx.mark_strip_upstream_content_length();
+        mark_strip_upstream_content_length(ctx);
     }
 
     Ok(true)
@@ -73,7 +146,8 @@ pub(super) fn drive_shared_body_chunk(
     body: &mut Option<Bytes>,
     end_of_stream: bool,
 ) -> SharedBodyChunkOutcome {
-    match ctx.drive_shared_request_body(
+    match drive_shared_request_body(
+        ctx,
         plugin_name,
         max_body_size,
         budget.get(),
@@ -136,7 +210,7 @@ pub(super) fn run_sync_with_block_in_place<R>(
 
 #[cfg(test)]
 mod tests {
-    use crate::context::{PluginCtx, UpstreamInfo};
+    use crate::context::{PluginCtx, PluginState, RequestCoreView};
     use crate::impls::request_transform::{RequestTransformConfig, RequestTransformPlugin};
     use crate::impls::request_validator::{RequestValidatorConfig, RequestValidatorPlugin};
     use crate::impls::transform_ops::TransformOp;
@@ -186,7 +260,8 @@ mod tests {
         // 构造真实 POST JSON 请求头：验证不篡改下游 Content-Length，同时共享单份 BodyBufferCollector 与配额
         let raw_req = b"POST /api/users HTTP/1.1\r\nHost: example.com\r\nContent-Type: application/json\r\nContent-Length: 16\r\n\r\n";
         let mut session = crate::impls::test_support::mock_session(raw_req).await;
-        let mut pctx = PluginCtx::with_active_slot(0);
+        let mut pctx_state = PluginState::with_active_slot(0);
+        let mut pctx = PluginCtx::new(RequestCoreView::default(), &mut pctx_state);
 
         for (slot, plugin) in [
             &waf as &dyn GatewayPlugin,
@@ -212,7 +287,7 @@ mod tests {
                 .is_some(),
             "不得从下游 Session 删除 Content-Length，避免破坏 Pingora BodyReader"
         );
-        assert!(pctx.strip_upstream_content_length());
+        assert!(pctx.upstream_header_directives().strip_content_length());
 
         // 分块 1：由第一个插件（WafLite）收入共享缓冲器，后序插件见到占位空 Bytes 且零重复分配/扣费
         let mut body = Some(Bytes::from_static(b"{\"name\":"));

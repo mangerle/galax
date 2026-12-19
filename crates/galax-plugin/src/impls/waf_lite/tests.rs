@@ -1,4 +1,5 @@
 use super::*;
+use crate::context::{PluginState, RequestCoreView};
 
 #[test]
 fn test_waf_lite_config_deserialization() {
@@ -50,7 +51,8 @@ async fn test_waf_lite_scans_body_regardless_of_client_content_type() {
             "POST /upload HTTP/1.1\r\nHost: example.com\r\nContent-Type: {content_type}\r\nContent-Length: 25\r\n\r\n"
         );
         let mut session = crate::impls::test_support::mock_session(raw.as_bytes()).await;
-        let mut ctx = PluginCtx::with_active_slot(0);
+        let mut ctx_state = PluginState::with_active_slot(0);
+        let mut ctx = PluginCtx::new(RequestCoreView::default(), &mut ctx_state);
         let action = plugin
             .request_filter(&mut session, &mut ctx)
             .resolve()
@@ -202,7 +204,9 @@ fn test_waf_lite_body_chunk_buffering_and_blocking() {
     })
     .unwrap();
 
-    let mut ctx = PluginCtx::with_active_slot(0);
+    let mut ctx_state = PluginState::with_active_slot(0);
+
+    let mut ctx = PluginCtx::new(RequestCoreView::default(), &mut ctx_state);
     ctx.set_state(WafBodyState::default());
 
     // 构造两个分块的恶意请求：chunk1 = "user=admin' ", chunk2 = "OR 1=1 --"
@@ -232,7 +236,8 @@ fn test_waf_lite_body_chunk_buffering_and_blocking() {
     }
 
     // 测试正常分块请求完整放行
-    let mut ctx_safe = PluginCtx::with_active_slot(0);
+    let mut ctx_safe_state = PluginState::with_active_slot(0);
+    let mut ctx_safe = PluginCtx::new(RequestCoreView::default(), &mut ctx_safe_state);
     ctx_safe.set_state(WafBodyState::default());
 
     let mut safe_chunk1 = Some(Bytes::from_static(b"user=alice&"));
@@ -265,7 +270,8 @@ fn test_waf_lite_body_chunk_buffering_and_blocking() {
         body_limit: 10,
     })
     .unwrap();
-    let mut ctx_overflow = PluginCtx::with_active_slot(0);
+    let mut ctx_overflow_state = PluginState::with_active_slot(0);
+    let mut ctx_overflow = PluginCtx::new(RequestCoreView::default(), &mut ctx_overflow_state);
     ctx_overflow.set_state(WafBodyState::default());
     let mut big_chunk = Some(Bytes::from_static(b"123456789012345"));
     let act_overflow = small_waf

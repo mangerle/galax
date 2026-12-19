@@ -1,3 +1,7 @@
+use super::body_pipeline::{
+    hint_request_body_capacity, mark_strip_upstream_content_encoding,
+    mark_strip_upstream_content_length,
+};
 use crate::context::PluginCtx;
 use crate::runtime::{BodyBudgetCell, BodyMemoryBudget, BodyMemoryReservation, PluginBuildContext};
 use crate::traits::{
@@ -288,11 +292,11 @@ impl GatewayPlugin for RequestDecompressionPlugin {
                     "请求头 Content-Length 超出 RequestDecompression 解压体积上限",
                 )));
             }
-            ctx.hint_request_body_capacity(hint);
+            hint_request_body_capacity(ctx, hint);
         }
         // 延迟到 upstream_request_filter 移除上游头部，避免破坏 Pingora 下游 BodyReader 长度计算
-        ctx.mark_strip_upstream_content_encoding();
-        ctx.mark_strip_upstream_content_length();
+        mark_strip_upstream_content_encoding(ctx);
+        mark_strip_upstream_content_length(ctx);
 
         ctx.set_state(RequestDecompressState {
             algo,
@@ -377,6 +381,7 @@ crate::register_plugin!(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::{PluginState, RequestCoreView};
     use flate2::Compression as GzLevel;
     use flate2::write::GzEncoder;
     use std::io::Write;
@@ -430,7 +435,8 @@ mod tests {
         let plugin = RequestDecompressionPlugin::new(config).unwrap();
 
         let mut session = crate::impls::test_support::mock_empty_session();
-        let mut ctx = PluginCtx::with_active_slot(0);
+        let mut ctx_state = PluginState::with_active_slot(0);
+        let mut ctx = PluginCtx::new(RequestCoreView::default(), &mut ctx_state);
         ctx.set_state(RequestDecompressState {
             algo: DecompressAlgo::Gzip,
             decompressed_reservation: None,
@@ -472,7 +478,8 @@ mod tests {
 
         let mut session = crate::impls::test_support::mock_empty_session();
         {
-            let mut ctx = PluginCtx::with_active_slot(0);
+            let mut ctx_state = PluginState::with_active_slot(0);
+            let mut ctx = PluginCtx::new(RequestCoreView::default(), &mut ctx_state);
             ctx.set_state(RequestDecompressState {
                 algo: DecompressAlgo::Gzip,
                 decompressed_reservation: None,

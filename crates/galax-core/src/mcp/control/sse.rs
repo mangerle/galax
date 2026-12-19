@@ -8,6 +8,7 @@ use crate::proxy::metrics_labels::record_request_for_ctx;
 use crate::proxy::plugin_runner::run_local_response_filters;
 use bytes::Bytes;
 use galax_mcp::{SseEndpointMode, SseEvent};
+use galax_plugin::PluginCtx;
 use pingora::Result;
 use pingora::proxy::Session;
 use std::time::{Duration, Instant};
@@ -29,13 +30,23 @@ async fn write_sse_stream_handshake(
     header.insert_header("Connection", "keep-alive")?;
     header.insert_header("X-Accel-Buffering", "no")?;
     // 跨域头完全由路由挂载的 Cors 等本地响应插件决定，不再硬编码通配符 `*`
-    let ProxyCtx {
-        matched_entry,
-        plugin,
-        ..
-    } = ctx;
-    if let Some(matched) = matched_entry.as_ref() {
-        run_local_response_filters(session, &mut header, &matched.payload.plugins, plugin)?;
+    {
+        let ProxyCtx {
+            core,
+            plugin: plugin_state,
+            matched_entry,
+            ..
+        } = &mut *ctx;
+        if let Some(matched) = matched_entry.as_ref() {
+            let mut plugin_ctx =
+                PluginCtx::new(ProxyCtx::build_view(core, Some(matched)), plugin_state);
+            run_local_response_filters(
+                session,
+                &mut header,
+                &matched.payload.plugins,
+                &mut plugin_ctx,
+            )?;
+        }
     }
     session
         .write_response_header(Box::new(header), false)

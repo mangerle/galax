@@ -149,6 +149,7 @@ crate::register_plugin!(RequestIdPlugin, galax_plugin_schema::request_id::META);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::{PluginState, RequestCoreView};
 
     #[tokio::test]
     async fn test_request_id_generates_and_propagates_to_response() {
@@ -157,7 +158,8 @@ mod tests {
             b"GET /items HTTP/1.1\r\nHost: example.com\r\n\r\n",
         )
         .await;
-        let mut ctx = PluginCtx::with_active_slot(0);
+        let mut ctx_state = PluginState::with_active_slot(0);
+        let mut ctx = PluginCtx::new(RequestCoreView::default(), &mut ctx_state);
 
         let action = plugin
             .request_filter(&mut session, &mut ctx)
@@ -194,7 +196,8 @@ mod tests {
             b"GET /items HTTP/1.1\r\nHost: example.com\r\nX-Request-Id: client-trace-42\r\n\r\n",
         )
         .await;
-        let mut ctx = PluginCtx::with_active_slot(0);
+        let mut ctx_state = PluginState::with_active_slot(0);
+        let mut ctx = PluginCtx::new(RequestCoreView::default(), &mut ctx_state);
 
         plugin
             .request_filter(&mut session, &mut ctx)

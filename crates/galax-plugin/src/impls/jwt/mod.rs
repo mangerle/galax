@@ -134,7 +134,7 @@ impl GatewayPlugin for JwtPlugin {
                 || self.header_name != http::header::AUTHORIZATION
                 || self.query_name.is_some()
             {
-                ctx.mark_custom_auth_credentials();
+                super::mark_custom_auth_credentials(ctx);
             }
 
             // 2. 逐个候选解码:任一通过即放行(重复参数/多来源下首个失效不再误拒)。

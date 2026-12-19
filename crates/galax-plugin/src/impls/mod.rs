@@ -316,7 +316,36 @@ pub(super) fn strip_query_keys(query: &str, names: &[String]) -> Option<String> 
     }
 }
 
-/// 从 URI query 串中剥离敏感凭证参数并回写 `session`，同时在 `ctx.original_query` 中保留原始签名材料。
+/// 非标准认证凭据标记（跨插件共享扩展：认证插件写入，ResponseCache 读取并 Fail-Closed）。
+struct CustomAuthCredentialsMarker;
+
+/// 凭证剥离前的原始 query 快照（供签名类插件验签与缓存隔离读取）。
+struct OriginalQuerySnapshot(String);
+
+/// 标记当前请求携带非标准或已剥离的认证凭据（认证插件通用共享语义）。
+pub(crate) fn mark_custom_auth_credentials(ctx: &mut crate::context::PluginCtx) {
+    ctx.set_extension(CustomAuthCredentialsMarker);
+}
+
+/// 当前请求是否携带非标准或已剥离的认证凭据。
+pub(crate) fn has_custom_auth_credentials(ctx: &crate::context::PluginCtx) -> bool {
+    ctx.extension::<CustomAuthCredentialsMarker>().is_some()
+}
+
+/// 若尚未记录原始 query 串则写入（供凭证剥离插件在改写 URI 前快照）。
+fn ensure_original_query(ctx: &mut crate::context::PluginCtx, query: &str) {
+    if ctx.extension::<OriginalQuerySnapshot>().is_none() {
+        ctx.set_extension(OriginalQuerySnapshot(query.to_string()));
+    }
+}
+
+/// 返回凭证剥离前的原始 query 串。
+pub(crate) fn original_query<'a>(ctx: &'a crate::context::PluginCtx) -> Option<&'a str> {
+    ctx.extension::<OriginalQuerySnapshot>()
+        .map(|snapshot| snapshot.0.as_str())
+}
+
+/// 从 URI query 串中剥离敏感凭证参数并回写 `session`，同时保留原始签名材料快照。
 ///
 /// 收敛 `ApiKey` 与 `Jwt` 重复的 query 凭证剥离与原始 query 快照逻辑。
 pub(super) fn strip_query_credentials(
@@ -326,7 +355,7 @@ pub(super) fn strip_query_credentials(
 ) {
     let uri = session.req_header().uri.clone();
     if let Some(query) = uri.query() {
-        ctx.ensure_original_query(query);
+        ensure_original_query(ctx, query);
         if let Some(filtered) = strip_query_keys(query, names)
             && let Some(new_uri) = rebuild_uri_with_query(&uri, &filtered)
         {

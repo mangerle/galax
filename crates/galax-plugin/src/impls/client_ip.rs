@@ -81,6 +81,7 @@ fn direct_ip(session: &Session, ctx: &PluginCtx) -> Option<IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::{PluginState, RequestCoreView};
     use crate::impls::ip_restriction::parse_ip_pattern;
     use std::net::Ipv4Addr;
 
@@ -116,7 +117,8 @@ mod tests {
     async fn untrusted_direct_peer_cannot_spoof_forwarded_headers() {
         let raw = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Forwarded-For: 198.51.100.7\r\nX-Real-IP: 198.51.100.8\r\n\r\n";
         let session = crate::impls::test_support::mock_session(raw).await;
-        let ctx = PluginCtx::default();
+        let mut ctx_state = PluginState::default();
+        let ctx = PluginCtx::new(RequestCoreView::default(), &mut ctx_state);
         let trusted = patterns(&["10.0.0.0/8"]);
         // mock session 无直连地址:受信模式下缺少对端信息应回落 None,不得采信伪造头
         assert_eq!(resolve_client_ip(&session, &ctx, true, &trusted), None);
@@ -126,9 +128,14 @@ mod tests {
     async fn trusted_direct_peer_extracts_leftmost_untrusted_client() {
         let raw = b"GET / HTTP/1.1\r\nHost: example.com\r\nX-Forwarded-For: 203.0.113.9, 10.0.0.5\r\n\r\n";
         let session = crate::impls::test_support::mock_session(raw).await;
-        let mut ctx = PluginCtx::default();
-        // 模拟直连对端为受信代理 10.0.0.1
-        ctx.set_direct_client_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
+        let mut ctx_state = PluginState::default();
+        let direct = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+        let view = RequestCoreView {
+            direct_client_ip: Some(direct),
+            client_ip_addr: Some(direct),
+            ..Default::default()
+        };
+        let ctx = PluginCtx::new(view, &mut ctx_state);
         let trusted = patterns(&["10.0.0.0/8"]);
         assert_eq!(
             resolve_client_ip(&session, &ctx, true, &trusted),

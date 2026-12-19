@@ -1,4 +1,5 @@
 use super::*;
+use crate::context::{PluginState, RequestCoreView};
 
 fn make_instance(id: &str, ip: &str, tag_key: &str, tag_val: Option<&str>) -> Arc<ServiceInstance> {
     let mut metadata = HashMap::new();
@@ -76,7 +77,9 @@ async fn test_cascading_fallback_logic() {
     )
     .await;
 
-    let mut ctx = PluginCtx::with_active_slot(0);
+    let mut ctx_state = PluginState::with_active_slot(0);
+
+    let mut ctx = PluginCtx::new(RequestCoreView::default(), &mut ctx_state);
     let _ = plugin
         .request_filter(&mut session, &mut ctx)
         .resolve()
@@ -141,7 +144,9 @@ async fn test_rule_matching_and_baggage_injection() {
     )
     .await;
 
-    let mut ctx = PluginCtx::with_active_slot(0);
+    let mut ctx_state = PluginState::with_active_slot(0);
+
+    let mut ctx = PluginCtx::new(RequestCoreView::default(), &mut ctx_state);
     let _ = plugin
         .request_filter(&mut session, &mut ctx)
         .resolve()
@@ -194,7 +199,9 @@ async fn test_disable_auto_fallback_rejects_request() {
     )
     .await;
 
-    let mut ctx = PluginCtx::with_active_slot(0);
+    let mut ctx_state = PluginState::with_active_slot(0);
+
+    let mut ctx = PluginCtx::new(RequestCoreView::default(), &mut ctx_state);
     let _ = plugin
         .request_filter(&mut session, &mut ctx)
         .resolve()

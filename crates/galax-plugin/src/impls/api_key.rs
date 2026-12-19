@@ -154,7 +154,7 @@ impl GatewayPlugin for ApiKeyPlugin {
         HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
             let (client_id, source) = match self.authenticate(session) {
                 AuthResult::Success { client_id, source } => {
-                    ctx.mark_custom_auth_credentials();
+                    super::mark_custom_auth_credentials(ctx);
                     (client_id, source)
                 }
                 AuthResult::InvalidKey => {

@@ -6,7 +6,7 @@ pub mod timeout;
 pub use status::GrpcStatusCode;
 pub use timeout::parse_grpc_timeout;
 
-use crate::context::{GrpcStatusState, PluginCtx, RequestInfo, UpstreamInfo};
+use crate::context::{PluginCtx, RequestInfo};
 use crate::headers::{GRPC_MESSAGE, GRPC_STATUS, GRPC_TIMEOUT};
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
@@ -16,6 +16,29 @@ use pingora::proxy::Session;
 use std::sync::Arc;
 
 pub use galax_plugin_schema::grpc::*;
+
+/// gRPC 响应状态扩展状态（以请求级类型化扩展存放在插件私有状态中）。
+#[derive(Debug, Clone)]
+pub struct GrpcStatusState {
+    /// gRPC 状态码
+    status: u32,
+    /// gRPC 状态描述（可选）
+    message: Option<String>,
+}
+
+impl GrpcStatusState {
+    /// 返回 gRPC 状态码。
+    #[inline]
+    pub fn status(&self) -> u32 {
+        self.status
+    }
+
+    /// 返回 gRPC 状态描述。
+    #[inline]
+    pub fn message(&self) -> Option<&str> {
+        self.message.as_deref()
+    }
+}
 
 /// gRPC 治理与状态感知插件（GrpcGovernance）
 pub struct GrpcGovernancePlugin {
@@ -45,7 +68,7 @@ impl GrpcGovernancePlugin {
                 .get(&GRPC_MESSAGE)
                 .and_then(|v| v.to_str().ok())
                 .map(galax_model::url_util::percent_decode);
-            ctx.set_grpc_status(GrpcStatusState {
+            ctx.set_extension(GrpcStatusState {
                 status: code,
                 message,
             });
@@ -111,7 +134,7 @@ impl GatewayPlugin for GrpcGovernancePlugin {
             }
             if self.log_details && grpc_status != GrpcStatusCode::Ok {
                 let msg = ctx
-                    .grpc_status()
+                    .extension::<GrpcStatusState>()
                     .and_then(|s| s.message())
                     .unwrap_or_else(|| grpc_status.description_zh());
                 log::warn!(
@@ -128,7 +151,7 @@ impl GatewayPlugin for GrpcGovernancePlugin {
 
     fn logging(&self, _session: &mut Session, ctx: &mut PluginCtx) {
         if self.log_details
-            && let Some(grpc) = ctx.grpc_status()
+            && let Some(grpc) = ctx.extension::<GrpcStatusState>()
         {
             let grpc_status = GrpcStatusCode::from_u32(grpc.status());
             let msg = grpc

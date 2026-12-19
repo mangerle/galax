@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 
 use galax_model::{PluginDefinition, PrecompressedEncoding, StaticCacheRule};
-use galax_plugin::UpstreamInfo;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::super::stream::STATIC_CHUNK_SIZE;
@@ -34,7 +33,7 @@ async fn serves_static_file_and_head_with_metadata_headers() {
         "必须输出 Last-Modified"
     );
     assert_eq!(
-        ctx.plugin.upstream_status(),
+        ctx.upstream_status(),
         Some(200),
         "静态响应必须正常计入状态码指标"
     );

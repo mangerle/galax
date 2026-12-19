@@ -14,7 +14,7 @@
 use std::borrow::Cow;
 
 use bytes::Bytes;
-use galax_plugin::{PluginPhase, RequestInfo};
+use galax_plugin::{PluginCtx, PluginPhase};
 use pingora::proxy::Session;
 
 use super::plugin_runner::{
@@ -39,15 +39,23 @@ pub(crate) async fn run_request_body_stage(
         return Ok(());
     }
     let outcome = {
-        let Some(matched) = ctx.matched_entry.as_ref() else {
+        let ProxyCtx {
+            core,
+            plugin: plugin_state,
+            matched_entry,
+            ..
+        } = ctx;
+        let Some(matched) = matched_entry.as_ref() else {
             return Ok(());
         };
+        let mut plugin_ctx =
+            PluginCtx::new(ProxyCtx::build_view(core, Some(matched)), plugin_state);
         run_request_body_filters(
             session,
             body,
             end_of_stream,
             &matched.payload.plugins,
-            &mut ctx.plugin,
+            &mut plugin_ctx,
         )
         .await
     };
@@ -99,8 +107,8 @@ async fn respond_request_body_short_circuit(
     .await?;
     record_plugin_short_circuit(ctx, session, plugin_name, short_circuit.status);
     *body = None;
-    let _ = ctx.plugin.ensure_request_id();
-    let request_id = ctx.plugin.request_id_str();
+    let _ = ctx.ensure_request_id();
+    let request_id = ctx.request_id_str();
     let reason = ctx.short_circuit_reason().unwrap_or("未提供详情");
     log::warn!(
         "[{}] 插件 [{}] 在请求体阶段短路 (status={}),已终止请求转发 | 原因: {}",
@@ -131,10 +139,10 @@ async fn respond_request_body_failure(
         })
         .map(|plugin| plugin.name())
         .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
-    let _ = ctx.plugin.ensure_request_id();
+    let _ = ctx.ensure_request_id();
     log::error!(
         "[{}] 插件 [name={}] 执行 request_body_filter 异常: {:?}",
-        ctx.plugin.request_id_str(),
+        ctx.request_id_str(),
         plugin_name,
         error
     );

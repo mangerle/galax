@@ -1,4 +1,5 @@
-use galax_plugin::{PluginPhase, RequestInfo, UpstreamInfo};
+use galax_plugin::impls::grpc::GrpcStatusState;
+use galax_plugin::{PluginCtx, PluginPhase};
 use pingora::proxy::Session;
 
 use crate::ProxyCtx;
@@ -25,7 +26,7 @@ impl ProxyEngine {
 
     /// 回收活跃连接计数并记录请求次数与端到端耗时指标，返回已采集耗时供访问日志复用。
     fn record_logging_metrics(session: &Session, ctx: &mut ProxyCtx) -> Option<f64> {
-        if ctx.plugin.request_start().is_some() {
+        if ctx.request_start().is_some() {
             ctx.metrics.active_requests.dec();
         }
         if ctx.ws_active_counted() {
@@ -55,9 +56,9 @@ impl ProxyEngine {
 
         // 长连接(WS/SSE GET)不记 REQUEST_DURATION:连接时长语义不符,
         // 最坏 30 分钟全部落进上限 10s 直方图的 +Inf 桶,扭曲请求耗时统计。
-        if !ctx.plugin.is_websocket()
+        if !ctx.is_websocket()
             && !ctx.is_long_connection()
-            && let Some(start) = ctx.plugin.request_start()
+            && let Some(start) = ctx.request_start()
         {
             let elapsed = start.elapsed().as_secs_f64();
             metric_cache.observe_duration(&ctx.metrics, route, method, elapsed);
@@ -72,17 +73,27 @@ impl ProxyEngine {
         e: Option<&pingora::Error>,
         ctx: &mut ProxyCtx,
     ) {
-        if let Some(ref matched) = ctx.matched_entry {
-            for (slot, plugin) in matched.payload.plugins.phase_plugins(PluginPhase::Logging) {
-                ctx.plugin.set_active_slot(slot);
-                plugin.logging(session, &mut ctx.plugin);
+        {
+            let ProxyCtx {
+                core,
+                plugin: plugin_state,
+                matched_entry,
+                ..
+            } = &mut *ctx;
+            if let Some(matched) = matched_entry.as_ref() {
+                let mut plugin_ctx =
+                    PluginCtx::new(ProxyCtx::build_view(core, Some(matched)), plugin_state);
+                for (slot, plugin) in matched.payload.plugins.phase_plugins(PluginPhase::Logging) {
+                    plugin_ctx.set_active_slot(slot);
+                    plugin.logging(session, &mut plugin_ctx);
+                }
             }
         }
 
         if let Some(lb) = ctx.active_lb()
-            && let Some(inst) = ctx.plugin.target_instance()
+            && let Some(inst) = ctx.target_instance()
         {
-            let ok = e.is_none() && ctx.plugin.upstream_status().is_none_or(|s| s < 500);
+            let ok = e.is_none() && ctx.upstream_status().is_none_or(|s| s < 500);
             lb.record_passive_outcome(&inst.instance_id, ok);
         }
     }
@@ -102,30 +113,25 @@ impl ProxyEngine {
                 }
             }
         }
-        ctx.plugin.ensure_request_id();
-        let req_id = ctx.plugin.request_id_str();
+        ctx.ensure_request_id();
+        let req_id = ctx.request_id_str();
         let target_service = Self::resolve_target_service(ctx);
-        let target_peer = PeerDisplay(ctx.plugin.target_instance());
+        let target_peer = PeerDisplay(ctx.target_instance());
         let latency_ms = recorded_elapsed_secs
-            .or_else(|| {
-                ctx.plugin
-                    .request_start()
-                    .map(|s| s.elapsed().as_secs_f64())
-            })
+            .or_else(|| ctx.request_start().map(|s| s.elapsed().as_secs_f64()))
             .unwrap_or(0.0)
             * 1000.0;
         let upstream_latency_ms = ctx
-            .plugin
             .upstream_start()
             .map(|s| s.elapsed().as_secs_f64() * 1000.0);
         let final_status = ctx.final_status();
         let upstream_status = if ctx.is_gateway_local_response() {
             None
         } else {
-            ctx.plugin.upstream_status()
+            ctx.upstream_status()
         };
 
-        let client_ip = ctx.plugin.client_ip_display();
+        let client_ip = ctx.client_ip_display();
         let method = session.req_header().method.as_str();
         let raw_uri = session
             .req_header()
@@ -136,7 +142,7 @@ impl ProxyEngine {
         let uri = access_log_uri(raw_uri);
         let upstream_uri = uri.as_ref();
         let route_id = ctx.route_id();
-        let grpc_status_state = ctx.plugin.grpc_status();
+        let grpc_status_state = ctx.plugin.extension::<GrpcStatusState>();
         let grpc_status = grpc_status_state.map(|state| state.status());
         let grpc_message = grpc_status_state.and_then(|state| state.message());
 
@@ -211,7 +217,7 @@ impl ProxyEngine {
         const MAX_CONNECT_RETRIES: u8 = 2;
 
         if ctx.upstream_retry_count < MAX_CONNECT_RETRIES
-            && let Some(inst) = ctx.plugin.take_target_instance()
+            && let Some(inst) = ctx.take_target_instance()
         {
             if let Some(lb) = ctx.active_lb() {
                 lb.record_passive_outcome(&inst.instance_id, false);
@@ -221,7 +227,7 @@ impl ProxyEngine {
             let inst_id = inst.instance_id.clone();
             ctx.push_failed_instance(inst_id.clone());
             e.set_retry(true);
-            let req_id = ctx.plugin.ensure_request_id().to_string();
+            let req_id = ctx.ensure_request_id().to_string();
             log::warn!(
                 "[{}] 连接上游节点 {} (instance_id={}) 失败，触发自动重试 ({}/{}): {:?}",
                 req_id,
@@ -274,7 +280,7 @@ impl ProxyEngine {
         // 捕获「响应头是否已到达」:
         // - 若上游从未响应(responded=false)，记录上游错误指标并将 upstream_status 置为 502/503/504；
         // - 若响应头已成功到达(responded=true)，保留上游真实状态码(如 200)，避免因下游断开被错误覆写为 502。
-        let responded = ctx.plugin.upstream_status().is_some();
+        let responded = ctx.upstream_status().is_some();
 
         if !responded {
             let error_type = match status_code {
@@ -290,7 +296,7 @@ impl ProxyEngine {
                     &entry.payload.metrics
                 });
             metric_cache.record_upstream_error(&ctx.metrics, ctx.route_id(), error_type);
-            ctx.plugin.set_upstream_status(status_code);
+            ctx.set_upstream_status(status_code);
         }
 
         if let Err(error) = self
@@ -313,18 +319,25 @@ impl ProxyEngine {
         //   同一请求在熔断器滑动窗口占两条记录,失败率被系统性双倍计;
         // - 下游侧错误(客户端上传/下载中断):不是上游失败,计入会把
         //   攻击者/慢客户端的断开行为转化为对合法流量的连带熔断。
-        if !responded
-            && !matches!(e.esource(), pingora::ErrorSource::Downstream)
-            && let Some(ref matched) = ctx.matched_entry
-        {
-            for (slot, plugin) in matched
-                .payload
-                .plugins
-                .phase_plugins(PluginPhase::OnProxyError)
-            {
-                ctx.plugin.set_active_slot(slot);
-                if let Err(e) = plugin.on_proxy_error(&mut ctx.plugin) {
-                    log::warn!("插件 [{}] on_proxy_error 执行失败: {:?}", plugin.name(), e);
+        if !responded && !matches!(e.esource(), pingora::ErrorSource::Downstream) {
+            let ProxyCtx {
+                core,
+                plugin: plugin_state,
+                matched_entry,
+                ..
+            } = &mut *ctx;
+            if let Some(matched) = matched_entry.as_ref() {
+                let mut plugin_ctx =
+                    PluginCtx::new(ProxyCtx::build_view(core, Some(matched)), plugin_state);
+                for (slot, plugin) in matched
+                    .payload
+                    .plugins
+                    .phase_plugins(PluginPhase::OnProxyError)
+                {
+                    plugin_ctx.set_active_slot(slot);
+                    if let Err(e) = plugin.on_proxy_error(&mut plugin_ctx) {
+                        log::warn!("插件 [{}] on_proxy_error 执行失败: {:?}", plugin.name(), e);
+                    }
                 }
             }
         }

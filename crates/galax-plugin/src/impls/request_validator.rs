@@ -2,7 +2,7 @@ use super::validator_selective::SelectiveSchemaPlan;
 use crate::context::PluginCtx;
 use crate::impls::body_pipeline::{
     JsonBodyPreflightOptions, SharedBodyChunkOutcome, drive_shared_body_chunk,
-    prepare_json_body_pipeline,
+    prepare_json_body_pipeline, set_cached_request_json,
 };
 use crate::runtime::{BodyBudgetCell, PluginBuildContext};
 use crate::traits::{
@@ -21,7 +21,7 @@ pub use galax_plugin_schema::request_validator::*;
 /// 降低复杂 Schema 正则/嵌套约束同步占用 Pingora Tokio 事件循环工作线程的风险。
 const VALIDATE_OFFLOAD_THRESHOLD: usize = 4 * 1024;
 
-/// 暂存在 PluginCtx 中的请求体校验激活标记（零大小零堆分配）
+/// 暂存在插件槽位状态中的请求体校验激活标记（零大小零堆分配）
 pub(crate) struct ValidatorState;
 
 /// 详细校验错误详情条目
@@ -217,7 +217,7 @@ impl GatewayPlugin for RequestValidatorPlugin {
                 Err(action) => action,
                 Ok(parsed_dom) => {
                     if let Some(dom) = parsed_dom {
-                        ctx.set_cached_request_json(full_bytes.clone(), dom);
+                        set_cached_request_json(ctx, full_bytes.clone(), dom);
                     }
                     *body = Some(full_bytes);
                     PluginAction::Continue
@@ -246,7 +246,7 @@ impl GatewayPlugin for RequestValidatorPlugin {
                 Err(action) => action,
                 Ok(parsed_dom) => {
                     if let Some(dom) = parsed_dom {
-                        ctx.set_cached_request_json(full_bytes.clone(), dom);
+                        set_cached_request_json(ctx, full_bytes.clone(), dom);
                     }
                     // 校验通过：一次性注入完整的请求体发往上游后端
                     *body = Some(full_bytes);
@@ -275,6 +275,7 @@ crate::register_plugin!(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::{PluginState, RequestCoreView};
 
     #[test]
     fn test_request_validator_config_deserialization() {
@@ -354,7 +355,8 @@ mod tests {
         let plugin = RequestValidatorPlugin::new(config).unwrap();
 
         let mut session = crate::impls::test_support::mock_empty_session();
-        let mut ctx = PluginCtx::with_active_slot(0);
+        let mut ctx_state = PluginState::with_active_slot(0);
+        let mut ctx = PluginCtx::new(RequestCoreView::default(), &mut ctx_state);
         ctx.set_state(ValidatorState);
 
         // 块 1 (中间块): 必须被扣留，*body 置为空 Bytes 占位以维持 Pingora 流未结束语义
@@ -384,7 +386,8 @@ mod tests {
             "校验通过后必须一次性注入完整请求体"
         );
         // 共享 JSON DOM 缓存生效，后续转换插件可直接零重解析复用
-        let cached = ctx.take_cached_request_json_if_matches(&validated);
+        let cached =
+            crate::impls::body_pipeline::take_cached_request_json_if_matches(&mut ctx, &validated);
         assert_eq!(
             cached
                 .as_ref()
@@ -456,7 +459,8 @@ mod tests {
             ),
         ] {
             let mut session = crate::impls::test_support::mock_session(request.as_bytes()).await;
-            let mut ctx = PluginCtx::with_active_slot(0);
+            let mut ctx_state = PluginState::with_active_slot(0);
+            let mut ctx = PluginCtx::new(RequestCoreView::default(), &mut ctx_state);
             let action = plugin
                 .request_filter(&mut session, &mut ctx)
                 .resolve()

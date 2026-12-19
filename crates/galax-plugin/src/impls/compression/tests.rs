@@ -1,4 +1,5 @@
 use super::*;
+use crate::context::{PluginState, RequestCoreView};
 
 #[test]
 fn test_compression_config_deserialization() {
@@ -75,7 +76,9 @@ async fn test_compression_skips_head_request() {
         .unwrap();
     resp_header.insert_header("Content-Length", "100").unwrap();
 
-    let mut ctx = PluginCtx::with_active_slot(0);
+    let mut ctx_state = PluginState::with_active_slot(0);
+
+    let mut ctx = PluginCtx::new(RequestCoreView::default(), &mut ctx_state);
     plugin
         .response_filter(&mut session, &mut resp_header, &mut ctx)
         .unwrap();
@@ -117,7 +120,9 @@ async fn test_compression_skips_206_partial_content() {
         .insert_header("Content-Range", "bytes 0-499/10000")
         .unwrap();
 
-    let mut ctx = PluginCtx::with_active_slot(0);
+    let mut ctx_state = PluginState::with_active_slot(0);
+
+    let mut ctx = PluginCtx::new(RequestCoreView::default(), &mut ctx_state);
     plugin
         .response_filter(&mut session, &mut resp_header, &mut ctx)
         .unwrap();
@@ -205,7 +210,9 @@ async fn test_compression_actually_compresses_when_downstream_module_initialized
         .unwrap();
     resp_header.insert_header("ETag", "\"v1-strong\"").unwrap();
 
-    let mut ctx = PluginCtx::with_active_slot(0);
+    let mut ctx_state = PluginState::with_active_slot(0);
+
+    let mut ctx = PluginCtx::new(RequestCoreView::default(), &mut ctx_state);
     plugin
         .response_filter(&mut session, &mut resp_header, &mut ctx)
         .expect("response_filter 失败");
@@ -306,7 +313,9 @@ async fn test_small_gzip_multichunk_and_overflow_fallback_to_pool() {
         .insert_header("Content-Length", total_len.to_string())
         .unwrap();
 
-    let mut ctx = PluginCtx::with_active_slot(0);
+    let mut ctx_state = PluginState::with_active_slot(0);
+
+    let mut ctx = PluginCtx::new(RequestCoreView::default(), &mut ctx_state);
     plugin
         .response_filter(&mut session, &mut resp_header, &mut ctx)
         .expect("response_filter 失败");
@@ -334,7 +343,8 @@ async fn test_small_gzip_multichunk_and_overflow_fallback_to_pool() {
         .insert_header("Content-Type", "text/plain")
         .unwrap();
     fake_resp.insert_header("Content-Length", "128").unwrap();
-    let mut ctx2 = PluginCtx::with_active_slot(0);
+    let mut ctx2_state = PluginState::with_active_slot(0);
+    let mut ctx2 = PluginCtx::new(RequestCoreView::default(), &mut ctx2_state);
     plugin
         .response_filter(&mut session, &mut fake_resp, &mut ctx2)
         .expect("response_filter 失败");
@@ -399,7 +409,8 @@ async fn test_gzip_pool_streaming_multichunk_reuse_and_early_drop_raii() {
         resp_header
             .insert_header("Content-Type", "text/plain")
             .unwrap();
-        let mut ctx = PluginCtx::with_active_slot(0);
+        let mut ctx_state = PluginState::with_active_slot(0);
+        let mut ctx = PluginCtx::new(RequestCoreView::default(), &mut ctx_state);
         plugin
             .response_filter(&mut session, &mut resp_header, &mut ctx)
             .expect("response_filter 失败");
@@ -435,7 +446,8 @@ async fn test_gzip_pool_streaming_multichunk_reuse_and_early_drop_raii() {
         resp_header
             .insert_header("Content-Type", "text/plain")
             .unwrap();
-        let mut ctx = PluginCtx::with_active_slot(0);
+        let mut ctx_state = PluginState::with_active_slot(0);
+        let mut ctx = PluginCtx::new(RequestCoreView::default(), &mut ctx_state);
         plugin
             .response_filter(&mut session, &mut resp_header, &mut ctx)
             .expect("response_filter 失败");

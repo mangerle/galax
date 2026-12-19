@@ -1,5 +1,5 @@
 use super::*;
-use crate::context::PluginCtx;
+use crate::context::{PluginCtx, PluginState, RequestCoreView};
 use crate::traits::GatewayPlugin;
 use bytes::Bytes;
 use pingora::http::ResponseHeader;
@@ -251,7 +251,8 @@ async fn test_vary_header_fail_closed_and_multi_headers() {
     let plugin = ResponseCachePlugin::new(config).unwrap();
 
     // 1. 未配置的 Vary 维度 (如 Vary: Accept-Language) 触发 Fail-Closed 拒绝缓存
-    let mut ctx = PluginCtx::with_active_slot(0);
+    let mut ctx_state = PluginState::with_active_slot(0);
+    let mut ctx = PluginCtx::new(RequestCoreView::default(), &mut ctx_state);
     ctx.set_state(plugin.pending_state("k1".into(), false));
 
     let mut resp_uncovered = ResponseHeader::build(200, None).unwrap();
@@ -272,7 +273,8 @@ async fn test_vary_header_fail_closed_and_multi_headers() {
     );
 
     // 2. 已覆盖的 Vary 维度 (Vary: x-user) 与空值 (Vary: ) 允许缓存
-    let mut ctx2 = PluginCtx::with_active_slot(0);
+    let mut ctx2_state = PluginState::with_active_slot(0);
+    let mut ctx2 = PluginCtx::new(RequestCoreView::default(), &mut ctx2_state);
     ctx2.set_state(plugin.pending_state("k2".into(), false));
 
     let mut resp_covered = ResponseHeader::build(200, None).unwrap();
@@ -307,7 +309,9 @@ fn test_auth_cache_isolation_without_vary() {
     };
     let plugin = ResponseCachePlugin::new(config).unwrap();
 
-    let mut ctx = PluginCtx::with_active_slot(0);
+    let mut ctx_state = PluginState::with_active_slot(0);
+
+    let mut ctx = PluginCtx::new(RequestCoreView::default(), &mut ctx_state);
     ctx.set_state(plugin.pending_state("auth_key".into(), true));
 
     assert!(
@@ -431,7 +435,8 @@ fn test_auth_cache_policy_blocks_mismatched_and_custom_auth_credentials() {
     // 1. 携带 Cookie 但 vary_headers 仅含 Authorization -> 必须 NeverCache
     let mut cookie_req = RequestHeader::build("GET", b"/api/profile", None).unwrap();
     cookie_req.insert_header("Cookie", "sid=user-a").unwrap();
-    let ctx_plain = PluginCtx::default();
+    let mut ctx_plain_state = PluginState::default();
+    let ctx_plain = PluginCtx::new(RequestCoreView::default(), &mut ctx_plain_state);
     assert_eq!(
         evaluate_auth_cache_policy(&cookie_req, &ctx_plain, &only_auth_vary.runtime),
         AuthCachePolicy::NeverCache,
@@ -452,8 +457,9 @@ fn test_auth_cache_policy_blocks_mismatched_and_custom_auth_credentials() {
     );
 
     // 3. 携带非标准认证凭据（如 ApiKey / ApiSignature）即使有 Authorization in vary 也必须 NeverCache
-    let mut custom_ctx = PluginCtx::default();
-    custom_ctx.mark_custom_auth_credentials();
+    let mut custom_ctx_state = PluginState::default();
+    let mut custom_ctx = PluginCtx::new(RequestCoreView::default(), &mut custom_ctx_state);
+    crate::impls::mark_custom_auth_credentials(&mut custom_ctx);
     let mut auth_req = RequestHeader::build("GET", b"/api/profile", None).unwrap();
     auth_req.insert_header("Authorization", "Bearer a").unwrap();
     assert_eq!(

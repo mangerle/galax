@@ -248,9 +248,7 @@ impl ApiSignaturePlugin {
         let req_header = session.req_header();
         let req_uri = &req_header.uri;
         let sign_path = ctx.original_path().unwrap_or(req_uri.path());
-        let sign_query = ctx
-            .original_query()
-            .unwrap_or(req_uri.query().unwrap_or(""));
+        let sign_query = crate::impls::original_query(ctx).unwrap_or(req_uri.query().unwrap_or(""));
 
         mac.update(app_key.as_bytes());
         mac.update(b"\n");
@@ -319,7 +317,7 @@ impl ApiSignaturePlugin {
             );
         }
 
-        ctx.mark_custom_auth_credentials();
+        super::mark_custom_auth_credentials(ctx);
 
         if self.require_body_sha256 && body_sha256.is_none() {
             let method = req_header.method.as_str();
@@ -343,7 +341,7 @@ impl ApiSignaturePlugin {
 
         if body_sha256.is_some() {
             if let Some(hint) = crate::parse_content_length(headers) {
-                ctx.hint_request_body_capacity(hint);
+                super::body_pipeline::hint_request_body_capacity(ctx, hint);
             }
             ctx.set_state(BodyDigestState {
                 hasher: Sha256::new(),
@@ -428,7 +426,8 @@ impl GatewayPlugin for ApiSignaturePlugin {
             if let Some(b) = body.as_ref() {
                 state.hasher.update(b.as_ref());
             }
-            let collected = match ctx.drive_shared_request_body(
+            let collected = match super::body_pipeline::drive_shared_request_body(
+                ctx,
                 "ApiSignature",
                 self.body_buffer_limit,
                 self.body_budget.get(),

@@ -4,7 +4,6 @@
 
 use std::sync::Arc;
 
-use galax_plugin::{RequestInfo, UpstreamInfo};
 use galax_router::RouteEntry;
 pub mod control;
 pub mod data;
@@ -225,8 +224,8 @@ impl McpSessionHandler {
         end_of_stream: bool,
         ctx: &mut ProxyCtx,
     ) {
-        let status = ctx.plugin.upstream_status().unwrap_or(200);
-        let start = ctx.plugin.upstream_start().or(ctx.plugin.request_start());
+        let status = ctx.upstream_status().unwrap_or(200);
+        let start = ctx.upstream_start().or(ctx.request_start());
         let Some(state) = ctx.mcp_ctx_mut() else {
             return;
         };

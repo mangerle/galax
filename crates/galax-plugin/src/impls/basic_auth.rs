@@ -183,7 +183,7 @@ impl GatewayPlugin for BasicAuthPlugin {
 
             // 若配置了剥离 Authorization 头
             if self.hide_credentials {
-                ctx.mark_custom_auth_credentials();
+                super::mark_custom_auth_credentials(ctx);
                 // 必须走 pingora 的 remove_header wrapper:直接操作底层 http::HeaderMap
                 // 会绕过 header_name_map(CaseMap)同步,序列化上游请求时触发
                 // "header iter mismatch" 断言 panic(详见 e2e 回归)；循环清理防止多值头残留。

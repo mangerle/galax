@@ -1,4 +1,3 @@
-use galax_plugin::RequestInfo;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -8,7 +7,7 @@ use pingora::upstreams::peer::HttpPeer;
 
 use galax_lb::{CompiledBackendSet, LbNode, LbPolicy, ServiceLoadBalancer};
 use galax_model::{UpstreamProtocol, UpstreamTarget};
-use galax_plugin::{PeerCandidateSelection, PeerCandidates, PluginPhase};
+use galax_plugin::{PeerCandidateSelection, PeerCandidates, PluginCtx, PluginPhase};
 
 use super::ProxyCtx;
 
@@ -292,7 +291,7 @@ impl ProxyEngine {
         policy: LbPolicy,
     ) -> pingora::Result<(Arc<LbNode>, bool)> {
         let mut ip_buf = [0u8; 16];
-        let hash_key = ctx.plugin.client_ip_hash_bytes(&mut ip_buf);
+        let hash_key = ctx.client_ip_hash_bytes(&mut ip_buf);
         lb.select_primary_with_policy(policy, hash_key)
             .ok_or_else(|| pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE))
     }
@@ -310,7 +309,7 @@ impl ProxyEngine {
         }
 
         let mut ip_buf = [0u8; 16];
-        let hash_key = ctx.plugin.client_ip_hash_bytes(&mut ip_buf);
+        let hash_key = ctx.client_ip_hash_bytes(&mut ip_buf);
         let picked = match candidates.into_selection(compiled.nodes.len()) {
             PeerCandidateSelection::Bitmask(mask) => compiled.choose_by_bitmask(mask, hash_key),
             PeerCandidateSelection::Indices(indices) => {
@@ -340,15 +339,23 @@ impl ProxyEngine {
                 .map(|(index, node)| (index, node.instance.as_ref())),
         );
 
-        if let Some(matched) = ctx.matched_entry.as_ref() {
+        let ProxyCtx {
+            core,
+            plugin: plugin_state,
+            matched_entry,
+            ..
+        } = ctx;
+        if let Some(matched) = matched_entry.as_ref() {
+            let mut plugin_ctx =
+                PluginCtx::new(ProxyCtx::build_view(core, Some(matched)), plugin_state);
             for (slot, plugin) in matched
                 .payload
                 .plugins
                 .phase_plugins(PluginPhase::UpstreamPeerFilter)
             {
-                ctx.plugin.set_active_slot(slot);
+                plugin_ctx.set_active_slot(slot);
                 if let Err(plugin_error) =
-                    plugin.upstream_peer_filter(session, &mut candidates, &mut ctx.plugin)
+                    plugin.upstream_peer_filter(session, &mut candidates, &mut plugin_ctx)
                 {
                     if plugin
                         .error_policy(PluginPhase::UpstreamPeerFilter)

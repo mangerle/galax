@@ -3,13 +3,12 @@
 //! 统一收口控制面不可用（503）、非法 URI（400）、路由未命中（404）以及前置插件短路/Fail-Closed
 //! 错误响应的写回与 Prometheus 无锁槽位记账，避免请求主流程 `filter.rs` 膨胀。
 
-use galax_plugin::RequestInfo;
 use std::borrow::Cow;
 
 use log::{debug, error};
 use pingora::proxy::Session;
 
-use galax_plugin::{PluginPhase, ShortCircuitHeader};
+use galax_plugin::{PluginCtx, PluginPhase, ShortCircuitHeader};
 
 use super::plugin_runner::{RequestPluginShortCircuit, run_local_response_filters};
 use super::proxy_err;
@@ -50,13 +49,23 @@ pub(crate) async fn respond_decorated_short_circuit(
                 error,
             )
         })?;
-    let ProxyCtx {
-        matched_entry,
-        plugin,
-        ..
-    } = ctx;
-    if let Some(matched) = matched_entry.as_ref() {
-        run_local_response_filters(session, &mut header, &matched.payload.plugins, plugin)?;
+    {
+        let ProxyCtx {
+            core,
+            plugin: plugin_state,
+            matched_entry,
+            ..
+        } = &mut *ctx;
+        if let Some(matched) = matched_entry.as_ref() {
+            let mut plugin_ctx =
+                PluginCtx::new(ProxyCtx::build_view(core, Some(matched)), plugin_state);
+            run_local_response_filters(
+                session,
+                &mut header,
+                &matched.payload.plugins,
+                &mut plugin_ctx,
+            )?;
+        }
     }
     write_short_circuit_response_with_header(session, header, body)
         .await
@@ -174,8 +183,8 @@ impl ProxyEngine {
             .map(|plugin| plugin.name())
             .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
         if log::log_enabled!(log::Level::Debug) {
-            let _ = ctx.plugin.ensure_request_id();
-            let client_ip = ctx.plugin.client_ip_display();
+            let _ = ctx.ensure_request_id();
+            let client_ip = ctx.client_ip_display();
             let req_header = session.req_header();
             let method = req_header.method.as_str();
             let uri = req_header
@@ -183,7 +192,7 @@ impl ProxyEngine {
                 .path_and_query()
                 .map_or("", |path_and_query| path_and_query.as_str());
             let reason = short_circuit.reason.as_deref().unwrap_or("已触发短路拦截");
-            let request_id = ctx.plugin.request_id_str();
+            let request_id = ctx.request_id_str();
             let route_id = ctx.route_id();
             log::debug!(
                 "[{}] 前置插件 [{}] 拦截请求 [{} {}] | 命中路由:[{}] | 客户端IP:{} | 状态码:{} | 拦截原因: {}",
@@ -229,10 +238,10 @@ impl ProxyEngine {
             })
             .map(|plugin| plugin.name())
             .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
-        let _ = ctx.plugin.ensure_request_id();
+        let _ = ctx.ensure_request_id();
         error!(
             "[{}] 前置插件 [{}] 执行异常: {:?}",
-            ctx.plugin.request_id_str(),
+            ctx.request_id_str(),
             plugin_name,
             error
         );

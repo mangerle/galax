@@ -3,7 +3,7 @@ use super::transform_patch::{StreamingPatchPlan, apply_patch_or_dom};
 use crate::context::PluginCtx;
 use crate::impls::body_pipeline::{
     JsonBodyPreflightOptions, SharedBodyChunkOutcome, drive_shared_body_chunk,
-    prepare_json_body_pipeline,
+    prepare_json_body_pipeline, take_cached_request_json_if_matches,
 };
 use crate::runtime::{BodyBudgetCell, PluginBuildContext};
 use crate::traits::{
@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 pub use galax_plugin_schema::request_transform::*;
 
-/// 暂存在 PluginCtx 中的转换激活标记（零大小零堆分配）
+/// 暂存在插件槽位状态中的转换激活标记（零大小零堆分配）
 pub(crate) struct RequestTransformState;
 
 /// 异步卸载阈值：请求体超过 16KB 时移交 `spawn_blocking` 执行 JSON 解析与序列化
@@ -128,7 +128,7 @@ impl GatewayPlugin for RequestTransformPlugin {
             SharedBodyChunkOutcome::Ready(bytes) => bytes,
         };
 
-        let cached_dom = ctx.take_cached_request_json_if_matches(&full_bytes);
+        let cached_dom = take_cached_request_json_if_matches(ctx, &full_bytes);
         let orig_len = full_bytes.len();
         let offload = orig_len > BLOCKING_TRANSFORM_THRESHOLD;
         let ops = self.operations.clone();
@@ -180,6 +180,7 @@ crate::register_plugin!(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::context::{PluginState, RequestCoreView};
     use crate::impls::transform_ops::{TransformOp, apply_compiled_transforms};
 
     #[test]
@@ -223,7 +224,8 @@ mod tests {
         let plugin = RequestTransformPlugin::new(config).unwrap();
 
         let mut session = crate::impls::test_support::mock_empty_session();
-        let mut ctx = PluginCtx::with_active_slot(0);
+        let mut ctx_state = PluginState::with_active_slot(0);
+        let mut ctx = PluginCtx::new(RequestCoreView::default(), &mut ctx_state);
         ctx.set_state(RequestTransformState);
 
         // 块 1: 扣留为占位空 Bytes
@@ -258,7 +260,8 @@ mod tests {
             max_body_size: 10,
         })
         .unwrap();
-        let mut ctx_overflow = PluginCtx::with_active_slot(0);
+        let mut ctx_overflow_state = PluginState::with_active_slot(0);
+        let mut ctx_overflow = PluginCtx::new(RequestCoreView::default(), &mut ctx_overflow_state);
         ctx_overflow.set_state(RequestTransformState);
         let mut big = Some(Bytes::from_static(b"123456789012345"));
         let act_overflow = small_plugin

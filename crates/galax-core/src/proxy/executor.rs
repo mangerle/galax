@@ -7,7 +7,6 @@
 
 use std::time::Duration;
 
-use galax_plugin::UpstreamInfo;
 use http::header::{CONTENT_ENCODING, CONTENT_LENGTH, HOST};
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::proxy::Session;
@@ -19,6 +18,7 @@ use crate::ProxyCtx;
 use crate::engine::{ProxyEngine, RouteExecutor};
 use crate::error::{GatewayErrorResponse, respond_short_circuit};
 use crate::mcp::McpSessionHandler;
+use galax_plugin::PluginCtx;
 
 /// 上游代理失败时的错误信息载体（收敛多参列表）。
 pub(crate) struct ProxyErrorInfo<'a> {
@@ -30,7 +30,7 @@ pub(crate) struct ProxyErrorInfo<'a> {
 
 /// 注入 DNS 发现源的真实域名 Host 头。
 fn apply_dns_host_header(upstream_request: &mut RequestHeader, ctx: &ProxyCtx) {
-    if let Some(inst) = ctx.plugin.target_instance()
+    if let Some(inst) = ctx.target_instance()
         && let Some(domain) = inst.sni_host.as_deref()
     {
         let _ = upstream_request.insert_header(HOST, domain);
@@ -114,10 +114,11 @@ impl RouteExecutor {
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
         apply_dns_host_header(upstream_request, ctx);
-        if ctx.plugin.strip_upstream_content_length() {
+        let directives = ctx.plugin.upstream_header_directives();
+        if directives.strip_content_length() {
             let _ = upstream_request.remove_header(&CONTENT_LENGTH);
         }
-        if ctx.plugin.strip_upstream_content_encoding() {
+        if directives.strip_content_encoding() {
             let _ = upstream_request.remove_header(&CONTENT_ENCODING);
         }
         if matches!(self, Self::Mcp) {
@@ -138,12 +139,20 @@ impl RouteExecutor {
             Self::Mcp => McpSessionHandler::on_response_filter(ctx, upstream_response),
             Self::Static => {}
         }
-        if let Some(ref matched) = ctx.matched_entry {
+        let ProxyCtx {
+            core,
+            plugin: plugin_state,
+            matched_entry,
+            ..
+        } = ctx;
+        if let Some(matched) = matched_entry.as_ref() {
+            let mut plugin_ctx =
+                PluginCtx::new(ProxyCtx::build_view(core, Some(matched)), plugin_state);
             super::plugin_runner::run_response_filters(
                 session,
                 upstream_response,
                 &matched.payload.plugins,
-                &mut ctx.plugin,
+                &mut plugin_ctx,
             )?;
         }
         Ok(())

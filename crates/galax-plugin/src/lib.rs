@@ -25,7 +25,10 @@ pub use body_collector::{
     check_content_length_limit, is_json_content_type, is_json_media_type,
     is_non_identity_content_encoding, parse_content_length,
 };
-pub use context::{ClientIpDisplay, GrpcStatusState, PluginCtx, RequestInfo, UpstreamInfo};
+pub use context::{
+    ClientIpDisplay, PluginCtx, PluginState, RequestCoreView, RequestInfo,
+    UpstreamHeaderDirectives, UpstreamInfo,
+};
 pub use factory::{PluginRegistry, create_plugin, create_plugin_with_context, validate_plugin};
 pub use impls::ResponseCachePool;
 pub use meta::{PluginDescriptor, PluginMeta, all_plugin_metas};

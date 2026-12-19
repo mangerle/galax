@@ -3,7 +3,6 @@
 //! 负责请求入口埋点、路径规范化安全检查、单次代际快照路由匹配、内置 URI 前缀改写
 //! 以及插件链与下游/上游流式钩子编排；短路写回与指标记账已拆分至 [`super::short_circuit`]。
 
-use galax_plugin::UpstreamInfo;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -12,6 +11,7 @@ use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::proxy::Session;
 
 use galax_model::url_util::{contains_encoded_path_traversal, is_clean_path, normalize_path};
+use galax_plugin::PluginCtx;
 use galax_plugin::headers::{X_FORWARDED_FOR, X_REQUEST_ID, X_TRACE_ID};
 use galax_router::{Route, RouteEntry};
 use http::header::{HOST, HeaderName};
@@ -60,7 +60,7 @@ impl ProxyEngine {
         session: &mut Session,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
-        ctx.plugin.mark_request_start(Instant::now());
+        ctx.mark_request_start(Instant::now());
         ctx.metrics.active_requests.inc();
 
         // 1. 仅当请求头已携带跟踪 ID 时记录，否则延后至实际消费（日志/错误追踪）时惰性生成
@@ -71,7 +71,7 @@ impl ProxyEngine {
             .or_else(|| session.req_header().headers.get(&X_TRACE_ID))
             .and_then(|v| v.to_str().ok())
         {
-            ctx.plugin.set_request_id(req_id.to_string());
+            ctx.set_request_id(req_id.to_string());
         }
 
         // 2. 提取客户端真实 IP 地址（优先使用栈上 IpAddr，零堆分配，并缓存直连对端 IP 供插件复用）
@@ -80,7 +80,7 @@ impl ProxyEngine {
             .and_then(|addr| addr.as_inet())
             .map(|inet| inet.ip())
         {
-            ctx.plugin.set_direct_client_ip(ip);
+            ctx.set_direct_client_ip(ip);
         } else if let Some(raw_ip) = session
             .req_header()
             .headers
@@ -91,9 +91,9 @@ impl ProxyEngine {
             .filter(|s| !s.is_empty())
         {
             if let Ok(ip) = raw_ip.parse::<std::net::IpAddr>() {
-                ctx.plugin.set_client_ip_addr(ip);
+                ctx.set_client_ip_addr(ip);
             } else {
-                ctx.plugin.set_client_ip_raw(raw_ip.to_string());
+                ctx.set_client_ip_raw(raw_ip.to_string());
             }
         }
 
@@ -125,12 +125,6 @@ impl ProxyEngine {
         };
 
         let route = &entry.route;
-        ctx.plugin.set_websocket(route.target.is_ws());
-        ctx.plugin.set_route_id(Arc::clone(&entry.route.id));
-        if !entry.payload.plugins.is_empty() {
-            ctx.plugin
-                .set_plugin_names_header(entry.payload.plugins.plugin_names_header().clone());
-        }
         debug!(
             "请求已成功匹配到路由 [{}] (目标 URI: {})",
             route.id, route.uri
@@ -298,7 +292,7 @@ impl ProxyEngine {
     ) -> pingora::Result<()> {
         let raw_path = session.req_header().uri.path();
         if needs_original_path {
-            ctx.plugin.set_original_path(raw_path.to_string());
+            ctx.set_original_path(raw_path.to_string());
         }
         let Some(new_path) = rewrite_path(raw_path, route.strip_prefix, route.strip_index) else {
             return Ok(());
@@ -324,10 +318,18 @@ impl ProxyEngine {
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<bool> {
         let outcome = {
-            let Some(matched) = ctx.matched_entry.as_ref() else {
+            let ProxyCtx {
+                core,
+                plugin: plugin_state,
+                matched_entry,
+                ..
+            } = ctx;
+            let Some(matched) = matched_entry.as_ref() else {
                 return Ok(false);
             };
-            run_request_filters(session, &matched.payload.plugins, &mut ctx.plugin).await
+            let mut plugin_ctx =
+                PluginCtx::new(ProxyCtx::build_view(core, Some(matched)), plugin_state);
+            run_request_filters(session, &matched.payload.plugins, &mut plugin_ctx).await
         };
 
         match outcome {
@@ -349,8 +351,7 @@ impl ProxyEngine {
         upstream_response: &mut ResponseHeader,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
-        ctx.plugin
-            .set_upstream_status(upstream_response.status.as_u16());
+        ctx.set_upstream_status(upstream_response.status.as_u16());
         ctx.route_executor()
             .response_filter(session, upstream_response, ctx)
     }
@@ -366,7 +367,7 @@ impl ProxyEngine {
             .request_body_filter(session, body, end_of_stream, ctx)
             .await?;
         if end_of_stream {
-            ctx.plugin.mark_upstream_start(Instant::now());
+            ctx.mark_upstream_start(Instant::now());
         }
         Ok(())
     }
@@ -377,8 +378,8 @@ impl ProxyEngine {
         upstream_request: &mut RequestHeader,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
-        if ctx.plugin.upstream_start().is_none() {
-            ctx.plugin.mark_upstream_start(Instant::now());
+        if ctx.upstream_start().is_none() {
+            ctx.mark_upstream_start(Instant::now());
         }
         ctx.route_executor()
             .upstream_request_filter(session, upstream_request, ctx)

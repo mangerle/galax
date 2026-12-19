@@ -36,7 +36,6 @@ pub(crate) mod proxy_err {
     pub(crate) const STATIC_ROUTE_NO_UPSTREAM: &str = "StaticRouteNoUpstream";
 }
 
-use galax_plugin::RequestInfo;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -96,7 +95,7 @@ impl ProxyHttp for ProxyEngine {
         ctx.metrics.upstream_connections_counter(reused).inc();
         log::debug!(
             "[{}] 上游连接就绪: peer={}, reused={}",
-            ctx.plugin.request_id_str(),
+            ctx.request_id_str(),
             peer._address,
             reused
         );

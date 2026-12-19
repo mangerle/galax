@@ -38,6 +38,7 @@ futures = { workspace = true }
 mime_guess = { workspace = true }
 httpdate = { workspace = true }
 thiserror = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"

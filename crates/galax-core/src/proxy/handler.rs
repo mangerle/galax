@@ -17,7 +17,7 @@ use super::short_circuit::record_plugin_short_circuit;
 use crate::ProxyCtx;
 use crate::engine::{GatewayGeneration, ProxyEngine};
 use galax_model::{UpstreamProtocol, UpstreamTarget};
-use galax_plugin::{PluginPhase, RequestInfo, UpstreamInfo};
+use galax_plugin::{PluginCtx, PluginPhase};
 
 /// HTTP/WebSocket 路由协议执行器。
 pub(super) struct HttpExecutor;
@@ -143,10 +143,7 @@ impl HttpExecutor {
 
     /// 响应头阶段 HTTP 专属副作用：WebSocket 101 升级时计入活跃连接指标。
     pub(super) fn on_response_header(ctx: &mut ProxyCtx) {
-        if ctx.plugin.is_websocket()
-            && ctx.plugin.upstream_status() == Some(101)
-            && !ctx.ws_active_counted()
-        {
+        if ctx.is_websocket() && ctx.upstream_status() == Some(101) && !ctx.ws_active_counted() {
             ctx.metrics.ws_active_connections.inc();
             ctx.mark_ws_active_counted();
         }
@@ -170,15 +167,23 @@ impl HttpExecutor {
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<Option<Duration>> {
         let failure = {
-            let Some(matched) = ctx.matched_entry.as_ref() else {
+            let ProxyCtx {
+                core,
+                plugin: plugin_state,
+                matched_entry,
+                ..
+            } = &mut *ctx;
+            let Some(matched) = matched_entry.as_ref() else {
                 return Ok(None);
             };
+            let mut plugin_ctx =
+                PluginCtx::new(ProxyCtx::build_view(core, Some(matched)), plugin_state);
             super::plugin_runner::run_response_body_filters(
                 session,
                 body,
                 end_of_stream,
                 &matched.payload.plugins,
-                &mut ctx.plugin,
+                &mut plugin_ctx,
             )
         };
 
@@ -197,11 +202,11 @@ impl HttpExecutor {
             .map(|plugin| plugin.name())
             .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
         *body = None;
-        let status = ctx.plugin.upstream_status().unwrap_or(502);
+        let status = ctx.upstream_status().unwrap_or(502);
         ctx.mark_response_body_truncated(status, plugin_name, Some(failure.reason));
         record_plugin_short_circuit(ctx, session, plugin_name, status);
-        let _ = ctx.plugin.ensure_request_id();
-        let request_id = ctx.plugin.request_id_str();
+        let _ = ctx.ensure_request_id();
+        let request_id = ctx.request_id_str();
         let reason = ctx.short_circuit_reason().unwrap_or("未提供详情");
         log::warn!(
             "[{}] 插件 [{}] 在响应体阶段截断(status={}),已终止响应 | 原因: {}",

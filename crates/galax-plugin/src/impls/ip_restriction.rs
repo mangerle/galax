@@ -160,7 +160,7 @@ impl GatewayPlugin for IpRestrictionPlugin {
         HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
             // 共享实现(与 rate_limit 的 KeySpec::Ip 同口径,见 impls/client_ip.rs):
             // 仅显式开启信任时读取代理头(X-Forwarded-For 首个 IP / X-Real-IP),
-            // 否则优先复用 PluginCtx 缓存的 TCP 直连地址,客户端无法伪造绕过。
+            // 否则优先复用核心请求元数据缓存的 TCP 直连地址,客户端无法伪造绕过。
             let client_ip = match crate::impls::client_ip::resolve_client_ip(
                 session,
                 ctx,
@@ -282,7 +282,7 @@ mod tests {
 
     #[tokio::test]
     async fn deny_list_only_blocks_matching_and_allows_others() {
-        use crate::context::PluginCtx;
+        use crate::context::{PluginCtx, PluginState, RequestCoreView};
         use crate::traits::GatewayPlugin;
         use std::net::Ipv4Addr;
 
@@ -298,8 +298,14 @@ mod tests {
             b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
         )
         .await;
-        let mut blocked_ctx = PluginCtx::with_active_slot(0);
-        blocked_ctx.set_direct_client_ip(IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)));
+        let mut blocked_ctx_state = PluginState::with_active_slot(0);
+        let blocked_ip = IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3));
+        let blocked_view = RequestCoreView {
+            direct_client_ip: Some(blocked_ip),
+            client_ip_addr: Some(blocked_ip),
+            ..Default::default()
+        };
+        let mut blocked_ctx = PluginCtx::new(blocked_view, &mut blocked_ctx_state);
         let blocked = plugin
             .request_filter(&mut blocked_session, &mut blocked_ctx)
             .resolve()
@@ -314,8 +320,14 @@ mod tests {
             b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n",
         )
         .await;
-        let mut allowed_ctx = PluginCtx::with_active_slot(0);
-        allowed_ctx.set_direct_client_ip(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)));
+        let mut allowed_ctx_state = PluginState::with_active_slot(0);
+        let allowed_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
+        let allowed_view = RequestCoreView {
+            direct_client_ip: Some(allowed_ip),
+            client_ip_addr: Some(allowed_ip),
+            ..Default::default()
+        };
+        let mut allowed_ctx = PluginCtx::new(allowed_view, &mut allowed_ctx_state);
         let allowed = plugin
             .request_filter(&mut allowed_session, &mut allowed_ctx)
             .resolve()

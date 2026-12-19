@@ -1,4 +1,5 @@
 use super::*;
+use crate::context::{PluginState, RequestCoreView};
 
 #[test]
 fn test_config_key_defaults_to_none_when_omitted() {
@@ -193,7 +194,9 @@ async fn test_long_header_key_deterministic_hash() {
             format!("GET /api HTTP/1.1\r\nHost: localhost\r\nx-long-key: {long_val}\r\n\r\n");
         let mut session = crate::impls::test_support::mock_session(req_bytes.as_bytes()).await;
 
-        let mut ctx = PluginCtx::with_active_slot(0);
+        let mut ctx_state = PluginState::with_active_slot(0);
+
+        let mut ctx = PluginCtx::new(RequestCoreView::default(), &mut ctx_state);
         let action = plugin
             .request_filter(&mut session, &mut ctx)
             .resolve()
@@ -232,7 +235,8 @@ async fn test_new_config_generation_does_not_mutate_old_instance() {
             let req_bytes =
                 format!("GET /api HTTP/1.1\r\nHost: localhost\r\nx-user: {user}\r\n\r\n");
             let mut session = crate::impls::test_support::mock_session(req_bytes.as_bytes()).await;
-            let mut ctx = PluginCtx::with_active_slot(0);
+            let mut ctx_state = PluginState::with_active_slot(0);
+            let mut ctx = PluginCtx::new(RequestCoreView::default(), &mut ctx_state);
             plugin
                 .request_filter(&mut session, &mut ctx)
                 .resolve()

@@ -1,4 +1,5 @@
 use super::*;
+use crate::context::{PluginState, RequestCoreView};
 use crate::impls::transform_ops::TransformOp;
 
 #[test]
@@ -42,7 +43,8 @@ fn test_response_transform_fail_closed_on_invalid_json() {
     let plugin = ResponseTransformPlugin::new(config).unwrap();
 
     let mut session = crate::impls::test_support::mock_empty_session();
-    let mut ctx = PluginCtx::with_active_slot(0);
+    let mut ctx_state = PluginState::with_active_slot(0);
+    let mut ctx = PluginCtx::new(RequestCoreView::default(), &mut ctx_state);
     ctx.set_state(ResponseTransformState {
         collector: BodyBufferCollector::new(1024),
     });
@@ -74,7 +76,8 @@ fn test_response_transform_streaming_and_exceeded() {
     let plugin = ResponseTransformPlugin::new(config).unwrap();
 
     let mut session = crate::impls::test_support::mock_empty_session();
-    let mut ctx = PluginCtx::with_active_slot(0);
+    let mut ctx_state = PluginState::with_active_slot(0);
+    let mut ctx = PluginCtx::new(RequestCoreView::default(), &mut ctx_state);
     ctx.set_state(ResponseTransformState {
         collector: BodyBufferCollector::new(30),
     });
@@ -99,7 +102,8 @@ fn test_response_transform_streaming_and_exceeded() {
     assert_eq!(parsed["ok"], true);
 
     // 超限截断测试
-    let mut ctx_overflow = PluginCtx::with_active_slot(0);
+    let mut ctx_overflow_state = PluginState::with_active_slot(0);
+    let mut ctx_overflow = PluginCtx::new(RequestCoreView::default(), &mut ctx_overflow_state);
     ctx_overflow.set_state(ResponseTransformState {
         collector: BodyBufferCollector::new(10),
     });
@@ -136,7 +140,9 @@ async fn test_response_transform_passthrough_skips_oversized_content_length() {
         .unwrap();
     resp_pt.insert_header("Content-Length", "1024").unwrap();
 
-    let mut ctx_pt = PluginCtx::with_active_slot(0);
+    let mut ctx_pt_state = PluginState::with_active_slot(0);
+
+    let mut ctx_pt = PluginCtx::new(RequestCoreView::default(), &mut ctx_pt_state);
     pt_plugin
         .response_filter(&mut session, &mut resp_pt, &mut ctx_pt)
         .unwrap();
@@ -168,7 +174,9 @@ async fn test_response_transform_passthrough_skips_oversized_content_length() {
         .unwrap();
     resp_blk.insert_header("Content-Length", "1024").unwrap();
 
-    let mut ctx_blk = PluginCtx::with_active_slot(0);
+    let mut ctx_blk_state = PluginState::with_active_slot(0);
+
+    let mut ctx_blk = PluginCtx::new(RequestCoreView::default(), &mut ctx_blk_state);
     blk_plugin
         .response_filter(&mut session, &mut resp_blk, &mut ctx_blk)
         .unwrap();
@@ -200,7 +208,9 @@ async fn test_response_filter_adds_chunked_encoding_and_skips_head_request() {
     resp.insert_header("Content-Length", "128").unwrap();
     resp.insert_header("Accept-Ranges", "bytes").unwrap();
 
-    let mut ctx = PluginCtx::with_active_slot(0);
+    let mut ctx_state = PluginState::with_active_slot(0);
+
+    let mut ctx = PluginCtx::new(RequestCoreView::default(), &mut ctx_state);
     plugin
         .response_filter(&mut get_session, &mut resp, &mut ctx)
         .unwrap();
@@ -225,7 +235,9 @@ async fn test_response_filter_adds_chunked_encoding_and_skips_head_request() {
         .unwrap();
     head_resp.insert_header("Content-Length", "128").unwrap();
 
-    let mut head_ctx = PluginCtx::with_active_slot(0);
+    let mut head_ctx_state = PluginState::with_active_slot(0);
+
+    let mut head_ctx = PluginCtx::new(RequestCoreView::default(), &mut head_ctx_state);
     plugin
         .response_filter(&mut head_session, &mut head_resp, &mut head_ctx)
         .unwrap();
@@ -264,7 +276,8 @@ fn test_response_transform_zero_dom_equivalence_and_block500_strict_sibling_chec
 
     let input = br#"{"user":{"name":"alice","secret":"xyz"},"items":[1,2,3]}"#;
     let mut session = crate::impls::test_support::mock_empty_session();
-    let mut ctx = PluginCtx::with_active_slot(0);
+    let mut ctx_state = PluginState::with_active_slot(0);
+    let mut ctx = PluginCtx::new(RequestCoreView::default(), &mut ctx_state);
     ctx.set_state(ResponseTransformState {
         collector: BodyBufferCollector::new(4096),
     });
@@ -288,7 +301,8 @@ fn test_response_transform_zero_dom_equivalence_and_block500_strict_sibling_chec
         fail_strategy: FailStrategy::Block500,
     })
     .unwrap();
-    let mut ctx_blk = PluginCtx::with_active_slot(0);
+    let mut ctx_blk_state = PluginState::with_active_slot(0);
+    let mut ctx_blk = PluginCtx::new(RequestCoreView::default(), &mut ctx_blk_state);
     ctx_blk.set_state(ResponseTransformState {
         collector: BodyBufferCollector::new(4096),
     });

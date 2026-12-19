@@ -13,6 +13,7 @@ use crate::error::GatewayErrorResponse;
 use crate::proxy::plugin_runner::run_local_response_filters;
 use crate::proxy::static_http::{self, FileValidators};
 use crate::static_site::StaticSiteRuntime;
+use galax_plugin::PluginCtx;
 
 /// 构造文件响应头所需的只读上下文（收敛多参列表）。
 pub(super) struct FileResponseHeader<'a> {
@@ -261,18 +262,28 @@ pub(super) async fn write_static_header(
     end_of_stream: bool,
 ) -> pingora::Result<()> {
     let status = header.status.as_u16();
-    if let Some(ref matched) = ctx.matched_entry {
-        run_local_response_filters(
-            session,
-            &mut header,
-            &matched.payload.plugins,
-            &mut ctx.plugin,
-        )?;
+    {
+        let ProxyCtx {
+            core,
+            plugin: plugin_state,
+            matched_entry,
+            ..
+        } = &mut *ctx;
+        if let Some(matched) = matched_entry.as_ref() {
+            let mut plugin_ctx =
+                PluginCtx::new(ProxyCtx::build_view(core, Some(matched)), plugin_state);
+            run_local_response_filters(
+                session,
+                &mut header,
+                &matched.payload.plugins,
+                &mut plugin_ctx,
+            )?;
+        }
     }
     session
         .write_response_header(Box::new(header), end_of_stream)
         .await?;
-    ctx.plugin.set_upstream_status(status);
+    ctx.set_upstream_status(status);
     ctx.mark_local_static_committed();
     Ok(())
 }
