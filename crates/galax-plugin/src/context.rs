@@ -111,17 +111,9 @@ struct ColdPluginExt {
     shared_request_body: Option<SharedRequestBody>,
 }
 
-/// 请求处理结果、短路信息与上游头改写标记。
+/// 上游请求头改写标记（路由短路等生命周期状态已归属核心 `ProxyCtx` 状态机）。
 #[derive(Default)]
 struct OutcomeMeta {
-    /// 是否已被插件短路
-    short_circuited: bool,
-    /// 触发短路的插件名称（静态切片，零堆分配）
-    short_circuit_plugin: Option<&'static str>,
-    /// 触发短路的具体原因
-    short_circuit_reason: Option<Cow<'static, str>>,
-    /// 响应体是否在中途中断/截断
-    response_body_truncated: bool,
     /// 发往上游前是否需要移除 `Content-Length`（由 `RequestTransform` / `RequestDecompression` 标记，
     /// 延迟到 `upstream_request_filter` 改写上游头，避免破坏 Pingora 下游 `BodyReader` 长度解析）
     strip_upstream_content_length: bool,
@@ -390,18 +382,6 @@ pub trait UpstreamInfo {
     fn strip_upstream_content_encoding(&self) -> bool;
 }
 
-/// 请求处理结果只读视图：短路拦截与响应体截断状态。
-pub trait OutcomeInfo {
-    /// 请求是否已被网关或插件短路拦截。
-    fn is_short_circuited(&self) -> bool;
-    /// 返回触发短路的插件名称（静态切片）。
-    fn short_circuit_plugin(&self) -> Option<&'static str>;
-    /// 返回触发短路的具体原因。
-    fn short_circuit_reason(&self) -> Option<&str>;
-    /// 响应体是否已被截断/中断。
-    fn is_response_body_truncated(&self) -> bool;
-}
-
 impl RequestInfo for PluginCtx {
     #[inline]
     fn request_id_str(&self) -> &str {
@@ -513,25 +493,6 @@ impl UpstreamInfo for PluginCtx {
     #[inline]
     fn strip_upstream_content_encoding(&self) -> bool {
         self.outcome.strip_upstream_content_encoding
-    }
-}
-
-impl OutcomeInfo for PluginCtx {
-    #[inline]
-    fn is_short_circuited(&self) -> bool {
-        self.outcome.short_circuited
-    }
-    #[inline]
-    fn short_circuit_plugin(&self) -> Option<&'static str> {
-        self.outcome.short_circuit_plugin
-    }
-    #[inline]
-    fn short_circuit_reason(&self) -> Option<&str> {
-        self.outcome.short_circuit_reason.as_deref()
-    }
-    #[inline]
-    fn is_response_body_truncated(&self) -> bool {
-        self.outcome.response_body_truncated
     }
 }
 
@@ -741,12 +702,6 @@ impl PluginCtx {
         self.request.is_websocket = is_websocket;
     }
 
-    /// 标记响应体已被截断/中断。
-    #[inline]
-    pub fn mark_response_body_truncated(&mut self) {
-        self.outcome.response_body_truncated = true;
-    }
-
     /// 写入路由内置 URI 改写前的原始路径。
     #[inline]
     pub fn set_original_path(&mut self, original_path: String) {
@@ -803,19 +758,6 @@ impl PluginCtx {
     pub fn set_grpc_status(&mut self, status: GrpcStatusState) {
         self.cold_mut().grpc_status = Some(status);
     }
-
-    /// 统一标记当前请求已被网关或插件短路拦截。
-    pub fn mark_short_circuit(
-        &mut self,
-        status: u16,
-        plugin: Option<&'static str>,
-        reason: Option<Cow<'static, str>>,
-    ) {
-        self.outcome.short_circuited = true;
-        self.upstream.upstream_status = Some(status);
-        self.outcome.short_circuit_plugin = plugin;
-        self.outcome.short_circuit_reason = reason;
-    }
 }
 
 #[cfg(test)]
@@ -834,20 +776,6 @@ mod tests {
             size <= 256,
             "热路径 PluginCtx 体积应控制在 256 字节以内，当前 {size} 字节"
         );
-    }
-
-    #[test]
-    fn test_mark_short_circuit_sets_all_fields() {
-        let mut ctx = PluginCtx::with_active_slot(0);
-        ctx.mark_short_circuit(
-            413,
-            Some("BodySizeLimit"),
-            Some(Cow::Borrowed("请求体超限")),
-        );
-        assert!(ctx.is_short_circuited());
-        assert_eq!(ctx.upstream_status(), Some(413));
-        assert_eq!(ctx.short_circuit_plugin(), Some("BodySizeLimit"));
-        assert_eq!(ctx.short_circuit_reason(), Some("请求体超限"));
     }
 
     #[test]

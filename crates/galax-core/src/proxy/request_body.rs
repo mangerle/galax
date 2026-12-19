@@ -14,7 +14,7 @@
 use std::borrow::Cow;
 
 use bytes::Bytes;
-use galax_plugin::{OutcomeInfo, PluginPhase, RequestInfo};
+use galax_plugin::{PluginPhase, RequestInfo};
 use pingora::proxy::Session;
 
 use super::plugin_runner::{
@@ -88,11 +88,7 @@ async fn respond_request_body_short_circuit(
         })
         .map(|plugin| plugin.name())
         .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
-    ctx.plugin.mark_short_circuit(
-        short_circuit.status,
-        Some(plugin_name),
-        short_circuit.reason,
-    );
+    ctx.mark_short_circuit(short_circuit.status, plugin_name, short_circuit.reason);
     respond_decorated_short_circuit(
         session,
         ctx,
@@ -105,7 +101,7 @@ async fn respond_request_body_short_circuit(
     *body = None;
     let _ = ctx.plugin.ensure_request_id();
     let request_id = ctx.plugin.request_id_str();
-    let reason = ctx.plugin.short_circuit_reason().unwrap_or("未提供详情");
+    let reason = ctx.short_circuit_reason().unwrap_or("未提供详情");
     log::warn!(
         "[{}] 插件 [{}] 在请求体阶段短路 (status={}),已终止请求转发 | 原因: {}",
         request_id,
@@ -142,9 +138,9 @@ async fn respond_request_body_failure(
         plugin_name,
         error
     );
-    ctx.plugin.mark_short_circuit(
+    ctx.mark_short_circuit(
         500,
-        Some(plugin_name),
+        plugin_name,
         Some(Cow::Owned(format!("请求体插件执行异常: {error:?}"))),
     );
     const BODY_FAILURE_BODY: &str =

@@ -1,4 +1,3 @@
-use galax_plugin::{OutcomeInfo, RequestInfo};
 mod access_log;
 pub(crate) mod ctx;
 pub(crate) mod dns;
@@ -37,6 +36,7 @@ pub(crate) mod proxy_err {
     pub(crate) const STATIC_ROUTE_NO_UPSTREAM: &str = "StaticRouteNoUpstream";
 }
 
+use galax_plugin::RequestInfo;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -159,7 +159,7 @@ impl ProxyHttp for ProxyEngine {
     /// 插件在 body 过滤阶段已写完短路响应(如请求体超限)时,错误仅用于终止转发流程,
     /// 不是真实代理故障:吞掉 "Fail to proxy" 伪错误日志。
     fn suppress_error_log(&self, _session: &Session, ctx: &Self::CTX, _e: &pingora::Error) -> bool {
-        ctx.plugin.is_short_circuited() || ctx.local_response_written
+        ctx.suppress_proxy_error_log()
     }
 
     /// 建连重试已由 `fail_to_connect` 记录结构化中文重试日志，抑制 Pingora 0.9.1 内置的

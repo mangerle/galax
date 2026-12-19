@@ -106,11 +106,7 @@ impl ProxyEngine {
         message: &str,
     ) -> pingora::Result<bool> {
         let body = GatewayErrorResponse::new_json(None, "Service Unavailable", message);
-        ctx.plugin.mark_short_circuit(
-            503,
-            Some("ControlPlane"),
-            Some(Cow::Owned(reason.to_string())),
-        );
+        ctx.mark_short_circuit(503, "ControlPlane", Some(Cow::Owned(reason.to_string())));
         respond_short_circuit(session, 503, body, None).await?;
         record_short_circuit(ctx, session, "ControlPlane", 503);
         Ok(true)
@@ -125,11 +121,7 @@ impl ProxyEngine {
         let path = session.req_header().uri.path();
         debug!("请求匹配失败 path: {}", path);
         ctx.metrics.route_match_failures.inc();
-        ctx.plugin.mark_short_circuit(
-            404,
-            Some("Router"),
-            Some(Cow::Borrowed("未匹配到任何路由规则")),
-        );
+        ctx.mark_short_circuit(404, "Router", Some(Cow::Borrowed("未匹配到任何路由规则")));
         respond_short_circuit(
             session,
             404,
@@ -147,9 +139,9 @@ impl ProxyEngine {
         session: &mut Session,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<bool> {
-        ctx.plugin.mark_short_circuit(
+        ctx.mark_short_circuit(
             400,
-            Some("Router"),
+            "Router",
             Some(Cow::Borrowed("请求 URI 路径非法或无法规范化")),
         );
         respond_short_circuit(
@@ -205,11 +197,7 @@ impl ProxyEngine {
                 reason
             );
         }
-        ctx.plugin.mark_short_circuit(
-            short_circuit.status,
-            Some(plugin_name),
-            short_circuit.reason,
-        );
+        ctx.mark_short_circuit(short_circuit.status, plugin_name, short_circuit.reason);
         respond_decorated_short_circuit(
             session,
             ctx,
@@ -248,9 +236,9 @@ impl ProxyEngine {
             plugin_name,
             error
         );
-        ctx.plugin.mark_short_circuit(
+        ctx.mark_short_circuit(
             500,
-            Some(plugin_name),
+            plugin_name,
             Some(Cow::Owned(format!("插件执行异常: {error:?}"))),
         );
         respond_decorated_short_circuit(

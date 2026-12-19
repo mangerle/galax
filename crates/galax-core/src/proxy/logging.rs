@@ -1,10 +1,11 @@
-use galax_plugin::{OutcomeInfo, PluginPhase, RequestInfo, UpstreamInfo};
+use galax_plugin::{PluginPhase, RequestInfo, UpstreamInfo};
 use pingora::proxy::Session;
 
 use crate::ProxyCtx;
 use galax_model::UpstreamTarget;
 
 use super::access_log::access_log_uri;
+use super::ctx::{LocalStaticPhase, RequestLifecycle};
 use super::executor::ProxyErrorInfo;
 use crate::engine::ProxyEngine;
 
@@ -27,7 +28,7 @@ impl ProxyEngine {
         if ctx.plugin.request_start().is_some() {
             ctx.metrics.active_requests.dec();
         }
-        if ctx.has_incremented_ws_active {
+        if ctx.ws_active_counted() {
             ctx.metrics.ws_active_connections.dec();
         }
 
@@ -40,22 +41,22 @@ impl ProxyEngine {
                 &entry.payload.metrics
             });
 
-        if !ctx.plugin.is_short_circuited() {
+        if !ctx.is_gateway_local_response() {
             // fail_to_proxy 已在 logging 前设置 upstream_status;
             // 但若 fail_to_proxy 自身写响应失败,upstream_status 可能仍为 None。
             // 回退 502 而非 0:status=0 是无意义标签,污染监控面板,
             // 502(Bad Gateway)是「上游无响应」最接近的语义。
-            let status = ctx.plugin.upstream_status().unwrap_or(502);
+            let status = ctx.final_status();
             metric_cache.record_request(&ctx.metrics, route, method, status);
         }
-        if ctx.local_response_stream_failed {
+        if ctx.is_stream_aborted() {
             metric_cache.record_upstream_error(&ctx.metrics, route, "static_stream_error");
         }
 
         // 长连接(WS/SSE GET)不记 REQUEST_DURATION:连接时长语义不符,
         // 最坏 30 分钟全部落进上限 10s 直方图的 +Inf 桶,扭曲请求耗时统计。
         if !ctx.plugin.is_websocket()
-            && !ctx.is_long_connection
+            && !ctx.is_long_connection()
             && let Some(start) = ctx.plugin.request_start()
         {
             let elapsed = start.elapsed().as_secs_f64();
@@ -117,15 +118,8 @@ impl ProxyEngine {
             .plugin
             .upstream_start()
             .map(|s| s.elapsed().as_secs_f64() * 1000.0);
-        let final_status =
-            ctx.plugin
-                .upstream_status()
-                .unwrap_or(if ctx.plugin.is_short_circuited() {
-                    200
-                } else {
-                    502
-                });
-        let upstream_status = if ctx.plugin.is_short_circuited() {
+        let final_status = ctx.final_status();
+        let upstream_status = if ctx.is_gateway_local_response() {
             None
         } else {
             ctx.plugin.upstream_status()
@@ -146,60 +140,65 @@ impl ProxyEngine {
         let grpc_status = grpc_status_state.map(|state| state.status());
         let grpc_message = grpc_status_state.and_then(|state| state.message());
 
-        if let Some(plugin) = ctx.plugin.short_circuit_plugin() {
-            let reason = ctx.plugin.short_circuit_reason().unwrap_or("已短路拦截");
-            tracing::info!(
-                target: "access",
-                request_id = %req_id,
-                client_ip = %client_ip,
-                method = %method,
-                uri = %uri,
-                route_id = %route_id,
-                short_circuit_plugin = %plugin,
-                short_circuit_reason = %reason,
-                status = final_status,
-                latency_ms = latency_ms,
-                grpc_status = ?grpc_status,
-                grpc_message = ?grpc_message,
-                "请求已短路拦截"
-            );
-        } else if ctx.local_response_stream_failed {
-            tracing::warn!(
-                target: "access",
-                request_id = %req_id,
-                client_ip = %client_ip,
-                method = %method,
-                uri = %uri,
-                route_id = %route_id,
-                target_service = %target_service,
-                target_peer = %target_peer,
-                upstream_uri = %upstream_uri,
-                status = final_status,
-                upstream_status = ?upstream_status,
-                latency_ms = latency_ms,
-                upstream_latency_ms = ?upstream_latency_ms,
-                stream_error = true,
-                "静态响应流式传输异常中断"
-            );
-        } else {
-            tracing::info!(
-                target: "access",
-                request_id = %req_id,
-                client_ip = %client_ip,
-                method = %method,
-                uri = %uri,
-                route_id = %route_id,
-                target_service = %target_service,
-                target_peer = %target_peer,
-                upstream_uri = %upstream_uri,
-                status = final_status,
-                upstream_status = ?upstream_status,
-                latency_ms = latency_ms,
-                upstream_latency_ms = ?upstream_latency_ms,
-                grpc_status = ?grpc_status,
-                grpc_message = ?grpc_message,
-                "请求代理完成"
-            );
+        match ctx.lifecycle() {
+            RequestLifecycle::ShortCircuited(_) | RequestLifecycle::McpControl { .. } => {
+                let plugin = ctx.short_circuit_plugin().unwrap_or("Gateway");
+                let reason = ctx.short_circuit_reason().unwrap_or("已短路拦截");
+                tracing::info!(
+                    target: "access",
+                    request_id = %req_id,
+                    client_ip = %client_ip,
+                    method = %method,
+                    uri = %uri,
+                    route_id = %route_id,
+                    short_circuit_plugin = %plugin,
+                    short_circuit_reason = %reason,
+                    status = final_status,
+                    latency_ms = latency_ms,
+                    grpc_status = ?grpc_status,
+                    grpc_message = ?grpc_message,
+                    "请求已短路拦截"
+                );
+            }
+            RequestLifecycle::StreamAborted => {
+                tracing::warn!(
+                    target: "access",
+                    request_id = %req_id,
+                    client_ip = %client_ip,
+                    method = %method,
+                    uri = %uri,
+                    route_id = %route_id,
+                    target_service = %target_service,
+                    target_peer = %target_peer,
+                    upstream_uri = %upstream_uri,
+                    status = final_status,
+                    upstream_status = ?upstream_status,
+                    latency_ms = latency_ms,
+                    upstream_latency_ms = ?upstream_latency_ms,
+                    stream_error = true,
+                    "静态响应流式传输异常中断"
+                );
+            }
+            _ => {
+                tracing::info!(
+                    target: "access",
+                    request_id = %req_id,
+                    client_ip = %client_ip,
+                    method = %method,
+                    uri = %uri,
+                    route_id = %route_id,
+                    target_service = %target_service,
+                    target_peer = %target_peer,
+                    upstream_uri = %upstream_uri,
+                    status = final_status,
+                    upstream_status = ?upstream_status,
+                    latency_ms = latency_ms,
+                    upstream_latency_ms = ?upstream_latency_ms,
+                    grpc_status = ?grpc_status,
+                    grpc_message = ?grpc_message,
+                    "请求代理完成"
+                );
+            }
         }
     }
 
@@ -242,25 +241,32 @@ impl ProxyEngine {
         e: &pingora::Error,
         ctx: &mut ProxyCtx,
     ) -> pingora::proxy::FailToProxy {
-        if ctx.local_response_written {
-            // 静态资源响应头已写出后响应体传输失败（多为下游中断），不能再拼装错误响应；
-            // 关闭连接防止半截流进入复用连接池造成串流。
-            return pingora::proxy::FailToProxy {
-                error_code: 0,
-                can_reuse_downstream: false,
-            };
-        }
-        if ctx.plugin.is_short_circuited() {
-            // 插件已在请求过滤阶段完整写完短路响应(如请求体大小限制/认证 401/
-            // 限流 429/CORS 预检),短路响应由 respond_short_circuit 统一写出完整
-            // Content-Length + end_of_stream,连接处于可复用状态(can_reuse_downstream: true)；
-            // 若为响应体过滤阶段短路截断(response_body_truncated),下游已收到部分损坏流,
-            // 必须强制关闭连接(can_reuse_downstream: false),防止 HTTP/1.1 长连接串流错位。
-            let can_reuse = !ctx.plugin.is_response_body_truncated();
-            return pingora::proxy::FailToProxy {
-                error_code: 0,
-                can_reuse_downstream: can_reuse,
-            };
+        match ctx.lifecycle() {
+            RequestLifecycle::StreamAborted
+            | RequestLifecycle::LocalStatic(LocalStaticPhase::Committed) => {
+                // 本地响应头已写出后失败（多为下游中断或文件截断），不能再拼装错误响应；
+                // 关闭连接防止半截流进入复用连接池造成串流。
+                return pingora::proxy::FailToProxy {
+                    error_code: 0,
+                    can_reuse_downstream: false,
+                };
+            }
+            RequestLifecycle::ShortCircuited(phase) => {
+                // 短路响应已由网关完整写出（或响应体截断），错误仅用于终止 Pingora 流程：
+                // 完整响应可复用连接；截断响应下游已收到部分损坏流，必须强制关闭连接。
+                return pingora::proxy::FailToProxy {
+                    error_code: 0,
+                    can_reuse_downstream: !phase.truncated,
+                };
+            }
+            RequestLifecycle::McpControl { .. } => {
+                // MCP 控制面本地响应（含 SSE 握手）写回失败时可能已写出部分流，异常关闭连接。
+                return pingora::proxy::FailToProxy {
+                    error_code: 0,
+                    can_reuse_downstream: false,
+                };
+            }
+            _ => {}
         }
         let target_service = Self::resolve_target_service(ctx).to_string();
         let (status_code, err_code, err_msg) = Self::classify_proxy_error(e, &target_service);

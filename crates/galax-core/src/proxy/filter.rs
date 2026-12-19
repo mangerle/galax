@@ -149,6 +149,7 @@ impl ProxyEngine {
             )?;
         }
 
+        ctx.begin_executor(entry.payload.executor);
         ctx.matched_entry = Some(entry);
         if self.run_request_plugins(session, ctx).await? {
             return Ok(true);
@@ -176,9 +177,9 @@ impl ProxyEngine {
             return Ok(false);
         }
         error!("请求包含多个 Host 请求头，已按非法请求拒绝");
-        ctx.plugin.mark_short_circuit(
+        ctx.mark_short_circuit(
             400,
-            Some("Router"),
+            "Router",
             Some(Cow::Borrowed("请求包含多个 Host 请求头")),
         );
         let body = GatewayErrorResponse::new_json(None, "Bad Request", "请求包含多个 Host 请求头");

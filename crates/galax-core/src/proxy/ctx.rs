@@ -1,13 +1,78 @@
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use galax_lb::{InFlightGuard, LbNode, ServiceLoadBalancer};
 use galax_mcp::{EndpointMatch, McpGatewaySnapshot};
-use galax_plugin::{CompiledPluginPipeline, PluginCtx, RequestInfo};
+use galax_plugin::{CompiledPluginPipeline, PluginCtx, RequestInfo, UpstreamInfo};
 use galax_router::{Route, RouteEntry};
 
 use crate::engine::{CompiledRoute, GatewayGeneration, RouteExecutor};
 use crate::mcp::McpCtx;
 use crate::metrics::GatewayMetrics;
+
+/// 请求生命周期状态机：单源表达请求的终结方式与连接可复用性。
+///
+/// # 设计原理（Why）
+/// Pingora 的回调是线性但分段的（`request_filter`、`request_body_filter`、`fail_to_proxy`、
+/// `logging` 等），过去用多个互斥布尔位在回调之间“打暗号”，极易出现状态组合漂移。
+/// 将“路由中 / 转发上游 / 本地静态 / MCP 控制面 / 已短路 / 流式中断”收敛为显式枚举后，
+/// 错误响应抑制、连接复用判定、指标记账与访问日志分支全部由状态机单源推导，新增协议
+/// 或短路路径只需迁移状态，不再维护跨回调布尔位的一致性。
+#[derive(Debug)]
+pub(crate) enum RequestLifecycle {
+    /// 入口阶段：尚未完成路由匹配与协议分流
+    Routing,
+    /// 正在代理到上游（HTTP/WebSocket 或 MCP 数据面转发）
+    Proxying {
+        /// 是否已计入 WebSocket 活跃连接指标（101 升级后置位，确保精确扣减）
+        ws_active_counted: bool,
+    },
+    /// 本地静态资源响应
+    LocalStatic(LocalStaticPhase),
+    /// MCP 控制面本地响应（含 SSE 长连接）
+    McpControl {
+        /// 本地控制面响应的 HTTP 状态码
+        status: u16,
+        /// 是否为 SSE 长连接（日志阶段跳过耗时直方图）
+        long_connection: bool,
+    },
+    /// 已被网关或前置/响应体插件短路拦截
+    ShortCircuited(ShortCircuitPhase),
+    /// 本地响应头已写出后，响应体流式传输失败（读文件截断或写回异常）
+    StreamAborted,
+}
+
+/// 本地静态资源响应的写出阶段。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LocalStaticPhase {
+    /// 正在解析与打开文件，尚未写出响应头
+    Resolving,
+    /// 响应头已写出（响应体可能仍在流式传输）
+    Committed,
+}
+
+/// 短路拦截的终态细节。
+#[derive(Debug, Clone)]
+pub(crate) struct ShortCircuitPhase {
+    /// 短路响应状态码
+    pub status: u16,
+    /// 短路来源（网关子模块名或插件静态名称）
+    pub source: &'static str,
+    /// 短路原因（可选）
+    pub reason: Option<Cow<'static, str>>,
+    /// 是否在响应体阶段被截断（下游已收到部分流，连接不可复用）
+    pub truncated: bool,
+}
+
+/// 请求体插件链执行进度，防止 MCP 控制面预读与转发阶段重复执行同一链路。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum RequestBodyStage {
+    /// 尚未执行
+    #[default]
+    Pending,
+    /// 已执行（成功、短路或 Fail-Closed 失败均视为已完成）
+    Applied,
+}
 
 /// 网关代理冷路径扩展状态（仅在连接重试或 MCP 协议请求时按需堆分配，减小热路径 `ProxyCtx` 体积）。
 #[derive(Default)]
@@ -40,17 +105,10 @@ pub struct ProxyCtx {
     pub upstream_retry_count: u8,
     /// 上游连接是否来自连接池复用
     pub upstream_reused: Option<bool>,
-    /// 是否为长连接请求（如 MCP SSE），用于 logging 阶段跳过请求耗时直方图统计
-    pub(crate) is_long_connection: bool,
-    /// WebSocket 连接是否已计入活跃指标，避免重复递增与确保释放时精确扣减
-    pub(crate) has_incremented_ws_active: bool,
-    /// 本请求是否已由本地静态资源执行器写出响应头；流式写回中途失败时用于抑制二次错误响应
-    pub(crate) local_response_written: bool,
-    /// 本地静态响应头已写出后，响应体流式传输是否发生读文件截断或写回异常
-    pub(crate) local_response_stream_failed: bool,
-    /// 请求体插件链是否已在控制面预读阶段对客户端原始请求体执行过。
-    /// 用于避免 MCP `tools/call` 进入转发阶段后对转换后的上游请求体重复执行。
-    request_body_filters_applied: bool,
+    /// 请求生命周期显式状态机
+    lifecycle: RequestLifecycle,
+    /// 请求体插件链执行进度（MCP 转发防重入）
+    request_body_stage: RequestBodyStage,
     /// 本请求已解析的负载均衡器句柄（供重试、被动健康检查与日志阶段复用）
     resolved_lb: Option<Arc<ServiceLoadBalancer>>,
     /// 冷路径/MCP 按需扩展上下文
@@ -72,11 +130,8 @@ impl ProxyCtx {
             in_flight_guard: None,
             upstream_retry_count: 0,
             upstream_reused: None,
-            is_long_connection: false,
-            has_incremented_ws_active: false,
-            local_response_written: false,
-            local_response_stream_failed: false,
-            request_body_filters_applied: false,
+            lifecycle: RequestLifecycle::Routing,
+            request_body_stage: RequestBodyStage::Pending,
             resolved_lb: None,
             cold: None,
         }
@@ -101,13 +156,188 @@ impl ProxyCtx {
     /// 返回请求体插件链是否已执行。
     #[inline]
     pub(crate) fn request_body_filters_applied(&self) -> bool {
-        self.request_body_filters_applied
+        matches!(self.request_body_stage, RequestBodyStage::Applied)
     }
 
     /// 将请求体插件链标记为已执行，防止转发阶段重复运行。
     #[inline]
     pub(crate) fn mark_request_body_filters_applied(&mut self) {
-        self.request_body_filters_applied = true;
+        self.request_body_stage = RequestBodyStage::Applied;
+    }
+
+    /// 返回当前请求生命周期状态的只读引用。
+    #[inline]
+    pub(crate) fn lifecycle(&self) -> &RequestLifecycle {
+        &self.lifecycle
+    }
+
+    /// 路由命中后按协议执行器进入初始生命周期状态。
+    #[inline]
+    pub(crate) fn begin_executor(&mut self, executor: RouteExecutor) {
+        self.lifecycle = match executor {
+            RouteExecutor::Static => RequestLifecycle::LocalStatic(LocalStaticPhase::Resolving),
+            RouteExecutor::Http | RouteExecutor::Mcp => RequestLifecycle::Proxying {
+                ws_active_counted: false,
+            },
+        };
+    }
+
+    /// 标记网关或插件已写出短路响应（连接默认可复用）。
+    pub(crate) fn mark_short_circuit(
+        &mut self,
+        status: u16,
+        source: &'static str,
+        reason: Option<Cow<'static, str>>,
+    ) {
+        self.lifecycle = RequestLifecycle::ShortCircuited(ShortCircuitPhase {
+            status,
+            source,
+            reason,
+            truncated: false,
+        });
+    }
+
+    /// 标记响应体阶段截断（下游已收到部分响应体，连接不可复用）。
+    pub(crate) fn mark_response_body_truncated(
+        &mut self,
+        status: u16,
+        source: &'static str,
+        reason: Option<Cow<'static, str>>,
+    ) {
+        self.lifecycle = RequestLifecycle::ShortCircuited(ShortCircuitPhase {
+            status,
+            source,
+            reason,
+            truncated: true,
+        });
+    }
+
+    /// 标记进入 MCP 控制面本地响应（含 SSE 长连接）。
+    #[inline]
+    pub(crate) fn mark_mcp_control(&mut self, status: u16, long_connection: bool) {
+        self.lifecycle = RequestLifecycle::McpControl {
+            status,
+            long_connection,
+        };
+    }
+
+    /// 请求是否被网关/插件短路拦截。
+    #[inline]
+    pub(crate) fn is_short_circuited(&self) -> bool {
+        matches!(self.lifecycle, RequestLifecycle::ShortCircuited(_))
+    }
+
+    /// 是否为网关自管的本地响应（短路或 MCP 控制面），此类路径自行记录请求指标。
+    #[inline]
+    pub(crate) fn is_gateway_local_response(&self) -> bool {
+        self.is_short_circuited() || matches!(self.lifecycle, RequestLifecycle::McpControl { .. })
+    }
+
+    /// 返回短路/MCP 控制面响应的状态码。
+    #[inline]
+    pub(crate) fn short_circuit_status(&self) -> Option<u16> {
+        match &self.lifecycle {
+            RequestLifecycle::ShortCircuited(phase) => Some(phase.status),
+            RequestLifecycle::McpControl { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+
+    /// 返回短路来源（MCP 控制面统一视为 `"MCP"`）。
+    #[inline]
+    pub(crate) fn short_circuit_plugin(&self) -> Option<&'static str> {
+        match &self.lifecycle {
+            RequestLifecycle::ShortCircuited(phase) => Some(phase.source),
+            RequestLifecycle::McpControl { .. } => Some("MCP"),
+            _ => None,
+        }
+    }
+
+    /// 返回短路原因。
+    #[inline]
+    pub(crate) fn short_circuit_reason(&self) -> Option<&str> {
+        match &self.lifecycle {
+            RequestLifecycle::ShortCircuited(phase) => phase.reason.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// 返回最终响应状态码：短路/MCP 控制面读取状态机，其余回退上游状态码。
+    #[inline]
+    pub(crate) fn final_status(&self) -> u16 {
+        self.short_circuit_status()
+            .unwrap_or_else(|| self.plugin.upstream_status().unwrap_or(502))
+    }
+
+    /// 标记本地静态响应头已成功写出。
+    #[inline]
+    pub(crate) fn mark_local_static_committed(&mut self) {
+        if matches!(
+            self.lifecycle,
+            RequestLifecycle::LocalStatic(LocalStaticPhase::Resolving)
+        ) {
+            self.lifecycle = RequestLifecycle::LocalStatic(LocalStaticPhase::Committed);
+        }
+    }
+
+    /// 标记本地响应流式传输失败（读文件截断或写回异常）。
+    #[inline]
+    pub(crate) fn mark_local_response_stream_failed(&mut self) {
+        self.lifecycle = RequestLifecycle::StreamAborted;
+    }
+
+    /// 本地静态响应头是否已写出。
+    #[inline]
+    pub(crate) fn is_local_response_committed(&self) -> bool {
+        matches!(
+            self.lifecycle,
+            RequestLifecycle::LocalStatic(LocalStaticPhase::Committed)
+        )
+    }
+
+    /// 本地响应流式传输是否已异常中断。
+    #[inline]
+    pub(crate) fn is_stream_aborted(&self) -> bool {
+        matches!(self.lifecycle, RequestLifecycle::StreamAborted)
+    }
+
+    /// 是否已计入 WebSocket 活跃连接指标。
+    #[inline]
+    pub(crate) fn ws_active_counted(&self) -> bool {
+        matches!(
+            self.lifecycle,
+            RequestLifecycle::Proxying {
+                ws_active_counted: true
+            }
+        )
+    }
+
+    /// 标记当前请求已计入 WebSocket 活跃连接指标。
+    #[inline]
+    pub(crate) fn mark_ws_active_counted(&mut self) {
+        if let RequestLifecycle::Proxying { ws_active_counted } = &mut self.lifecycle {
+            *ws_active_counted = true;
+        }
+    }
+
+    /// 是否为长连接请求（如 MCP SSE），日志阶段据此跳过耗时直方图。
+    #[inline]
+    pub(crate) fn is_long_connection(&self) -> bool {
+        matches!(
+            self.lifecycle,
+            RequestLifecycle::McpControl {
+                long_connection: true,
+                ..
+            }
+        )
+    }
+
+    /// 本地响应已写出/流式中断或已短路时，抑制 Pingora 伪错误日志。
+    #[inline]
+    pub(crate) fn suppress_proxy_error_log(&self) -> bool {
+        self.is_gateway_local_response()
+            || self.is_local_response_committed()
+            || self.is_stream_aborted()
     }
 
     #[inline]

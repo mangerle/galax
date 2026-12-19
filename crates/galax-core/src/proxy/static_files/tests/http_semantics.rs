@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use galax_model::{PluginDefinition, PrecompressedEncoding, StaticCacheRule};
-use galax_plugin::{OutcomeInfo, UpstreamInfo};
+use galax_plugin::UpstreamInfo;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::super::stream::STATIC_CHUNK_SIZE;
@@ -38,11 +38,8 @@ async fn serves_static_file_and_head_with_metadata_headers() {
         Some(200),
         "静态响应必须正常计入状态码指标"
     );
-    assert!(
-        !ctx.plugin.is_short_circuited(),
-        "静态响应不得标记为插件短路"
-    );
-    assert!(ctx.local_response_written);
+    assert!(!ctx.is_short_circuited(), "静态响应不得标记为插件短路");
+    assert!(ctx.is_local_response_committed());
 
     let (head, _) = send_request(&gateway, "HEAD", "/app.js", &[]).await;
     assert_eq!(head.status, 200);
@@ -590,10 +587,9 @@ async fn stream_write_failure_marks_local_response_stream_failed() {
         .await;
     reader_task.await.unwrap();
     assert!(result.is_err(), "响应头写出后下游断开应返回写回错误");
-    assert!(ctx.local_response_written);
     assert!(
-        ctx.local_response_stream_failed,
-        "响应头已写出后响应体失败必须标记 local_response_stream_failed 供日志与指标感知"
+        ctx.is_stream_aborted(),
+        "响应头写出后响应体失败必须进入流式中断状态供日志与指标感知"
     );
 }
 

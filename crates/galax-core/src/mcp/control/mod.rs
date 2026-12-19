@@ -60,10 +60,10 @@ pub(super) fn session_id_from_query(session: &Session) -> Option<String> {
 /// CORS 白名单硬编码 `*`。复用共享本地响应装饰链路，使跨域策略完全由路由
 /// 挂载的 `Cors` 插件决定。
 ///
-/// 顺带补记 REQUESTS 指标:short_circuited 使 handle_logging 跳过计数,
-/// 短路点不自记则 MCP 控制面流量(404/406/413/405/503/控制面响应)在
-/// REQUESTS 中完全不可见——监控盲区(SSE GET 长连接在其自身路径手动
-/// 计数且跳过本入口,不重复)。
+/// 顺带补记 REQUESTS 指标:控制面响应由 `RequestLifecycle::McpControl` 标记为
+/// 网关自管本地响应，`handle_logging` 会跳过重复计数，因此短路点必须自行记账，
+/// 否则 MCP 控制面流量(404/406/413/405/503/控制面响应)在 REQUESTS 中完全不可见
+/// ——监控盲区(SSE GET 长连接在其自身路径手动计数且跳过本入口,不重复)。
 pub(super) async fn respond_mcp_short_circuit(
     session: &mut Session,
     ctx: &mut ProxyCtx,
@@ -71,7 +71,7 @@ pub(super) async fn respond_mcp_short_circuit(
     body: impl Into<bytes::Bytes>,
     headers: Option<ShortCircuitHeaders>,
 ) -> Result<bool> {
-    ctx.plugin.mark_short_circuit(status, Some("MCP"), None);
+    ctx.mark_mcp_control(status, false);
     // 控制面请求在 request_filter 阶段短路,此时 method 未改写,直接取原始值
     let method = session.req_header().method.as_str();
     record_request_for_ctx(ctx, method, status);

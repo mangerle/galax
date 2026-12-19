@@ -411,7 +411,7 @@ async fn write_inlined_body(
     spec: FileWriteSpec<'_>,
 ) -> pingora::Result<()> {
     if let Err(error) = session.write_response_body(Some(body), true).await {
-        ctx.local_response_stream_failed = true;
+        ctx.mark_local_response_stream_failed();
         warn!(
             "静态站点 [{}] 写回文件 [{}] 响应体失败: {}",
             spec.site_id,
@@ -431,7 +431,7 @@ async fn stream_with_error_log(
     spec: FileWriteSpec<'_>,
 ) -> pingora::Result<()> {
     if let Err(error) = stream_file_body(session, stream).await {
-        ctx.local_response_stream_failed = true;
+        ctx.mark_local_response_stream_failed();
         warn!(
             "静态站点 [{}] 流式写回文件 [{}] 失败: {}",
             spec.site_id,

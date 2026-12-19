@@ -56,7 +56,6 @@ fn test_mcp_route_generation_and_plugins() {
 
 #[tokio::test]
 async fn test_mcp_route_executes_request_body_plugins() {
-    use galax_plugin::{OutcomeInfo, UpstreamInfo};
     use tokio::io::AsyncWriteExt;
 
     let mut config = RuntimeConfig::default();
@@ -110,14 +109,13 @@ async fn test_mcp_route_executes_request_body_plugins() {
         result.is_err(),
         "请求体插件短路后应终止后续转发并保留已写回响应"
     );
-    assert_eq!(ctx.plugin.upstream_status(), Some(400));
-    assert!(ctx.plugin.is_short_circuited());
-    assert_eq!(ctx.plugin.short_circuit_plugin(), Some("RequestValidator"));
+    assert_eq!(ctx.short_circuit_status(), Some(400));
+    assert!(ctx.is_short_circuited());
+    assert_eq!(ctx.short_circuit_plugin(), Some("RequestValidator"));
 }
 
 #[tokio::test]
 async fn test_mcp_control_responses_use_route_cors_policy() {
-    use galax_plugin::UpstreamInfo;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let mut config = RuntimeConfig::default();
@@ -180,7 +178,7 @@ async fn test_mcp_control_responses_use_route_cors_policy() {
     );
     let (result, ctx, response) = send(&engine, &allowed_request).await;
     assert!(result.expect("允许来源请求不应返回内部错误"));
-    assert_eq!(ctx.plugin.upstream_status(), Some(200));
+    assert_eq!(ctx.final_status(), 200);
     let lower = response.to_ascii_lowercase();
     assert!(
         lower.contains("access-control-allow-origin: https://allowed.example"),

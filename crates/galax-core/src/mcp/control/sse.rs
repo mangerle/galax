@@ -103,9 +103,10 @@ impl McpControlPlane {
             ctx.metrics.clone(),
         );
 
-        // 长连接标记:SSE GET 生命周期最长 30 分钟,logging 阶段据此跳过
-        // REQUEST_DURATION 直方图(连接时长会全部落进 +Inf 桶,扭曲统计)。
-        ctx.is_long_connection = true;
+        // 在写响应头前即进入 MCP 控制面长连接状态：SSE GET 生命周期最长 30 分钟，
+        // logging 阶段据此跳过 REQUEST_DURATION 直方图；同时若握手写回失败，
+        // 异常路径也能从状态机识别已接管响应，避免二次错误响应覆盖半截流。
+        ctx.mark_mcp_control(200, true);
 
         write_sse_stream_handshake(
             session,
@@ -118,9 +119,7 @@ impl McpControlPlane {
         )
         .await?;
 
-        ctx.plugin.mark_short_circuit(200, Some("MCP"), None);
-
-        // SSE 长连接建立成功,手动计入请求指标(short_circuited 使 logging 跳过
+        // SSE 长连接建立成功,手动计入请求指标(网关自管本地响应使 logging 跳过
         // REQUESTS 计数,不补记则连接建立完全不可见——监控双重盲区)。
         // 重连复用不重复计数:同一会话断线重连不应被计为两笔新连接。
         if !reused {

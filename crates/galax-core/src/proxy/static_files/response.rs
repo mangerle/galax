@@ -246,7 +246,10 @@ pub(super) async fn respond_local_json(
     )?;
     insert_u64_header(&mut header, header::CONTENT_LENGTH, body.len() as u64)?;
     write_static_header(session, ctx, header, false).await?;
-    session.write_response_body(Some(body), true).await?;
+    if let Err(error) = session.write_response_body(Some(body), true).await {
+        ctx.mark_local_response_stream_failed();
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -270,7 +273,7 @@ pub(super) async fn write_static_header(
         .write_response_header(Box::new(header), end_of_stream)
         .await?;
     ctx.plugin.set_upstream_status(status);
-    ctx.local_response_written = true;
+    ctx.mark_local_static_committed();
     Ok(())
 }
 
