@@ -274,6 +274,7 @@ impl Gateway {
                 self.control
                     .store_discovered_services(Arc::clone(&valid_services));
                 self.engine.state.store(new_state.clone());
+                self.refresh_route_metrics_liveness(&new_state);
                 let route_lb_services = new_state.route_lb_services();
                 self.engine.lb_registry().gc_unused_where(|service| {
                     route_lb_services.contains(service) || valid_services.contains(service)

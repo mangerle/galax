@@ -1,5 +1,54 @@
 use super::*;
 #[tokio::test]
+async fn test_route_metrics_evicted_when_route_removed_by_generation() {
+    let make_route = |id: &str, path: &str| RouteDefinition {
+        id: id.to_string(),
+        uri: "http://127.0.0.1:8080".to_string(),
+        order: 0,
+        predicates: Predicates {
+            path: Some(vec![path.to_string()]),
+            ..Default::default()
+        },
+        plugins: vec![],
+        strip_prefix: None,
+        strip_index: None,
+        timeout: None,
+        static_mount: None,
+    };
+    let mut config = RuntimeConfig::default();
+    config.routes.push(make_route("r1", "/r1/**"));
+    config.routes.push(make_route("r2", "/r2/**"));
+    let gw = Gateway::new(config.clone(), TimeoutConfig::default(), None).unwrap();
+    let state = gw.engine.state.load_full();
+    for id in ["r1", "r2"] {
+        let entry = state
+            .route_registry()
+            .get_entry(id)
+            .expect("应存在测试路由");
+        entry
+            .payload
+            .metrics
+            .record_request(&gw.engine.resources.metrics, id, "GET", 200);
+    }
+    assert_eq!(
+        gw.engine.resources.metrics.route_metric_entry_count(),
+        2,
+        "两条路由命中后应登记两条路由指标条目"
+    );
+
+    let mut updated = config.clone();
+    updated.routes.retain(|route| route.id == "r1");
+    gw.apply_dynamic(Arc::new(updated), 1)
+        .await
+        .expect("移除 r2 的配置应应用成功");
+    assert_eq!(
+        gw.engine.resources.metrics.route_metric_entry_count(),
+        1,
+        "代际提交后已删除路由的指标条目必须被淘汰"
+    );
+}
+
+#[tokio::test]
 async fn test_gateway_new_and_atomic_apply() {
     let mut config = RuntimeConfig::default();
     config.routes.push(RouteDefinition {

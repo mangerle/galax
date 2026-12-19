@@ -60,9 +60,9 @@ impl ProxyEngine {
             && !ctx.is_long_connection()
             && let Some(start) = ctx.request_start()
         {
-            let elapsed = start.elapsed().as_secs_f64();
-            metric_cache.observe_duration(&ctx.metrics, route, method, elapsed);
-            return Some(elapsed);
+            let elapsed_duration = start.elapsed();
+            metric_cache.observe_duration(&ctx.metrics, route, method, elapsed_duration);
+            return Some(elapsed_duration.as_secs_f64());
         }
         None
     }

@@ -82,7 +82,12 @@ pub(crate) async fn respond_decorated_short_circuit(
 ///
 /// 指标必须由所有短路入口共用，避免插件、路由、生命周期等路径各自决定是否记账，
 /// 导致部分请求在监控中完全不可见。
-pub(crate) fn record_short_circuit(ctx: &ProxyCtx, session: &Session, source: &str, status: u16) {
+pub(crate) fn record_short_circuit(
+    ctx: &ProxyCtx,
+    session: &Session,
+    source: &'static str,
+    status: u16,
+) {
     let route_id = ctx.route_id();
     let method = session.req_header().method.as_str();
     let metric_cache = ctx
@@ -99,7 +104,7 @@ pub(crate) fn record_short_circuit(ctx: &ProxyCtx, session: &Session, source: &s
 pub(crate) fn record_plugin_short_circuit(
     ctx: &ProxyCtx,
     session: &Session,
-    plugin_name: &str,
+    plugin_name: &'static str,
     status: u16,
 ) {
     record_short_circuit(ctx, session, plugin_name, status);

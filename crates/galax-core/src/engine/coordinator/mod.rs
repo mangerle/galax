@@ -283,6 +283,23 @@ impl Gateway {
             .set_applied_local_revision(local_revision);
     }
 
+    /// 原子更新当前代际活跃路由集合并淘汰已删除路由的指标条目。
+    ///
+    /// 指标条目仅在实际写入时惰性登记；store 在同一把锁内校验活跃集合与登记条目，
+    /// 既不为未命中路由提前分配内存，也防止旧代际在途请求在淘汰后将已删路由重新插回全局表。
+    pub(super) fn refresh_route_metrics_liveness(&self, generation: &GatewayGeneration) {
+        let registry = generation.route_registry();
+        let dynamic_routes = generation.dynamic_routes();
+        let mut active = HashSet::with_capacity(registry.route_count() + dynamic_routes.len());
+        for (route_id, _) in registry.iter_entries() {
+            active.insert(Arc::clone(route_id));
+        }
+        for entry in dynamic_routes.values() {
+            active.insert(Arc::clone(&entry.route.id));
+        }
+        self.engine.resources.metrics.retain_route_ids(active);
+    }
+
     /// 标记代际提交成功并输出统一的就绪、路由计数与成功日志。
     fn handle_rebuild_success(
         &self,

@@ -155,6 +155,8 @@ impl Gateway {
             lb_registry.apply_policies(policies);
             lb_registry.apply_health_check_configs(health_checks);
         }
+        let routes_changed = !Arc::ptr_eq(base.route_registry(), new_state.route_registry())
+            || !Arc::ptr_eq(base.dynamic_routes(), new_state.dynamic_routes());
         let new_state = Arc::new(new_state);
         new_state
             .runtime()
@@ -165,6 +167,9 @@ impl Gateway {
             .metrics
             .set_applied_local_revision(new_state.applied_local_revision());
         self.engine.state.store(new_state.clone());
+        if routes_changed {
+            self.refresh_route_metrics_liveness(&new_state);
+        }
         self.control.record_commit_success(
             new_state.applied_local_revision(),
             new_state.generation_id(),

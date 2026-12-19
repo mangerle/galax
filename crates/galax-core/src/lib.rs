@@ -8,6 +8,7 @@ mod mcp;
 mod metrics;
 mod proxy;
 mod resources;
+mod route_metrics;
 mod sharded_metrics;
 mod static_site;
 mod tls;
