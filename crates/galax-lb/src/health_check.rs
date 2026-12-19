@@ -1,17 +1,107 @@
+//! 主动健康检查抽象契约与状态机（依赖倒置，零 Pingora / TLS 依赖）。
+//!
+//! # 设计原理（Why）
+//! 负载均衡库只关心健康状态机、连续防抖阈值与目标地址映射，不应绑定到特定 HTTP/TLS
+//! 协议栈，也不应在库内重复手写 HTTP/1.1 或 TLS 协议解析。本模块通过 [`HealthProbe`]
+//! 与 [`HealthProbeFactory`] 将真实网络探活委托给宿主运行时注入（例如 `galax-core` 注入
+//! 复用 Pingora OpenSSL/HTTP 栈的探针实现），自身仅提供最小的原生 TCP 探针作为默认回落。
+//!
+//! # 代价与局限（Trade-offs）
+//! 单独使用 `LoadBalancerRegistry::default()` 而未注入自定义工厂时，默认工厂仅执行 TCP
+//! 连通性探测；生产网关必须在组装根显式注入支持 HTTP/HTTPS 语义的探针工厂。
+
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::future::Future;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use galax_model::{HealthCheckConfig, HealthCheckType};
-use pingora_http::RequestHeader;
-use pingora_load_balancing::Backend;
-use pingora_load_balancing::health_check::{HealthCheck, HttpHealthCheck, TcpHealthCheck};
+use tokio::net::TcpStream;
 
 use crate::node::LbNode;
 
 const DEFAULT_HEALTH_INTERVAL_SECS: u64 = 10;
+
+/// 主动健康检查单次探测返回的异步 Future 类型。
+pub type ProbeFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
+/// 主动健康检查单次探测执行器（由宿主运行时实现并注入）。
+pub trait HealthProbe: Send + Sync {
+    /// 返回健康状态翻转所需的连续成功或失败阈值。
+    fn health_threshold(&self, success: bool) -> usize;
+
+    /// 对目标地址执行一次异步探测；成功返回 `Ok(())`，失败返回中文诊断原因。
+    fn check<'a>(&'a self, target: SocketAddr) -> ProbeFuture<'a>;
+
+    /// 返回 HTTP/HTTPS 探针生效的 Host/SNI 主机名（TCP 探针返回 `None`）。
+    fn effective_host(&self) -> Option<&str> {
+        None
+    }
+}
+
+/// 主动健康检查探针工厂：根据服务配置与主机名构造 [`HealthProbe`]。
+pub trait HealthProbeFactory: Send + Sync {
+    /// 构建探针实例；配置存在非法路径或 Host 头时实现方应安全降级，不得 panic。
+    fn build(&self, cfg: &HealthCheckConfig, host_header: &str) -> Arc<dyn HealthProbe>;
+}
+
+/// 默认最小 TCP 探针实现（仅用于未注入自定义探针工厂的独立测试与回落场景）。
+struct TcpHealthProbe {
+    timeout: Duration,
+    consecutive_success: usize,
+    consecutive_failure: usize,
+}
+
+impl HealthProbe for TcpHealthProbe {
+    fn health_threshold(&self, success: bool) -> usize {
+        if success {
+            self.consecutive_success
+        } else {
+            self.consecutive_failure
+        }
+    }
+
+    fn check<'a>(&'a self, target: SocketAddr) -> ProbeFuture<'a> {
+        let timeout = self.timeout;
+        Box::pin(async move {
+            tokio::time::timeout(timeout, TcpStream::connect(target))
+                .await
+                .map_err(|_| format!("TCP 探活连接超时({timeout:?})"))?
+                .map_err(|error| format!("TCP 探活连接失败 [{target}]: {error}"))?;
+            Ok(())
+        })
+    }
+}
+
+/// 默认 TCP 探针工厂。
+struct DefaultTcpProbeFactory;
+
+impl HealthProbeFactory for DefaultTcpProbeFactory {
+    fn build(&self, cfg: &HealthCheckConfig, _host_header: &str) -> Arc<dyn HealthProbe> {
+        if matches!(
+            cfg.check_type,
+            HealthCheckType::Http | HealthCheckType::Https
+        ) {
+            log::warn!(
+                "未注入 HTTP/HTTPS 探针工厂，服务主动健康检查将降级为 TCP 连通性探测 [type={}]",
+                cfg.check_type
+            );
+        }
+        Arc::new(TcpHealthProbe {
+            timeout: Duration::from_millis(cfg.timeout_ms),
+            consecutive_success: cfg.consecutive_success,
+            consecutive_failure: cfg.consecutive_failure,
+        })
+    }
+}
+
+/// 返回默认的最小 TCP 探针工厂。
+pub(crate) fn default_probe_factory() -> Arc<dyn HealthProbeFactory> {
+    Arc::new(DefaultTcpProbeFactory)
+}
 
 /// 单个服务的不可变健康检查运行时配置快照，消除多原子字段并发更新的撕裂问题。
 #[derive(Clone)]
@@ -22,7 +112,7 @@ pub(crate) struct HealthCheckRuntimeConfig {
     /// 主动探测是否按 TLS 协议执行（用于端口 0 回落与探测目标端口判定）
     pub is_tls: bool,
     pub probe_timeout: Duration,
-    pub checker: Option<Arc<dyn HealthCheck + Send + Sync>>,
+    pub checker: Option<Arc<dyn HealthProbe>>,
     /// 保留原始配置副本，便于在冷启动无实例导致未解析出 `sni_host` 时后续动态重建探针。
     pub raw_config: Option<HealthCheckConfig>,
     /// 标记当前主动 HTTP/HTTPS 探针是否已使用真实 `sni_host` 构建 Host 头。
@@ -48,11 +138,12 @@ impl Default for HealthCheckRuntimeConfig {
 }
 
 impl HealthCheckRuntimeConfig {
-    /// 根据领域配置与服务名构建完整原子健康检查配置快照。
+    /// 根据领域配置、服务名与探针工厂构建完整原子健康检查配置快照。
     pub fn from_config(
         cfg: Option<&HealthCheckConfig>,
         service_name: &str,
         fallback_sni: Option<&str>,
+        probe_factory: &dyn HealthProbeFactory,
     ) -> Self {
         let Some(cfg) = cfg else {
             return Self::default();
@@ -66,7 +157,7 @@ impl HealthCheckRuntimeConfig {
         let probe_timeout = Duration::from_millis(cfg.timeout_ms.max(100))
             .saturating_add(Duration::from_millis(500));
         let host_header = fallback_sni.unwrap_or(service_name);
-        let checker = build_health_checker(cfg, host_header);
+        let checker = probe_factory.build(cfg, host_header);
         Self {
             enabled: true,
             interval: Duration::from_secs(cfg.interval_secs.max(1)),
@@ -172,99 +263,36 @@ impl HealthState {
     }
 }
 
-/// 预构建实例的健康检查 `Backend` 映射，避免在每轮探测循环中重复格式化地址与构造。
-pub(crate) fn build_health_backends(
+/// 预构建实例的主动探活目标地址映射，避免每轮探测循环重复解析字符串地址。
+pub(crate) fn build_health_targets(
     nodes: &[Arc<LbNode>],
     is_tls: bool,
-    prev: Option<&HashMap<String, Backend>>,
-) -> HashMap<String, Backend> {
+) -> HashMap<String, SocketAddr> {
     let mut map = HashMap::with_capacity(nodes.len());
     for node in nodes {
         let inst = &node.instance;
         let port = inst.effective_port(is_tls);
-        let addr = match inst.ip.parse::<std::net::IpAddr>() {
-            Ok(ip) => SocketAddr::new(ip, port).to_string(),
-            Err(_) => format!("{}:{}", inst.ip, port),
-        };
-        if let Some(prev_map) = prev
-            && let Some(existing) = prev_map.get(&inst.instance_id)
-            && existing.addr.to_string() == addr
-        {
-            map.insert(inst.instance_id.clone(), existing.clone());
-            continue;
-        }
-        match Backend::new(&addr) {
-            Ok(b) => {
-                map.insert(inst.instance_id.clone(), b);
+        match inst.ip.parse::<IpAddr>() {
+            Ok(ip) => {
+                map.insert(inst.instance_id.clone(), SocketAddr::new(ip, port));
             }
-            Err(e) => {
-                log::warn!("健康检查: 实例 [addr={}] 地址格式错误: {:?}", addr, e);
+            Err(error) => {
+                log::warn!(
+                    "健康检查: 实例 [ip={}, port={}] 地址格式错误: {:?}",
+                    inst.ip,
+                    port,
+                    error
+                );
             }
         }
     }
     map
 }
 
-fn build_tcp_checker(
-    timeout: Duration,
-    cfg: &HealthCheckConfig,
-) -> Arc<dyn HealthCheck + Send + Sync + 'static> {
-    let mut check = TcpHealthCheck::default();
-    check.peer_template.options.connection_timeout = Some(timeout);
-    check.consecutive_success = cfg.consecutive_success;
-    check.consecutive_failure = cfg.consecutive_failure;
-    Arc::new(check)
-}
-
-/// 根据配置构建 Pingora 的 HealthCheck 实现。
-pub(crate) fn build_health_checker(
-    cfg: &HealthCheckConfig,
-    host_header: &str,
-) -> Arc<dyn HealthCheck + Send + Sync + 'static> {
-    let timeout = Duration::from_millis(cfg.timeout_ms);
-
-    match cfg.check_type {
-        HealthCheckType::Tcp => build_tcp_checker(timeout, cfg),
-        HealthCheckType::Http | HealthCheckType::Https => {
-            let tls = cfg.check_type == HealthCheckType::Https;
-            match RequestHeader::build("GET", cfg.path.as_bytes(), None) {
-                Ok(mut req) => {
-                    let host_for_check = if let Err(e) = req.append_header("Host", host_header) {
-                        log::error!(
-                            "健康检查 Host 请求头追加失败 [host='{}']: {:?}，回落使用 'localhost'",
-                            host_header,
-                            e
-                        );
-                        let _ = req.append_header("Host", "localhost");
-                        "localhost"
-                    } else {
-                        host_header
-                    };
-                    let mut check = HttpHealthCheck::new(host_for_check, tls);
-                    check.req = req;
-                    check.consecutive_success = cfg.consecutive_success;
-                    check.consecutive_failure = cfg.consecutive_failure;
-                    check.peer_template.options.connection_timeout = Some(timeout);
-                    check.peer_template.options.read_timeout = Some(timeout);
-                    check.peer_template.options.write_timeout = Some(timeout);
-                    Arc::new(check) as Arc<dyn HealthCheck + Send + Sync>
-                }
-                Err(e) => {
-                    log::error!(
-                        "构建健康检查请求头失败 [path='{}']: {:?}，回落使用 TCP 健康检查",
-                        cfg.path,
-                        e
-                    );
-                    build_tcp_checker(timeout, cfg)
-                }
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::TcpListener;
 
     #[test]
     fn test_unknown_first_probe_flips_immediately() {
@@ -299,35 +327,36 @@ mod tests {
         assert!(s.ready());
     }
 
-    #[test]
-    fn test_build_health_checker_invalid_service_name_fallback() {
+    #[tokio::test]
+    async fn test_default_tcp_probe_success_and_refused() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定监听端口");
+        let addr = listener.local_addr().expect("读取监听地址");
+        let accept_task = tokio::spawn(async move {
+            let _ = listener.accept().await;
+        });
         let cfg = HealthCheckConfig {
-            check_type: HealthCheckType::Http,
+            check_type: HealthCheckType::Tcp,
             interval_secs: 5,
-            timeout_ms: 1000,
-            consecutive_success: 2,
-            consecutive_failure: 3,
+            timeout_ms: 500,
+            consecutive_success: 1,
+            consecutive_failure: 1,
             path: "/health".to_string(),
             parallel: false,
         };
-        let checker = build_health_checker(&cfg, "服务_invalid_名称_测试");
-        assert_eq!(checker.health_threshold(true), 2);
-        assert_eq!(checker.health_threshold(false), 3);
-    }
+        let checker = default_probe_factory().build(&cfg, "svc");
+        assert!(checker.check(addr).await.is_ok());
+        accept_task.abort();
 
-    #[test]
-    fn test_build_health_checker_invalid_path_fallback() {
-        let cfg = HealthCheckConfig {
-            check_type: HealthCheckType::Http,
-            interval_secs: 5,
-            timeout_ms: 1000,
-            consecutive_success: 2,
-            consecutive_failure: 3,
-            path: "/health\r\n".to_string(),
-            parallel: false,
-        };
-        let checker = build_health_checker(&cfg, "my-service");
-        assert_eq!(checker.health_threshold(true), 2);
-        assert_eq!(checker.health_threshold(false), 3);
+        let unused_listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定临时端口");
+        let unused_addr = unused_listener.local_addr().expect("读取临时端口");
+        drop(unused_listener);
+        assert!(
+            checker.check(unused_addr).await.is_err(),
+            "未监听端口必须探活失败"
+        );
     }
 }

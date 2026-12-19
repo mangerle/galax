@@ -17,6 +17,7 @@ use galax_plugin::{PluginBuildContext, ServiceEndpointResolver};
 
 use coordinator::{ControlPlaneCoordinator, LockedCommitOutcome};
 
+use crate::control::health_probe::PingoraHealthProbeFactory;
 use crate::proxy::timeout::GlobalTimeouts;
 use crate::resources::GatewayResources;
 
@@ -132,7 +133,9 @@ impl Gateway {
         let global_timeouts_val = GlobalTimeouts::from_config(&timeout_config);
         let resources =
             Arc::new(GatewayResources::try_new().context("初始化网关实例级 Prometheus 指标失败")?);
-        let lb_registry = Arc::new(LoadBalancerRegistry::default());
+        let lb_registry = Arc::new(
+            LoadBalancerRegistry::default().with_probe_factory(Arc::new(PingoraHealthProbeFactory)),
+        );
 
         let default_paths = default_cert_paths
             .as_ref()
@@ -187,8 +190,10 @@ impl Gateway {
         };
 
         let control = Arc::new(ControlPlaneCoordinator::new(default_cert_paths));
+        let gateway = Self { engine, control };
+        gateway.refresh_route_metrics_liveness(&gateway.engine.state.load());
 
-        Ok(Self { engine, control })
+        Ok(gateway)
     }
 
     /// 构造仅包含数据面热路径句柄的轻量化 [`ProxyEngine`]。

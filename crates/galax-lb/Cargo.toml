@@ -10,8 +10,6 @@ repository.workspace = true
 [dependencies]
 galax-model = { path = "../galax-model" }
 galax-discovery = { path = "../galax-discovery" }
-pingora-load-balancing = { workspace = true }
-pingora-http = { workspace = true }
 futures = { workspace = true }
 tokio = { workspace = true }
 arc-swap = { workspace = true }

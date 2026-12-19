@@ -14,6 +14,7 @@ use galax_discovery::DiscoveryClient;
 use galax_model::{HealthCheckConfig, LbPolicy};
 
 use crate::error::{LoadBalancerRegistryError, LoadBalancerRegistryResult};
+use crate::health_check::{HealthProbeFactory, default_probe_factory};
 use crate::metrics::LoadBalancerMetrics;
 use crate::service_lb::ServiceLoadBalancer;
 #[cfg(test)]
@@ -44,6 +45,8 @@ pub struct LoadBalancerRegistry {
     /// 服务名 → 健康检查配置 的映射, 用于懒加载时构建健康检查器。
     /// 为 `None` 表示该服务不启用健康检查。
     health_check_configs: ArcSwap<HashMap<String, Option<HealthCheckConfig>>>,
+    /// 主动健康检查探针工厂（由宿主运行时注入，默认使用最小 TCP 探针）。
+    probe_factory: Arc<dyn HealthProbeFactory>,
     /// 注册表共享内核：统一承载 cell 表、无锁 ready_cache 与 watch 任务代际状态。
     inner: Arc<LoadBalancerRegistryInner>,
     /// 纳管退订、旧订阅清理等后台维护任务，禁止裸 spawn 后丢弃句柄。
@@ -86,10 +89,17 @@ impl LoadBalancerRegistry {
             discovery_client: OnceCell::new(),
             service_policies: ArcSwap::new(Arc::new(service_policies)),
             health_check_configs: ArcSwap::new(Arc::new(HashMap::new())),
+            probe_factory: default_probe_factory(),
             inner: Arc::new(LoadBalancerRegistryInner::new()),
             maintenance_tasks: parking_lot::Mutex::new(tokio::task::JoinSet::new()),
             shutdown: CancellationToken::new(),
         }
+    }
+
+    /// 注入自定义主动健康检查探针工厂（如 `galax-core` 提供的 Pingora 探针实现）。
+    pub fn with_probe_factory(mut self, probe_factory: Arc<dyn HealthProbeFactory>) -> Self {
+        self.probe_factory = probe_factory;
+        self
     }
 
     /// 通知实例订阅、健康检查与维护任务停止并退出。
@@ -276,6 +286,7 @@ impl LoadBalancerRegistry {
             policy,
             hc_cfg,
             self.metrics.clone(),
+            Arc::clone(&self.probe_factory),
         ));
 
         if !self.is_current_cell(service_name, cell) {

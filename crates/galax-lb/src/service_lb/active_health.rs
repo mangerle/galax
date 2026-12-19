@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -7,10 +8,10 @@ use arc_swap::ArcSwap;
 use futures::stream::{StreamExt, iter};
 use galax_model::{HealthCheckConfig, HealthCheckType};
 use parking_lot::Mutex;
-use pingora_load_balancing::Backend;
-use pingora_load_balancing::health_check::HealthCheck;
 
-use crate::health_check::{HealthCheckRuntimeConfig, HealthState, build_health_backends};
+use crate::health_check::{
+    HealthCheckRuntimeConfig, HealthProbe, HealthProbeFactory, HealthState, build_health_targets,
+};
 use crate::metrics::LoadBalancerMetrics;
 use crate::node::LbNode;
 
@@ -37,7 +38,7 @@ struct NodeEndpoint {
 #[derive(Default)]
 struct InitialHealthMaps {
     health_map: HashMap<String, Arc<HealthState>>,
-    backends: HashMap<String, Backend>,
+    targets: HashMap<String, SocketAddr>,
     endpoints: HashMap<String, NodeEndpoint>,
 }
 
@@ -48,13 +49,14 @@ struct InitialHealthMaps {
 struct ActiveHealthState {
     config: HealthCheckRuntimeConfig,
     health_map: HashMap<String, Arc<HealthState>>,
-    backends: HashMap<String, Backend>,
+    targets: HashMap<String, SocketAddr>,
     endpoints: HashMap<String, NodeEndpoint>,
 }
 
 /// 主动健康检查跟踪器：管理探针配置、节点状态表、调度槽位并发控制及并行/串行探活执行。
 pub(super) struct ActiveHealthTracker {
     state: ArcSwap<ActiveHealthState>,
+    probe_factory: Arc<dyn HealthProbeFactory>,
     last_check_at: Mutex<Option<Instant>>,
     check_in_progress: AtomicBool,
 }
@@ -65,13 +67,18 @@ impl ActiveHealthTracker {
         service_name: &str,
         nodes: &[Arc<LbNode>],
         health_check_cfg: Option<&HealthCheckConfig>,
+        probe_factory: Arc<dyn HealthProbeFactory>,
     ) -> Self {
         let fallback_sni = nodes.iter().find_map(|n| n.instance.sni_host.as_deref());
-        let hc_runtime =
-            HealthCheckRuntimeConfig::from_config(health_check_cfg, service_name, fallback_sni);
+        let hc_runtime = HealthCheckRuntimeConfig::from_config(
+            health_check_cfg,
+            service_name,
+            fallback_sni,
+            probe_factory.as_ref(),
+        );
 
         let initial = if hc_runtime.enabled {
-            build_initial_maps(nodes, hc_runtime.is_tls, None, None)
+            build_initial_maps(nodes, hc_runtime.is_tls, None)
         } else {
             InitialHealthMaps::default()
         };
@@ -80,9 +87,10 @@ impl ActiveHealthTracker {
             state: ArcSwap::new(Arc::new(ActiveHealthState {
                 config: hc_runtime,
                 health_map: initial.health_map,
-                backends: initial.backends,
+                targets: initial.targets,
                 endpoints: initial.endpoints,
             })),
+            probe_factory,
             last_check_at: Mutex::new(None),
             check_in_progress: AtomicBool::new(false),
         }
@@ -119,7 +127,12 @@ impl ActiveHealthTracker {
             && let Some(sni) = nodes.iter().find_map(|n| n.instance.sni_host.as_deref())
         {
             let old_host = hc_cfg.probe_host.clone();
-            hc_cfg = HealthCheckRuntimeConfig::from_config(Some(raw_cfg), service_name, Some(sni));
+            hc_cfg = HealthCheckRuntimeConfig::from_config(
+                Some(raw_cfg),
+                service_name,
+                Some(sni),
+                self.probe_factory.as_ref(),
+            );
             rebuilt_hc = true;
             log::info!(
                 "服务 [{}] 首次获取到 SNI 主机名 [{}]，已刷新主动健康检查探针 Host 头（原={}）",
@@ -129,21 +142,16 @@ impl ActiveHealthTracker {
             );
         }
 
-        let prev_backends = if rebuilt_hc {
-            None
-        } else {
-            Some(&current.backends)
-        };
         let old_maps = if rebuilt_hc {
             None
         } else {
             Some((&current.health_map, &current.endpoints))
         };
-        let maps = build_initial_maps(nodes, hc_cfg.is_tls, old_maps, prev_backends);
+        let maps = build_initial_maps(nodes, hc_cfg.is_tls, old_maps);
         self.state.store(Arc::new(ActiveHealthState {
             config: hc_cfg,
             health_map: maps.health_map,
-            backends: maps.backends,
+            targets: maps.targets,
             endpoints: maps.endpoints,
         }));
     }
@@ -160,16 +168,20 @@ impl ActiveHealthTracker {
                 let fallback_sni = all_nodes
                     .iter()
                     .find_map(|n| n.instance.sni_host.as_deref());
-                let hc_runtime =
-                    HealthCheckRuntimeConfig::from_config(Some(cfg), service_name, fallback_sni);
+                let hc_runtime = HealthCheckRuntimeConfig::from_config(
+                    Some(cfg),
+                    service_name,
+                    fallback_sni,
+                    self.probe_factory.as_ref(),
+                );
                 // 配置热更新必须创建全新的 HealthState，不能复用旧配置的健康状态对象：
                 // 旧配置在途探针仍持有旧 Arc，完成后只会写入旧对象，不会污染新配置状态。
-                let maps = build_initial_maps(all_nodes, hc_runtime.is_tls, None, None);
+                let maps = build_initial_maps(all_nodes, hc_runtime.is_tls, None);
                 *self.last_check_at.lock() = None;
                 self.state.store(Arc::new(ActiveHealthState {
                     config: hc_runtime,
                     health_map: maps.health_map,
-                    backends: maps.backends,
+                    targets: maps.targets,
                     endpoints: maps.endpoints,
                 }));
                 log::info!(
@@ -185,7 +197,7 @@ impl ActiveHealthTracker {
                 self.state.store(Arc::new(ActiveHealthState {
                     config: HealthCheckRuntimeConfig::default(),
                     health_map: HashMap::new(),
-                    backends: HashMap::new(),
+                    targets: HashMap::new(),
                     endpoints: HashMap::new(),
                 }));
                 log::info!("服务 [{}] 的健康检查已禁用", service_name);
@@ -249,7 +261,7 @@ impl ActiveHealthTracker {
         metrics: &LoadBalancerMetrics,
     ) -> bool {
         let state = self.state.load_full();
-        let Some(checker) = state.config.checker.as_ref() else {
+        let Some(checker) = state.config.checker.as_deref() else {
             return false;
         };
         let is_tls = state.config.is_tls;
@@ -261,13 +273,13 @@ impl ActiveHealthTracker {
                 .map(|node| {
                     let node_c = node.clone();
                     let state_c = state.health_map.get(&node.instance.instance_id).cloned();
-                    let backend_c = state.backends.get(&node.instance.instance_id).cloned();
+                    let target_c = state.targets.get(&node.instance.instance_id).copied();
                     async move {
                         check_one_node(
                             &node_c,
-                            checker.as_ref(),
+                            checker,
                             state_c.as_deref(),
-                            backend_c.as_ref(),
+                            target_c,
                             is_tls,
                             probe_timeout,
                             metrics,
@@ -285,12 +297,12 @@ impl ActiveHealthTracker {
                     .health_map
                     .get(&node.instance.instance_id)
                     .map(|s| s.as_ref());
-                let backend = state.backends.get(&node.instance.instance_id);
+                let target = state.targets.get(&node.instance.instance_id).copied();
                 if check_one_node(
                     node,
-                    checker.as_ref(),
+                    checker,
                     probe_state,
-                    backend,
+                    target,
                     is_tls,
                     probe_timeout,
                     metrics,
@@ -337,7 +349,6 @@ fn build_initial_maps(
     nodes: &[Arc<LbNode>],
     is_tls: bool,
     old: Option<OldHealthMaps<'_>>,
-    prev_backends: Option<&HashMap<String, Backend>>,
 ) -> InitialHealthMaps {
     let mut new_health = HashMap::with_capacity(nodes.len());
     let mut endpoints = HashMap::with_capacity(nodes.len());
@@ -359,26 +370,26 @@ fn build_initial_maps(
         new_health.insert(id.clone(), state);
         endpoints.insert(id.clone(), endpoint);
     }
-    let backends = build_health_backends(nodes, is_tls, prev_backends);
+    let targets = build_health_targets(nodes, is_tls);
     InitialHealthMaps {
         health_map: new_health,
-        backends,
+        targets,
         endpoints,
     }
 }
 
 async fn check_one_node(
     node: &Arc<LbNode>,
-    checker: &(dyn HealthCheck + Send + Sync),
+    checker: &dyn HealthProbe,
     state: Option<&HealthState>,
-    prebuild_backend: Option<&Backend>,
+    prebuilt_target: Option<SocketAddr>,
     is_tls: bool,
     probe_timeout: Duration,
     metrics: &LoadBalancerMetrics,
 ) -> bool {
     let port = node.instance.effective_port(is_tls);
-    let backend = match prebuild_backend {
-        Some(b) => b,
+    let target = match prebuilt_target {
+        Some(addr) => addr,
         None => {
             if let Some(h) = state
                 && h.observe_health(false, checker.health_threshold(false))
@@ -395,9 +406,9 @@ async fn check_one_node(
         }
     };
 
-    let errored = match tokio::time::timeout(probe_timeout, checker.check(backend)).await {
+    let errored = match tokio::time::timeout(probe_timeout, checker.check(target)).await {
         Ok(Ok(())) => None,
-        Ok(Err(e)) => Some(e.to_string()),
+        Ok(Err(error)) => Some(error),
         Err(_) => Some(format!("健康检查探测超时({:?})", probe_timeout)),
     };
 
@@ -439,7 +450,12 @@ mod tests {
             consecutive_failure: 2,
             parallel: false,
         };
-        ActiveHealthTracker::new("svc", &[], Some(&cfg))
+        ActiveHealthTracker::new(
+            "svc",
+            &[],
+            Some(&cfg),
+            crate::health_check::default_probe_factory(),
+        )
     }
 
     #[test]
@@ -510,7 +526,12 @@ mod tests {
             parallel: false,
         };
         let nodes = vec![test_node("a")];
-        let tracker = ActiveHealthTracker::new("svc", &nodes, Some(&cfg));
+        let tracker = ActiveHealthTracker::new(
+            "svc",
+            &nodes,
+            Some(&cfg),
+            crate::health_check::default_probe_factory(),
+        );
         let old_state = tracker
             .state
             .load()
@@ -550,7 +571,12 @@ mod tests {
             consecutive_failure: 2,
             parallel: false,
         };
-        let tracker = ActiveHealthTracker::new("svc", &[], Some(&cfg));
+        let tracker = ActiveHealthTracker::new(
+            "svc",
+            &[],
+            Some(&cfg),
+            crate::health_check::default_probe_factory(),
+        );
         assert!(tracker.is_config_unchanged(Some(&cfg)));
         assert!(!tracker.is_config_unchanged(None));
         let mut changed = cfg.clone();
@@ -574,7 +600,12 @@ mod tests {
             parallel: false,
         };
         let old_node = test_node("a");
-        let tracker = ActiveHealthTracker::new("svc", std::slice::from_ref(&old_node), Some(&cfg));
+        let tracker = ActiveHealthTracker::new(
+            "svc",
+            std::slice::from_ref(&old_node),
+            Some(&cfg),
+            crate::health_check::default_probe_factory(),
+        );
         let old_state = tracker
             .state
             .load()
@@ -615,7 +646,12 @@ mod tests {
             parallel: false,
         };
         let nodes = vec![test_node("a")];
-        let tracker = ActiveHealthTracker::new("svc", &nodes, Some(&cfg));
+        let tracker = ActiveHealthTracker::new(
+            "svc",
+            &nodes,
+            Some(&cfg),
+            crate::health_check::default_probe_factory(),
+        );
         let old_state = tracker
             .state
             .load_full()

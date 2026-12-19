@@ -1,37 +1,24 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use arc_swap::ArcSwap;
-use dashmap::DashMap;
 use galax_model::{HealthCheckConfig, LbPolicy, ServiceInstance};
 use parking_lot::Mutex;
 
 use crate::compiled::CompiledBackendSet;
+use crate::health_check::HealthProbeFactory;
 use crate::metrics::LoadBalancerMetrics;
 use crate::node::LbNode;
 
 mod active_health;
 mod outlier;
+mod policy_views;
 
 use active_health::{ActiveHealthTracker, HealthCheckSlotGuard};
 use outlier::PassiveOutlierTracker;
-
-/// 非当前基准策略视图的空闲驱逐 TTL（秒）。
-///
-/// 旧运行代际在配置切换后通常在数秒至数分钟内排空，超过该空闲窗口未再被访问的
-/// 历史策略视图将在下次快照刷新时自动驱逐，避免长跑后持续重编已淘汰策略视图。
-const POLICY_VIEW_TTL_SECS: u64 = 300;
-
-/// 缓存的非基准策略视图条目，记录最近访问时间以支持 TTL 自动驱逐。
-struct PolicyViewEntry {
-    view: Arc<CompiledBackendSet>,
-    /// 相对 `ServiceLoadBalancer::created_at` 的最近访问单调秒数
-    last_access_secs: AtomicU64,
-    /// 该视图编译时对应的健康快照代际；与当前代际不一致时在下次访问时按需惰性重编。
-    generation: u64,
-}
+use policy_views::PolicyViewCache;
 
 /// 单个服务的负载均衡器容器。
 ///
@@ -39,14 +26,11 @@ struct PolicyViewEntry {
 /// 主动探活状态机由 [`ActiveHealthTracker`] 承载，被动 Outlier 摘除由 [`PassiveOutlierTracker`] 承载。
 pub struct ServiceLoadBalancer {
     service_name: String,
-    created_at: Instant,
     all_nodes: ArcSwap<Vec<Arc<LbNode>>>,
     /// 热路径唯一读取的编译期后端快照（健康节点切片 + 预编译选择器 + track_conns）。
     compiled: ArcSwap<CompiledBackendSet>,
-    /// 非当前基准策略的选择器视图，供旧运行代际在策略切换后继续使用其固定策略（带 TTL 自动驱逐）。
-    policy_views: DashMap<LbPolicy, PolicyViewEntry>,
-    /// 健康节点快照代际，每次发布新编译快照递增，驱动策略视图按需惰性刷新。
-    policy_view_generation: AtomicU64,
+    /// 非当前基准策略的多代际视图缓存（带 TTL 自动驱逐）。
+    policy_views: PolicyViewCache,
     active_health: ActiveHealthTracker,
     passive_outlier: PassiveOutlierTracker,
     write_lock: Mutex<()>,
@@ -74,6 +58,7 @@ impl ServiceLoadBalancer {
             policy,
             health_check_cfg,
             Arc::new(LoadBalancerMetrics::default()),
+            crate::health_check::default_probe_factory(),
         )
     }
 
@@ -84,20 +69,20 @@ impl ServiceLoadBalancer {
         policy: LbPolicy,
         health_check_cfg: Option<&HealthCheckConfig>,
         metrics: Arc<LoadBalancerMetrics>,
+        probe_factory: Arc<dyn HealthProbeFactory>,
     ) -> Self {
         let nodes: Vec<Arc<LbNode>> = initial_instances
             .iter()
             .map(|inst| Arc::new(LbNode::new(inst.clone())))
             .collect();
-        let active_health = ActiveHealthTracker::new(&service_name, &nodes, health_check_cfg);
+        let active_health =
+            ActiveHealthTracker::new(&service_name, &nodes, health_check_cfg, probe_factory);
         let compiled = CompiledBackendSet::compile(nodes.clone(), policy);
         Self {
             service_name,
-            created_at: Instant::now(),
             all_nodes: ArcSwap::new(Arc::new(nodes)),
             compiled: ArcSwap::new(Arc::new(compiled)),
-            policy_views: DashMap::new(),
-            policy_view_generation: AtomicU64::new(0),
+            policy_views: PolicyViewCache::new(),
             active_health,
             passive_outlier: PassiveOutlierTracker::new(),
             write_lock: Mutex::new(()),
@@ -173,11 +158,6 @@ impl ServiceLoadBalancer {
         self.compiled_for_policy_slow(policy)
     }
 
-    #[inline]
-    fn elapsed_secs(&self) -> u64 {
-        self.created_at.elapsed().as_secs()
-    }
-
     /// 策略切换过渡期慢路径：按需编译并缓存非当前基准策略的选择器视图。
     ///
     /// # 设计原理（Why）
@@ -185,52 +165,20 @@ impl ServiceLoadBalancer {
     /// 后再编译并写入缓存，避免与 `publish_healthy_snapshot` 的视图刷新交错，导致基于旧节点
     /// 集合编译的视图覆盖刷新后的新视图。
     fn compiled_for_policy_slow(&self, policy: LbPolicy) -> Arc<CompiledBackendSet> {
-        let now_secs = self.elapsed_secs();
-        let generation = self.policy_view_generation.load(Ordering::Acquire);
-        if let Some(entry) = self.policy_views.get(&policy)
-            && entry.generation == generation
-        {
-            entry.last_access_secs.store(now_secs, Ordering::Relaxed);
-            return entry.view.clone();
+        if let Some(view) = self.policy_views.get_current(policy) {
+            return view;
         }
         let _write_guard = self.write_lock.lock();
         let latest = self.compiled.load_full();
         if latest.policy == policy {
             return latest;
         }
-        let generation = self.policy_view_generation.load(Ordering::Acquire);
-        if let Some(entry) = self.policy_views.get(&policy)
-            && entry.generation == generation
-        {
-            entry.last_access_secs.store(now_secs, Ordering::Relaxed);
-            return entry.view.clone();
+        if let Some(view) = self.policy_views.get_current(policy) {
+            return view;
         }
         let view = Arc::new(CompiledBackendSet::compile(latest.nodes.to_vec(), policy));
-        self.policy_views.insert(
-            policy,
-            PolicyViewEntry {
-                view: view.clone(),
-                last_access_secs: AtomicU64::new(now_secs),
-                generation,
-            },
-        );
+        self.policy_views.store(policy, Arc::clone(&view));
         view
-    }
-
-    /// 节点或健康状态变化后仅驱逐超过 TTL 未访问的历史视图；活跃视图在下次被访问时
-    /// 依据代际号按需惰性重编，避免每次快照刷新为所有旧策略全量重建 WRR/哈希环。
-    fn prune_expired_policy_views(&self) {
-        let now_secs = self.elapsed_secs();
-        let mut expired = Vec::new();
-        for entry in self.policy_views.iter() {
-            let last_access = entry.value().last_access_secs.load(Ordering::Relaxed);
-            if now_secs.saturating_sub(last_access) >= POLICY_VIEW_TTL_SECS {
-                expired.push(*entry.key());
-            }
-        }
-        for policy in expired {
-            self.policy_views.remove(&policy);
-        }
     }
 
     /// 在持有 `write_lock` 的前提下基于节点集合重编健康快照并刷新策略视图。
@@ -243,8 +191,7 @@ impl ServiceLoadBalancer {
         let policy = self.compiled.load().policy;
         self.compiled
             .store(Arc::new(CompiledBackendSet::compile(healthy_nodes, policy)));
-        self.policy_view_generation.fetch_add(1, Ordering::AcqRel);
-        self.prune_expired_policy_views();
+        self.policy_views.bump_generation();
     }
 
     /// 非阻塞合并刷新被动健康检查变更，避免多 Worker 在 `write_lock` 上排队重编快照。
@@ -448,21 +395,13 @@ impl ServiceLoadBalancer {
             return false;
         }
         let old_policy = current.policy;
-        let now_secs = self.elapsed_secs();
-        self.policy_views.insert(
-            old_policy,
-            PolicyViewEntry {
-                view: current.clone(),
-                last_access_secs: AtomicU64::new(now_secs),
-                generation: self.policy_view_generation.load(Ordering::Acquire),
-            },
-        );
+        self.policy_views.store(old_policy, current.clone());
         let nodes = current.nodes.to_vec();
         drop(current);
         self.compiled
             .store(Arc::new(CompiledBackendSet::compile(nodes, policy)));
         // 新基准策略由 compiled 直接服务，无需在策略视图中保留重复副本
-        self.policy_views.remove(&policy);
+        self.policy_views.remove(policy);
         true
     }
 
@@ -523,6 +462,7 @@ impl ServiceLoadBalancer {
 #[cfg(test)]
 mod tests {
     use super::outlier::PASSIVE_FAILURE_THRESHOLD;
+    use super::policy_views::POLICY_VIEW_TTL_SECS;
     use super::*;
     use galax_model::LbPolicy;
 
@@ -627,7 +567,7 @@ mod tests {
         let first = old_view.nodes[0].acquire_in_flight();
         assert!(lb.reconfigure_policy(LbPolicy::Random));
         assert!(
-            lb.policy_views.contains_key(&LbPolicy::RoundRobin),
+            lb.policy_views.contains(&LbPolicy::RoundRobin),
             "切换基准策略后应保留旧策略的已编译视图供在途代际请求命中"
         );
 
@@ -746,28 +686,25 @@ mod tests {
             LbPolicy::RoundRobin,
             None,
         );
-        // 回拨 created_at 制造充足的单调时钟窗口，便于测试 TTL 过期驱逐
-        lb.created_at = Instant::now()
-            .checked_sub(std::time::Duration::from_secs(POLICY_VIEW_TTL_SECS + 60))
-            .expect("测试单调时钟回拨应成功");
+        // 回拨缓存创建时间制造充足的单调时钟窗口，便于测试 TTL 过期驱逐
+        lb.policy_views
+            .rewind_created_at(std::time::Duration::from_secs(POLICY_VIEW_TTL_SECS + 60));
 
         let _ = lb.healthy_nodes_for_policy(LbPolicy::Random);
         let _ = lb.healthy_nodes_for_policy(LbPolicy::ConsistentHash);
         assert_eq!(lb.policy_views.len(), 2);
 
         // 将 Random 视图标记为早已过期，ConsistentHash 保持活跃
-        if let Some(entry) = lb.policy_views.get(&LbPolicy::Random) {
-            entry.last_access_secs.store(0, Ordering::Relaxed);
-        }
+        lb.policy_views.set_last_access_secs(LbPolicy::Random, 0);
 
         // 触发快照刷新，过期的 Random 视图应被驱逐，活跃的 ConsistentHash 应保留
         lb.update_instances_snapshot(&[Arc::new(mk_inst("a", 8081))]);
         assert!(
-            !lb.policy_views.contains_key(&LbPolicy::Random),
+            !lb.policy_views.contains(&LbPolicy::Random),
             "超过 TTL 的历史策略视图应在刷新时被驱逐"
         );
         assert!(
-            lb.policy_views.contains_key(&LbPolicy::ConsistentHash),
+            lb.policy_views.contains(&LbPolicy::ConsistentHash),
             "活跃的旧代际策略视图应保留"
         );
     }

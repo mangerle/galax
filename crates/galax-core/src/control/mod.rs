@@ -7,6 +7,7 @@ mod config_runtime;
 mod control_plane;
 mod dynamic_route;
 mod health_check;
+pub(crate) mod health_probe;
 pub(crate) mod mcp;
 
 pub use control_plane::{

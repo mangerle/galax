@@ -11,6 +11,7 @@ pub use compiled::CompiledBackendSet;
 pub use compiled::selector::ShardedCursor;
 pub use error::{LoadBalancerRegistryError, LoadBalancerRegistryResult};
 pub use galax_model::LbPolicy;
+pub use health_check::{HealthProbe, HealthProbeFactory, ProbeFuture};
 pub use metrics::LoadBalancerMetrics;
 pub use node::{InFlightGuard, LbNode};
 pub use registry::LoadBalancerRegistry;
