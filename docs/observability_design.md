@@ -41,7 +41,7 @@ Galax 复用 Pingora 内置的 `prometheus` 依赖与 `ServeHttp` 应用框架,�
   "live": true,
   "ready": true,
   "lifecycle": "ready",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "route_count": 12,
   "rebuild_failures": 0,
   "applied_local_revision": 3
