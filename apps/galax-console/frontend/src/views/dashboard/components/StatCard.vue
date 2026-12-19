@@ -52,13 +52,14 @@
       v-if="sparklineValues.length > 0"
       class="stat-sparkline"
       :values="sparklineValues"
-      :color="sparklineColor"
+      :color="resolvedSparklineColor"
       :label="sparklineLabel || label"
     />
   </div>
 </template>
 
 <script setup lang="ts">
+import { computed } from 'vue';
 import MiniSparkline from './MiniSparkline.vue';
 
 /** 指标卡状态：用于阈值高亮与状态标记。 */
@@ -71,7 +72,7 @@ export interface StatSecondaryItem {
   alert?: boolean;
 }
 
-withDefaults(
+const props = withDefaults(
   defineProps<{
     label: string;
     value: string | number;
@@ -96,6 +97,13 @@ withDefaults(
     sparklineLabel: '',
   }
 );
+
+/** 告警或提醒态下迷你折线同步采用对应语义色，避免红字告警配橙色/蓝色折线的语义分裂。 */
+const resolvedSparklineColor = computed(() => {
+  if (props.status === 'danger') return 'var(--color-danger)';
+  if (props.status === 'warning') return 'var(--color-warning)';
+  return props.sparklineColor;
+});
 </script>
 
 <style scoped>
@@ -215,15 +223,16 @@ withDefaults(
 }
 
 .detail-value {
-  font-size: var(--font-size-xl);
-  font-weight: 600;
-  line-height: 1.3;
-  color: var(--color-text-heading);
+  font-size: var(--font-size-base);
+  font-weight: 500;
+  line-height: 1.35;
+  color: var(--color-text-secondary);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
 .detail-item.is-alert .detail-value {
+  font-weight: 600;
   color: var(--color-danger-text);
 }
 

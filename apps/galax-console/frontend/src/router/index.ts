@@ -2,9 +2,14 @@ import { createRouter, createWebHistory } from 'vue-router';
 import type { RouteRecordRaw } from 'vue-router';
 import { message } from 'ant-design-vue';
 import Layout from '../views/layout/index.vue';
+import { useNodeStore } from '../stores/node';
 import { useUserStore } from '../stores/user';
 import { authApi } from '../api/console';
-import { registerUnauthorizedHandler } from '../utils/request';
+import {
+  registerSelectedNodeProvider,
+  registerUnauthorizedHandler,
+  resetUnauthorizedRedirectLock,
+} from '../utils/request';
 import { NAV_GROUPS } from './navigation';
 import { finishRouteProgress, startRouteProgress } from '../utils/routeProgress';
 
@@ -61,8 +66,17 @@ const router = createRouter({
   routes
 });
 
+registerSelectedNodeProvider(() => useNodeStore().selectedNodeId);
+
 registerUnauthorizedHandler(() => {
   useUserStore().reset();
+  const currentPath = router.currentRoute.value.fullPath;
+  const query = currentPath && currentPath !== '/' && !currentPath.startsWith('/login')
+    ? { redirect: currentPath }
+    : undefined;
+  void router.replace({ path: '/login', query }).finally(() => {
+    resetUnauthorizedRedirectLock();
+  });
 });
 
 router.beforeEach(async (to, from, next) => {

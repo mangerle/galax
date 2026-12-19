@@ -76,8 +76,8 @@ const route = useRoute();
 const router = useRouter();
 const userStore = useUserStore();
 
-const siderWidth = 200;
-const collapsedWidth = 56;
+const siderWidth = 216;
+const collapsedWidth = 60;
 const OPEN_KEYS_STORAGE_KEY = 'galax-console-menu-open-keys';
 
 function readStoredOpenKeys(): string[] | null {
@@ -179,16 +179,61 @@ const handleMenuSelect = ({ key }: { key: string | number }) => {
 
 .app-menu {
   height: 100%;
-  padding-top: var(--space-2);
+  padding: var(--space-2) 0 var(--space-4);
   overflow-x: hidden;
   overflow-y: auto;
   border-right: 0;
   background: transparent;
 }
 
+.app-menu :deep(.ant-menu-submenu-title) {
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  color: var(--color-text-tertiary);
+  letter-spacing: 0.02em;
+}
+
+.app-menu :deep(.ant-menu-item) {
+  position: relative;
+  font-size: var(--font-size-sm);
+  font-weight: 500;
+  color: var(--color-text-secondary);
+}
+
+.app-menu :deep(.ant-menu-item-selected) {
+  font-weight: 600;
+  color: var(--color-primary);
+}
+
+.app-menu :deep(.ant-menu-item-selected::before) {
+  position: absolute;
+  top: 8px;
+  bottom: 8px;
+  left: 0;
+  width: 3px;
+  content: '';
+  background: var(--color-primary);
+  border-radius: 0 3px 3px 0;
+}
+
+/* 收起态精修：隐藏分组展开箭头并使图标严格居中，保持窄边栏干净利落 */
+.app-menu:deep(.ant-menu-inline-collapsed) .ant-menu-submenu-arrow {
+  display: none;
+}
+
+.app-menu:deep(.ant-menu-inline-collapsed) .ant-menu-item,
+.app-menu:deep(.ant-menu-inline-collapsed) .ant-menu-submenu-title {
+  padding-inline: 0 !important;
+  text-align: center;
+}
+
+.app-menu:deep(.ant-menu-inline-collapsed) .ant-menu-item-selected::before {
+  display: none;
+}
+
 .sider-trigger {
   position: absolute;
-  top: 12px;
+  top: 16px;
   right: -12px;
   z-index: 101;
   display: flex;
@@ -197,15 +242,21 @@ const handleMenuSelect = ({ key }: { key: string | number }) => {
   width: 24px;
   height: 24px;
   padding: 0;
+  font-size: 11px;
   color: var(--color-text-tertiary);
   cursor: pointer;
   background: var(--color-bg-container);
   border: 1px solid var(--color-border-strong);
   border-radius: 50%;
   box-shadow: var(--shadow-sm);
-  opacity: 0.65;
-  transition: opacity var(--transition-base), color var(--transition-base),
-    border-color var(--transition-base), box-shadow var(--transition-base);
+  opacity: 0;
+  transition: opacity var(--transition-base), color var(--transition-fast),
+    border-color var(--transition-fast), box-shadow var(--transition-fast);
+}
+
+.app-sider:hover .sider-trigger,
+.sider-trigger:focus-visible {
+  opacity: 1;
 }
 
 .sider-trigger:hover {

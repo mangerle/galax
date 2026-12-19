@@ -1,13 +1,11 @@
 <template>
   <div>
-    <PageHeader title="路由配置">
+    <PageHeader title="路由配置" description="管理网关入口匹配规则与上游转发目标">
       <template #extra>
-        <ActionIconButton
-          type="primary"
-          :icon="PlusOutlined"
-          tooltip="创建路由"
-          @click="showCreateDrawer"
-        />
+        <a-button type="primary" @click="showCreateDrawer">
+          <template #icon><PlusOutlined /></template>
+          新建路由
+        </a-button>
       </template>
     </PageHeader>
 
@@ -69,19 +67,19 @@
       </a-form>
     </FilterBar>
 
-    <LoadFailure v-if="loadError" :message="loadError" @retry="reloadRoutes" />
-    <TableSkeleton
-      v-else-if="loading && rawDataSource.length === 0"
-      :columns="columns.length"
-      :rows="6"
-    />
-    <template v-else>
-      <ListSummaryBar
-        :count="filteredDataSource.length"
-        :filters="activeFilters"
-        @remove="handleRemoveFilter"
-        @clear="handleReset"
-      />
+    <ResourceListShell
+      :loading="loading"
+      :load-error="loadError"
+      :raw-count="rawDataSource.length"
+      :count="filteredDataSource.length"
+      unit="条路由"
+      :filters="activeFilters"
+      :skeleton-columns="columns.length"
+      :skeleton-rows="6"
+      @retry="reloadRoutes"
+      @remove-filter="handleRemoveFilter"
+      @clear-filters="handleReset"
+    >
       <a-table
         :loading="loading"
         :dataSource="filteredDataSource"
@@ -90,7 +88,6 @@
         table-layout="fixed"
         size="middle"
         row-key="name"
-        bordered
       >
       <template #emptyText>
         <TableEmptyState
@@ -101,11 +98,8 @@
         />
       </template>
 
-      <template #bodyCell="{ column, record, index }">
-        <template v-if="column.key === 'seq'">
-          <span class="numeric-text">{{ resolveRowNumber(pagination, index) }}</span>
-        </template>
-        <template v-else-if="column.key === 'name'">
+      <template #bodyCell="{ column, record }">
+        <template v-if="column.key === 'name'">
           <button
             type="button"
             class="cell-link mono-text"
@@ -170,7 +164,7 @@
         </template>
       </template>
       </a-table>
-    </template>
+    </ResourceListShell>
 
     <RouteFormDrawer
       :open="routeDrawer.visible"
@@ -225,7 +219,6 @@ import {
   routeProtocolLabel,
   routeTargetName,
 } from '../../utils/routeSummary';
-import { TABLE_SEQ_COLUMN, resolveRowNumber } from '../../utils/tableOptions';
 import type {
   PluginConfigPayload,
   PluginViewItem,
@@ -236,16 +229,13 @@ import { useSyncedListFilter } from '../../composables/useSyncedListFilter';
 import { useMutationFeedback } from '../../composables/useMutationFeedback';
 import { useResourceList } from '../../composables/useResourceList';
 import PluginConfigDrawer from '../../components/PluginConfigDrawer.vue';
-import ActionIconButton from '../../components/ActionIconButton.vue';
 import AppDrawer from '../../components/AppDrawer.vue';
 import PageHeader from '../../components/PageHeader.vue';
 import FilterBar from '../../components/FilterBar.vue';
 import EllipsisText from '../../components/EllipsisText.vue';
-import ListSummaryBar from '../../components/ListSummaryBar.vue';
-import LoadFailure from '../../components/LoadFailure.vue';
+import ResourceListShell from '../../components/ResourceListShell.vue';
 import StatusTag from '../../components/StatusTag.vue';
 import TableEmptyState from '../../components/TableEmptyState.vue';
-import TableSkeleton from '../../components/TableSkeleton.vue';
 import RouteDetailPanel from './components/RouteDetailPanel.vue';
 import RouteFormDrawer from './components/RouteFormDrawer.vue';
 
@@ -336,15 +326,14 @@ const detailTitle = computed(() =>
 );
 
 const columns = [
-  { ...TABLE_SEQ_COLUMN },
-  { title: '路由名称', dataIndex: 'name', key: 'name', width: '12%', ellipsis: true },
-  { title: '关联域名', key: 'domains', width: '12%', ellipsis: true },
-  { title: '匹配路径', key: 'paths', width: '14%', ellipsis: true },
+  { title: '路由名称', dataIndex: 'name', key: 'name', width: '14%', ellipsis: true },
+  { title: '关联域名', key: 'domains', width: '15%', ellipsis: true },
+  { title: '匹配路径', key: 'paths', width: '16%', ellipsis: true },
   { title: '方法', key: 'methods', width: '8%', ellipsis: true },
   { title: '协议', key: 'protocol', width: '10%' },
-  { title: '服务类型', key: 'upstreamType', width: '11%' },
-  { title: '目标服务', key: 'services', width: '14%', ellipsis: true },
-  { title: '操作', key: 'action', width: '13%' },
+  { title: '服务类型', key: 'upstreamType', width: '10%' },
+  { title: '目标服务', key: 'services', width: '16%', ellipsis: true },
+  { title: '操作', key: 'action', width: '11%' },
 ];
 
 function routeDomains(route: RouteView): string {

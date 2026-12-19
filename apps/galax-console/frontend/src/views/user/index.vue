@@ -1,13 +1,11 @@
 <template>
   <div>
-    <PageHeader title="用户管理">
+    <PageHeader title="用户管理" description="管理控制台登录账号与角色权限">
       <template #extra>
-        <ActionIconButton
-          type="primary"
-          :icon="PlusOutlined"
-          tooltip="新增用户"
-          @click="showCreateDrawer"
-        />
+        <a-button type="primary" @click="showCreateDrawer">
+          <template #icon><PlusOutlined /></template>
+          新增用户
+        </a-button>
       </template>
     </PageHeader>
 
@@ -39,19 +37,19 @@
       </a-form>
     </FilterBar>
 
-    <LoadFailure v-if="loadError" :message="loadError" @retry="fetchUsers" />
-    <TableSkeleton
-      v-else-if="loading && users.length === 0"
-      :columns="columns.length"
-      :rows="5"
-    />
-    <template v-else>
-      <ListSummaryBar
-        :count="filteredUsers.length"
-        :filters="activeFilters"
-        @remove="handleRemoveFilter"
-        @clear="handleReset"
-      />
+    <ResourceListShell
+      :loading="loading"
+      :load-error="loadError"
+      :raw-count="users.length"
+      :count="filteredUsers.length"
+      unit="位用户"
+      :filters="activeFilters"
+      :skeleton-columns="columns.length"
+      :skeleton-rows="5"
+      @retry="fetchUsers"
+      @remove-filter="handleRemoveFilter"
+      @clear-filters="handleReset"
+    >
       <a-table
         :columns="columns"
         :data-source="filteredUsers"
@@ -59,7 +57,6 @@
         row-key="username"
         size="middle"
         table-layout="fixed"
-        bordered
         :pagination="pagination"
       >
       <template #emptyText>
@@ -71,11 +68,8 @@
         />
       </template>
 
-      <template #bodyCell="{ column, record, index }">
-        <template v-if="column.key === 'seq'">
-          <span class="numeric-text">{{ resolveRowNumber(pagination, index) }}</span>
-        </template>
-        <template v-else-if="column.key === 'username'">
+      <template #bodyCell="{ column, record }">
+        <template v-if="column.key === 'username'">
           <EllipsisText :text="record.username" mono />
         </template>
         <template v-else-if="column.key === 'role'">
@@ -114,7 +108,7 @@
         </template>
       </template>
       </a-table>
-    </template>
+    </ResourceListShell>
 
     <UserFormDrawer
       :open="drawerVisible"
@@ -138,17 +132,13 @@ import { useMutationFeedback } from '../../composables/useMutationFeedback';
 import { useResourceList } from '../../composables/useResourceList';
 import { useSyncedListFilter } from '../../composables/useSyncedListFilter';
 import { readQueryOptionalString, readQueryString } from '../../utils/queryParams';
-import { TABLE_SEQ_COLUMN, resolveRowNumber } from '../../utils/tableOptions';
 import { useUserStore } from '../../stores/user';
-import ActionIconButton from '../../components/ActionIconButton.vue';
 import PageHeader from '../../components/PageHeader.vue';
 import EllipsisText from '../../components/EllipsisText.vue';
 import FilterBar from '../../components/FilterBar.vue';
-import ListSummaryBar from '../../components/ListSummaryBar.vue';
-import LoadFailure from '../../components/LoadFailure.vue';
+import ResourceListShell from '../../components/ResourceListShell.vue';
 import StatusTag from '../../components/StatusTag.vue';
 import TableEmptyState from '../../components/TableEmptyState.vue';
-import TableSkeleton from '../../components/TableSkeleton.vue';
 import UserFormDrawer, {
   type UserFormSubmission,
 } from './components/UserFormDrawer.vue';
@@ -266,11 +256,10 @@ function handleEmptyAction(): void {
 }
 
 const columns = [
-  { ...TABLE_SEQ_COLUMN },
-  { title: '用户名', dataIndex: 'username', key: 'username', width: '25%', ellipsis: true },
-  { title: '角色', dataIndex: 'role', key: 'role', width: '12%' },
-  { title: '创建时间', dataIndex: 'createdAt', key: 'createdAt', width: '22%', ellipsis: true },
-  { title: '最后修改', dataIndex: 'updatedAt', key: 'updatedAt', width: '22%', ellipsis: true },
+  { title: '用户名', dataIndex: 'username', key: 'username', width: '28%', ellipsis: true },
+  { title: '角色', dataIndex: 'role', key: 'role', width: '13%' },
+  { title: '创建时间', dataIndex: 'createdAt', key: 'createdAt', width: '23%', ellipsis: true },
+  { title: '最后修改', dataIndex: 'updatedAt', key: 'updatedAt', width: '23%', ellipsis: true },
   { title: '操作', key: 'action', width: '13%' },
 ];
 

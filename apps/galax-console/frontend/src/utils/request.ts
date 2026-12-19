@@ -1,12 +1,23 @@
 import axios, { AxiosHeaders, type AxiosRequestConfig } from 'axios';
 
-// 未授权(401)统一回调钩子，由应用入口注入以同步重置用户 Pinia 状态，避免模块循环依赖。
+// 未授权(401)统一回调钩子，由应用入口注入以同步重置用户 Pinia 状态并执行 SPA 路由跳转，避免模块循环依赖。
 let unauthorizedHandler: (() => void) | null = null;
-// 单飞跳转锁：防止并发请求同时返回 401 时触发多次整页硬刷新。
+// 当前选中节点读取钩子，优先从 Pinia nodeStore 读取，解耦对 localStorage 的隐式依赖。
+let selectedNodeProvider: (() => string | null) | null = null;
+// 单飞跳转锁：防止并发请求同时返回 401 时触发多次重复跳转。
 let redirectingToLogin = false;
 
 export function registerUnauthorizedHandler(handler: () => void): void {
   unauthorizedHandler = handler;
+}
+
+export function registerSelectedNodeProvider(provider: () => string | null): void {
+  selectedNodeProvider = provider;
+}
+
+/** 认证恢复（如重新登录成功）后复位 401 跳转锁。 */
+export function resetUnauthorizedRedirectLock(): void {
+  redirectingToLogin = false;
 }
 
 const request = axios.create({
@@ -36,7 +47,9 @@ request.interceptors.request.use((config) => {
     config.headers = headers;
   }
   const method = (config.method ?? 'get').toLowerCase();
-  const selectedNodeId = localStorage.getItem('selectedNodeId');
+  const selectedNodeId = selectedNodeProvider
+    ? selectedNodeProvider()
+    : localStorage.getItem('selectedNodeId');
   if (
     method === 'get' &&
     selectedNodeId &&
@@ -73,11 +86,14 @@ request.interceptors.response.use(
       }
       if (status === 401) {
         localStorage.removeItem('token');
-        unauthorizedHandler?.();
-        // 登录页的 401 是密码错误,不跳转,让 error 传递给调用方显示提示
+        // 登录页的 401 是密码错误，不跳转，让 error 传递给调用方显示提示
         if (!window.location.pathname.includes('/login') && !redirectingToLogin) {
           redirectingToLogin = true;
-          window.location.href = '/login';
+          if (unauthorizedHandler) {
+            unauthorizedHandler();
+          } else {
+            window.location.href = '/login';
+          }
         }
         return Promise.reject(error);
       }

@@ -71,14 +71,12 @@
         <a-tab-pane key="yaml" tab="YAML 配置">
           <a-form-item label="YAML 参数">
             <template #extra>
-              请输入标准格式的 YAML 内容进行参数修改，表单与 YAML 会保持双向同步。
+              支持 Tab 缩进与一键格式化，表单与 YAML 会保持双向同步。
             </template>
-            <a-textarea
-              v-model:value="formState.configYaml"
-              class="yaml-textarea"
-              :rows="14"
-              placeholder="# 请输入 YAML 配置"
-              spellcheck="false"
+            <YamlCodeEditor
+              v-model="formState.configYaml"
+              :error-message="isYamlValid ? '' : yamlError"
+              :error-line="yamlErrorLine"
               @blur="validateYamlSyntax"
             />
           </a-form-item>
@@ -86,7 +84,7 @@
             v-if="!isYamlValid"
             type="error"
             show-icon
-            :message="`YAML 语法错误：${yamlError}`"
+            :message="yamlErrorLine ? `YAML 语法错误（第 ${yamlErrorLine} 行）：${yamlError}` : `YAML 语法错误：${yamlError}`"
           />
         </a-tab-pane>
       </a-tabs>
@@ -101,8 +99,10 @@ import * as jsYaml from 'js-yaml';
 import type { PluginConfigPayload, PluginViewItem } from '../types/console';
 import { resolvePluginFormComponent } from '../views/plugin/registry';
 import AppDrawer from './AppDrawer.vue';
+import YamlCodeEditor from './YamlCodeEditor.vue';
 import { useFormDirty } from '../composables/useFormDirty';
 import { formatPluginTitle } from '../utils/pluginTitle';
+import { extractYamlErrorLine } from '../utils/yamlHighlight';
 
 const props = withDefaults(
   defineProps<{
@@ -126,6 +126,7 @@ const emit = defineEmits<{
 const activeTabKey = ref('form');
 const isYamlValid = ref(true);
 const yamlError = ref('');
+const yamlErrorLine = ref<number | null>(null);
 
 const formState = reactive({
   enabled: false,
@@ -173,17 +174,20 @@ const validateYamlSyntax = (): boolean => {
   if (!yamlStr || !yamlStr.trim()) {
     isYamlValid.value = true;
     yamlError.value = '';
+    yamlErrorLine.value = null;
     return true;
   }
   try {
     jsYaml.load(yamlStr);
     isYamlValid.value = true;
     yamlError.value = '';
+    yamlErrorLine.value = null;
     return true;
   } catch (error) {
     isYamlValid.value = false;
     const rawMessage = error instanceof Error ? error.message : 'YAML 解析失败';
     yamlError.value = rawMessage.split('\n')[0];
+    yamlErrorLine.value = extractYamlErrorLine(error);
     return false;
   }
 };
@@ -268,19 +272,8 @@ const handleSubmit = () => {
   color: var(--color-text-tertiary);
 }
 
-.switch-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-4);
-}
-
 .plugin-alert {
   margin-bottom: var(--space-4);
-}
-
-.field-full {
-  width: 100%;
 }
 
 .plugin-tabs {
@@ -293,10 +286,5 @@ const handleSubmit = () => {
 
 .plugin-form-body {
   padding-top: var(--space-2);
-}
-
-.yaml-textarea {
-  font-family: var(--font-mono);
-  font-size: var(--font-size-sm);
 }
 </style>

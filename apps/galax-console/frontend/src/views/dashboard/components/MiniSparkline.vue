@@ -1,5 +1,11 @@
 <template>
-  <div class="mini-sparkline" role="img" :aria-label="ariaLabel" :style="{ color }">
+  <div
+    class="mini-sparkline"
+    :class="{ 'is-idle': isIdle }"
+    role="img"
+    :aria-label="ariaLabel"
+    :style="{ color }"
+  >
     <svg
       v-if="points.length > 0"
       :viewBox="`0 0 ${WIDTH} ${HEIGHT}`"
@@ -7,7 +13,7 @@
       aria-hidden="true"
     >
       <template v-if="points.length >= 2">
-        <path :d="areaPath" class="spark-area" />
+        <path v-if="!isIdle" :d="areaPath" class="spark-area" />
         <path :d="linePath" class="spark-line" vector-effect="non-scaling-stroke" />
       </template>
       <template v-else>
@@ -44,8 +50,17 @@ const props = withDefaults(
   }
 );
 
+const sanitizedValues = computed(() =>
+  props.values.map((value) => (Number.isFinite(value) ? value : 0))
+);
+
+/** 所有采样点均为 0（无流量/无有效波动）时进入静默态，避免渲染刺眼的彩色底线。 */
+const isIdle = computed(
+  () => sanitizedValues.value.length > 0 && sanitizedValues.value.every((value) => value <= 0)
+);
+
 const points = computed(() => {
-  const values = props.values.map((value) => (Number.isFinite(value) ? value : 0));
+  const values = sanitizedValues.value;
   if (values.length === 0) {
     return [];
   }
@@ -83,7 +98,18 @@ const ariaLabel = computed(() => `${props.label}近期趋势，共 ${props.value
 <style scoped>
 .mini-sparkline {
   width: 100%;
-  height: 44px;
+  height: 34px;
+}
+
+.mini-sparkline.is-idle .spark-line {
+  stroke: var(--color-border-strong);
+  stroke-width: 1;
+  stroke-dasharray: 3, 3;
+  opacity: 0.9;
+}
+
+.mini-sparkline.is-idle .spark-dot {
+  fill: var(--color-border-strong);
 }
 
 .mini-sparkline svg {

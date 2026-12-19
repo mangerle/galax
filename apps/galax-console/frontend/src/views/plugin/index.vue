@@ -1,6 +1,6 @@
 <template>
   <div class="plugin-page-container">
-    <PageHeader title="插件配置" />
+    <PageHeader title="插件配置" description="管理网关全局生效的认证、安全防护与流量治理策略插件" />
     <FilterBar
       :show-search="false"
       :refresh-loading="loading"
@@ -10,7 +10,7 @@
       <div class="plugin-filters">
         <a-radio-group
           v-model:value="filterState.category"
-          button-style="solid"
+          class="segmented-radio"
           @change="applyFilter"
         >
           <a-radio-button value="all">全部</a-radio-button>
@@ -73,8 +73,14 @@
             >
               <a-card
                 hoverable
+                role="button"
+                tabindex="0"
                 class="plugin-card"
-                :class="`tone-${resolvePluginTone(plugin.category)}`"
+                :class="[`tone-${resolvePluginTone(plugin.category)}`, { 'is-enabled': plugin.enabled }]"
+                :aria-label="`配置插件 ${formatPluginTitle(plugin.title, plugin.name)}`"
+                @click="showConfigureDrawer(plugin)"
+                @keydown.enter="showConfigureDrawer(plugin)"
+                @keydown.space.prevent="showConfigureDrawer(plugin)"
               >
                 <div class="card-header">
                   <div class="plugin-icon" aria-hidden="true">
@@ -93,15 +99,8 @@
                 </div>
 
                 <div class="card-footer">
-                  <span class="priority-label">优先级: {{ plugin.priority ?? -100 }}</span>
-                  <a-button
-                    type="link"
-                    size="small"
-                    class="config-link action-link"
-                    @click="showConfigureDrawer(plugin)"
-                  >
-                    配置
-                  </a-button>
+                  <span class="priority-label numeric-text">优先级 {{ plugin.priority ?? -100 }}</span>
+                  <span class="config-cue">配置</span>
                 </div>
               </a-card>
             </a-col>
@@ -347,18 +346,36 @@ onMounted(() => {
 }
 
 .plugin-card {
+  position: relative;
   display: flex;
   flex-direction: column;
   height: 100%;
+  cursor: pointer;
   border: 1px solid var(--color-border);
   border-radius: var(--radius-xl);
   box-shadow: var(--shadow-card);
-  transition: border-color var(--transition-base), box-shadow var(--transition-base);
+  transition: border-color var(--transition-base), box-shadow var(--transition-base),
+    transform var(--transition-fast);
+}
+
+.plugin-card.is-enabled {
+  border-color: var(--color-success-border);
+  box-shadow: inset 0 2px 0 var(--color-success), var(--shadow-card);
 }
 
 .plugin-card:hover {
   border-color: var(--color-primary-border);
   box-shadow: var(--shadow-card-hover);
+  transform: translateY(-1px);
+}
+
+.plugin-card:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+}
+
+.plugin-card:hover .config-cue {
+  color: var(--color-primary);
 }
 
 .plugin-card :deep(.ant-card-body) {
@@ -452,9 +469,10 @@ onMounted(() => {
   color: var(--color-text-tertiary);
 }
 
-.config-link {
-  height: auto;
-  padding: 0;
+.config-cue {
+  font-size: var(--font-size-xs);
   font-weight: 500;
+  color: var(--color-text-tertiary);
+  transition: color var(--transition-fast);
 }
 </style>

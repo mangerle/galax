@@ -14,78 +14,198 @@
       </div>
     </header>
 
-    <div v-if="hasAnyAnomaly" class="anomaly-grid">
-      <div class="anomaly-block">
-        <div class="block-head">
-          <span class="block-label">上游错误</span>
+    <template v-if="hasAnyAnomaly">
+      <!-- 堆叠占比条：直观呈现窗口内各类异常的构成比例 -->
+      <div v-if="totalWindowAnomalies > 0" class="distribution-section">
+        <div
+          class="stacked-bar"
+          role="img"
+          :aria-label="`异常构成分布，共 ${formatCount(totalWindowAnomalies)} 次`"
+        >
           <span
-            v-if="summary.upstreamErrorTotal > 0"
-            class="block-total is-danger"
-          >
-            {{ formatCount(summary.upstreamErrorTotal) }} 次
+            v-for="seg in distributionSegments"
+            :key="seg.key"
+            class="bar-segment"
+            :class="`tone-${seg.tone}`"
+            :style="{ width: `${seg.percent}%` }"
+            :title="`${seg.label}：${formatCount(seg.count)} 次（${seg.percentText}）`"
+          ></span>
+        </div>
+        <div class="distribution-legend">
+          <span v-for="seg in distributionSegments" :key="seg.key" class="legend-chip">
+            <span class="legend-dot" :class="`tone-${seg.tone}`" aria-hidden="true"></span>
+            <span class="legend-name">{{ seg.label }}</span>
+            <strong class="legend-stat">{{ formatCount(seg.count) }} 次</strong>
+            <span class="legend-pct">{{ seg.percentText }}</span>
           </span>
         </div>
-        <ul v-if="summary.upstreamErrors.length > 0" class="anomaly-list">
-          <li v-for="item in summary.upstreamErrors" :key="item.type" class="anomaly-row">
-            <span class="row-label">{{ item.label }}</span>
-            <span class="row-value is-danger">{{ formatCount(item.value) }} 次</span>
-          </li>
-        </ul>
-        <p v-else class="empty-text">无</p>
       </div>
 
-      <div class="anomaly-block">
-        <div class="block-head">
-          <span class="block-label">插件短路</span>
-          <span
-            v-if="summary.shortCircuitTotal > 0"
-            class="block-total is-warning"
-          >
-            {{ formatCount(summary.shortCircuitTotal) }} 次
-          </span>
-        </div>
-        <ul v-if="topShortCircuits.length > 0" class="anomaly-list">
-          <li v-for="item in topShortCircuits" :key="item.plugin" class="anomaly-row">
-            <span class="row-label">{{ item.plugin }}</span>
-            <span class="row-value is-warning">{{ formatCount(item.value) }} 次</span>
-          </li>
-        </ul>
-        <p v-else class="empty-text">无</p>
-        <p v-if="remainingShortCircuitPlugins > 0" class="more-note">
-          另有 {{ remainingShortCircuitPlugins }} 个插件
-        </p>
-      </div>
+      <!-- 三张结构对称的内嵌子卡片 -->
+      <div class="anomaly-grid">
+        <!-- 1. 上游错误 -->
+        <div class="anomaly-card" :class="{ 'is-empty': summary.upstreamErrorTotal === 0 }">
+          <div class="card-head">
+            <span class="card-title">
+              <span
+                class="card-dot"
+                :class="summary.upstreamErrorTotal > 0 ? 'tone-danger' : 'tone-muted'"
+                aria-hidden="true"
+              ></span>
+              上游错误
+            </span>
+            <span
+              class="card-total"
+              :class="{ 'is-danger': summary.upstreamErrorTotal > 0 }"
+            >
+              {{ formatCount(summary.upstreamErrorTotal) }} 次
+            </span>
+          </div>
 
-      <div class="anomaly-block">
-        <div class="block-head">
-          <span class="block-label">路由与配置异常</span>
+          <ul v-if="summary.upstreamErrors.length > 0" class="anomaly-list">
+            <li v-for="item in summary.upstreamErrors" :key="item.type" class="anomaly-item">
+              <div class="item-head">
+                <span class="item-label" :title="item.label">{{ item.label }}</span>
+                <span class="item-metrics">
+                  <span class="item-count is-danger">{{ formatCount(item.value) }} 次</span>
+                  <span class="item-pct">{{ formatRatio(item.value, totalWindowAnomalies) }}</span>
+                </span>
+              </div>
+              <div class="item-bar-track" aria-hidden="true">
+                <span
+                  class="item-bar-fill tone-danger"
+                  :style="{ width: `${calcRatioPercent(item.value, totalWindowAnomalies)}%` }"
+                ></span>
+              </div>
+            </li>
+          </ul>
+          <p v-else class="empty-text">窗口内无上游错误</p>
         </div>
-        <dl class="kv-list">
-          <div class="anomaly-row">
-            <dt class="row-label">404 未命中</dt>
-            <dd
-              class="row-value"
-              :class="{ 'is-warning': summary.routeMatchFailures > 0 }"
+
+        <!-- 2. 插件短路 -->
+        <div class="anomaly-card" :class="{ 'is-empty': summary.shortCircuitTotal === 0 }">
+          <div class="card-head">
+            <span class="card-title">
+              <span
+                class="card-dot"
+                :class="summary.shortCircuitTotal > 0 ? 'tone-warning' : 'tone-muted'"
+                aria-hidden="true"
+              ></span>
+              插件短路
+            </span>
+            <span
+              class="card-total"
+              :class="{ 'is-warning': summary.shortCircuitTotal > 0 }"
             >
-              {{ formatCount(summary.routeMatchFailures) }} 次
-            </dd>
+              {{ formatCount(summary.shortCircuitTotal) }} 次
+            </span>
           </div>
-          <div class="anomaly-row">
-            <dt class="row-label">配置热更失败</dt>
-            <dd
-              class="row-value"
-              :class="{ 'is-danger': summary.configRebuildFailures > 0 }"
+
+          <ul v-if="topShortCircuits.length > 0" class="anomaly-list">
+            <li v-for="item in topShortCircuits" :key="item.plugin" class="anomaly-item">
+              <div class="item-head">
+                <span class="item-label mono-text" :title="item.plugin">{{ item.plugin }}</span>
+                <span class="item-metrics">
+                  <span class="item-count is-warning">{{ formatCount(item.value) }} 次</span>
+                  <span class="item-pct">{{ formatRatio(item.value, totalWindowAnomalies) }}</span>
+                </span>
+              </div>
+              <div class="item-bar-track" aria-hidden="true">
+                <span
+                  class="item-bar-fill tone-warning"
+                  :style="{ width: `${calcRatioPercent(item.value, totalWindowAnomalies)}%` }"
+                ></span>
+              </div>
+            </li>
+          </ul>
+          <p v-else class="empty-text">窗口内无插件短路</p>
+          <p v-if="remainingShortCircuitPlugins > 0" class="card-note">
+            另有 {{ remainingShortCircuitPlugins }} 个插件未展开
+          </p>
+        </div>
+
+        <!-- 3. 路由与配置异常 -->
+        <div class="anomaly-card" :class="{ 'is-empty': routeAndConfigTotal === 0 }">
+          <div class="card-head">
+            <span class="card-title">
+              <span
+                class="card-dot"
+                :class="routeAndConfigTotal > 0 ? 'tone-violet' : 'tone-muted'"
+                aria-hidden="true"
+              ></span>
+              路由与配置异常
+            </span>
+            <span
+              class="card-total"
+              :class="{
+                'is-danger': summary.configRebuildFailures > 0,
+                'is-violet': summary.configRebuildFailures === 0 && routeAndConfigTotal > 0,
+              }"
             >
-              {{ formatCount(summary.configRebuildFailures) }} 次
-            </dd>
+              {{ formatCount(routeAndConfigTotal) }} 次
+            </span>
           </div>
-        </dl>
-        <p v-if="showHistoricalConfigFailures" class="cumulative-note">
-          启动以来累计失败
-          {{ formatCount(current.cumulativeConfigRebuildFailures) }} 次
-        </p>
+
+          <ul class="anomaly-list">
+            <li class="anomaly-item" :class="{ 'is-zero': summary.routeMatchFailures === 0 }">
+              <div class="item-head">
+                <span class="item-label">404 未命中</span>
+                <span class="item-metrics">
+                  <span
+                    class="item-count"
+                    :class="{ 'is-violet': summary.routeMatchFailures > 0 }"
+                  >
+                    {{ formatCount(summary.routeMatchFailures) }} 次
+                  </span>
+                  <span v-if="summary.routeMatchFailures > 0" class="item-pct">
+                    {{ formatRatio(summary.routeMatchFailures, totalWindowAnomalies) }}
+                  </span>
+                </span>
+              </div>
+              <div class="item-bar-track" aria-hidden="true">
+                <span
+                  v-if="summary.routeMatchFailures > 0"
+                  class="item-bar-fill tone-violet"
+                  :style="{
+                    width: `${calcRatioPercent(summary.routeMatchFailures, totalWindowAnomalies)}%`,
+                  }"
+                ></span>
+              </div>
+            </li>
+
+            <li class="anomaly-item" :class="{ 'is-zero': summary.configRebuildFailures === 0 }">
+              <div class="item-head">
+                <span class="item-label">配置热更失败</span>
+                <span class="item-metrics">
+                  <span
+                    class="item-count"
+                    :class="{ 'is-danger': summary.configRebuildFailures > 0 }"
+                  >
+                    {{ formatCount(summary.configRebuildFailures) }} 次
+                  </span>
+                  <span v-if="summary.configRebuildFailures > 0" class="item-pct">
+                    {{ formatRatio(summary.configRebuildFailures, totalWindowAnomalies) }}
+                  </span>
+                </span>
+              </div>
+              <div class="item-bar-track" aria-hidden="true">
+                <span
+                  v-if="summary.configRebuildFailures > 0"
+                  class="item-bar-fill tone-danger"
+                  :style="{
+                    width: `${calcRatioPercent(summary.configRebuildFailures, totalWindowAnomalies)}%`,
+                  }"
+                ></span>
+              </div>
+            </li>
+          </ul>
+
+          <p v-if="showHistoricalConfigFailures" class="card-note">
+            启动以来累计热更失败 {{ formatCount(current.cumulativeConfigRebuildFailures) }} 次
+          </p>
+        </div>
       </div>
-    </div>
+    </template>
   </section>
 </template>
 
@@ -115,6 +235,69 @@ const showHistoricalConfigFailures = computed(
   () =>
     props.current.cumulativeConfigRebuildFailures > props.summary.configRebuildFailures
 );
+
+const routeAndConfigTotal = computed(
+  () => props.summary.routeMatchFailures + props.summary.configRebuildFailures
+);
+
+const totalWindowAnomalies = computed(
+  () =>
+    props.summary.upstreamErrorTotal +
+    props.summary.shortCircuitTotal +
+    routeAndConfigTotal.value
+);
+
+function calcRatioPercent(value: number, total: number): number {
+  if (total <= 0 || value <= 0) return 0;
+  return Math.max(2, Math.min(100, (value / total) * 100));
+}
+
+function formatRatio(value: number, total: number): string {
+  if (total <= 0 || value <= 0) return '';
+  const pct = (value / total) * 100;
+  return pct < 0.1 ? '<0.1%' : `${pct.toFixed(1)}%`;
+}
+
+interface DistributionSegment {
+  key: string;
+  label: string;
+  count: number;
+  percent: number;
+  percentText: string;
+  tone: 'danger' | 'warning' | 'violet';
+}
+
+const distributionSegments = computed<DistributionSegment[]>(() => {
+  const total = totalWindowAnomalies.value;
+  if (total <= 0) return [];
+  const raw: Array<Omit<DistributionSegment, 'percent' | 'percentText'>> = [
+    {
+      key: 'upstream',
+      label: '上游错误',
+      count: props.summary.upstreamErrorTotal,
+      tone: 'danger',
+    },
+    {
+      key: 'plugin',
+      label: '插件短路',
+      count: props.summary.shortCircuitTotal,
+      tone: 'warning',
+    },
+    {
+      key: 'routeConfig',
+      label: '路由与配置异常',
+      count: routeAndConfigTotal.value,
+      tone: 'violet',
+    },
+  ];
+  return raw
+    .filter((item) => item.count > 0)
+    .map((item) => ({
+      ...item,
+      percent: (item.count / total) * 100,
+      percentText: formatRatio(item.count, total),
+    }));
+});
 
 // 异常类别数按上游错误、插件短路、404 未命中、配置热更失败（含历史累计）统计
 const anomalyKinds = computed(() => {
@@ -146,9 +329,13 @@ const healthTone = computed(() => {
   return 'warning';
 });
 
-const healthText = computed(() =>
-  hasAnyAnomaly.value ? `发现 ${anomalyKinds.value} 类异常` : '窗口内无异常'
-);
+const healthText = computed(() => {
+  if (!hasAnyAnomaly.value) return '窗口内无异常';
+  if (totalWindowAnomalies.value > 0) {
+    return `共 ${formatCount(totalWindowAnomalies.value)} 次异常 · ${anomalyKinds.value} 类`;
+  }
+  return `发现 ${anomalyKinds.value} 类异常`;
+});
 </script>
 
 <style scoped>
@@ -208,11 +395,12 @@ const healthText = computed(() =>
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 2px 8px;
+  padding: 2px 9px;
   font-size: var(--font-size-xs);
   font-weight: 500;
   line-height: 18px;
   border-radius: var(--radius-pill);
+  font-variant-numeric: tabular-nums;
 }
 
 .health-status.is-success {
@@ -243,119 +431,233 @@ const healthText = computed(() =>
   font-variant-numeric: tabular-nums;
 }
 
-.anomaly-grid {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: var(--space-4) var(--space-6);
-}
-
-.anomaly-block {
-  min-width: 0;
-  padding-left: var(--space-5);
-  border-left: 1px solid var(--color-border);
-}
-
-.anomaly-block:first-child {
-  padding-left: 0;
-  border-left: none;
-}
-
-.block-head {
+/* 顶部堆叠占比条 */
+.distribution-section {
   display: flex;
-  align-items: baseline;
-  justify-content: space-between;
+  flex-direction: column;
   gap: var(--space-2);
-  margin-bottom: var(--space-2);
+  margin-bottom: var(--space-4);
 }
 
-.block-label {
-  font-size: var(--font-size-sm);
-  font-weight: 500;
-  color: var(--color-text-secondary);
+.stacked-bar {
+  display: flex;
+  gap: 2px;
+  width: 100%;
+  height: 7px;
+  overflow: hidden;
+  background: var(--color-bg-muted);
+  border-radius: var(--radius-pill);
 }
 
-.block-total {
+.bar-segment {
+  min-width: 4px;
+  height: 100%;
+  border-radius: 2px;
+  transition: width var(--transition-base);
+}
+
+.distribution-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-4);
   font-size: var(--font-size-xs);
+}
+
+.legend-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--color-text-secondary);
   font-variant-numeric: tabular-nums;
 }
 
-.block-total.is-danger {
+.legend-dot,
+.card-dot {
+  flex: none;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+
+.legend-name {
+  color: var(--color-text-tertiary);
+}
+
+.legend-stat {
+  font-weight: 600;
+  color: var(--color-text-heading);
+}
+
+.legend-pct {
+  color: var(--color-text-muted);
+}
+
+/* 语义色工具 */
+.tone-danger {
+  background: var(--color-danger);
+}
+
+.tone-warning {
+  background: var(--color-warning);
+}
+
+.tone-violet {
+  background: var(--color-violet);
+}
+
+.tone-muted {
+  background: var(--color-border-strong);
+}
+
+/* 三张对称内嵌子卡片 */
+.anomaly-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+
+.anomaly-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: var(--space-3) var(--space-4);
+  background: var(--color-bg-subtle);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+}
+
+.anomaly-card.is-empty {
+  opacity: 0.72;
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding-bottom: var(--space-2);
+  margin-bottom: var(--space-2);
+  border-bottom: 1px solid var(--color-border);
+}
+
+.card-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: var(--color-text-heading);
+}
+
+.card-total {
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  color: var(--color-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.card-total.is-danger,
+.item-count.is-danger {
   color: var(--color-danger-text);
 }
 
-.block-total.is-warning {
+.card-total.is-warning,
+.item-count.is-warning {
   color: var(--color-warning-text);
 }
 
-.anomaly-list,
-.kv-list {
+.card-total.is-violet,
+.item-count.is-violet {
+  color: var(--color-violet-text);
+}
+
+.anomaly-list {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 10px;
   padding: 0;
   margin: 0;
   list-style: none;
 }
 
-.anomaly-row {
+.anomaly-item {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.anomaly-item.is-zero {
+  opacity: 0.6;
+}
+
+.item-head {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: var(--space-3);
+  gap: var(--space-2);
   min-width: 0;
   font-size: var(--font-size-xs);
 }
 
-.row-label {
+.item-label {
   overflow: hidden;
-  color: var(--color-text-tertiary);
+  color: var(--color-text-secondary);
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.row-value {
-  margin: 0;
-  font-weight: 500;
-  color: var(--color-text-secondary);
+.item-metrics {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  flex: none;
   font-variant-numeric: tabular-nums;
+}
+
+.item-count {
+  font-weight: 600;
+  color: var(--color-text-secondary);
   white-space: nowrap;
 }
 
-.row-value.is-danger {
-  color: var(--color-danger-text);
+.item-pct {
+  color: var(--color-text-muted);
+  white-space: nowrap;
 }
 
-.row-value.is-warning {
-  color: var(--color-warning-text);
+.item-bar-track {
+  width: 100%;
+  height: 3px;
+  overflow: hidden;
+  background: var(--color-bg-muted);
+  border-radius: var(--radius-pill);
+}
+
+.item-bar-fill {
+  display: block;
+  height: 100%;
+  border-radius: var(--radius-pill);
+  opacity: 0.85;
+  transition: width var(--transition-base);
 }
 
 .empty-text {
-  margin: 0;
+  margin: var(--space-1) 0 0;
   font-size: var(--font-size-xs);
   color: var(--color-text-muted);
 }
 
-.more-note,
-.cumulative-note {
+.card-note {
   margin: var(--space-2) 0 0;
   font-size: var(--font-size-xs);
   color: var(--color-text-muted);
 }
 
-@media (max-width: 900px) {
+@media (max-width: 960px) {
   .anomaly-grid {
     grid-template-columns: 1fr;
-  }
-
-  .anomaly-block {
-    padding: var(--space-4) 0 0;
-    border-top: 1px solid var(--color-border);
-    border-left: none;
-  }
-
-  .anomaly-block:first-child {
-    padding-top: 0;
-    border-top: none;
   }
 }
 </style>

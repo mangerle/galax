@@ -1,0 +1,127 @@
+/* 设计系统基础令牌：定义云原生极简风的颜色、排版、间距、圆角、阴影与布局标尺。 */
+:root {
+  color-scheme: light;
+
+  /* 品牌与语义色（云原生钴蓝 + 克制语义色阶） */
+  --color-primary: #2563eb;
+  --color-primary-hover: #3b82f6;
+  --color-primary-active: #1d4ed8;
+  --color-primary-soft: rgba(37, 99, 235, 0.09);
+  --color-primary-border: rgba(37, 99, 235, 0.24);
+
+  --color-success: #10b981;
+  --color-success-text: #047857;
+  --color-success-soft: rgba(16, 185, 129, 0.1);
+  --color-success-border: rgba(16, 185, 129, 0.26);
+
+  --color-warning: #f59e0b;
+  --color-warning-text: #b45309;
+  --color-warning-soft: rgba(245, 158, 11, 0.11);
+  --color-warning-border: rgba(245, 158, 11, 0.28);
+
+  --color-danger: #ef4444;
+  --color-danger-text: #b91c1c;
+  --color-danger-accent: #ea580c;
+  --color-danger-soft: rgba(239, 68, 68, 0.09);
+  --color-danger-border: rgba(239, 68, 68, 0.26);
+
+  --color-info: #0891b2;
+  --color-info-text: #0e7490;
+  --color-info-soft: rgba(8, 145, 178, 0.1);
+  --color-info-border: rgba(8, 145, 178, 0.26);
+
+  --color-violet: #7c3aed;
+  --color-violet-text: #6d28d9;
+  --color-violet-soft: rgba(124, 58, 237, 0.09);
+  --color-violet-border: rgba(124, 58, 237, 0.24);
+
+  /* 高对比中性文本色阶（Slate） */
+  --color-text-heading: #0f172a;
+  --color-text: #334155;
+  --color-text-secondary: #475569;
+  --color-text-tertiary: #64748b;
+  --color-text-muted: #94a3b8;
+  --color-text-placeholder: #94a3b8;
+  --color-text-disabled: #cbd5e1;
+  --color-text-inverse: #ffffff;
+
+  /* 表面层级 */
+  --color-bg-page: #f8fafc;
+  --color-bg-container: #ffffff;
+  --color-bg-elevated: #ffffff;
+  --color-bg-subtle: #f8fafc;
+  --color-bg-muted: #f1f5f9;
+  --color-bg-hover: rgba(15, 23, 42, 0.035);
+  --color-bg-active: var(--color-primary-soft);
+
+  /* 边框（克制柔和，降低视觉噪音） */
+  --color-border: #e2e8f0;
+  --color-border-strong: #cbd5e1;
+  --color-border-input: #cbd5e1;
+  --color-scrollbar: rgba(15, 23, 42, 0.18);
+
+  /* 代码与终端表面 */
+  --code-bg: #0f172a;
+  --code-bg-header: #1e293b;
+  --code-border: #334155;
+  --code-text: #e2e8f0;
+  --code-muted: #94a3b8;
+  --code-success: #34d399;
+
+  /* 图表色（高区分度且与品牌体系协调） */
+  --color-chart-1: #2563eb;
+  --color-chart-2: #7c3aed;
+  --color-chart-3: #d97706;
+  --color-chart-4: #059669;
+
+  /* 圆角 */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
+  --radius-xl: 12px;
+  --radius-pill: 999px;
+
+  /* 间距 */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-7: 32px;
+  --space-8: 48px;
+
+  /* 字号阶梯 */
+  --font-size-xs: 12px;
+  --font-size-sm: 13px;
+  --font-size-base: 14px;
+  --font-size-lg: 16px;
+  --font-size-xl: 18px;
+  --font-size-2xl: 20px;
+  --font-size-3xl: 24px;
+
+  /* 极简微阴影（以精细边框为主、阴影为辅） */
+  --shadow-xs: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.06);
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-card-hover: 0 6px 16px -4px rgba(15, 23, 42, 0.08);
+  --shadow-popover: 0 10px 28px -6px rgba(15, 23, 42, 0.12), 0 2px 6px rgba(15, 23, 42, 0.04);
+  --shadow-header: 0 1px 0 rgba(15, 23, 42, 0.04);
+
+  /* 布局标尺 */
+  --header-height: 56px;
+  --sider-width: 216px;
+  --sider-collapsed-width: 60px;
+  --page-padding: 24px;
+
+  /* 动效 */
+  --transition-fast: 0.14s cubic-bezier(0.2, 0, 0, 1);
+  --transition-base: 0.2s cubic-bezier(0.2, 0, 0, 1);
+
+  /* 字体栈 */
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue',
+    Arial, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas,
+    'Liberation Mono', monospace;
+}

@@ -5,9 +5,8 @@
         <span class="refresh-status">{{ refreshStatusText }}</span>
         <a-radio-group
           v-model:value="refreshInterval"
-          class="refresh-segment"
+          class="refresh-segment segmented-radio"
           size="small"
-          button-style="solid"
           aria-label="自动刷新间隔"
         >
           <a-radio-button :value="5000">5s</a-radio-button>
@@ -59,6 +58,8 @@
             :window-ms="METRICS_WINDOW_MS"
             :series="trafficSeries"
             :axis-min-max="5"
+            :synced-hover-index="syncedHoverIndex"
+            @hover-change="syncedHoverIndex = $event"
           />
         </a-col>
         <a-col :xs="24" :lg="12">
@@ -73,6 +74,8 @@
             :series="resourceSeries"
             :axis-max="100"
             axis-unit="%"
+            :synced-hover-index="syncedHoverIndex"
+            @hover-change="syncedHoverIndex = $event"
           />
         </a-col>
       </a-row>
@@ -88,7 +91,7 @@
 </template>
 
 <script lang="ts" setup>
-import { computed, watch } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { CaretRightOutlined, PauseOutlined } from '@ant-design/icons-vue';
 import ActionIconButton from '../../components/ActionIconButton.vue';
 import PageHeader from '../../components/PageHeader.vue';
@@ -117,6 +120,7 @@ const trafficSeries: ChartSeriesDef[] = [
 
 const configStatusStore = useConfigStatusStore();
 const nodeStore = useNodeStore();
+const syncedHoverIndex = ref<number | null>(null);
 
 const {
   loading,
@@ -204,10 +208,10 @@ watch(noOnlineNode, (next, previous) => {
 }
 
 .refresh-segment :deep(.ant-radio-button-wrapper) {
-  height: 34px;
+  height: 26px;
   padding-inline: 10px;
-  font-size: var(--font-size-sm);
-  line-height: 32px;
+  font-size: var(--font-size-xs);
+  line-height: 24px;
 }
 
 .metrics-alert {

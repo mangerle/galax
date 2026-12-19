@@ -1,6 +1,6 @@
 <template>
   <div>
-    <PageHeader title="服务列表" />
+    <PageHeader title="服务列表" description="查看网关聚合的上游服务、负载均衡策略与实例健康状态" />
 
     <FilterBar
       :show-search="false"
@@ -30,25 +30,21 @@
       </a-form>
     </FilterBar>
 
-    <LoadFailure v-if="loadError" :message="loadError" @retry="fetchServices" />
-    <NoOnlineNodeState
-      v-else-if="noOnlineNode"
-      description="启动数据面网关后即可查看网关聚合服务、实例与健康检查状态。"
+    <ResourceListShell
       :loading="loading"
+      :load-error="loadError"
+      :no-online-node="noOnlineNode"
+      no-online-description="启动数据面网关后即可查看网关聚合服务、实例与健康检查状态。"
+      :raw-count="rawDataSource.length"
+      :count="filteredDataSource.length"
+      unit="个服务"
+      :filters="activeFilters"
+      :skeleton-columns="columns.length"
+      :skeleton-rows="5"
       @retry="fetchServices"
-    />
-    <TableSkeleton
-      v-else-if="loading && rawDataSource.length === 0"
-      :columns="columns.length"
-      :rows="5"
-    />
-    <template v-else>
-      <ListSummaryBar
-        :count="filteredDataSource.length"
-        :filters="activeFilters"
-        @remove="handleRemoveFilter"
-        @clear="handleReset"
-      />
+      @remove-filter="handleRemoveFilter"
+      @clear-filters="handleReset"
+    >
       <a-table
         :loading="loading"
         :dataSource="filteredDataSource"
@@ -57,7 +53,6 @@
         row-key="name"
         table-layout="fixed"
         size="middle"
-        bordered
       >
       <template #emptyText>
         <TableEmptyState
@@ -68,11 +63,8 @@
         />
       </template>
 
-      <template #bodyCell="{ column, record, index }">
-        <template v-if="column.key === 'seq'">
-          <span class="numeric-text">{{ resolveRowNumber(pagination, index) }}</span>
-        </template>
-        <template v-else-if="column.key === 'name'">
+      <template #bodyCell="{ column, record }">
+        <template v-if="column.key === 'name'">
           <button
             type="button"
             class="cell-link mono-text"
@@ -124,7 +116,7 @@
         </template>
       </template>
       </a-table>
-    </template>
+    </ResourceListShell>
 
     <AppDrawer
       :open="detailOpen"
@@ -150,7 +142,6 @@ import { serviceApi } from '../../api/console';
 import type { ServiceSummary } from '../../types/console';
 import { readQueryOptionalString, readQueryString } from '../../utils/queryParams';
 import { summarizeInstanceHealth, type InstanceHealthSummary } from '../../utils/serviceSummary';
-import { TABLE_SEQ_COLUMN, resolveRowNumber } from '../../utils/tableOptions';
 import { useDetailDrawer } from '../../composables/useDetailDrawer';
 import { useSyncedListFilter } from '../../composables/useSyncedListFilter';
 import { useResourceList } from '../../composables/useResourceList';
@@ -159,13 +150,10 @@ import ServiceDetailPanel from './components/ServiceDetailPanel.vue';
 import AppDrawer from '../../components/AppDrawer.vue';
 import PageHeader from '../../components/PageHeader.vue';
 import FilterBar from '../../components/FilterBar.vue';
-import LoadFailure from '../../components/LoadFailure.vue';
 import EllipsisText from '../../components/EllipsisText.vue';
-import ListSummaryBar from '../../components/ListSummaryBar.vue';
-import NoOnlineNodeState from '../../components/NoOnlineNodeState.vue';
+import ResourceListShell from '../../components/ResourceListShell.vue';
 import StatusTag from '../../components/StatusTag.vue';
 import TableEmptyState from '../../components/TableEmptyState.vue';
-import TableSkeleton from '../../components/TableSkeleton.vue';
 
 interface ServiceListFilter {
   name: string;
@@ -215,13 +203,12 @@ const typeOptions = [
 ];
 
 const columns = [
-  { ...TABLE_SEQ_COLUMN },
-  { title: '服务名称', dataIndex: 'name', key: 'name', width: '21%', ellipsis: true },
-  { title: '服务类型', dataIndex: 'serviceType', key: 'serviceType', width: '11%' },
+  { title: '服务名称', dataIndex: 'name', key: 'name', width: '24%', ellipsis: true },
+  { title: '服务类型', dataIndex: 'serviceType', key: 'serviceType', width: '12%' },
   { title: '服务端口', dataIndex: 'port', key: 'port', width: '10%', align: 'right' },
-  { title: '负载均衡算法', dataIndex: 'lb_policy', key: 'lb_policy', width: '15%', ellipsis: true },
+  { title: '负载均衡算法', dataIndex: 'lb_policy', key: 'lb_policy', width: '16%', ellipsis: true },
   { title: '兜底协议', key: 'protocol', width: '14%' },
-  { title: '实例健康', key: 'health', width: '14%' },
+  { title: '实例健康', key: 'health', width: '15%' },
   { title: '操作', key: 'action', width: '9%' },
 ];
 

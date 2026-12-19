@@ -1,37 +1,16 @@
 <template>
   <a-card :title="title" :bordered="false" class="trend-card">
     <template #extra>
-      <div
-        v-if="series.length > 0"
-        class="trend-legend"
-        role="group"
-        aria-label="指标图例，点击可隐藏或显示对应曲线"
-      >
-        <button
-          v-for="s in series"
-          :key="s.key"
-          type="button"
-          class="legend-item"
-          :class="{
-            'is-hidden': hiddenSet.has(s.key),
-            'is-active': hoveredIndex !== null || hoveredSeriesKey === s.key,
-          }"
-          :aria-pressed="!hiddenSet.has(s.key)"
-          :title="hiddenSet.has(s.key) ? `显示 ${s.label}` : `隐藏 ${s.label}`"
-          @click="toggleSeries(s.key)"
-          @mouseenter="handleLegendEnter(s.key)"
-          @mouseleave="hoveredSeriesKey = null"
-        >
-          <span
-            class="legend-dot"
-            :style="{ backgroundColor: s.color, opacity: hiddenSet.has(s.key) ? 0.35 : 1 }"
-          ></span>
-          <span class="legend-label">{{ s.label }}</span>
-          <span v-if="latestPoint && !hiddenSet.has(s.key)" class="legend-value">
-            {{ formatPointVal(latestPoint[s.key], s) }}
-          </span>
-        </button>
-      </div>
+      <TrendChartLegend
+        :series="series"
+        :hidden-keys="hiddenSet"
+        :hovered-series-key="hoveredSeriesKey"
+        :has-active-hover="activeHoverIndex !== null"
+        :display-point="activePoint ?? latestPoint ?? null"
+        :format-value="formatPointVal"
+        @toggle="toggleSeries"
+        @hover-series="hoveredSeriesKey = $event"
+      />
     </template>
 
     <div class="trend-container">
@@ -65,8 +44,8 @@
             @focus="handleFocus"
             @blur="handleBlur"
           >
-            <div v-if="hoveredPoint" class="chart-tooltip" :style="getTooltipStyle(hoveredPoint)">
-              <div class="tooltip-time">{{ hoveredPoint.time }}</div>
+            <div v-if="activePoint" class="chart-tooltip" :style="getTooltipStyle(activePoint)">
+              <div class="tooltip-time">{{ activePoint.time }}</div>
               <div
                 v-for="s in visibleSeries"
                 :key="s.key"
@@ -74,7 +53,7 @@
                 :style="{ color: s.color }"
               >
                 <span>{{ s.tooltipLabel || s.label }}:</span>
-                <strong>{{ formatPointVal(hoveredPoint[s.key], s) }}</strong>
+                <strong>{{ formatPointVal(activePoint[s.key], s) }}</strong>
               </div>
             </div>
 
@@ -95,7 +74,7 @@
                   x2="0"
                   y2="1"
                 >
-                  <stop offset="0%" :style="{ stopColor: s.color }" stop-opacity="0.24" />
+                  <stop offset="0%" :style="{ stopColor: s.color }" stop-opacity="0.22" />
                   <stop offset="100%" :style="{ stopColor: s.color }" stop-opacity="0" />
                 </linearGradient>
               </defs>
@@ -137,21 +116,21 @@
               </template>
 
               <line
-                v-if="hoveredPoint"
-                :x1="getHoverX(hoveredPoint)"
+                v-if="activePoint"
+                :x1="getHoverX(activePoint)"
                 y1="10"
-                :x2="getHoverX(hoveredPoint)"
+                :x2="getHoverX(activePoint)"
                 y2="170"
                 class="crosshair"
               />
             </svg>
 
-            <template v-if="hoveredPoint">
+            <template v-if="activePoint">
               <span
                 v-for="s in visibleSeries"
                 :key="s.key"
                 class="hover-dot"
-                :style="getHoverDotStyle(hoveredPoint, s)"
+                :style="getHoverDotStyle(activePoint, s)"
                 aria-hidden="true"
               ></span>
             </template>
@@ -183,25 +162,17 @@
         </div>
       </div>
 
-      <div v-else class="chart-placeholder" role="status" aria-live="polite">
-        <div class="placeholder-bars" aria-hidden="true">
-          <span v-for="index in 4" :key="index" class="placeholder-bar" :class="`bar-${index}`"></span>
-        </div>
-        <div class="placeholder-caption">
-          <LineChartOutlined class="placeholder-icon" aria-hidden="true" />
-          <div class="placeholder-text">
-            <span class="placeholder-title">{{ placeholderTitle }}</span>
-            <span class="placeholder-subtitle">{{ placeholderSubtitle }}</span>
-          </div>
-        </div>
-      </div>
+      <TrendChartPlaceholder
+        v-else
+        :title="placeholderTitle"
+        :subtitle="placeholderSubtitle"
+      />
     </div>
   </a-card>
 </template>
 
 <script lang="ts" setup>
-import { computed, ref, watch } from 'vue';
-import { LineChartOutlined } from '@ant-design/icons-vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { buildAxisTicks } from '../../../utils/chartAxis';
 import { formatClockTime } from '../../../utils/dateFormat';
 import {
@@ -215,6 +186,8 @@ import {
   resolveNearestPointIndex,
   type TrendPoint,
 } from '../../../utils/trendChart';
+import TrendChartLegend from './TrendChartLegend.vue';
+import TrendChartPlaceholder from './TrendChartPlaceholder.vue';
 
 export interface ChartSeriesDef {
   key: string;
@@ -225,7 +198,7 @@ export interface ChartSeriesDef {
   decimals?: number;
 }
 
-const GRID_LINE_YS = [50, 90, 130];
+const GRID_LINE_YS = [10, 50, 90, 130];
 
 const props = withDefaults(
   defineProps<{
@@ -240,6 +213,8 @@ const props = withDefaults(
     axisMinMax?: number;
     axisMax?: number;
     axisUnit?: string;
+    /** 外部联动悬停点索引：用于多张趋势图同步十字准星与时刻数值 */
+    syncedHoverIndex?: number | null;
   }>(),
   {
     loadingTip: '正在收集监控指标...',
@@ -248,13 +223,57 @@ const props = withDefaults(
     axisMinMax: 1,
     axisMax: 0,
     axisUnit: '',
+    syncedHoverIndex: null,
   }
 );
 
+const emit = defineEmits<{
+  (e: 'hover-change', index: number | null): void;
+}>();
+
 const plotMainRef = ref<HTMLElement | null>(null);
-const hoveredIndex = ref<number | null>(null);
+const localHoveredIndex = ref<number | null>(null);
 const hoveredSeriesKey = ref<string | null>(null);
 const hiddenKeys = ref<string[]>([]);
+
+// 缓存绘图区几何尺寸并在 rAF 内合并 pointermove 计算，避免高频移动触发同步回流。
+let cachedRect: { left: number; width: number } | null = null;
+let resizeObserver: ResizeObserver | null = null;
+let pendingClientX: number | null = null;
+let rafId: number | null = null;
+
+function refreshCachedRect(): void {
+  const element = plotMainRef.value;
+  if (!element) {
+    cachedRect = null;
+    return;
+  }
+  const rect = element.getBoundingClientRect();
+  cachedRect = { left: rect.left, width: rect.width };
+}
+
+function attachResizeObserver(): void {
+  resizeObserver?.disconnect();
+  resizeObserver = null;
+  const element = plotMainRef.value;
+  if (!element || typeof ResizeObserver === 'undefined') {
+    return;
+  }
+  refreshCachedRect();
+  resizeObserver = new ResizeObserver(() => {
+    refreshCachedRect();
+  });
+  resizeObserver.observe(element);
+}
+
+const activeHoverIndex = computed<number | null>(() => {
+  const candidate =
+    localHoveredIndex.value !== null ? localHoveredIndex.value : props.syncedHoverIndex;
+  if (candidate === null || candidate < 0 || candidate >= props.points.length) {
+    return null;
+  }
+  return candidate;
+});
 
 const hiddenSet = computed(() => new Set(hiddenKeys.value));
 const visibleSeries = computed(() =>
@@ -263,18 +282,20 @@ const visibleSeries = computed(() =>
 const hasPoints = computed(() => props.points.length >= 1);
 const showPlot = computed(() => hasPoints.value && visibleSeries.value.length > 0);
 const latestPoint = computed(() => props.points[props.points.length - 1]);
-const hoveredPoint = computed(() =>
-  hoveredIndex.value !== null ? props.points[hoveredIndex.value] ?? null : null
+const activePoint = computed(() =>
+  activeHoverIndex.value !== null ? props.points[activeHoverIndex.value] ?? null : null
 );
 const allSeriesHidden = computed(
   () => props.series.length > 0 && visibleSeries.value.length === 0
 );
 
-// 固定时间窗以最新采样点为右锚点：暂停或手动刷新时窗口不会随系统时间继续滑动
 const chartRange = computed(() => {
   const last = props.points[props.points.length - 1];
   const timestamp = Number(last?.timestamp ?? 0);
-  return getWindowRange(Number.isFinite(timestamp) && timestamp > 0 ? timestamp : 0, props.windowMs);
+  return getWindowRange(
+    Number.isFinite(timestamp) && timestamp > 0 ? timestamp : 0,
+    props.windowMs
+  );
 });
 
 const axisMaxValue = computed(() => {
@@ -311,54 +332,37 @@ const timeLabels = computed(() => {
 });
 
 const placeholderTitle = computed(() => {
-  if (props.series.length === 0) {
-    return props.emptyTitle || '暂无可展示的指标';
-  }
-  if (!hasPoints.value) {
-    return props.emptyTitle || props.loadingTip;
-  }
-  if (allSeriesHidden.value) {
-    return '已隐藏全部指标';
-  }
+  if (props.series.length === 0) return props.emptyTitle || '暂无可展示的指标';
+  if (!hasPoints.value) return props.emptyTitle || props.loadingTip;
+  if (allSeriesHidden.value) return '已隐藏全部指标';
   return props.loadingTip;
 });
 
 const placeholderSubtitle = computed(() => {
-  if (props.series.length === 0 || !hasPoints.value) {
-    return props.emptySubtitle;
-  }
-  if (allSeriesHidden.value) {
-    return '点击上方图例重新显示至少一条指标';
-  }
+  if (props.series.length === 0 || !hasPoints.value) return props.emptySubtitle;
+  if (allSeriesHidden.value) return '点击上方图例重新显示至少一条指标';
   return props.emptySubtitle;
 });
 
-function handleLegendEnter(key: string): void {
-  if (!hiddenSet.value.has(key)) {
-    hoveredSeriesKey.value = key;
-  }
+function setLocalHover(next: number | null): void {
+  if (localHoveredIndex.value === next) return;
+  localHoveredIndex.value = next;
+  emit('hover-change', next);
 }
 
 function toggleSeries(key: string): void {
-  if (hiddenKeys.value.includes(key)) {
-    hiddenKeys.value = hiddenKeys.value.filter((item) => item !== key);
-  } else {
-    hiddenKeys.value = [...hiddenKeys.value, key];
-  }
+  hiddenKeys.value = hiddenKeys.value.includes(key)
+    ? hiddenKeys.value.filter((item) => item !== key)
+    : [...hiddenKeys.value, key];
 }
 
 const getHoverX = (point: TrendPoint): number =>
   getTimeX(Number(point.timestamp), chartRange.value);
 
-/** 动态计算 Tooltip 水平定位与锚点，避免首尾数据点使用居中偏移时溢出卡片边界被裁剪。 */
 const getTooltipStyle = (point: TrendPoint): Record<string, string> => {
   const percent = getXPercent(Number(point.timestamp), chartRange.value);
-  if (percent <= 18) {
-    return { left: `${percent}%`, transform: 'translateX(0%)' };
-  }
-  if (percent >= 82) {
-    return { left: `${percent}%`, transform: 'translateX(-100%)' };
-  }
+  if (percent <= 18) return { left: `${percent}%`, transform: 'translateX(0%)' };
+  if (percent >= 82) return { left: `${percent}%`, transform: 'translateX(-100%)' };
   return { left: `${percent}%`, transform: 'translateX(-50%)' };
 };
 
@@ -379,7 +383,7 @@ const formatPointVal = (val: number | string | undefined, s: ChartSeriesDef): st
 };
 
 const hoveredAriaText = computed(() => {
-  const point = hoveredPoint.value;
+  const point = activePoint.value;
   if (!point) return '';
   if (visibleSeries.value.length === 0) return '已隐藏全部指标';
   const parts = visibleSeries.value.map(
@@ -389,51 +393,65 @@ const hoveredAriaText = computed(() => {
 });
 
 function updateHoverFromClientX(clientX: number): void {
-  const element = plotMainRef.value;
-  if (!element) return;
-  const rect = element.getBoundingClientRect();
-  hoveredIndex.value = resolveNearestPointIndex(
+  if (!cachedRect || cachedRect.width <= 0) {
+    refreshCachedRect();
+  }
+  if (!cachedRect || cachedRect.width <= 0) return;
+  const next = resolveNearestPointIndex(
     clientX,
-    rect.left,
-    rect.width,
+    cachedRect.left,
+    cachedRect.width,
     props.points,
     chartRange.value
   );
+  setLocalHover(next);
 }
 
 function handlePointerMove(event: PointerEvent): void {
-  if (event.pointerType === 'touch') {
-    return;
-  }
-  updateHoverFromClientX(event.clientX);
+  if (event.pointerType === 'touch') return;
+  pendingClientX = event.clientX;
+  if (rafId !== null) return;
+  rafId = requestAnimationFrame(() => {
+    rafId = null;
+    if (pendingClientX !== null) {
+      updateHoverFromClientX(pendingClientX);
+      pendingClientX = null;
+    }
+  });
 }
 
 function handlePointerLeave(): void {
-  hoveredIndex.value = null;
+  pendingClientX = null;
+  if (rafId !== null) {
+    cancelAnimationFrame(rafId);
+    rafId = null;
+  }
+  setLocalHover(null);
 }
 
 function handleTouch(event: TouchEvent): void {
   const touch = event.touches[0];
   if (touch) {
+    refreshCachedRect();
     updateHoverFromClientX(touch.clientX);
   }
 }
 
 function handleFocus(): void {
-  if (hoveredIndex.value === null && props.points.length > 0) {
-    hoveredIndex.value = props.points.length - 1;
+  if (localHoveredIndex.value === null && props.points.length > 0) {
+    setLocalHover(props.points.length - 1);
   }
 }
 
 function handleBlur(): void {
-  hoveredIndex.value = null;
+  setLocalHover(null);
 }
 
 function handleKeydown(event: KeyboardEvent): void {
   const count = props.points.length;
   if (count === 0) return;
   let next =
-    hoveredIndex.value === null ? null : Math.min(hoveredIndex.value, count - 1);
+    localHoveredIndex.value === null ? null : Math.min(localHoveredIndex.value, count - 1);
   switch (event.key) {
     case 'ArrowLeft':
       next = next === null ? count - 1 : Math.max(0, next - 1);
@@ -454,17 +472,36 @@ function handleKeydown(event: KeyboardEvent): void {
       return;
   }
   event.preventDefault();
-  hoveredIndex.value = next;
+  setLocalHover(next);
 }
 
 watch(
   () => props.points.length,
   (count) => {
-    if (hoveredIndex.value !== null && hoveredIndex.value >= count) {
-      hoveredIndex.value = count > 0 ? count - 1 : null;
+    if (localHoveredIndex.value !== null && localHoveredIndex.value >= count) {
+      setLocalHover(count > 0 ? count - 1 : null);
     }
   }
 );
+
+watch(plotMainRef, () => {
+  attachResizeObserver();
+});
+
+onMounted(() => {
+  attachResizeObserver();
+  window.addEventListener('scroll', refreshCachedRect, true);
+});
+
+onBeforeUnmount(() => {
+  resizeObserver?.disconnect();
+  resizeObserver = null;
+  if (rafId !== null) {
+    cancelAnimationFrame(rafId);
+    rafId = null;
+  }
+  window.removeEventListener('scroll', refreshCachedRect, true);
+});
 </script>
 
 <style scoped>
@@ -478,66 +515,6 @@ watch(
 
 .trend-card :deep(.ant-card-head) {
   border-bottom-color: var(--color-border);
-}
-
-.trend-legend {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-1) var(--space-2);
-  font-size: var(--font-size-sm);
-  color: var(--color-text-secondary);
-}
-
-.legend-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 2px 6px;
-  font: inherit;
-  color: inherit;
-  cursor: pointer;
-  background: transparent;
-  border: none;
-  border-radius: var(--radius-sm);
-  transition: background-color var(--transition-fast), color var(--transition-fast),
-    opacity var(--transition-fast);
-}
-
-.legend-item:hover,
-.legend-item.is-active {
-  color: var(--color-text-heading);
-  background: var(--color-bg-hover);
-}
-
-.legend-item:focus-visible {
-  outline: 2px solid var(--color-primary);
-  outline-offset: 1px;
-}
-
-.legend-item.is-hidden {
-  opacity: 0.45;
-}
-
-.legend-item.is-hidden .legend-label {
-  text-decoration: line-through;
-}
-
-.legend-dot {
-  display: inline-block;
-  width: 8px;
-  height: 8px;
-  border-radius: 50%;
-}
-
-.legend-value {
-  font-weight: 500;
-  color: var(--color-text-secondary);
-  font-variant-numeric: tabular-nums;
-}
-
-.legend-item.is-active .legend-value {
-  font-weight: 600;
-  color: var(--color-text-heading);
 }
 
 .trend-container {
@@ -671,7 +648,7 @@ watch(
   position: absolute;
   top: var(--space-2);
   z-index: 10;
-  min-width: 140px;
+  min-width: 144px;
   padding: var(--space-2) var(--space-3);
   font-size: var(--font-size-xs);
   pointer-events: none;
@@ -688,6 +665,7 @@ watch(
   font-weight: 600;
   color: var(--color-text-secondary);
   border-bottom: 1px solid var(--color-border);
+  font-variant-numeric: tabular-nums;
 }
 
 .tooltip-row {
@@ -695,6 +673,7 @@ watch(
   justify-content: space-between;
   gap: var(--space-3);
   margin-top: 2px;
+  font-variant-numeric: tabular-nums;
 }
 
 .chart-footer {
@@ -713,88 +692,6 @@ watch(
   font-size: var(--font-size-xs);
   color: var(--color-text-muted);
   font-variant-numeric: tabular-nums;
-}
-
-.chart-placeholder {
-  position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 100%;
-  height: 200px;
-  overflow: hidden;
-  background: var(--color-bg-subtle);
-  border: 1px dashed var(--color-border);
-  border-radius: var(--radius-md);
-}
-
-.placeholder-bars {
-  position: absolute;
-  inset: 20px 24px;
-  display: flex;
-  flex-direction: column;
-  justify-content: space-between;
-  opacity: 0.6;
-}
-
-.placeholder-bar {
-  height: 1px;
-  background: var(--color-border-strong);
-  border-radius: 1px;
-}
-
-.placeholder-bar.bar-1 {
-  width: 100%;
-}
-
-.placeholder-bar.bar-2 {
-  width: 86%;
-}
-
-.placeholder-bar.bar-3 {
-  width: 70%;
-}
-
-.placeholder-bar.bar-4 {
-  width: 54%;
-}
-
-.placeholder-caption {
-  position: relative;
-  z-index: 1;
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  padding: var(--space-2) var(--space-3);
-  background: var(--color-bg-container);
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
-  box-shadow: var(--shadow-xs);
-}
-
-.placeholder-icon {
-  flex: none;
-  font-size: 16px;
-  color: var(--color-primary);
-}
-
-.placeholder-text {
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.placeholder-title {
-  font-size: var(--font-size-xs);
-  font-weight: 500;
-  line-height: 16px;
-  color: var(--color-text-secondary);
-}
-
-.placeholder-subtitle {
-  font-size: 11px;
-  line-height: 15px;
-  color: var(--color-text-muted);
 }
 
 @media (max-width: 768px) {

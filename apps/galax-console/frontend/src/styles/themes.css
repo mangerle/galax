@@ -1,0 +1,123 @@
+/* 深色主题覆写、基础文档重置与动态偏好适配。 */
+html[data-theme='dark'] {
+  color-scheme: dark;
+
+  --color-primary: #3b82f6;
+  --color-primary-hover: #60a5fa;
+  --color-primary-active: #2563eb;
+  --color-primary-soft: rgba(59, 130, 246, 0.16);
+  --color-primary-border: rgba(96, 165, 250, 0.34);
+
+  --color-success: #10b981;
+  --color-success-text: #34d399;
+  --color-success-soft: rgba(16, 185, 129, 0.16);
+  --color-success-border: rgba(52, 211, 153, 0.32);
+
+  --color-warning: #f59e0b;
+  --color-warning-text: #fbbf24;
+  --color-warning-soft: rgba(245, 158, 11, 0.16);
+  --color-warning-border: rgba(251, 191, 36, 0.32);
+
+  --color-danger: #ef4444;
+  --color-danger-text: #f87171;
+  --color-danger-accent: #fb923c;
+  --color-danger-soft: rgba(239, 68, 68, 0.16);
+  --color-danger-border: rgba(248, 113, 113, 0.32);
+
+  --color-info: #06b6d4;
+  --color-info-text: #22d3ee;
+  --color-info-soft: rgba(6, 182, 212, 0.16);
+  --color-info-border: rgba(34, 211, 238, 0.32);
+
+  --color-violet: #8b5cf6;
+  --color-violet-text: #a78bfa;
+  --color-violet-soft: rgba(139, 92, 246, 0.18);
+  --color-violet-border: rgba(167, 139, 250, 0.32);
+
+  --color-text-heading: #f8fafc;
+  --color-text: #e2e8f0;
+  --color-text-secondary: #cbd5e1;
+  --color-text-tertiary: #94a3b8;
+  --color-text-muted: #64748b;
+  --color-text-placeholder: #64748b;
+  --color-text-disabled: rgba(226, 232, 240, 0.28);
+  --color-text-inverse: #090d16;
+
+  --color-bg-page: #090d16;
+  --color-bg-container: #111827;
+  --color-bg-elevated: #161f30;
+  --color-bg-subtle: #151e2e;
+  --color-bg-muted: #1e293b;
+  --color-bg-hover: rgba(248, 250, 252, 0.055);
+  --color-bg-active: var(--color-primary-soft);
+
+  --color-border: #1f2937;
+  --color-border-strong: #334155;
+  --color-border-input: #334155;
+  --color-scrollbar: rgba(226, 232, 240, 0.22);
+
+  --code-bg: #0b1120;
+  --code-bg-header: #111827;
+  --code-border: #1f2937;
+  --code-text: #e2e8f0;
+  --code-muted: #94a3b8;
+  --code-success: #34d399;
+
+  --color-chart-1: #60a5fa;
+  --color-chart-2: #a78bfa;
+  --color-chart-3: #fbbf24;
+  --color-chart-4: #34d399;
+
+  --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.35);
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.4);
+  --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.35);
+  --shadow-card-hover: 0 8px 20px -4px rgba(0, 0, 0, 0.5);
+  --shadow-popover: 0 12px 28px -6px rgba(0, 0, 0, 0.55);
+  --shadow-header: 0 1px 0 rgba(255, 255, 255, 0.04);
+}
+
+html,
+body,
+#app {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+}
+
+html {
+  background: var(--color-bg-page);
+}
+
+body {
+  font-family: var(--font-sans);
+  font-size: var(--font-size-base);
+  line-height: 1.5715;
+  color: var(--color-text);
+  background: var(--color-bg-page);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* 主题切换期间冻结过渡动画，防止背景与边框在明暗两套值之间插值产生闪烁 */
+html.theme-switching *,
+html.theme-switching *::before,
+html.theme-switching *::after {
+  transition: none !important;
+}
+
+* {
+  box-sizing: border-box;
+  scrollbar-width: thin;
+  scrollbar-color: var(--color-scrollbar) transparent;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

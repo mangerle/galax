@@ -72,6 +72,7 @@ const emit = defineEmits<{
   font-size: var(--font-size-2xl);
   line-height: 28px;
   font-weight: 600;
+  letter-spacing: -0.015em;
   color: var(--color-text-heading);
   overflow-wrap: anywhere;
 }

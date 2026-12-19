@@ -27,8 +27,11 @@
               启动数据面网关并配置 console.url 指向本控制台后，节点会自动注册并展示配置生效状态。
             </div>
           </div>
-          <div v-for="line in lines" :key="line.nodeId" class="status-line">
-            <div>{{ line.headline }}</div>
+          <div v-for="line in lines" :key="line.nodeId" class="status-node-card" :class="{ 'has-failure': Boolean(line.failure) }">
+            <div class="status-node-head">
+              <span class="status-node-dot" :class="{ 'is-error': Boolean(line.failure) }" aria-hidden="true"></span>
+              <span class="status-node-headline">{{ line.headline }}</span>
+            </div>
             <div v-if="line.failure" class="failure-detail">{{ line.failure }}</div>
           </div>
         </div>
@@ -155,11 +158,48 @@ async function copyStatusDetail(): Promise<void> {
   user-select: text;
 }
 
-.status-line {
+.status-node-card {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding: var(--space-2) var(--space-3);
+  background: var(--color-bg-subtle);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+}
+
+.status-node-card.has-failure {
+  background: var(--color-danger-soft);
+  border-color: var(--color-danger-border);
+}
+
+.status-node-head {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-2);
+}
+
+.status-node-dot {
+  flex: none;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--color-success);
+}
+
+.status-node-dot.is-error {
+  background: var(--color-danger);
+}
+
+.status-node-headline {
+  color: var(--color-text-heading);
+  font-weight: 500;
   word-break: break-word;
 }
 
 .failure-detail {
+  padding-left: 14px;
+  font-family: var(--font-mono);
   font-weight: 500;
   color: var(--color-danger-text);
   word-break: break-word;

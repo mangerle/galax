@@ -1,13 +1,11 @@
 <template>
   <div>
-    <PageHeader title="MCP 管理">
+    <PageHeader title="MCP 管理" description="将上游 OpenAPI 规范转换为标准 MCP 工具端点">
       <template #extra>
-        <ActionIconButton
-          type="primary"
-          :icon="PlusOutlined"
-          tooltip="添加 MCP 服务"
-          @click="showAddDrawer"
-        />
+        <a-button type="primary" @click="showAddDrawer">
+          <template #icon><PlusOutlined /></template>
+          添加 MCP 服务
+        </a-button>
       </template>
     </PageHeader>
 
@@ -50,25 +48,21 @@
       </a-form>
     </FilterBar>
 
-    <LoadFailure v-if="loadError" :message="loadError" @retry="fetchMcpServices" />
-    <NoOnlineNodeState
-      v-else-if="noOnlineNode"
-      description="启动数据面网关后即可查看 MCP 服务的运行状态与工具能力。"
+    <ResourceListShell
       :loading="loading"
+      :load-error="loadError"
+      :no-online-node="noOnlineNode"
+      no-online-description="启动数据面网关后即可查看 MCP 服务的运行状态与工具能力。"
+      :raw-count="dataSource.length"
+      :count="filteredDataSource.length"
+      unit="个服务"
+      :filters="activeFilters"
+      :skeleton-columns="columns.length"
+      :skeleton-rows="5"
       @retry="fetchMcpServices"
-    />
-    <TableSkeleton
-      v-else-if="loading && dataSource.length === 0"
-      :columns="columns.length"
-      :rows="5"
-    />
-    <template v-else>
-      <ListSummaryBar
-        :count="filteredDataSource.length"
-        :filters="activeFilters"
-        @remove="handleRemoveFilter"
-        @clear="handleReset"
-      />
+      @remove-filter="handleRemoveFilter"
+      @clear-filters="handleReset"
+    >
       <a-table
         :loading="loading"
         :dataSource="filteredDataSource"
@@ -76,7 +70,6 @@
         rowKey="id"
         size="middle"
         table-layout="fixed"
-        bordered
         :pagination="pagination"
       >
       <template #emptyText>
@@ -88,11 +81,8 @@
         />
       </template>
 
-      <template #bodyCell="{ column, record, index }">
-        <template v-if="column.key === 'seq'">
-          <span class="numeric-text">{{ resolveRowNumber(pagination, index) }}</span>
-        </template>
-        <template v-else-if="column.key === 'id'">
+      <template #bodyCell="{ column, record }">
+        <template v-if="column.key === 'id'">
           <button
             type="button"
             class="cell-link mono-text"
@@ -155,7 +145,7 @@
         </template>
       </template>
       </a-table>
-    </template>
+    </ResourceListShell>
 
     <McpDetailDrawer
       :open="detailOpen"
@@ -181,7 +171,6 @@ import { message } from 'ant-design-vue';
 import { mcpApi } from '../../api/console';
 import { getErrorMessage } from '../../utils/request';
 import { formatOpenapiSource } from '../../utils/mcpSource';
-import { TABLE_SEQ_COLUMN, resolveRowNumber } from '../../utils/tableOptions';
 import { useConfigStatusStore } from '../../stores/configStatus';
 import type {
   McpServicePayload,
@@ -194,16 +183,12 @@ import { useMutationFeedback } from '../../composables/useMutationFeedback';
 import { useResourceList } from '../../composables/useResourceList';
 import McpDetailDrawer from './components/McpDetailDrawer.vue';
 import McpFormDrawer from './components/McpFormDrawer.vue';
-import ActionIconButton from '../../components/ActionIconButton.vue';
 import PageHeader from '../../components/PageHeader.vue';
 import FilterBar from '../../components/FilterBar.vue';
-import LoadFailure from '../../components/LoadFailure.vue';
 import EllipsisText from '../../components/EllipsisText.vue';
-import ListSummaryBar from '../../components/ListSummaryBar.vue';
-import NoOnlineNodeState from '../../components/NoOnlineNodeState.vue';
+import ResourceListShell from '../../components/ResourceListShell.vue';
 import StatusTag from '../../components/StatusTag.vue';
 import TableEmptyState from '../../components/TableEmptyState.vue';
-import TableSkeleton from '../../components/TableSkeleton.vue';
 
 const configStatusStore = useConfigStatusStore();
 
@@ -259,11 +244,10 @@ const { detailOpen, detailRecord, openDetail, closeDetail } =
   useDetailDrawer<McpServiceSummary>();
 
 const columns = [
-  { ...TABLE_SEQ_COLUMN },
-  { title: '服务 ID', dataIndex: 'id', key: 'id', width: '18%', ellipsis: true },
+  { title: '服务 ID', dataIndex: 'id', key: 'id', width: '20%', ellipsis: true },
   { title: '健康', key: 'health', width: '10%' },
-  { title: '上游服务', dataIndex: 'upstream', key: 'upstream', width: '16%', ellipsis: true },
-  { title: '规范来源', key: 'source', width: '19%', ellipsis: true },
+  { title: '上游服务', dataIndex: 'upstream', key: 'upstream', width: '18%', ellipsis: true },
+  { title: '规范来源', key: 'source', width: '21%', ellipsis: true },
   { title: '工具数', dataIndex: 'toolCount', key: 'toolCount', width: '9%', align: 'right' },
   { title: '启用', dataIndex: 'enabled', key: 'enabled', width: '9%', align: 'center' },
   { title: '操作', key: 'action', width: '13%' },

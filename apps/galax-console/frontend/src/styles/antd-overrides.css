@@ -1,0 +1,142 @@
+/* Ant Design Vue 云原生极简风精细覆写：收敛边框噪音，提升表格与浮层质感。 */
+
+/* 统一表格外壳：圆角卡片包裹 + 去四面网格线，仅保留柔和水平分割线 */
+.ant-table-wrapper .ant-table {
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-xl);
+  overflow: hidden;
+  background: var(--color-bg-container);
+  box-shadow: var(--shadow-card);
+}
+
+.ant-table-wrapper .ant-table-thead > tr > th {
+  font-size: var(--font-size-xs);
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  text-transform: none;
+  border-bottom: 1px solid var(--color-border);
+}
+
+.ant-table-wrapper .ant-table-tbody > tr > td {
+  border-bottom: 1px solid var(--color-border);
+}
+
+.ant-table-wrapper .ant-table-tbody > tr:last-child > td {
+  border-bottom: none;
+}
+
+.ant-table-wrapper .ant-table-tbody > tr.ant-table-row {
+  transition: background-color var(--transition-fast);
+}
+
+/* 嵌套子表保持轻量化，避免双重阴影叠加 */
+.nested-table-panel .ant-table-wrapper .ant-table {
+  border-radius: var(--radius-md);
+  box-shadow: none;
+}
+
+/* 序号列（保留给少数仍使用序号的嵌套表）：收窄两侧内边距避免窄屏换行 */
+.ant-table-wrapper .ant-table .ant-table-thead > tr > th.col-seq,
+.ant-table-wrapper .ant-table .ant-table-tbody > tr > td.col-seq {
+  padding-inline: 4px;
+}
+
+/* 统一展开列：内边距归零并居中按钮 */
+.ant-table-wrapper .ant-table-thead > tr > th.ant-table-row-expand-icon-cell,
+.ant-table-wrapper .ant-table-tbody > tr > td.ant-table-row-expand-icon-cell {
+  padding-inline: 0;
+  text-align: center;
+}
+
+/* 分页器紧凑对齐 */
+.ant-table-wrapper .ant-table-pagination.ant-pagination {
+  margin: var(--space-4) 0 0;
+}
+
+/* 暗色主题下展开行表面对齐 */
+html[data-theme='dark'] .ant-table-wrapper .ant-table-tbody > tr.ant-table-expanded-row > td {
+  background: var(--color-bg-subtle);
+}
+
+/* 表单标签质感微调 */
+.ant-form-vertical .ant-form-item-label > label {
+  font-size: var(--font-size-sm);
+  font-weight: 500;
+  color: var(--color-text-secondary);
+}
+
+/* 操作链接按钮统一风格 */
+.action-link {
+  height: auto;
+  padding: 0;
+  font-weight: 500;
+}
+
+.ant-btn.action-link {
+  color: var(--color-text-secondary);
+  transition: color var(--transition-fast), background-color var(--transition-fast);
+}
+
+.ant-btn.action-link:hover {
+  color: var(--color-primary);
+  background: transparent;
+}
+
+.ant-btn.action-link.ant-btn-dangerous {
+  color: var(--color-text-tertiary);
+}
+
+.ant-btn.action-link.ant-btn-dangerous:hover {
+  color: var(--color-danger);
+  background: transparent;
+}
+
+.ant-btn.action-link:focus-visible {
+  outline: 2px solid var(--color-primary);
+  outline-offset: 2px;
+  border-radius: var(--radius-xs);
+}
+
+/* 云原生分段器（替代高饱和实心蓝单选按钮组）：浅灰槽底 + 选中项白底微阴影 */
+.segmented-radio.ant-radio-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  background: var(--color-bg-muted);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+}
+
+.segmented-radio.ant-radio-group .ant-radio-button-wrapper {
+  height: 28px;
+  padding-inline: 12px;
+  font-size: var(--font-size-sm);
+  font-weight: 500;
+  line-height: 26px;
+  color: var(--color-text-secondary);
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-sm);
+  box-shadow: none;
+  transition: background-color var(--transition-fast), color var(--transition-fast),
+    box-shadow var(--transition-fast);
+}
+
+.segmented-radio.ant-radio-group .ant-radio-button-wrapper::before {
+  display: none;
+}
+
+.segmented-radio.ant-radio-group .ant-radio-button-wrapper:hover {
+  color: var(--color-text-heading);
+}
+
+.segmented-radio.ant-radio-group .ant-radio-button-wrapper-checked:not(.ant-radio-button-wrapper-disabled) {
+  color: var(--color-text-heading);
+  background: var(--color-bg-container);
+  box-shadow: var(--shadow-xs);
+}
+
+html[data-theme='dark'] .segmented-radio.ant-radio-group .ant-radio-button-wrapper-checked:not(.ant-radio-button-wrapper-disabled) {
+  background: var(--color-bg-elevated);
+}

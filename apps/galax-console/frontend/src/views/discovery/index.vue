@@ -1,13 +1,11 @@
 <template>
   <div>
-    <PageHeader title="服务来源">
+    <PageHeader title="服务来源" description="配置静态实例、Nacos、Eureka 或 DNS 服务发现源">
       <template #extra>
-        <ActionIconButton
-          type="primary"
-          :icon="PlusOutlined"
-          tooltip="新增服务来源"
-          @click="showAddDrawer"
-        />
+        <a-button type="primary" @click="showAddDrawer">
+          <template #icon><PlusOutlined /></template>
+          新增来源
+        </a-button>
       </template>
     </PageHeader>
 
@@ -48,25 +46,21 @@
       </a-form>
     </FilterBar>
 
-    <LoadFailure v-if="loadError" :message="loadError" @retry="fetchSources" />
-    <NoOnlineNodeState
-      v-else-if="noOnlineNode"
-      description="启动数据面网关后即可查看服务来源运行状态并执行启停操作。"
+    <ResourceListShell
       :loading="loading"
+      :load-error="loadError"
+      :no-online-node="noOnlineNode"
+      no-online-description="启动数据面网关后即可查看服务来源运行状态并执行启停操作。"
+      :raw-count="dataSource.length"
+      :count="filteredDataSource.length"
+      unit="个来源"
+      :filters="activeFilters"
+      :skeleton-columns="columns.length"
+      :skeleton-rows="4"
       @retry="fetchSources"
-    />
-    <TableSkeleton
-      v-else-if="loading && dataSource.length === 0"
-      :columns="columns.length"
-      :rows="4"
-    />
-    <template v-else>
-      <ListSummaryBar
-        :count="filteredDataSource.length"
-        :filters="activeFilters"
-        @remove="handleRemoveFilter"
-        @clear="handleReset"
-      />
+      @remove-filter="handleRemoveFilter"
+      @clear-filters="handleReset"
+    >
       <a-table
         :loading="loading"
         :dataSource="filteredDataSource"
@@ -74,7 +68,6 @@
         rowKey="id"
         size="middle"
         table-layout="fixed"
-        bordered
         :pagination="pagination"
       >
       <template #emptyText>
@@ -86,11 +79,8 @@
         />
       </template>
 
-      <template #bodyCell="{ column, record, index }">
-        <template v-if="column.key === 'seq'">
-          <span class="numeric-text">{{ resolveRowNumber(pagination, index) }}</span>
-        </template>
-        <template v-else-if="column.key === 'id'">
+      <template #bodyCell="{ column, record }">
+        <template v-if="column.key === 'id'">
           <button
             type="button"
             class="cell-link mono-text"
@@ -145,7 +135,7 @@
         </template>
       </template>
       </a-table>
-    </template>
+    </ResourceListShell>
 
     <AppDrawer
       :open="detailOpen"
@@ -180,20 +170,15 @@ import { useMutationFeedback } from '../../composables/useMutationFeedback';
 import { useResourceList } from '../../composables/useResourceList';
 import { useSyncedListFilter } from '../../composables/useSyncedListFilter';
 import { readQueryOptionalString, readQueryString } from '../../utils/queryParams';
-import { TABLE_SEQ_COLUMN, resolveRowNumber } from '../../utils/tableOptions';
 import DiscoveryDetailPanel from './components/DiscoveryDetailPanel.vue';
 import DiscoveryFormDrawer from './components/DiscoveryFormDrawer.vue';
-import ActionIconButton from '../../components/ActionIconButton.vue';
 import AppDrawer from '../../components/AppDrawer.vue';
 import PageHeader from '../../components/PageHeader.vue';
-import LoadFailure from '../../components/LoadFailure.vue';
 import EllipsisText from '../../components/EllipsisText.vue';
 import FilterBar from '../../components/FilterBar.vue';
-import ListSummaryBar from '../../components/ListSummaryBar.vue';
-import NoOnlineNodeState from '../../components/NoOnlineNodeState.vue';
+import ResourceListShell from '../../components/ResourceListShell.vue';
 import StatusTag from '../../components/StatusTag.vue';
 import TableEmptyState from '../../components/TableEmptyState.vue';
-import TableSkeleton from '../../components/TableSkeleton.vue';
 
 const {
   loading,
@@ -281,10 +266,9 @@ const detailTitle = computed(() =>
 );
 
 const columns = [
-  { ...TABLE_SEQ_COLUMN },
-  { title: '来源 ID', dataIndex: 'id', key: 'id', width: '17%', ellipsis: true },
+  { title: '来源 ID', dataIndex: 'id', key: 'id', width: '19%', ellipsis: true },
   { title: '类型', dataIndex: 'type', key: 'type', width: '11%' },
-  { title: '连接目标', key: 'target', width: '29%', ellipsis: true },
+  { title: '连接目标', key: 'target', width: '33%', ellipsis: true },
   { title: '启用', key: 'enabled', width: '10%', align: 'center' },
   { title: '运行状态', key: 'active', width: '14%' },
   { title: '操作', key: 'action', width: '13%' },

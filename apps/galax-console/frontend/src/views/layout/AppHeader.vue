@@ -13,6 +13,12 @@
       <BrandLogo :compact="mobile || collapsed" />
     </div>
 
+    <nav v-if="!mobile && breadcrumb.title" class="header-breadcrumb" aria-label="当前页面位置">
+      <span v-if="breadcrumb.group" class="breadcrumb-group">{{ breadcrumb.group }}</span>
+      <span v-if="breadcrumb.group" class="breadcrumb-sep" aria-hidden="true">/</span>
+      <span class="breadcrumb-current">{{ breadcrumb.title }}</span>
+    </nav>
+
     <div class="right-actions">
       <ConfigApplyStatusIndicator />
       <NodeSelector v-if="!mobile" />
@@ -71,6 +77,7 @@
 
 <script lang="ts" setup>
 import { computed } from 'vue';
+import { useRoute } from 'vue-router';
 import {
   BulbFilled,
   BulbOutlined,
@@ -79,6 +86,7 @@ import {
   LogoutOutlined,
   MenuOutlined,
 } from '@ant-design/icons-vue';
+import { NAV_GROUPS } from '../../router/navigation';
 import { useUserStore } from '../../stores/user';
 import { useThemeStore } from '../../stores/theme';
 import BrandLogo from '../../components/BrandLogo.vue';
@@ -96,8 +104,16 @@ const emit = defineEmits<{
   (e: 'toggle-mobile-nav'): void;
 }>();
 
+const route = useRoute();
 const userStore = useUserStore();
 const themeStore = useThemeStore();
+
+const breadcrumb = computed(() => {
+  const title = typeof route.meta?.title === 'string' ? route.meta.title : '';
+  const groupKey = typeof route.meta?.group === 'string' ? route.meta.group : '';
+  const group = NAV_GROUPS.find((item) => item.key === groupKey)?.title ?? '';
+  return { group, title };
+});
 
 const themeTooltip = computed(() =>
   themeStore.isDark ? '切换为浅色主题' : '切换为深色主题'
@@ -153,6 +169,32 @@ const handleMenuClick = ({ key }: { key: string }) => {
 
 .mobile-menu-button {
   flex: none;
+}
+
+.header-breadcrumb {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  min-width: 0;
+  padding-left: var(--space-5);
+  font-size: var(--font-size-sm);
+  white-space: nowrap;
+}
+
+.breadcrumb-group {
+  color: var(--color-text-tertiary);
+}
+
+.breadcrumb-sep {
+  color: var(--color-border-strong);
+  font-size: var(--font-size-xs);
+}
+
+.breadcrumb-current {
+  overflow: hidden;
+  font-weight: 500;
+  color: var(--color-text-heading);
+  text-overflow: ellipsis;
 }
 
 .right-actions {
@@ -239,6 +281,7 @@ const handleMenuClick = ({ key }: { key: string }) => {
     padding-right: var(--space-3);
   }
 
+  .header-breadcrumb,
   .header-github {
     display: none;
   }

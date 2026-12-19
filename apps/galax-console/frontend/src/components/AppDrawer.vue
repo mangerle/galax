@@ -42,8 +42,14 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, useSlots } from 'vue';
+import { computed, onBeforeUnmount, onMounted, useSlots, watch } from 'vue';
 import { Modal } from 'ant-design-vue';
+import {
+  allocateDrawerId,
+  isTopDrawer,
+  pushDrawerToStack,
+  removeDrawerFromStack,
+} from '../utils/drawerStack';
 
 /** 抽屉宽度档位：sm 用于紧凑表单，md 为标准编辑抽屉，lg 用于复杂规则配置与常规详情，xl 用于含嵌套表格的重型详情。 */
 export type DrawerSize = 'sm' | 'md' | 'lg' | 'xl';
@@ -86,6 +92,19 @@ const emit = defineEmits<{
 }>();
 
 const slots = useSlots();
+const drawerId = allocateDrawerId();
+
+watch(
+  () => props.open,
+  (opened) => {
+    if (opened) {
+      pushDrawerToStack(drawerId);
+    } else {
+      removeDrawerFromStack(drawerId);
+    }
+  },
+  { immediate: true }
+);
 
 // 使用 CSS min() 约束抽屉最大宽度，窄屏下贴合视口避免内容被裁剪
 const responsiveWidth = computed(() => {
@@ -119,7 +138,13 @@ function requestClose(): void {
 }
 
 function handleGlobalKeydown(event: KeyboardEvent): void {
-  if (!props.open || props.submitting || props.submitDisabled || !props.submitText) {
+  if (
+    !props.open ||
+    !isTopDrawer(drawerId) ||
+    props.submitting ||
+    props.submitDisabled ||
+    !props.submitText
+  ) {
     return;
   }
   if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
@@ -133,6 +158,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  removeDrawerFromStack(drawerId);
   window.removeEventListener('keydown', handleGlobalKeydown);
 });
 

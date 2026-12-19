@@ -219,28 +219,31 @@ const handleSetup = async () => {
   min-height: 100vh;
   padding: var(--space-6) var(--space-4);
   overflow: auto;
-  background:
-    radial-gradient(circle at 50% 0, var(--color-primary-soft) 0, transparent 46%),
-    var(--color-bg-page);
+  background-color: var(--color-bg-page);
+  background-image:
+    radial-gradient(circle at 50% 0, var(--color-primary-soft) 0, transparent 48%),
+    radial-gradient(var(--color-border-strong) 0.75px, transparent 0.75px);
+  background-size: 100% 100%, 24px 24px;
 }
 
 .login-content {
-  width: min(380px, 100%);
+  width: min(400px, 100%);
   margin: 0 auto;
 }
 
 .login-header {
-  margin-bottom: var(--space-7);
+  margin-bottom: var(--space-6);
   text-align: center;
 }
 
 .login-brand {
-  margin-bottom: var(--space-3);
+  margin-bottom: var(--space-2);
 }
 
 .logo-desc {
-  margin-top: var(--space-3);
-  font-size: var(--font-size-base);
+  margin-top: var(--space-2);
+  font-size: var(--font-size-sm);
+  letter-spacing: 0.04em;
   color: var(--color-text-tertiary);
 }
 

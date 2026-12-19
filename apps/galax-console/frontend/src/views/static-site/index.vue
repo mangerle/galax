@@ -1,13 +1,11 @@
 <template>
   <div>
-    <PageHeader title="静态站点">
+    <PageHeader title="静态站点" description="托管静态资源目录、SPA 回退与缓存控制规则">
       <template #extra>
-        <ActionIconButton
-          type="primary"
-          :icon="PlusOutlined"
-          tooltip="新增静态站点"
-          @click="showCreateDrawer"
-        />
+        <a-button type="primary" @click="showCreateDrawer">
+          <template #icon><PlusOutlined /></template>
+          新增站点
+        </a-button>
       </template>
     </PageHeader>
 
@@ -41,19 +39,19 @@
       </a-form>
     </FilterBar>
 
-    <LoadFailure v-if="loadError" :message="loadError" @retry="fetchSites" />
-    <TableSkeleton
-      v-else-if="loading && dataSource.length === 0"
-      :columns="columns.length"
-      :rows="5"
-    />
-    <template v-else>
-      <ListSummaryBar
-        :count="filteredDataSource.length"
-        :filters="activeFilters"
-        @remove="handleRemoveFilter"
-        @clear="handleReset"
-      />
+    <ResourceListShell
+      :loading="loading"
+      :load-error="loadError"
+      :raw-count="dataSource.length"
+      :count="filteredDataSource.length"
+      unit="个站点"
+      :filters="activeFilters"
+      :skeleton-columns="columns.length"
+      :skeleton-rows="5"
+      @retry="fetchSites"
+      @remove-filter="handleRemoveFilter"
+      @clear-filters="handleReset"
+    >
       <a-table
         :loading="loading"
         :dataSource="filteredDataSource"
@@ -61,7 +59,6 @@
         rowKey="id"
         size="middle"
         table-layout="fixed"
-        bordered
         :pagination="pagination"
       >
       <template #emptyText>
@@ -73,11 +70,8 @@
         />
       </template>
 
-      <template #bodyCell="{ column, record, index }">
-        <template v-if="column.key === 'seq'">
-          <span class="numeric-text">{{ resolveRowNumber(pagination, index) }}</span>
-        </template>
-        <template v-else-if="column.key === 'id'">
+      <template #bodyCell="{ column, record }">
+        <template v-if="column.key === 'id'">
           <button
             type="button"
             class="cell-link mono-text"
@@ -121,7 +115,7 @@
         </template>
       </template>
       </a-table>
-    </template>
+    </ResourceListShell>
 
     <AppDrawer
       :open="detailOpen"
@@ -149,23 +143,19 @@ import { computed, onMounted, ref } from 'vue';
 import { staticSiteApi } from '../../api/console';
 import type { StaticSiteConfig } from '../../types/console';
 import { readQueryBoolean, readQueryString } from '../../utils/queryParams';
-import { TABLE_SEQ_COLUMN, resolveRowNumber } from '../../utils/tableOptions';
 import { useDetailDrawer } from '../../composables/useDetailDrawer';
 import { useSyncedListFilter } from '../../composables/useSyncedListFilter';
 import { useMutationFeedback } from '../../composables/useMutationFeedback';
 import { useResourceList } from '../../composables/useResourceList';
 import StaticSiteDetailPanel from './components/StaticSiteDetailPanel.vue';
 import StaticSiteFormDrawer from './components/StaticSiteFormDrawer.vue';
-import ActionIconButton from '../../components/ActionIconButton.vue';
 import AppDrawer from '../../components/AppDrawer.vue';
 import PageHeader from '../../components/PageHeader.vue';
 import FilterBar from '../../components/FilterBar.vue';
 import EllipsisText from '../../components/EllipsisText.vue';
-import ListSummaryBar from '../../components/ListSummaryBar.vue';
-import LoadFailure from '../../components/LoadFailure.vue';
+import ResourceListShell from '../../components/ResourceListShell.vue';
 import StatusTag from '../../components/StatusTag.vue';
 import TableEmptyState from '../../components/TableEmptyState.vue';
-import TableSkeleton from '../../components/TableSkeleton.vue';
 
 interface StaticSiteListFilter {
   keyword: string;
@@ -219,13 +209,12 @@ const detailTitle = computed(() =>
 );
 
 const columns = [
-  { ...TABLE_SEQ_COLUMN },
-  { title: '站点 ID', dataIndex: 'id', key: 'id', width: '14%', ellipsis: true },
-  { title: '根目录 (root)', dataIndex: 'root', key: 'root', width: '22%', ellipsis: true },
-  { title: '首页文件', dataIndex: 'index', key: 'index', width: '11%', ellipsis: true },
+  { title: '站点 ID', dataIndex: 'id', key: 'id', width: '16%', ellipsis: true },
+  { title: '根目录 (root)', dataIndex: 'root', key: 'root', width: '26%', ellipsis: true },
+  { title: '首页文件', dataIndex: 'index', key: 'index', width: '12%', ellipsis: true },
   { title: 'SPA 回退', key: 'spa', width: '11%' },
   { title: '预压缩', key: 'precompressed', width: '11%', ellipsis: true },
-  { title: '缓存规则', key: 'cacheRules', width: '12%' },
+  { title: '缓存规则', key: 'cacheRules', width: '11%' },
   { title: '操作', key: 'action', width: '13%' },
 ];
 
