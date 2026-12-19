@@ -382,12 +382,14 @@ impl ProxyCtx {
             return Some(lb);
         }
         let slot = self.matched_entry.as_ref()?.payload.service_slot?;
-        self.generation
+        let cell = &self
+            .generation
             .as_deref()?
             .service_policy_by_slot(slot)?
             .lb
-            .lb
-            .as_deref()
+            .lb;
+        let lb = cell.get()?;
+        Some(lb.as_ref())
     }
 
     #[inline]

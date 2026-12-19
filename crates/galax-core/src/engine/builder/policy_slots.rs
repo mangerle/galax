@@ -52,16 +52,20 @@ struct RouteTimeoutTable {
 }
 
 impl PolicySlotTable {
+    /// 追加一个服务槽位。
+    fn push_service_slot(&mut self, name: String) {
+        let slot = self.service_slots.names_by_slot.len() as u32;
+        self.service_slots.slots_by_name.insert(name.clone(), slot);
+        self.service_slots.names_by_slot.push(name);
+    }
+
     /// 为指定服务名分配或复用连续槽位下标。
     pub(crate) fn register_service(&mut self, name: &str) -> u32 {
         if let Some(&slot) = self.service_slots.slots_by_name.get(name) {
             return slot;
         }
         let slot = self.service_slots.names_by_slot.len() as u32;
-        self.service_slots.names_by_slot.push(name.to_string());
-        self.service_slots
-            .slots_by_name
-            .insert(name.to_string(), slot);
+        self.push_service_slot(name.to_string());
         slot
     }
 
@@ -165,17 +169,12 @@ impl PolicySlotTable {
     ) {
         for name in services.keys() {
             if !self.service_slots.slots_by_name.contains_key(name.as_str()) {
-                let slot = self.service_slots.names_by_slot.len() as u32;
-                self.service_slots.names_by_slot.push(name.clone());
-                self.service_slots.slots_by_name.insert(name.clone(), slot);
+                self.push_service_slot(name.clone());
             }
         }
         for svc in discovered {
             if !self.service_slots.slots_by_name.contains_key(svc.as_str()) {
-                let slot = self.service_slots.names_by_slot.len() as u32;
-                let s = svc.as_str().to_string();
-                self.service_slots.names_by_slot.push(s.clone());
-                self.service_slots.slots_by_name.insert(s, slot);
+                self.push_service_slot(svc.as_str().to_string());
             }
         }
     }
@@ -210,16 +209,21 @@ impl PolicySlotTable {
             return self.build_service_policies_readonly(services, lb_registry, global_timeouts);
         }
         let mut policies = Vec::with_capacity(names.len());
-        policies.extend_from_slice(previous);
-        for name in &names[previous.len()..] {
+        for (slot, previous_policy) in previous.iter().enumerate() {
+            let name = names.get(slot).map(String::as_str).unwrap_or_default();
+            // 新代际重新播种绑定单元，防止复用上一代已回收或已关闭 LB 的陈旧引用
+            policies.push(ServiceRuntimePolicy {
+                lb: CompiledLbBinding::new(previous_policy.lb.policy, lb_registry.get_ready(name)),
+                timeout: previous_policy.timeout.clone(),
+                peer_policies: previous_policy.peer_policies.clone(),
+            });
+        }
+        for name in names.iter().skip(previous.len()) {
             let cfg = services.get(name.as_str());
             let timeout = cfg.and_then(|c| c.timeout.as_ref());
             let policy = cfg.map(|c| c.lb_policy).unwrap_or_default();
             policies.push(ServiceRuntimePolicy {
-                lb: CompiledLbBinding {
-                    lb: lb_registry.get_ready(name),
-                    policy,
-                },
+                lb: CompiledLbBinding::new(policy, lb_registry.get_ready(name)),
                 timeout: timeout.cloned(),
                 peer_policies: ProtocolPeerPolicies::from_timeouts(None, timeout, global_timeouts),
             });
@@ -241,12 +245,33 @@ impl PolicySlotTable {
             let timeout = cfg.and_then(|c| c.timeout.as_ref());
             let policy = cfg.map(|c| c.lb_policy).unwrap_or_default();
             policies.push(ServiceRuntimePolicy {
-                lb: CompiledLbBinding {
-                    lb: lb_registry.get_ready(name),
-                    policy,
-                },
+                lb: CompiledLbBinding::new(policy, lb_registry.get_ready(name)),
                 timeout: timeout.cloned(),
                 peer_policies: ProtocolPeerPolicies::from_timeouts(None, timeout, global_timeouts),
+            });
+        }
+        policies.into()
+    }
+
+    /// 复用上一代服务超时与协议预计算策略，但重新创建并播种 LB 绑定单元。
+    ///
+    /// # 设计原理（Why）
+    /// 仅路由或插件发生变更时无需重算全量 Peer 超时策略；但若直接克隆上一代的
+    /// `OnceLock` 绑定单元，会在服务被 GC 回收再重建后继续持有陈旧 LB。此处仅重置
+    /// LB 绑定单元并从注册表当前就绪缓存播种，成本为 O(S) 且只发生在控制面重建。
+    pub(crate) fn refresh_service_policy_bindings(
+        &self,
+        previous: &[ServiceRuntimePolicy],
+        lb_registry: &LoadBalancerRegistry,
+    ) -> Arc<[ServiceRuntimePolicy]> {
+        let names = &self.service_slots.names_by_slot;
+        let mut policies = Vec::with_capacity(previous.len());
+        for (slot, previous_policy) in previous.iter().enumerate() {
+            let name = names.get(slot).map(String::as_str).unwrap_or_default();
+            policies.push(ServiceRuntimePolicy {
+                lb: CompiledLbBinding::new(previous_policy.lb.policy, lb_registry.get_ready(name)),
+                timeout: previous_policy.timeout.clone(),
+                peer_policies: previous_policy.peer_policies.clone(),
             });
         }
         policies.into()

@@ -260,7 +260,7 @@ pub(crate) fn try_rebuild_state_selective(
                 global_timeouts,
             )
         } else {
-            prev.service_policies().clone()
+            policy_slots.refresh_service_policy_bindings(prev.service_policies(), lb_registry)
         };
     let timeout_slots_changed =
         policy_slots.route_timeout_revision() != prev_slots.route_timeout_revision();

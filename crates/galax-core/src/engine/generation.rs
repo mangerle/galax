@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use galax_discovery::CompositeDiscoveryClient;
 use galax_lb::{LoadBalancerRegistry, ServiceLoadBalancer};
@@ -45,10 +45,42 @@ pub enum CompiledDirectTarget {
 ///
 /// 策略在快照编译时固化，后续基准策略热更新不会改变旧代际的选择语义；LB 实例本身仍
 /// 跨代际共享节点、健康状态和连接计数，避免热更新破坏基础设施运行态。
+///
+/// # 设计原理（Why）
+/// 首次请求触发 LB 懒加载时，当前代际快照已经发布，无法直接改写 [`CompiledLbBinding`]；
+/// 将 LB 句柄放入该代际绑定的 `OnceLock` 单元后，慢路径解析结果可原地写回，
+/// 后续请求直接 `OnceLock::get()` 零原子写借用，避免每次请求都进入注册表异步查找路径。
+/// 每代策略重建时按注册表当前就绪实例重新播种新单元，防止代际复用陈旧或已回收的 LB 引用。
 #[derive(Clone)]
 pub struct CompiledLbBinding {
-    pub lb: Option<Arc<ServiceLoadBalancer>>,
+    pub(crate) lb: Arc<OnceLock<Arc<ServiceLoadBalancer>>>,
     pub policy: LbPolicy,
+}
+
+impl CompiledLbBinding {
+    /// 按代际固定策略创建绑定单元，并用当前注册表已就绪的 LB 预填充（若存在）。
+    pub(crate) fn new(policy: LbPolicy, prebound: Option<Arc<ServiceLoadBalancer>>) -> Self {
+        let cell = OnceLock::new();
+        if let Some(lb) = prebound {
+            let _ = cell.set(lb);
+        }
+        Self {
+            lb: Arc::new(cell),
+            policy,
+        }
+    }
+
+    /// 读取已绑定的 LB（未初始化或已关闭时由调用方走慢路径处理）。
+    #[inline]
+    pub(crate) fn prebound(&self) -> Option<&Arc<ServiceLoadBalancer>> {
+        self.lb.get()
+    }
+
+    /// 将懒加载得到的 LB 写入共享绑定单元；并发首请求仅保留首个写入结果。
+    #[inline]
+    pub(crate) fn bind(&self, lb: Arc<ServiceLoadBalancer>) {
+        let _ = self.lb.get_or_init(|| lb);
+    }
 }
 
 /// 静态资源路由在编译期固化的执行目标。

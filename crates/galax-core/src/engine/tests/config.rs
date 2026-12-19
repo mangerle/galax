@@ -708,3 +708,110 @@ async fn test_route_timeout_premerged_slot_updates_with_service_without_rebuildi
         std::time::Duration::from_secs(15)
     );
 }
+
+#[tokio::test]
+async fn test_lb_binding_cell_refreshes_and_seeds_from_ready_registry() {
+    use galax_discovery::ServiceInstance;
+
+    let instance = ServiceInstance {
+        instance_id: "127.0.0.1#18080#svc1".to_string(),
+        service_name: "svc1".to_string(),
+        ip: "127.0.0.1".to_string(),
+        port: 18080,
+        metadata: HashMap::new(),
+        weight: 100,
+        sni_host: None,
+    };
+    let mut config = RuntimeConfig::default();
+    config.routes.push(RouteDefinition {
+        id: "r-lb".to_string(),
+        uri: "lb://svc1".to_string(),
+        order: 0,
+        predicates: Predicates {
+            path: Some(vec!["/lb/**".to_string()]),
+            ..Default::default()
+        },
+        plugins: vec![],
+        strip_prefix: None,
+        strip_index: None,
+        timeout: None,
+        static_mount: None,
+    });
+    config.services.insert(
+        "svc1".to_string(),
+        ServiceConfig {
+            lb_policy: LbPolicy::RoundRobin,
+            protocol: UpstreamProtocol::Http,
+            tls: false,
+            health_check: None,
+            timeout: None,
+        },
+    );
+    config.discovery_sources = vec![DiscoveryConfig::Static {
+        id: "static-lb".to_string(),
+        enabled: true,
+        services: HashMap::from([("svc1".to_string(), vec![instance])]),
+    }];
+
+    let gw = Gateway::new(config.clone(), TimeoutConfig::default(), None).unwrap();
+    gw.apply_dynamic(Arc::new(config), 0).await.unwrap();
+    let first = gw.engine.state.load_full();
+    let slot = first
+        .route_registry()
+        .get_entry("r-lb")
+        .and_then(|entry| entry.payload.service_slot)
+        .expect("LB 路由应分配服务槽位");
+    let first_binding = &first
+        .service_policy_by_slot(slot)
+        .expect("服务策略槽位应存在")
+        .lb;
+    assert!(
+        first_binding.prebound().is_none(),
+        "初始代际构建时 LB 尚未懒加载"
+    );
+
+    let lb = gw
+        .lb_registry()
+        .get_or_create_load_balancer("svc1")
+        .await
+        .expect("静态发现源应可创建 LB");
+    first_binding.bind(lb.clone());
+    assert!(
+        Arc::ptr_eq(first_binding.prebound().expect("绑定写回后应可读取"), &lb),
+        "首次懒加载写回后当前代际应直接命中预绑定 LB"
+    );
+
+    let refreshed = first
+        .policy_slots()
+        .refresh_service_policy_bindings(first.service_policies(), &gw.lb_registry());
+    let refreshed_binding = &refreshed[slot as usize].lb;
+    assert!(
+        !Arc::ptr_eq(&first_binding.lb, &refreshed_binding.lb),
+        "新代际必须创建独立绑定单元，避免继承已回收 LB 的陈旧引用"
+    );
+    assert!(
+        Arc::ptr_eq(
+            refreshed_binding
+                .prebound()
+                .expect("新代际应从注册表播种 LB"),
+            &lb
+        ),
+        "刷新绑定单元时应从注册表就绪缓存播种当前 LB"
+    );
+
+    gw.update_global_timeouts(&TimeoutConfig {
+        connect: Some(3),
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let next = gw.engine.state.load_full();
+    let next_binding = &next
+        .service_policy_by_slot(slot)
+        .expect("新代际服务策略槽位应存在")
+        .lb;
+    assert!(
+        Arc::ptr_eq(next_binding.prebound().expect("超时更新代际应播种 LB"), &lb),
+        "代际重建后预绑定 LB 必须保留"
+    );
+}
