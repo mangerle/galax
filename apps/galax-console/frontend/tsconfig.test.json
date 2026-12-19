@@ -22,6 +22,7 @@
     "src/utils/configStatus.ts",
     "src/utils/configStatusCoordinator.ts",
     "src/utils/passwordValidation.ts",
+    "src/utils/pemInspector.ts",
     "src/utils/formSnapshot.ts",
     "src/utils/chartAxis.ts",
     "src/utils/staticSiteTypes.ts",
