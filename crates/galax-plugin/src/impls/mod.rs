@@ -316,20 +316,28 @@ pub(super) fn strip_query_keys(query: &str, names: &[String]) -> Option<String> 
     }
 }
 
-/// 非标准认证凭据标记（跨插件共享扩展：认证插件写入，ResponseCache 读取并 Fail-Closed）。
-struct CustomAuthCredentialsMarker;
-
 /// 凭证剥离前的原始 query 快照（供签名类插件验签与缓存隔离读取）。
 struct OriginalQuerySnapshot(String);
 
+/// 构造可零分配克隆的共享头名 `Bytes`。
+///
+/// # 设计原理（Why）
+/// Pingora 的 `insert_header` / `append_header` 会按头名大小写映射重新解析头名并从
+/// `HeaderName` 复制一份大小写字节；将插件配置期已解析的头名预编码为 `Bytes::from_owner`
+/// 共享对象后，热路径只做引用计数递增即可传入 Pingora，避免每请求重复分配头名字节。
+#[inline]
+pub(super) fn shared_header_name_bytes(name: &http::header::HeaderName) -> bytes::Bytes {
+    bytes::Bytes::from_owner(name.as_str().as_bytes().to_vec())
+}
+
 /// 标记当前请求携带非标准或已剥离的认证凭据（认证插件通用共享语义）。
 pub(crate) fn mark_custom_auth_credentials(ctx: &mut crate::context::PluginCtx) {
-    ctx.set_extension(CustomAuthCredentialsMarker);
+    ctx.set_custom_auth_credentials();
 }
 
 /// 当前请求是否携带非标准或已剥离的认证凭据。
 pub(crate) fn has_custom_auth_credentials(ctx: &crate::context::PluginCtx) -> bool {
-    ctx.extension::<CustomAuthCredentialsMarker>().is_some()
+    ctx.has_custom_auth_credentials()
 }
 
 /// 若尚未记录原始 query 串则写入（供凭证剥离插件在改写 URI 前快照）。

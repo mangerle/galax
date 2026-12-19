@@ -54,7 +54,7 @@ fn lookup_route_header<'a>(
 }
 
 impl ProxyEngine {
-    /// 请求最早期埋点：记录到达时刻、在途计数、链路请求 ID、客户端 IP 与认证凭据标志。
+    /// 请求最早期埋点：记录到达时刻、在途计数、链路请求 ID 与客户端 IP。
     pub(crate) fn handle_early_request_filter(
         &self,
         session: &mut Session,
@@ -97,11 +97,8 @@ impl ProxyEngine {
             }
         }
 
-        let headers = &session.req_header().headers;
-        ctx.plugin.set_has_auth_credentials(
-            headers.contains_key(http::header::AUTHORIZATION)
-                || headers.contains_key(http::header::COOKIE),
-        );
+        // 认证凭据标记由实际执行认证的插件写入；响应缓存仍自行检查原始 Authorization/Cookie
+        // 头，因此此处不再重复探测认证头，避免与 Jwt/BasicAuth 等插件重复 HeaderMap::find。
         Ok(())
     }
 

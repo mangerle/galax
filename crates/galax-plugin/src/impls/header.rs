@@ -11,6 +11,8 @@ pub use galax_plugin_schema::header::*;
 pub struct CompiledRule {
     pub action: HeaderAction,
     pub name: http::header::HeaderName,
+    /// 预编码为共享 `Bytes` 的大小写头名，克隆时仅递增引用计数。
+    pub(super) case_name: bytes::Bytes,
     pub value: Option<http::header::HeaderValue>,
 }
 
@@ -30,10 +32,12 @@ impl HeaderPlugin {
         let mut response_rules = Vec::new();
         for rule in config_rules {
             let (name, value) = parse_rule_fields(rule)?;
+            let case_name = super::shared_header_name_bytes(&name);
 
             let compiled = CompiledRule {
                 action: rule.action,
                 name,
+                case_name,
                 value,
             };
             match rule.target {
@@ -98,7 +102,7 @@ impl GatewayPlugin for HeaderPlugin {
                         if let Some(ref val) = rule.value {
                             // 必须使用 append_header 同步更新 HeaderMap 与 CaseMap，防止序列化 panic
                             req_header
-                                .append_header(rule.name.clone(), val.clone())
+                                .append_header(rule.case_name.clone(), val.clone())
                                 .map_err(|e| {
                                     crate::PluginError::execution(
                                         self.name(),
@@ -112,7 +116,7 @@ impl GatewayPlugin for HeaderPlugin {
                         if let Some(ref val) = rule.value {
                             // insert_header 逻辑内部会自动覆盖同名 Header 键
                             req_header
-                                .insert_header(rule.name.clone(), val.clone())
+                                .insert_header(rule.case_name.clone(), val.clone())
                                 .map_err(|e| {
                                     crate::PluginError::execution(
                                         self.name(),
@@ -143,7 +147,7 @@ impl GatewayPlugin for HeaderPlugin {
                 HeaderAction::Add => {
                     if let Some(ref val) = rule.value {
                         upstream_response
-                            .append_header(rule.name.clone(), val.clone())
+                            .append_header(rule.case_name.clone(), val.clone())
                             .map_err(|e| {
                                 crate::PluginError::execution(
                                     self.name(),
@@ -156,7 +160,7 @@ impl GatewayPlugin for HeaderPlugin {
                 HeaderAction::Set => {
                     if let Some(ref val) = rule.value {
                         upstream_response
-                            .insert_header(rule.name.clone(), val.clone())
+                            .insert_header(rule.case_name.clone(), val.clone())
                             .map_err(|e| {
                                 crate::PluginError::execution(
                                     self.name(),

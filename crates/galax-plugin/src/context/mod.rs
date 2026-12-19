@@ -115,6 +115,18 @@ impl<'a> PluginCtx<'a> {
         self.state.set_has_auth_credentials(has_auth_credentials);
     }
 
+    /// 标记当前请求携带非标准认证凭据或已剥离凭据。
+    #[inline]
+    pub fn set_custom_auth_credentials(&mut self) {
+        self.state.set_custom_auth_credentials();
+    }
+
+    /// 当前请求是否携带非标准认证凭据或已剥离凭据。
+    #[inline]
+    pub fn has_custom_auth_credentials(&self) -> bool {
+        self.state.has_custom_auth_credentials()
+    }
+
     /// 设置插件请求头阶段声明的上游读超时上限。
     #[inline]
     pub fn set_upstream_read_timeout(&mut self, timeout: Duration) {

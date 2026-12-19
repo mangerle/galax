@@ -61,6 +61,8 @@ pub struct PluginState {
     extensions: ExtensionStore,
     /// 请求是否携带身份认证凭据。
     has_auth_credentials: bool,
+    /// 请求是否携带非标准认证凭据或已剥离凭据（供响应缓存 Fail-Closed 判定）。
+    custom_auth_credentials: bool,
     /// 发往上游前的请求头剥离指令（1 字节内联位标志）。
     upstream_headers: UpstreamHeaderDirectives,
     /// 插件请求头阶段声明的上游读超时上限（如 gRPC `grpc-timeout`）。
@@ -170,6 +172,22 @@ impl PluginState {
     #[inline]
     pub fn has_auth_credentials(&self) -> bool {
         self.has_auth_credentials
+    }
+
+    /// 标记当前请求携带非标准认证凭据或已剥离凭据。
+    ///
+    /// # 设计原理（Why）
+    /// 热路径只需要一个布尔标志，使用内联字段而非 `ExtensionStore` 的 `Box<dyn Any>` 与
+    /// `Vec` 扩容，避免每个携带认证头的请求额外产生一次扩展表堆分配。
+    #[inline]
+    pub(crate) fn set_custom_auth_credentials(&mut self) {
+        self.custom_auth_credentials = true;
+    }
+
+    /// 当前请求是否携带非标准认证凭据或已剥离凭据。
+    #[inline]
+    pub fn has_custom_auth_credentials(&self) -> bool {
+        self.custom_auth_credentials
     }
 
     /// 记录插件声明的上游读超时上限。

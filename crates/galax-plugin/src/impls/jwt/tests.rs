@@ -287,6 +287,47 @@ async fn test_extract_token_caps_query_candidates_to_prevent_dos() {
 }
 
 #[tokio::test]
+async fn test_invalid_header_token_falls_back_to_query_candidate() {
+    let secret = "fallback-secret-key-0123456789";
+    let config = JwtConfig {
+        secret: Some(secret.to_string()),
+        public_key: None,
+        algorithm: "HS256".to_string(),
+        header_name: Some("Authorization".to_string()),
+        token_prefix: Some("Bearer ".to_string()),
+        query_name: Some("token".to_string()),
+        issuer: None,
+        audience: None,
+        leeway_seconds: Some(60),
+        require_exp: true,
+        inject_claims: None,
+        hide_credentials: true,
+    };
+    let plugin = JwtPlugin::new(config).unwrap();
+    let token = encode_hs256(secret, &json!({ "sub": "alice", "exp": now_secs() + 300 }));
+    let req_str = format!(
+        "GET /test?token={token} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer invalid.jwt.value\r\n\r\n"
+    );
+    let mut session = crate::impls::test_support::mock_session(req_str.as_bytes()).await;
+    let mut ctx_state = PluginState::with_active_slot(0);
+    let mut ctx = PluginCtx::new(RequestCoreView::default(), &mut ctx_state);
+    let act = plugin
+        .request_filter(&mut session, &mut ctx)
+        .resolve()
+        .await
+        .unwrap();
+    assert_eq!(act, PluginAction::Continue);
+    assert!(
+        session
+            .req_header()
+            .uri
+            .query()
+            .is_none_or(|q| !q.contains("token=")),
+        "query 中的有效 token 验签成功后应被剥离"
+    );
+}
+
+#[tokio::test]
 async fn test_jwt_rejects_unknown_crit_header_and_type_confused_claims() {
     use base64::Engine;
     use hmac::{Hmac, KeyInit, Mac};

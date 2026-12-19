@@ -34,6 +34,12 @@ enum TokenSource {
     Query,
 }
 
+/// token 验签结果：无 claim 注入时保持零 JSON AST 分配，有注入配置时携带解析后的 claims。
+enum VerifiedJwt {
+    Ignored,
+    Claims(Value),
+}
+
 impl JwtPlugin {
     pub fn new(config: JwtConfig) -> anyhow::Result<Self> {
         let algorithm = parse_algorithm(&config.algorithm)?;
@@ -102,6 +108,71 @@ impl JwtPlugin {
             }
         }
     }
+
+    /// 记录本次请求存在认证凭据，供后续响应缓存等插件做安全隔离判定。
+    #[inline]
+    fn mark_auth_context(&self, ctx: &mut PluginCtx) {
+        ctx.set_has_auth_credentials(true);
+        if self.hide_credentials || self.header_name != AUTHORIZATION || self.query_name.is_some() {
+            super::mark_custom_auth_credentials(ctx);
+        }
+    }
+
+    /// 校验单个候选 token：无 claim 注入配置时走零 JSON AST 分配快路径。
+    fn verify_token(&self, token: &str) -> Result<VerifiedJwt, &'static str> {
+        if self.inject_claims.is_empty() {
+            decode::<serde::de::IgnoredAny>(token, &self.decoding_key, &self.validation)
+                .map(|_| VerifiedJwt::Ignored)
+                .map_err(|err| jwt_error_message(err.kind()))
+        } else {
+            decode::<Value>(token, &self.decoding_key, &self.validation)
+                .map(|data| VerifiedJwt::Claims(data.claims))
+                .map_err(|err| jwt_error_message(err.kind()))
+        }
+    }
+
+    /// 完成验签后的凭证剥离与 claims 注入，并返回继续放行动作。
+    fn complete_verified(
+        &self,
+        session: &mut Session,
+        ctx: &mut PluginCtx,
+        source: &TokenSource,
+        verified: VerifiedJwt,
+    ) -> crate::PluginResult<PluginAction> {
+        self.strip_credentials(session, ctx, source);
+        if let VerifiedJwt::Claims(claims) = verified {
+            // 注入 claims 到下游请求头(先清除客户端伪造的同名头,防下游被欺骗)
+            for (claim_name, header_name) in &self.inject_claims {
+                let Some(value) = claims.get(claim_name).and_then(claim_to_string) else {
+                    continue;
+                };
+
+                // 检查是否全为安全可见 ASCII 字符(0x20..=0x7E)。若含非 ASCII、中文或控制字符则安全百分号编码(问题 10, 11)
+                let final_val = if value.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+                    value
+                } else {
+                    let mut encoded = String::with_capacity(value.len() * 2);
+                    for b in value.bytes() {
+                        if b.is_ascii_alphanumeric()
+                            || b == b'-'
+                            || b == b'_'
+                            || b == b'.'
+                            || b == b'~'
+                        {
+                            encoded.push(b as char);
+                        } else {
+                            use std::fmt::Write;
+                            let _ = write!(&mut encoded, "%{:02X}", b);
+                        }
+                    }
+                    encoded
+                };
+
+                super::inject_header_safely(session, header_name, &final_val, "Jwt");
+            }
+        }
+        Ok(PluginAction::Continue)
+    }
 }
 impl GatewayPlugin for JwtPlugin {
     fn name(&self) -> &'static str {
@@ -118,7 +189,44 @@ impl GatewayPlugin for JwtPlugin {
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
         HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
-            // 1. 提取 token 候选(header 优先,叠加 query 全部同名取值)
+            // 1. 常见单 Header token 零分配快路径：直接借用请求头文本验签，避免构造候选
+            //    Vec<String> 与 token 拥有型 String；失败时再进入 query 兜底候选链。
+            let header_attempt = {
+                let raw = session
+                    .req_header()
+                    .headers
+                    .get(&self.header_name)
+                    .and_then(|value| value.to_str().ok());
+                raw.and_then(|raw| {
+                    let token = raw
+                        .strip_prefix(&self.token_prefix)
+                        .or_else(|| strip_prefix_ignore_case(raw, &self.token_prefix))?;
+                    let token = token.trim();
+                    (!token.is_empty()).then(|| self.verify_token(token))
+                })
+            };
+            if let Some(result) = header_attempt {
+                self.mark_auth_context(ctx);
+                match result {
+                    Ok(verified) => {
+                        return self.complete_verified(
+                            session,
+                            ctx,
+                            &TokenSource::Header,
+                            verified,
+                        );
+                    }
+                    Err(err) => {
+                        if self.query_name.is_none() {
+                            log::debug!("Jwt 插件拦截: {}", err);
+                            return Ok(PluginAction::reject(401, "Unauthorized", err));
+                        }
+                        // 配置了 query 兜底时继续走候选链：header 无效不代表 query 令牌无效
+                    }
+                }
+            }
+
+            // 2. 提取 token 候选(header 优先,叠加 query 全部同名取值)
             let candidates = extract_token(
                 session,
                 &self.header_name,
@@ -129,77 +237,17 @@ impl GatewayPlugin for JwtPlugin {
                 log::debug!("Jwt 插件拦截: 未提供 JWT 凭证");
                 return Ok(PluginAction::reject(401, "Unauthorized", "缺少 JWT 凭证"));
             }
-            ctx.set_has_auth_credentials(true);
-            if self.hide_credentials
-                || self.header_name != http::header::AUTHORIZATION
-                || self.query_name.is_some()
-            {
-                super::mark_custom_auth_credentials(ctx);
-            }
+            self.mark_auth_context(ctx);
 
-            // 2. 逐个候选解码:任一通过即放行(重复参数/多来源下首个失效不再误拒)。
-            //    快路径: 无 inject_claims 时用 IgnoredAny 零 JSON AST 堆内存分配验证;
-            //    慢路径: 有 inject_claims 才反序列化 Payload。全部失败取最后一次错误。
+            // 3. 逐个候选解码:任一通过即放行(重复参数/多来源下首个失效不再误拒)。
+            //    全部失败取最后一次错误。
             let mut last_msg: Option<&'static str> = None;
             for (token, source) in &candidates {
-                if self.inject_claims.is_empty() {
-                    match decode::<serde::de::IgnoredAny>(
-                        token,
-                        &self.decoding_key,
-                        &self.validation,
-                    ) {
-                        Ok(_) => {
-                            self.strip_credentials(session, ctx, source);
-                            return Ok(PluginAction::Continue);
-                        }
-                        Err(err) => last_msg = Some(jwt_error_message(err.kind())),
+                match self.verify_token(token) {
+                    Ok(verified) => {
+                        return self.complete_verified(session, ctx, source, verified);
                     }
-                } else {
-                    match decode::<Value>(token, &self.decoding_key, &self.validation) {
-                        Ok(data) => {
-                            let claims = data.claims;
-                            self.strip_credentials(session, ctx, source);
-
-                            // 3. 注入 claims 到下游请求头(先清除客户端伪造的同名头,防下游被欺骗)
-                            for (claim_name, header_name) in &self.inject_claims {
-                                let Some(value) = claims.get(claim_name).and_then(claim_to_string)
-                                else {
-                                    continue;
-                                };
-
-                                // 检查是否全为安全可见 ASCII 字符(0x20..=0x7E)。若含非 ASCII、中文或控制字符则安全百分号编码(问题 10, 11)
-                                let final_val = if value.bytes().all(|b| (0x20..=0x7E).contains(&b))
-                                {
-                                    value
-                                } else {
-                                    let mut encoded = String::with_capacity(value.len() * 2);
-                                    for b in value.bytes() {
-                                        if b.is_ascii_alphanumeric()
-                                            || b == b'-'
-                                            || b == b'_'
-                                            || b == b'.'
-                                            || b == b'~'
-                                        {
-                                            encoded.push(b as char);
-                                        } else {
-                                            use std::fmt::Write;
-                                            let _ = write!(&mut encoded, "%{:02X}", b);
-                                        }
-                                    }
-                                    encoded
-                                };
-
-                                super::inject_header_safely(
-                                    session,
-                                    header_name,
-                                    &final_val,
-                                    "Jwt",
-                                );
-                            }
-                            return Ok(PluginAction::Continue);
-                        }
-                        Err(err) => last_msg = Some(jwt_error_message(err.kind())),
-                    }
+                    Err(err) => last_msg = Some(err),
                 }
             }
 

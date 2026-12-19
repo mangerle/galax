@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use bytes::Bytes;
 use http::HeaderValue;
 use http::header::HeaderName;
 use pingora::http::ResponseHeader;
@@ -40,6 +41,8 @@ fn generate_request_id_header(algorithm: IdAlgorithm) -> Result<HeaderValue, Str
 pub struct RequestIdPlugin {
     /// 请求头名称，默认为 "X-Request-ID"
     header_name: HeaderName,
+    /// 预编码共享头名，写入请求/响应头时避免重复复制头名字节。
+    case_name: Bytes,
     /// ID 生成算法
     algorithm: IdAlgorithm,
 }
@@ -47,8 +50,10 @@ pub struct RequestIdPlugin {
 impl RequestIdPlugin {
     pub fn new(header_name: String, algorithm: IdAlgorithm) -> anyhow::Result<Self> {
         let h_name = parse_header_name(&header_name, "RequestId header_name")?;
+        let case_name = super::shared_header_name_bytes(&h_name);
         Ok(Self {
             header_name: h_name,
+            case_name,
             algorithm,
         })
     }
@@ -93,7 +98,7 @@ impl GatewayPlugin for RequestIdPlugin {
             }
             session
                 .req_header_mut()
-                .insert_header(self.header_name.clone(), new_hv)
+                .insert_header(self.case_name.clone(), new_hv)
                 .map_err(|e| {
                     crate::PluginError::execution(
                         self.name(),
@@ -115,7 +120,7 @@ impl GatewayPlugin for RequestIdPlugin {
         // 直接复用请求头中已构造并校验通过的 HeaderValue（Bytes 浅克隆，零额外分配与校验）
         if let Some(hv) = session.req_header().headers.get(&self.header_name).cloned() {
             upstream_response
-                .insert_header(self.header_name.clone(), hv)
+                .insert_header(self.case_name.clone(), hv)
                 .map_err(|e| {
                     crate::PluginError::execution(
                         self.name(),

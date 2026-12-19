@@ -1,13 +1,12 @@
 use crate::context::PluginCtx;
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
-    ShortCircuitHeader,
 };
 use http::HeaderValue;
 use http::header::{
     ACCESS_CONTROL_ALLOW_CREDENTIALS, ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS,
     ACCESS_CONTROL_ALLOW_ORIGIN, ACCESS_CONTROL_EXPOSE_HEADERS, ACCESS_CONTROL_MAX_AGE,
-    ACCESS_CONTROL_REQUEST_METHOD, HeaderName, ORIGIN, VARY,
+    ACCESS_CONTROL_REQUEST_METHOD, HeaderName, ORIGIN,
 };
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
@@ -16,6 +15,15 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 pub use galax_plugin_schema::cors::*;
+
+/// 响应写入时使用的静态小写头名：`&'static str` 经 `IntoCaseHeaderName` 转为静态
+/// `Bytes`，避免 Pingora 对 `HeaderName` 再做一次大小写字节复制分配。
+const CORS_ALLOW_ORIGIN_CASE: &str = "access-control-allow-origin";
+const CORS_ALLOW_METHODS_CASE: &str = "access-control-allow-methods";
+const CORS_ALLOW_HEADERS_CASE: &str = "access-control-allow-headers";
+const CORS_ALLOW_CREDENTIALS_CASE: &str = "access-control-allow-credentials";
+const CORS_MAX_AGE_CASE: &str = "access-control-max-age";
+const VARY_CASE: &str = "vary";
 
 /// 非标准 CORS 响应头常量（PNA 预检响应头）。
 const ACCESS_CONTROL_ALLOW_PRIVATE_NETWORK: HeaderName =
@@ -170,32 +178,15 @@ impl GatewayPlugin for CorsPlugin {
                 let request_origin = req_header.headers.get(&ORIGIN);
                 let allowed_origin = self.resolve_allowed_origin(request_origin);
 
-                // 只有当跨域 Origin 被允许时，才下发 CORS 成功响应，否则拒绝
-                return if let Some(origin) = allowed_origin {
-                    let mut cors_headers: Vec<ShortCircuitHeader> = Vec::with_capacity(6);
-                    cors_headers.push((ACCESS_CONTROL_ALLOW_ORIGIN, origin));
-                    // Vary: Origin 让浏览器/CDN 按 Origin 区分预检响应缓存,
-                    // 防止 origin A 的预检结果被复用给 origin B(缓存毒化)
-                    cors_headers.push((VARY, HeaderValue::from_static("Origin")));
-
-                    if let Some(ref methods) = self.precompiled_allow_methods {
-                        cors_headers.push((ACCESS_CONTROL_ALLOW_METHODS, methods.clone()));
-                    }
-                    if let Some(ref headers) = self.precompiled_allow_headers {
-                        cors_headers.push((ACCESS_CONTROL_ALLOW_HEADERS, headers.clone()));
-                    }
-                    if let Some(ref creds) = self.precompiled_allow_credentials {
-                        cors_headers.push((ACCESS_CONTROL_ALLOW_CREDENTIALS, creds.clone()));
-                    }
-                    if let Some(ref max_age) = self.precompiled_max_age {
-                        cors_headers.push((ACCESS_CONTROL_MAX_AGE, max_age.clone()));
-                    }
-
+                // 只有当跨域 Origin 被允许时，才下发 CORS 成功响应，否则拒绝。
+                // 预检响应头统一由本地 response_filter 写入，避免 request_filter 重复查找
+                // Origin 并在短路响应与本地响应插件两处重复写同一批 CORS 头。
+                return if allowed_origin.is_some() {
                     log::debug!("Cors 插件拦截 OPTIONS 预检请求并执行短路返回");
                     Ok(PluginAction::ShortCircuit {
                         status: 204, // 预检响应一般为 204 No Content
                         body: bytes::Bytes::new(),
-                        headers: Some(cors_headers.into()),
+                        headers: None,
                         reason: Some(Cow::Borrowed("CORS 预检请求(OPTIONS)正常响应")),
                     })
                 } else {
@@ -231,7 +222,7 @@ impl GatewayPlugin for CorsPlugin {
         };
 
         upstream_response
-            .insert_header(ACCESS_CONTROL_ALLOW_ORIGIN, origin_val)
+            .insert_header(CORS_ALLOW_ORIGIN_CASE, origin_val)
             .map_err(|e| {
                 crate::PluginError::execution(
                     self.name(),
@@ -244,7 +235,7 @@ impl GatewayPlugin for CorsPlugin {
         // 用 append 而非 insert:上游可能已有 Vary(如 Accept-Encoding),
         // insert 会整体覆盖丢失,append 多行 Vary 按 RFC 7231 等价于逗号合并
         upstream_response
-            .append_header(VARY, HeaderValue::from_static("Origin"))
+            .append_header(VARY_CASE, HeaderValue::from_static("Origin"))
             .map_err(|e| {
                 crate::PluginError::execution(
                     self.name(),
@@ -255,7 +246,7 @@ impl GatewayPlugin for CorsPlugin {
 
         if let Some(ref methods) = self.precompiled_allow_methods {
             upstream_response
-                .insert_header(ACCESS_CONTROL_ALLOW_METHODS, methods.clone())
+                .insert_header(CORS_ALLOW_METHODS_CASE, methods.clone())
                 .map_err(|e| {
                     crate::PluginError::execution(
                         self.name(),
@@ -269,7 +260,7 @@ impl GatewayPlugin for CorsPlugin {
 
         if let Some(ref headers) = self.precompiled_allow_headers {
             upstream_response
-                .insert_header(ACCESS_CONTROL_ALLOW_HEADERS, headers.clone())
+                .insert_header(CORS_ALLOW_HEADERS_CASE, headers.clone())
                 .map_err(|e| {
                     crate::PluginError::execution(
                         self.name(),
@@ -283,7 +274,7 @@ impl GatewayPlugin for CorsPlugin {
 
         if let Some(ref creds) = self.precompiled_allow_credentials {
             upstream_response
-                .insert_header(ACCESS_CONTROL_ALLOW_CREDENTIALS, creds.clone())
+                .insert_header(CORS_ALLOW_CREDENTIALS_CASE, creds.clone())
                 .map_err(|e| {
                     crate::PluginError::execution(
                         self.name(),
@@ -297,7 +288,7 @@ impl GatewayPlugin for CorsPlugin {
 
         if let Some(ref max_age) = self.precompiled_max_age {
             upstream_response
-                .insert_header(ACCESS_CONTROL_MAX_AGE, max_age.clone())
+                .insert_header(CORS_MAX_AGE_CASE, max_age.clone())
                 .map_err(|e| {
                     crate::PluginError::execution(
                         self.name(),
