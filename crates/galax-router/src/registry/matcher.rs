@@ -253,13 +253,9 @@ where
     }
 
     fn query(&self, name: &str) -> std::borrow::Cow<'_, str> {
-        let mut found = None;
-        let _ = self.query.borrow_mut().matches(name, &mut |val| {
-            found = Some(val.to_string());
-            true
-        });
-        found
-            .map(std::borrow::Cow::Owned)
+        self.query
+            .borrow_mut()
+            .first_value(name)
             .unwrap_or(std::borrow::Cow::Borrowed(""))
     }
 }

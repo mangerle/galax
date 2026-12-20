@@ -28,6 +28,16 @@ impl<'a> ParsedQuery<'a> {
             .iter()
             .any(|(key, value)| key == target_key && check(value.as_ref()))
     }
+
+    /// 返回首个命中键名对应的参数值；未包含百分比编码时直接零拷贝借用原始查询串。
+    pub(crate) fn first_value(&mut self, target_key: &str) -> Option<Cow<'a, str>> {
+        let raw = self.raw.filter(|value| !value.is_empty())?;
+        let entries = self.entries.get_or_insert_with(|| parse_query(raw));
+        entries
+            .iter()
+            .find(|(key, _)| key == target_key)
+            .map(|(_, value)| value.clone())
+    }
 }
 
 fn parse_query<'a>(query_str: &'a str) -> Vec<(Cow<'a, str>, Cow<'a, str>)> {

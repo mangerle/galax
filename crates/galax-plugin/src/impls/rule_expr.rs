@@ -83,10 +83,18 @@ impl ExprContext for SessionExprCtx<'_> {
     fn query(&self, name: &str) -> Cow<'_, str> {
         if let Some(query) = self.session.req_header().uri.query() {
             for pair in query.split('&') {
-                if let Some((k, v)) = pair.split_once('=')
-                    && galax_model::url_util::percent_decode(k) == name
-                {
-                    return Cow::Owned(galax_model::url_util::percent_decode(v));
+                if let Some((k, v)) = pair.split_once('=') {
+                    let key_matches = if !k.contains('%') && !k.contains('+') {
+                        k == name
+                    } else {
+                        galax_model::url_util::percent_decode(k) == name
+                    };
+                    if key_matches {
+                        if !v.contains('%') && !v.contains('+') {
+                            return Cow::Borrowed(v);
+                        }
+                        return Cow::Owned(galax_model::url_util::percent_decode(v));
+                    }
                 }
             }
         }
@@ -95,7 +103,7 @@ impl ExprContext for SessionExprCtx<'_> {
 
     fn response_status(&self) -> Cow<'_, str> {
         match self.response {
-            Some(resp) => Cow::Owned(resp.status.as_u16().to_string()),
+            Some(resp) => Cow::Borrowed(resp.status.as_str()),
             None => Cow::Borrowed(""),
         }
     }

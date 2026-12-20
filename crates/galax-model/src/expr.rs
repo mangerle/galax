@@ -137,9 +137,9 @@ impl ExprSpec {
         &self.compiled
     }
 
-    /// 在给定上下文上求值。
+    /// 在给定上下文上求值（泛型单态化，零虚表派发开销）。
     #[inline]
-    pub fn matches(&self, ctx: &dyn ExprContext) -> bool {
+    pub fn matches<C: ExprContext + ?Sized>(&self, ctx: &C) -> bool {
         eval_bool(&self.compiled, ctx)
     }
 }
@@ -157,8 +157,8 @@ impl<'de> Deserialize<'de> for ExprSpec {
     }
 }
 
-/// 在给定上下文上求值字符串表达式。
-pub fn eval_value<'a>(expr: &'a ValueExpr, ctx: &'a dyn ExprContext) -> Cow<'a, str> {
+/// 在给定上下文上求值字符串表达式（泛型单态化，零虚表派发开销）。
+pub fn eval_value<'a, C: ExprContext + ?Sized>(expr: &'a ValueExpr, ctx: &'a C) -> Cow<'a, str> {
     match expr {
         ValueExpr::Literal(s) => Cow::Borrowed(s.as_str()),
         ValueExpr::Method => Cow::Borrowed(ctx.method()),
@@ -170,7 +170,7 @@ pub fn eval_value<'a>(expr: &'a ValueExpr, ctx: &'a dyn ExprContext) -> Cow<'a, 
         ValueExpr::ResponseStatus => ctx.response_status(),
         ValueExpr::ResponseHeader(lower_name) => ctx.response_header(lower_name),
         ValueExpr::Concat(parts) => {
-            let mut out = String::new();
+            let mut out = String::with_capacity(parts.len().saturating_mul(8));
             for part in parts {
                 out.push_str(eval_value(part, ctx).as_ref());
             }
@@ -179,8 +179,8 @@ pub fn eval_value<'a>(expr: &'a ValueExpr, ctx: &'a dyn ExprContext) -> Cow<'a, 
     }
 }
 
-/// 在给定上下文上求值布尔表达式。
-pub fn eval_bool(expr: &BoolExpr, ctx: &dyn ExprContext) -> bool {
+/// 在给定上下文上求值布尔表达式（泛型单态化，零虚表派发开销）。
+pub fn eval_bool<C: ExprContext + ?Sized>(expr: &BoolExpr, ctx: &C) -> bool {
     match expr {
         BoolExpr::Or(a, b) => eval_bool(a, ctx) || eval_bool(b, ctx),
         BoolExpr::And(a, b) => eval_bool(a, ctx) && eval_bool(b, ctx),
@@ -559,7 +559,8 @@ impl<'a> Parser<'a> {
                     return Err("request.header[...] 必须使用字符串键名".to_string());
                 };
                 self.expect(&Token::RBracket)?;
-                Ok(ValueExpr::Header(key.to_ascii_lowercase()))
+                let normalized = normalize_http_header_key(&key, "request.header")?;
+                Ok(ValueExpr::Header(normalized))
             }
             "query" => {
                 self.expect(&Token::LBracket)?;
@@ -591,13 +592,46 @@ impl<'a> Parser<'a> {
                     return Err("response.header[...] 必须使用字符串键名".to_string());
                 };
                 self.expect(&Token::RBracket)?;
-                Ok(ValueExpr::ResponseHeader(key.to_ascii_lowercase()))
+                let normalized = normalize_http_header_key(&key, "response.header")?;
+                Ok(ValueExpr::ResponseHeader(normalized))
             }
             other => Err(format!(
                 "不支持的 response 字段: {other}（支持 status / header）"
             )),
         }
     }
+}
+
+/// 在编译期校验并规范化 HTTP 头名（RFC 7230 token 字符集），避免运行期重复解析非法头名。
+fn normalize_http_header_key(raw: &str, scope: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("{scope}[...] 键名不能为空"));
+    }
+    let valid = trimmed.bytes().all(|b| {
+        b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            )
+    });
+    if !valid {
+        return Err(format!("{scope}[{raw}] 包含非法 HTTP 头名字符"));
+    }
+    Ok(trimmed.to_ascii_lowercase())
 }
 
 #[cfg(test)]
