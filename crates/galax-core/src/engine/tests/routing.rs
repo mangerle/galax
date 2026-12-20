@@ -28,6 +28,7 @@ fn test_build_plugin_cache_sorts_by_order() {
         strip_prefix: None,
         strip_index: None,
         timeout: None,
+        retry: None,
         static_mount: None,
     }];
 
@@ -85,6 +86,7 @@ fn test_build_plugin_cache_fails_on_unknown_plugin() {
         strip_prefix: None,
         strip_index: None,
         timeout: None,
+        retry: None,
         static_mount: None,
     }];
 
@@ -129,6 +131,7 @@ fn test_merge_routes_avoids_duplicate_uri() {
         strip_prefix: None,
         strip_index: None,
         timeout: None,
+        retry: None,
         static_mount: None,
     });
 
@@ -187,6 +190,7 @@ fn test_merge_routes_respects_service_tls_and_protocol() {
             tls: true,
             health_check: None,
             timeout: None,
+            retry: None,
         },
     );
 

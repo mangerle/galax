@@ -10,11 +10,13 @@ pub mod mcp;
 pub mod nacos;
 pub mod plugin;
 pub mod predicates;
+pub mod retry;
 pub mod route;
 pub mod secret;
 pub mod service;
 pub mod static_site;
 pub mod timeout;
+pub mod tracing;
 pub mod upstream;
 pub mod url_util;
 
@@ -51,6 +53,7 @@ pub use mcp::{
 pub use nacos::NacosClientSpec;
 pub use plugin::PluginDefinition;
 pub use predicates::{HeaderMatch, Predicates, RegexSpec, matches_wildcard_suffix};
+pub use retry::RetryConfig;
 pub use route::{RouteDefinition, static_alias_prefix_segments};
 pub use secret::SecretString;
 pub use service::{
@@ -58,4 +61,5 @@ pub use service::{
 };
 pub use static_site::{PrecompressedEncoding, StaticCacheRule, StaticMountMode, StaticSiteConfig};
 pub use timeout::{TcpKeepaliveConfig, TimeoutConfig};
+pub use tracing::TracingConfig;
 pub use upstream::{UpstreamProtocol, UpstreamTarget};

@@ -87,6 +87,7 @@ fn test_snapshot_json_roundtrip() {
             tls: true,
             health_check: None,
             timeout: None,
+            retry: None,
         },
     );
     let json = serde_json::to_string(&cfg).unwrap();

@@ -33,10 +33,20 @@ async fn test_direct_dns_failure_populates_negative_cache() {
     );
 }
 
-#[test]
-fn test_fail_to_connect_retries_and_tracks_failed_instances() {
+#[tokio::test]
+async fn test_fail_to_connect_retries_and_tracks_failed_instances() {
     use galax_discovery::ServiceInstance;
+    use pingora::proxy::Session;
     use pingora::upstreams::peer::HttpPeer;
+    use tokio::io::AsyncWriteExt;
+
+    let (mut client, server) = tokio::io::duplex(1024);
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let mut session = Session::new_h1(Box::new(server));
+    session.read_request().await.unwrap();
 
     let gw = Gateway::new(RuntimeConfig::default(), TimeoutConfig::default(), None)
         .expect("创建 Gateway 失败");
@@ -78,6 +88,7 @@ fn test_fail_to_connect_retries_and_tracks_failed_instances() {
     ctx.bind_target_node(node1.clone(), true);
     assert_eq!(node1.active_conns(), 1);
     let err1 = gw.proxy_engine().handle_fail_to_connect(
+        &mut session,
         &peer1,
         &mut ctx,
         pingora::Error::new(pingora::ErrorType::ConnectRefused),
@@ -90,6 +101,7 @@ fn test_fail_to_connect_retries_and_tracks_failed_instances() {
     // 第 2 次建连失败：仍允许重试
     ctx.bind_target_node(node2.clone(), true);
     let err2 = gw.proxy_engine().handle_fail_to_connect(
+        &mut session,
         &peer2,
         &mut ctx,
         pingora::Error::new(pingora::ErrorType::ConnectRefused),
@@ -102,9 +114,10 @@ fn test_fail_to_connect_retries_and_tracks_failed_instances() {
     );
     assert_eq!(node2.active_conns(), 0);
 
-    // 第 3 次建连失败：超过 MAX_CONNECT_RETRIES=2，不再重试
+    // 第 3 次建连失败：超过默认 max_retries=2，不再重试
     ctx.bind_target_node(node3.clone(), true);
     let err3 = gw.proxy_engine().handle_fail_to_connect(
+        &mut session,
         &peer3,
         &mut ctx,
         pingora::Error::new(pingora::ErrorType::ConnectRefused),
@@ -200,4 +213,144 @@ fn test_generation_derive_inherits_unchanged_dimensions_and_bumps_id_once() {
         next_mcp.route_registry()
     ));
     assert!(Arc::ptr_eq(base.control_meta(), next_mcp.control_meta()));
+}
+
+#[tokio::test]
+async fn test_route_retry_policy_triggers_status_retry_for_idempotent_method_only() {
+    use galax_model::RetryConfig;
+    use pingora::http::ResponseHeader;
+    use pingora::proxy::Session;
+    use pingora::upstreams::peer::HttpPeer;
+    use tokio::io::AsyncWriteExt;
+
+    let mut config = RuntimeConfig::default();
+    let mut route = RouteDefinition::new("r-retry", "http://127.0.0.1:8080");
+    route.retry = Some(RetryConfig {
+        enabled: Some(true),
+        max_retries: Some(2),
+        methods: None,
+        on_connect: Some(true),
+        on_timeout: Some(true),
+        on_status: Some(vec![503]),
+        backoff_ms: Some(20),
+        max_backoff_ms: Some(100),
+        total_budget_ms: Some(2000),
+    });
+    config.routes.push(route);
+
+    let gw = Gateway::new(config, TimeoutConfig::default(), None).expect("创建 Gateway 失败");
+    let engine = gw.proxy_engine();
+    let state = gw.engine.state.load_full();
+    let entry = state
+        .route_registry()
+        .get_entry("r-retry")
+        .expect("路由应存在");
+    let peer = HttpPeer::new(("127.0.0.1", 8080), false, String::new());
+
+    // GET 命中 503 应触发状态码重试并记录 20ms 退避
+    let (mut client, server) = tokio::io::duplex(1024);
+    client
+        .write_all(b"GET /items HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let mut session = Session::new_h1(Box::new(server));
+    session.read_request().await.unwrap();
+    let mut ctx = crate::ProxyCtx::default();
+    ctx.set_generation(Arc::clone(&state));
+    ctx.matched_entry = Some(Arc::clone(entry));
+    let mut resp = ResponseHeader::build(503, None).unwrap();
+    let err = engine
+        .handle_upstream_response_filter(&mut session, &mut resp, &mut ctx)
+        .expect_err("幂等 GET 命中 503 应触发状态码重试错误");
+    let err = engine.handle_error_while_proxy(&peer, &mut session, err, &mut ctx, false);
+    assert!(err.retry(), "GET 503 应被标记为允许重试");
+    assert_eq!(ctx.upstream_retry_count, 1);
+    assert_eq!(
+        ctx.take_pending_retry_backoff(),
+        Some(Duration::from_millis(20))
+    );
+
+    // POST 非幂等方法命中 503 不得重试
+    let (mut client_post, server_post) = tokio::io::duplex(1024);
+    client_post
+        .write_all(b"POST /items HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let mut session_post = Session::new_h1(Box::new(server_post));
+    session_post.read_request().await.unwrap();
+    let mut ctx_post = crate::ProxyCtx::default();
+    ctx_post.set_generation(Arc::clone(&state));
+    ctx_post.matched_entry = Some(Arc::clone(entry));
+    let mut resp_post = ResponseHeader::build(503, None).unwrap();
+    assert!(
+        engine
+            .handle_upstream_response_filter(&mut session_post, &mut resp_post, &mut ctx_post)
+            .is_ok(),
+        "非幂等 POST 不应触发状态码重试"
+    );
+}
+
+#[tokio::test]
+async fn test_traceparent_propagation_extracts_and_injects_upstream_header() {
+    use galax_model::TracingConfig;
+    use pingora::http::RequestHeader;
+    use pingora::proxy::Session;
+    use tokio::io::AsyncWriteExt;
+
+    let tracing_cfg = TracingConfig {
+        enabled: true,
+        sample_ratio: 1.0,
+        ..Default::default()
+    };
+    let (gw, _) = Gateway::new_with_tracing(
+        RuntimeConfig::default(),
+        TimeoutConfig::default(),
+        None,
+        &tracing_cfg,
+    )
+    .expect("创建启用追踪的 Gateway 失败");
+    let engine = gw.proxy_engine();
+
+    let incoming_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let (mut client, server) = tokio::io::duplex(1024);
+    client
+        .write_all(
+            format!(
+                "GET /trace HTTP/1.1\r\nHost: localhost\r\ntraceparent: {incoming_tp}\r\ntracestate: vendor=abc\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut session = Session::new_h1(Box::new(server));
+    session.read_request().await.unwrap();
+
+    let mut ctx = crate::ProxyCtx::default();
+    engine
+        .handle_early_request_filter(&mut session, &mut ctx)
+        .expect("early_request_filter 应成功");
+    let mut upstream_req = RequestHeader::build("GET", b"/trace", None).unwrap();
+    engine
+        .handle_upstream_request_filter(&mut session, &mut upstream_req, &mut ctx)
+        .expect("upstream_request_filter 应成功");
+
+    let forwarded_tp = upstream_req
+        .headers
+        .get("traceparent")
+        .and_then(|v| v.to_str().ok())
+        .expect("发往上游的请求必须注入 traceparent");
+    assert!(
+        forwarded_tp.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-"),
+        "必须沿用入站 trace_id: {forwarded_tp}"
+    );
+    assert_ne!(forwarded_tp, incoming_tp, "网关应生成新的子 span_id");
+    assert!(forwarded_tp.ends_with("-01"), "必须继承父级 sampled 标志");
+    assert_eq!(
+        upstream_req
+            .headers
+            .get("tracestate")
+            .and_then(|v| v.to_str().ok()),
+        Some("vendor=abc"),
+        "必须透传 tracestate"
+    );
 }

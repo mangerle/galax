@@ -18,6 +18,9 @@ impl GatewayConfig {
         self.validate_http_port()?;
         self.validate_tls()?;
         self.validate_observability()?;
+        self.tracing
+            .validate()
+            .map_err(|msg| anyhow::anyhow!(msg))?;
         self.ensure_no_port_conflict()?;
         self.validate_node_registration()?;
         self.validate_discovery()?;

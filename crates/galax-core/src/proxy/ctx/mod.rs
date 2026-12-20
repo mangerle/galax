@@ -5,8 +5,8 @@ mod lifecycle;
 
 use std::borrow::Cow;
 use std::net::IpAddr;
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use galax_lb::{InFlightGuard, LbNode, ServiceLoadBalancer};
 use galax_mcp::{EndpointMatch, McpGatewaySnapshot};
@@ -14,9 +14,11 @@ use galax_model::ServiceInstance;
 use galax_plugin::{ClientIpDisplay, CompiledPluginPipeline, PluginState, RequestCoreView};
 use galax_router::{Route, RouteEntry};
 
+use super::retry::CompiledRetryPolicy;
 use crate::engine::{CompiledRoute, GatewayGeneration, RouteExecutor};
 use crate::mcp::McpCtx;
 use crate::metrics::GatewayMetrics;
+use crate::tracing_ctx::TraceContext;
 
 pub(crate) use core_request::CoreRequest;
 pub(crate) use lifecycle::{LocalStaticPhase, RequestLifecycle};
@@ -36,6 +38,12 @@ enum RequestBodyStage {
 pub struct ColdCtx {
     /// 本请求内连接失败并已记录避让的实例 ID 列表
     pub failed_instances: Vec<String>,
+    /// 下一次重试前需等待的退避时长（由 `fail_to_connect`/`error_while_proxy` 写入，`upstream_peer` 消费）
+    pub pending_retry_backoff: Option<Duration>,
+    /// 触发状态码重试的上游状态码（由 `upstream_response_filter` 写入，`error_while_proxy` 消费）
+    pub retry_status_code: Option<u16>,
+    /// W3C `traceparent` 分布式链路追踪上下文（仅在 `tracing.enabled=true` 时按需初始化）
+    pub trace_ctx: Option<TraceContext>,
     /// MCP 控制面/数据面请求状态
     pub mcp_ctx: Option<McpCtx>,
     /// 路由阶段同代际快照预匹配的 MCP 端点与快照句柄，避免进入控制面后二次加载/重匹配。
@@ -405,6 +413,68 @@ impl ProxyCtx {
             .get_or_insert_with(Default::default)
             .failed_instances
             .push(id);
+    }
+
+    /// 设置下一次重试前需要等待的退避时长。
+    pub(crate) fn set_pending_retry_backoff(&mut self, backoff: Duration) {
+        if !backoff.is_zero() {
+            self.cold
+                .get_or_insert_with(Default::default)
+                .pending_retry_backoff = Some(backoff);
+        }
+    }
+
+    /// 取出并清空待执行的重试退避时长。
+    pub(crate) fn take_pending_retry_backoff(&mut self) -> Option<Duration> {
+        self.cold
+            .as_deref_mut()
+            .and_then(|c| c.pending_retry_backoff.take())
+    }
+
+    /// 记录触发状态码重试的上游状态码。
+    pub(crate) fn set_retry_status_code(&mut self, status: u16) {
+        self.cold
+            .get_or_insert_with(Default::default)
+            .retry_status_code = Some(status);
+    }
+
+    /// 取出并清空触发状态码重试的上游状态码。
+    pub(crate) fn take_retry_status_code(&mut self) -> Option<u16> {
+        self.cold
+            .as_deref_mut()
+            .and_then(|c| c.retry_status_code.take())
+    }
+
+    /// 写入当前请求的 W3C 分布式链路追踪上下文。
+    pub(crate) fn set_trace_ctx(&mut self, trace_ctx: TraceContext) {
+        self.cold.get_or_insert_with(Default::default).trace_ctx = Some(trace_ctx);
+    }
+
+    /// 读取当前请求的 W3C 分布式链路追踪上下文。
+    #[inline]
+    pub(crate) fn trace_ctx(&self) -> Option<&TraceContext> {
+        self.cold.as_deref().and_then(|c| c.trace_ctx.as_ref())
+    }
+
+    /// 按「路由级 > 服务级 > 默认兼容策略」解析当前请求的编译期重试策略（零分配）。
+    #[inline]
+    pub(crate) fn effective_retry_policy(&self) -> &CompiledRetryPolicy {
+        static DEFAULT_POLICY: OnceLock<CompiledRetryPolicy> = OnceLock::new();
+        if let Some(entry) = self.matched_entry.as_ref() {
+            if let Some(ref policy) = entry.payload.retry_policy {
+                return policy;
+            }
+            if let Some(slot) = entry.payload.service_slot
+                && let Some(policy) = self
+                    .generation
+                    .as_deref()
+                    .and_then(|g| g.service_policy_by_slot(slot))
+                    .and_then(|svc| svc.retry_policy.as_ref())
+            {
+                return policy;
+            }
+        }
+        DEFAULT_POLICY.get_or_init(CompiledRetryPolicy::default)
     }
 
     #[inline]

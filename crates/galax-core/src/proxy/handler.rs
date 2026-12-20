@@ -29,6 +29,11 @@ impl HttpExecutor {
         session: &mut Session,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<Box<HttpPeer>> {
+        if let Some(backoff) = ctx.take_pending_retry_backoff()
+            && !backoff.is_zero()
+        {
+            tokio::time::sleep(backoff).await;
+        }
         enum TargetKind {
             LoadBalance {
                 is_tls: bool,

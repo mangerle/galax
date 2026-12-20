@@ -53,6 +53,8 @@ pub struct ControlPlaneConfig {
     pub update_log_level: LogLevelUpdater,
     /// 可选节点心跳上报任务（并入统一控制面 JoinSet，标记为 `Degraded`）。
     pub node_heartbeat_task: Option<ManagedBackgroundTask>,
+    /// 可选 OTLP 链路追踪批量上报任务（并入统一控制面 JoinSet，标记为 `Degraded`）。
+    pub tracing_export_task: Option<ManagedBackgroundTask>,
 }
 
 /// 统一控制面后台服务。
@@ -81,6 +83,7 @@ enum ControlTask {
     DynamicRoute,
     StartupConfig,
     NodeHeartbeat,
+    TracingExport,
 }
 
 /// 控制面任务的重要性。
@@ -207,6 +210,14 @@ impl ControlPlaneService {
                 ControlTask::NodeHeartbeat,
                 TaskKind::Degraded,
                 heartbeat_factory(shutdown_token),
+            ));
+        }
+        if let Some(tracing_factory) = self.config.tracing_export_task.take() {
+            let shutdown_token = self.runtime.shutdown_token();
+            tasks.spawn(run_managed_task(
+                ControlTask::TracingExport,
+                TaskKind::Degraded,
+                tracing_factory(shutdown_token),
             ));
         }
         tasks

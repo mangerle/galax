@@ -1,0 +1,305 @@
+//! 编译期上游重试与弹性策略（零分配热路径判定、指数退避与单请求时间预算）。
+//!
+//! # 设计原理（Why）
+//! 将路由级/服务级 [`RetryConfig`] 在代际编译阶段预编译为紧凑的 [`CompiledRetryPolicy`]：
+//! - HTTP 方法白名单编译为 `u16` 位掩码，热路径 O(1) 按位判定；
+//! - 区分建连前失败（尚未向任何上游发送请求字节）与代理中失败（超时/状态码），默认仅对
+//!   幂等方法 `GET/HEAD/OPTIONS` 允许超时与状态码重试，防止非幂等写请求重复执行；
+//! - 单请求重试时间预算基于 `request_start.elapsed() + next_backoff < total_budget` 严格门控，
+//!   避免级联重试放大尾延迟与上游雪崩。
+
+use std::time::Duration;
+
+use galax_model::RetryConfig;
+
+const METHOD_GET: u16 = 1 << 0;
+const METHOD_POST: u16 = 1 << 1;
+const METHOD_PUT: u16 = 1 << 2;
+const METHOD_DELETE: u16 = 1 << 3;
+const METHOD_PATCH: u16 = 1 << 4;
+const METHOD_HEAD: u16 = 1 << 5;
+const METHOD_OPTIONS: u16 = 1 << 6;
+const METHOD_CONNECT: u16 = 1 << 7;
+const METHOD_TRACE: u16 = 1 << 8;
+
+/// 默认允许超时/状态码重试的幂等 HTTP 方法集合（GET / HEAD / OPTIONS）。
+const DEFAULT_IDEMPOTENT_MASK: u16 = METHOD_GET | METHOD_HEAD | METHOD_OPTIONS;
+/// 兼容历史默认行为的建连重试次数上限。
+const DEFAULT_MAX_RETRIES: u8 = 2;
+/// 指数退避默认封顶时间（毫秒）。
+const DEFAULT_MAX_BACKOFF_MS: u64 = 1000;
+
+/// 触发上游重试评估的原因分类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetryTrigger {
+    /// 上游 TCP/TLS 建连失败（尚未向目标上游发送任何请求字节）。
+    Connect,
+    /// 上游读写超时或连接中断。
+    Timeout,
+    /// 上游返回命中白名单的 HTTP 状态码（如 502/503/504）。
+    Status(u16),
+    /// 复用连接池旧连接遭遇对端关闭（Pingora `RetryType::ReusedOnly`）。
+    ReusedConnection,
+}
+
+/// 编译期固化的上游重试策略。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CompiledRetryPolicy {
+    enabled: bool,
+    max_retries: u8,
+    on_connect: bool,
+    on_timeout: bool,
+    method_mask: u16,
+    enforce_method_on_connect: bool,
+    on_status: Vec<u16>,
+    backoff_ms: u64,
+    max_backoff_ms: u64,
+    total_budget: Option<Duration>,
+}
+
+impl Default for CompiledRetryPolicy {
+    /// 默认兼容策略：启用最多 2 次建连失败重试，不开启超时与状态码重试。
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_retries: DEFAULT_MAX_RETRIES,
+            on_connect: true,
+            on_timeout: false,
+            method_mask: DEFAULT_IDEMPOTENT_MASK,
+            enforce_method_on_connect: false,
+            on_status: Vec::new(),
+            backoff_ms: 0,
+            max_backoff_ms: DEFAULT_MAX_BACKOFF_MS,
+            total_budget: None,
+        }
+    }
+}
+
+impl CompiledRetryPolicy {
+    /// 将配置模型编译为热路径零解析的策略对象。
+    pub(crate) fn from_config(cfg: &RetryConfig) -> Self {
+        let (method_mask, enforce_method_on_connect) = match cfg.methods.as_deref() {
+            Some(list) => {
+                let mut mask = 0u16;
+                for m in list {
+                    if let Some(bit) = method_bit(m.trim()) {
+                        mask |= bit;
+                    }
+                }
+                (mask, true)
+            }
+            None => (DEFAULT_IDEMPOTENT_MASK, false),
+        };
+        let mut on_status = cfg.on_status.clone().unwrap_or_default();
+        on_status.sort_unstable();
+        on_status.dedup();
+        let backoff_ms = cfg.backoff_ms.unwrap_or(0);
+        let max_backoff_ms = cfg
+            .max_backoff_ms
+            .unwrap_or(DEFAULT_MAX_BACKOFF_MS)
+            .max(backoff_ms);
+
+        Self {
+            enabled: cfg.enabled.unwrap_or(true),
+            max_retries: cfg.max_retries.unwrap_or(DEFAULT_MAX_RETRIES),
+            on_connect: cfg.on_connect.unwrap_or(true),
+            on_timeout: cfg.on_timeout.unwrap_or(false),
+            method_mask,
+            enforce_method_on_connect,
+            on_status,
+            backoff_ms,
+            max_backoff_ms,
+            total_budget: cfg.total_budget_ms.map(Duration::from_millis),
+        }
+    }
+
+    /// 是否配置了任意状态码重试规则（用于 `upstream_response_filter` 零开销短路）。
+    #[inline]
+    pub(crate) fn has_status_retry(&self) -> bool {
+        self.enabled && self.max_retries > 0 && !self.on_status.is_empty()
+    }
+
+    /// 返回允许的最大重试次数（用于日志展示）。
+    #[inline]
+    pub(crate) fn max_retries(&self) -> u8 {
+        self.max_retries
+    }
+
+    /// 判断 HTTP 方法是否在重试白名单内。
+    #[inline]
+    pub(crate) fn allows_method(&self, method: &str) -> bool {
+        method_bit(method).is_some_and(|bit| (self.method_mask & bit) != 0)
+    }
+
+    /// 判断状态码是否命中状态码重试白名单。
+    #[inline]
+    pub(crate) fn matches_status(&self, status: u16) -> bool {
+        self.on_status.binary_search(&status).is_ok()
+    }
+
+    /// 计算第 `next_attempt` 次重试（1-indexed）的指数退避时长。
+    #[inline]
+    pub(crate) fn compute_backoff(&self, next_attempt: u8) -> Duration {
+        if self.backoff_ms == 0 {
+            return Duration::ZERO;
+        }
+        let shift = u32::from(next_attempt.saturating_sub(1).min(10));
+        let delay_ms = self
+            .backoff_ms
+            .saturating_mul(1u64 << shift)
+            .min(self.max_backoff_ms);
+        Duration::from_millis(delay_ms)
+    }
+
+    /// 评估当前错误是否允许执行下一次重试；允许时返回需要等待的退避时长。
+    pub(crate) fn decide_retry(
+        &self,
+        trigger: RetryTrigger,
+        method: &str,
+        current_retries: u8,
+        elapsed: Duration,
+    ) -> Option<Duration> {
+        if !self.enabled || current_retries >= self.max_retries {
+            return None;
+        }
+        let allowed = match trigger {
+            RetryTrigger::Connect => {
+                self.on_connect && (!self.enforce_method_on_connect || self.allows_method(method))
+            }
+            RetryTrigger::Timeout => self.on_timeout && self.allows_method(method),
+            RetryTrigger::Status(code) => self.matches_status(code) && self.allows_method(method),
+            RetryTrigger::ReusedConnection => self.allows_method(method),
+        };
+        if !allowed {
+            return None;
+        }
+        let backoff = self.compute_backoff(current_retries.saturating_add(1));
+        if let Some(budget) = self.total_budget
+            && elapsed.saturating_add(backoff) >= budget
+        {
+            return None;
+        }
+        Some(backoff)
+    }
+}
+
+#[inline]
+fn method_bit(method: &str) -> Option<u16> {
+    let bytes = method.as_bytes();
+    let first = bytes.first()?.to_ascii_uppercase();
+    match (bytes.len(), first) {
+        (3, b'G') if method.eq_ignore_ascii_case("GET") => Some(METHOD_GET),
+        (3, b'P') if method.eq_ignore_ascii_case("PUT") => Some(METHOD_PUT),
+        (4, b'P') if method.eq_ignore_ascii_case("POST") => Some(METHOD_POST),
+        (4, b'H') if method.eq_ignore_ascii_case("HEAD") => Some(METHOD_HEAD),
+        (5, b'P') if method.eq_ignore_ascii_case("PATCH") => Some(METHOD_PATCH),
+        (5, b'T') if method.eq_ignore_ascii_case("TRACE") => Some(METHOD_TRACE),
+        (6, b'D') if method.eq_ignore_ascii_case("DELETE") => Some(METHOD_DELETE),
+        (7, b'O') if method.eq_ignore_ascii_case("OPTIONS") => Some(METHOD_OPTIONS),
+        (7, b'C') if method.eq_ignore_ascii_case("CONNECT") => Some(METHOD_CONNECT),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_policy_keeps_connect_retry_and_blocks_status_timeout_retry() {
+        let policy = CompiledRetryPolicy::default();
+        assert_eq!(
+            policy.decide_retry(RetryTrigger::Connect, "POST", 0, Duration::ZERO),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            policy.decide_retry(RetryTrigger::Connect, "POST", 2, Duration::ZERO),
+            None
+        );
+        assert_eq!(
+            policy.decide_retry(RetryTrigger::Status(503), "GET", 0, Duration::ZERO),
+            None
+        );
+        assert_eq!(
+            policy.decide_retry(RetryTrigger::Timeout, "GET", 0, Duration::ZERO),
+            None
+        );
+    }
+
+    #[test]
+    fn status_and_timeout_retry_enforce_idempotent_methods_backoff_and_budget() {
+        let policy = CompiledRetryPolicy::from_config(&RetryConfig {
+            enabled: Some(true),
+            max_retries: Some(3),
+            methods: None,
+            on_connect: Some(true),
+            on_timeout: Some(true),
+            on_status: Some(vec![503, 502, 504]),
+            backoff_ms: Some(50),
+            max_backoff_ms: Some(150),
+            total_budget_ms: Some(300),
+        });
+
+        // 幂等方法 GET/HEAD/OPTIONS 允许状态码与超时重试，并按指数退避封顶
+        assert_eq!(
+            policy.decide_retry(
+                RetryTrigger::Status(503),
+                "GET",
+                0,
+                Duration::from_millis(10)
+            ),
+            Some(Duration::from_millis(50))
+        );
+        assert_eq!(
+            policy.decide_retry(RetryTrigger::Timeout, "HEAD", 1, Duration::from_millis(70)),
+            Some(Duration::from_millis(100))
+        );
+        assert_eq!(
+            policy.decide_retry(
+                RetryTrigger::Status(504),
+                "OPTIONS",
+                2,
+                Duration::from_millis(100)
+            ),
+            Some(Duration::from_millis(150))
+        );
+        // 超出时间预算立即拒绝重试
+        assert_eq!(
+            policy.decide_retry(
+                RetryTrigger::Status(502),
+                "GET",
+                2,
+                Duration::from_millis(200)
+            ),
+            None
+        );
+        // 非幂等方法 POST 禁止状态码与超时重试
+        assert_eq!(
+            policy.decide_retry(RetryTrigger::Status(503), "POST", 0, Duration::ZERO),
+            None
+        );
+        assert_eq!(
+            policy.decide_retry(RetryTrigger::Timeout, "POST", 0, Duration::ZERO),
+            None
+        );
+    }
+
+    #[test]
+    fn explicit_methods_also_gate_connect_retries() {
+        let policy = CompiledRetryPolicy::from_config(&RetryConfig {
+            methods: Some(vec!["GET".to_string()]),
+            on_connect: Some(true),
+            ..Default::default()
+        });
+        assert!(
+            policy
+                .decide_retry(RetryTrigger::Connect, "GET", 0, Duration::ZERO)
+                .is_some()
+        );
+        assert!(
+            policy
+                .decide_retry(RetryTrigger::Connect, "POST", 0, Duration::ZERO)
+                .is_none()
+        );
+    }
+}

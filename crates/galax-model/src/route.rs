@@ -1,5 +1,6 @@
 use crate::plugin::PluginDefinition;
 use crate::predicates::Predicates;
+use crate::retry::RetryConfig;
 use crate::static_site::StaticMountMode;
 use crate::timeout::TimeoutConfig;
 use serde::{Deserialize, Serialize};
@@ -34,6 +35,9 @@ pub struct RouteDefinition {
     /// 路由级连接与超时细粒度配置。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<TimeoutConfig>,
+    /// 路由级上游重试与弹性策略配置（优先于服务级配置）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetryConfig>,
 }
 
 impl RouteDefinition {
@@ -53,6 +57,7 @@ impl RouteDefinition {
             strip_index: None,
             static_mount: None,
             timeout: None,
+            retry: None,
         }
     }
 }

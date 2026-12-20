@@ -12,12 +12,14 @@ use tokio_util::sync::CancellationToken;
 use galax_discovery::{CompositeDiscoveryClient, DiscoveryClient};
 use galax_lb::{LoadBalancerRegistry, ServiceLoadBalancer};
 use galax_mcp::McpGatewaySnapshot;
-use galax_model::{RuntimeConfig, TimeoutConfig};
+use galax_model::{RuntimeConfig, TimeoutConfig, TracingConfig};
 use galax_plugin::{PluginBuildContext, ServiceEndpointResolver};
 
 use coordinator::{ControlPlaneCoordinator, LockedCommitOutcome};
 
+use crate::control::ManagedBackgroundTask;
 use crate::control::health_probe::PingoraHealthProbeFactory;
+use crate::otlp_exporter::TracingRuntime;
 use crate::proxy::timeout::GlobalTimeouts;
 use crate::resources::GatewayResources;
 
@@ -75,6 +77,8 @@ pub struct ProxyEngine {
     pub(crate) dns_cache: mini_moka::sync::Cache<Arc<str>, crate::proxy::dns::DnsCacheEntry>,
     /// Direct DNS 解析 SingleFlight 在途表，防止缓存过期瞬间并发击穿系统 resolver
     pub(crate) dns_inflight: Arc<DashMap<Arc<str>, Arc<Notify>>>,
+    /// 分布式链路追踪运行时（关闭时零额外分配与网络开销）。
+    pub(crate) tracing: Arc<TracingRuntime>,
     pub(crate) lifecycle: lifecycle::Lifecycle,
 }
 
@@ -130,7 +134,34 @@ impl Gateway {
         timeout_config: TimeoutConfig,
         default_cert_paths: Option<(String, String)>,
     ) -> Result<Self> {
+        let (gateway, _) = Self::new_with_tracing(
+            initial_config,
+            timeout_config,
+            default_cert_paths,
+            &TracingConfig::default(),
+        )?;
+        Ok(gateway)
+    }
+
+    /// 创建网关实例并按启动配置初始化 W3C `traceparent` 与可选 OTLP 后台导出任务。
+    ///
+    /// # Errors
+    /// 初始配置路由/插件/TLS 编译失败或 Prometheus 指标注册失败时返回错误。
+    pub fn new_with_tracing(
+        initial_config: RuntimeConfig,
+        timeout_config: TimeoutConfig,
+        default_cert_paths: Option<(String, String)>,
+        tracing_config: &TracingConfig,
+    ) -> Result<(Self, Option<ManagedBackgroundTask>)> {
         let global_timeouts_val = GlobalTimeouts::from_config(&timeout_config);
+        let (tracing, otlp_worker) = TracingRuntime::from_config(tracing_config);
+        let tracing_task: Option<ManagedBackgroundTask> = otlp_worker.map(|worker| {
+            Box::new(move |shutdown| {
+                let fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'static>> =
+                    Box::pin(worker.run(shutdown));
+                fut
+            }) as ManagedBackgroundTask
+        });
         let resources =
             Arc::new(GatewayResources::try_new().context("初始化网关实例级 Prometheus 指标失败")?);
         let lb_registry = Arc::new(
@@ -186,6 +217,7 @@ impl Gateway {
             resources,
             dns_cache,
             dns_inflight: Arc::new(DashMap::new()),
+            tracing,
             lifecycle: lifecycle::Lifecycle::new(),
         };
 
@@ -193,7 +225,7 @@ impl Gateway {
         let gateway = Self { engine, control };
         gateway.refresh_route_metrics_liveness(&gateway.engine.state.load());
 
-        Ok(gateway)
+        Ok((gateway, tracing_task))
     }
 
     /// 构造仅包含数据面热路径句柄的轻量化 [`ProxyEngine`]。

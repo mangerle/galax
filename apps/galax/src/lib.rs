@@ -172,6 +172,7 @@ pub fn assemble_server(
     gateway: &Arc<Gateway>,
     lb_registry: &Arc<LoadBalancerRegistry>,
     config_view_handle: &ConfigViewHandle,
+    tracing_export_task: Option<ManagedBackgroundTask>,
 ) -> Result<Server> {
     // 控制台系统信息:须在下方 take 之前调用,以读取 Pingora 工作线程数。
     let (dynamic_config_type, dynamic_config_detail) = config.dynamic_config.display_info();
@@ -242,6 +243,7 @@ pub fn assemble_server(
             background_threads: config.background_threads,
             update_log_level: std::sync::Arc::new(galax_common::logging::update_log_level),
             node_heartbeat_task,
+            tracing_export_task,
         },
     ));
 
@@ -296,11 +298,13 @@ pub fn run_with_opt(opt: Opt) -> Result<()> {
         None
     };
 
-    let gateway = Arc::new(Gateway::new(
+    let (gateway, tracing_export_task) = Gateway::new_with_tracing(
         RuntimeConfig::default(),
         config.timeout.clone(),
         default_cert_paths,
-    )?);
+        &config.tracing,
+    )?;
+    let gateway = Arc::new(gateway);
     let lb_registry = gateway.lb_registry();
 
     // 4. 组装 Pingora 服务器:移交 config 所有权,内部完成系统信息构造、pingora 段消费
@@ -312,6 +316,7 @@ pub fn run_with_opt(opt: Opt) -> Result<()> {
         &gateway,
         &lb_registry,
         &config_view_handle,
+        tracing_export_task,
     )?;
 
     info!("Galax 网关服务就绪");

@@ -1,5 +1,6 @@
 use galax_model::{
-    PluginDefinition, Predicates, RouteDefinition, StaticMountMode, TimeoutConfig, UpstreamTarget,
+    PluginDefinition, Predicates, RetryConfig, RouteDefinition, StaticMountMode, TimeoutConfig,
+    UpstreamTarget,
 };
 use http::header::{HOST, HeaderName};
 use std::borrow::Cow;
@@ -140,6 +141,7 @@ pub struct Route {
     pub strip_index: Option<usize>,
     pub static_mount: Option<StaticMountMode>,
     pub timeout: Option<TimeoutConfig>,
+    pub retry: Option<RetryConfig>,
     pub target: UpstreamTarget,
     /// 预编译的 Method 位掩码
     method_mask: MethodMask,
@@ -206,6 +208,7 @@ struct RouteFields {
     strip_index: Option<usize>,
     static_mount: Option<StaticMountMode>,
     timeout: Option<TimeoutConfig>,
+    retry: Option<RetryConfig>,
 }
 
 impl Route {
@@ -221,6 +224,7 @@ impl Route {
             strip_index,
             static_mount,
             timeout,
+            retry,
         } = fields;
         Route {
             id,
@@ -232,6 +236,7 @@ impl Route {
             strip_index,
             static_mount,
             timeout,
+            retry,
             target: compiled.target,
             method_mask: compiled.method_mask,
             compiled_hosts: compiled.compiled_hosts,
@@ -252,6 +257,7 @@ impl Route {
             strip_index: def.strip_index,
             static_mount: def.static_mount,
             timeout: def.timeout.clone(),
+            retry: def.retry.clone(),
         })
     }
 }
@@ -268,6 +274,7 @@ impl From<RouteDefinition> for Route {
             strip_index,
             static_mount,
             timeout,
+            retry,
         } = def;
         Self::from_fields(RouteFields {
             id: Arc::from(id),
@@ -279,6 +286,7 @@ impl From<RouteDefinition> for Route {
             strip_index,
             static_mount,
             timeout,
+            retry,
         })
     }
 }

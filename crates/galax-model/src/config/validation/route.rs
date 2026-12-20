@@ -162,6 +162,11 @@ pub fn validate_route_entity(route: &RouteDefinition) -> ConfigValidationResult<
             }
         }
     }
+    if let Some(ref retry) = route.retry {
+        retry
+            .validate(&format!("路由 [{}]", route.id))
+            .map_err(validation_err)?;
+    }
     validate_plugins(&format!("路由 [{}]", route.id), &route.plugins)?;
     Ok(())
 }

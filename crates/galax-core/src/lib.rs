@@ -6,12 +6,14 @@ mod error;
 mod fs_capabilities;
 mod mcp;
 mod metrics;
+mod otlp_exporter;
 mod proxy;
 mod resources;
 mod route_metrics;
 mod sharded_metrics;
 mod static_site;
 mod tls;
+mod tracing_ctx;
 
 pub use control::{
     ControlPlaneConfig, ControlPlaneService, LogLevelUpdater, ManagedBackgroundTask,

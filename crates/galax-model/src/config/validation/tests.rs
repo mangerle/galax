@@ -26,6 +26,7 @@ fn dummy_route(id: &str, path: &str) -> RouteDefinition {
         strip_index: None,
         static_mount: None,
         timeout: None,
+        retry: None,
     }
 }
 

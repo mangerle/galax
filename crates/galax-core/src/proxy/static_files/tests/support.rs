@@ -76,6 +76,7 @@ pub(super) fn static_route_with(
         strip_index: None,
         static_mount,
         timeout: None,
+        retry: None,
     }
 }
 
@@ -93,6 +94,7 @@ pub(super) fn static_route(plugins: Vec<PluginDefinition>) -> RouteDefinition {
         strip_index: None,
         static_mount: None,
         timeout: None,
+        retry: None,
     }
 }
 

@@ -10,6 +10,7 @@ pub(crate) mod path;
 pub(crate) mod peer;
 pub(crate) mod plugin_runner;
 pub(crate) mod request_body;
+pub(crate) mod retry;
 pub(crate) mod short_circuit;
 pub(crate) mod static_files;
 pub(crate) mod static_http;
@@ -34,6 +35,7 @@ pub(crate) mod proxy_err {
     pub(crate) const MCP_ROUTE_DIRECT_PROXY_FORBIDDEN: &str = "McpRouteDirectProxyForbidden";
     pub(crate) const PLUGIN_UPSTREAM_PEER_FILTER_ERROR: &str = "PluginUpstreamPeerFilterError";
     pub(crate) const STATIC_ROUTE_NO_UPSTREAM: &str = "StaticRouteNoUpstream";
+    pub(crate) const RETRY_ON_STATUS: &str = "RetryOnStatus";
 }
 
 use std::time::Duration;
@@ -124,6 +126,16 @@ impl ProxyHttp for ProxyEngine {
         self.handle_upstream_request_filter(session, upstream_request, ctx)
     }
 
+    /// 3.2 上游响应头到达过滤阶段（用于在写回下游前评估状态码重试）
+    async fn upstream_response_filter(
+        &self,
+        session: &mut Session,
+        upstream_response: &mut ResponseHeader,
+        ctx: &mut Self::CTX,
+    ) -> pingora::Result<()> {
+        self.handle_upstream_response_filter(session, upstream_response, ctx)
+    }
+
     /// 4. 响应过滤阶段
     async fn response_filter(
         &self,
@@ -177,12 +189,24 @@ impl ProxyHttp for ProxyEngine {
     /// 6. 上游建连失败自动重试阶段
     fn fail_to_connect(
         &self,
-        _session: &mut Session,
+        session: &mut Session,
         peer: &HttpPeer,
         ctx: &mut Self::CTX,
         e: pingora::BError,
     ) -> pingora::BError {
-        self.handle_fail_to_connect(peer, ctx, e)
+        self.handle_fail_to_connect(session, peer, ctx, e)
+    }
+
+    /// 6.1 代理过程错误与状态码/超时重试评估阶段
+    fn error_while_proxy(
+        &self,
+        peer: &HttpPeer,
+        session: &mut Session,
+        e: pingora::BError,
+        ctx: &mut Self::CTX,
+        client_reused: bool,
+    ) -> pingora::BError {
+        self.handle_error_while_proxy(peer, session, e, ctx, client_reused)
     }
 
     /// 7. 统一错误代理阶段

@@ -7,6 +7,7 @@ use galax_lb::LoadBalancerRegistry;
 use galax_model::{ServiceConfig, ServiceName, TimeoutConfig};
 
 use super::super::{CompiledLbBinding, ProtocolPeerPolicies, ServiceRuntimePolicy};
+use crate::proxy::retry::CompiledRetryPolicy;
 use crate::proxy::timeout::GlobalTimeouts;
 
 /// 路由超时槽位表触发紧凑重排的最小总槽位数阈值。
@@ -216,16 +217,21 @@ impl PolicySlotTable {
                 lb: CompiledLbBinding::new(previous_policy.lb.policy, lb_registry.get_ready(name)),
                 timeout: previous_policy.timeout.clone(),
                 peer_policies: previous_policy.peer_policies.clone(),
+                retry_policy: previous_policy.retry_policy.clone(),
             });
         }
         for name in names.iter().skip(previous.len()) {
             let cfg = services.get(name.as_str());
             let timeout = cfg.and_then(|c| c.timeout.as_ref());
             let policy = cfg.map(|c| c.lb_policy).unwrap_or_default();
+            let retry_policy = cfg
+                .and_then(|c| c.retry.as_ref())
+                .map(CompiledRetryPolicy::from_config);
             policies.push(ServiceRuntimePolicy {
                 lb: CompiledLbBinding::new(policy, lb_registry.get_ready(name)),
                 timeout: timeout.cloned(),
                 peer_policies: ProtocolPeerPolicies::from_timeouts(None, timeout, global_timeouts),
+                retry_policy,
             });
         }
         policies.into()
@@ -244,10 +250,14 @@ impl PolicySlotTable {
             let cfg = services.get(name.as_str());
             let timeout = cfg.and_then(|c| c.timeout.as_ref());
             let policy = cfg.map(|c| c.lb_policy).unwrap_or_default();
+            let retry_policy = cfg
+                .and_then(|c| c.retry.as_ref())
+                .map(CompiledRetryPolicy::from_config);
             policies.push(ServiceRuntimePolicy {
                 lb: CompiledLbBinding::new(policy, lb_registry.get_ready(name)),
                 timeout: timeout.cloned(),
                 peer_policies: ProtocolPeerPolicies::from_timeouts(None, timeout, global_timeouts),
+                retry_policy,
             });
         }
         policies.into()
@@ -272,6 +282,7 @@ impl PolicySlotTable {
                 lb: CompiledLbBinding::new(previous_policy.lb.policy, lb_registry.get_ready(name)),
                 timeout: previous_policy.timeout.clone(),
                 peer_policies: previous_policy.peer_policies.clone(),
+                retry_policy: previous_policy.retry_policy.clone(),
             });
         }
         policies.into()

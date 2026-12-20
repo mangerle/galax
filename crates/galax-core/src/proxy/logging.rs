@@ -8,7 +8,11 @@ use galax_model::UpstreamTarget;
 use super::access_log::access_log_uri;
 use super::ctx::{LocalStaticPhase, RequestLifecycle};
 use super::executor::ProxyErrorInfo;
+use super::proxy_err;
+use super::retry::RetryTrigger;
 use crate::engine::ProxyEngine;
+use crate::otlp_exporter::GatewaySpan;
+use crate::tracing_ctx::current_unix_nanos;
 
 impl ProxyEngine {
     /// 请求生命周期收尾：释放节点引用、记录指标、执行日志钩子与访问日志（纯同步无挂起）。
@@ -21,7 +25,43 @@ impl ProxyEngine {
         ctx.release_target_instance();
         let recorded_elapsed_secs = Self::record_logging_metrics(session, ctx);
         Self::run_logging_plugins_and_passive_health(session, e, ctx);
+        self.emit_trace_span(session, ctx);
         Self::emit_access_log(session, ctx, recorded_elapsed_secs);
+    }
+
+    /// 当链路追踪开启、配置了 OTLP 导出器且当前请求被采样时，非阻塞投递已完成 Span。
+    fn emit_trace_span(&self, session: &Session, ctx: &ProxyCtx) {
+        if !self.tracing.has_exporter() {
+            return;
+        }
+        let Some(trace) = ctx.trace_ctx() else {
+            return;
+        };
+        if !trace.is_sampled() {
+            return;
+        }
+        let method = session.req_header().method.as_str();
+        let path = session.req_header().uri.path();
+        let upstream_peer = ctx
+            .target_instance()
+            .map(|inst| format!("{}:{}", inst.ip, inst.port));
+        let span = GatewaySpan {
+            trace_id: trace.trace_id_hex(),
+            span_id: trace.span_id_hex(),
+            parent_span_id: trace.parent_span_id_hex(),
+            name: format!("{method} {path}"),
+            start_time_unix_nano: trace.start_time_unix_nano(),
+            end_time_unix_nano: current_unix_nanos(),
+            method: method.to_string(),
+            path: path.to_string(),
+            status_code: ctx.final_status(),
+            route_id: ctx.route_id().to_string(),
+            upstream_service: Self::resolve_target_service(ctx).to_string(),
+            upstream_peer,
+            retry_count: ctx.upstream_retry_count,
+            short_circuit_plugin: ctx.short_circuit_plugin(),
+        };
+        self.tracing.record_span(span);
     }
 
     /// 回收活跃连接计数并记录请求次数与端到端耗时指标，返回已采集耗时供访问日志复用。
@@ -145,6 +185,8 @@ impl ProxyEngine {
         let grpc_status_state = ctx.plugin.extension::<GrpcStatusState>();
         let grpc_status = grpc_status_state.map(|state| state.status());
         let grpc_message = grpc_status_state.and_then(|state| state.message());
+        let trace_id = ctx.trace_ctx().map(|t| t.trace_id_hex());
+        let span_id = ctx.trace_ctx().map(|t| t.span_id_hex());
 
         match ctx.lifecycle() {
             RequestLifecycle::ShortCircuited(_) | RequestLifecycle::McpControl { .. } => {
@@ -153,6 +195,8 @@ impl ProxyEngine {
                 tracing::info!(
                     target: "access",
                     request_id = %req_id,
+                    trace_id = %trace_id.as_deref().unwrap_or("-"),
+                    span_id = %span_id.as_deref().unwrap_or("-"),
                     client_ip = %client_ip,
                     method = %method,
                     uri = %uri,
@@ -170,6 +214,8 @@ impl ProxyEngine {
                 tracing::warn!(
                     target: "access",
                     request_id = %req_id,
+                    trace_id = %trace_id.as_deref().unwrap_or("-"),
+                    span_id = %span_id.as_deref().unwrap_or("-"),
                     client_ip = %client_ip,
                     method = %method,
                     uri = %uri,
@@ -189,6 +235,8 @@ impl ProxyEngine {
                 tracing::info!(
                     target: "access",
                     request_id = %req_id,
+                    trace_id = %trace_id.as_deref().unwrap_or("-"),
+                    span_id = %span_id.as_deref().unwrap_or("-"),
                     client_ip = %client_ip,
                     method = %method,
                     uri = %uri,
@@ -200,6 +248,7 @@ impl ProxyEngine {
                     upstream_status = ?upstream_status,
                     latency_ms = latency_ms,
                     upstream_latency_ms = ?upstream_latency_ms,
+                    retry_count = ctx.upstream_retry_count,
                     grpc_status = ?grpc_status,
                     grpc_message = ?grpc_message,
                     "请求代理完成"
@@ -208,35 +257,167 @@ impl ProxyEngine {
         }
     }
 
-    pub(crate) fn handle_fail_to_connect(
+    /// 上游响应头刚到达时的状态码重试门控（在写回下游前触发，避免污染已发响应）。
+    pub(crate) fn handle_upstream_response_filter(
         &self,
-        peer: &pingora::upstreams::peer::HttpPeer,
+        session: &mut Session,
+        upstream_response: &mut pingora::http::ResponseHeader,
         ctx: &mut ProxyCtx,
-        mut e: pingora::BError,
-    ) -> pingora::BError {
-        const MAX_CONNECT_RETRIES: u8 = 2;
-
-        if ctx.upstream_retry_count < MAX_CONNECT_RETRIES
-            && let Some(inst) = ctx.take_target_instance()
+    ) -> pingora::Result<()> {
+        let policy = ctx.effective_retry_policy();
+        if !policy.has_status_retry() || session.as_ref().retry_buffer_truncated() {
+            return Ok(());
+        }
+        let status = upstream_response.status.as_u16();
+        let method = session.req_header().method.as_str();
+        let elapsed = ctx
+            .request_start()
+            .map(|start| start.elapsed())
+            .unwrap_or_default();
+        if policy
+            .decide_retry(
+                RetryTrigger::Status(status),
+                method,
+                ctx.upstream_retry_count,
+                elapsed,
+            )
+            .is_some()
         {
+            ctx.set_retry_status_code(status);
+            return Err(pingora::Error::new_str(proxy_err::RETRY_ON_STATUS));
+        }
+        Ok(())
+    }
+
+    /// 统一执行一次允许重试后的状态迁移：被动健康扣分、排除失败实例、记录退避并递增次数。
+    fn commit_retry_attempt(
+        ctx: &mut ProxyCtx,
+        peer: &pingora::upstreams::peer::HttpPeer,
+        backoff: std::time::Duration,
+        max_retries: u8,
+        reason: &str,
+    ) {
+        let inst_id = if let Some(inst) = ctx.take_target_instance() {
             if let Some(lb) = ctx.active_lb() {
                 lb.record_passive_outcome(&inst.instance_id, false);
             }
             ctx.release_target_instance();
-            ctx.upstream_retry_count += 1;
-            let inst_id = inst.instance_id.clone();
-            ctx.push_failed_instance(inst_id.clone());
+            let id = inst.instance_id.clone();
+            ctx.push_failed_instance(id.clone());
+            Some(id)
+        } else {
+            ctx.release_target_instance();
+            None
+        };
+        ctx.upstream_retry_count = ctx.upstream_retry_count.saturating_add(1);
+        ctx.set_pending_retry_backoff(backoff);
+        let req_id = ctx.ensure_request_id().to_string();
+        log::warn!(
+            "[{}] 上游节点 {} (instance_id={}) {}，触发第 {}/{} 次重试 (backoff={}ms)",
+            req_id,
+            peer._address,
+            inst_id.as_deref().unwrap_or("-"),
+            reason,
+            ctx.upstream_retry_count,
+            max_retries,
+            backoff.as_millis()
+        );
+    }
+
+    pub(crate) fn handle_fail_to_connect(
+        &self,
+        session: &mut Session,
+        peer: &pingora::upstreams::peer::HttpPeer,
+        ctx: &mut ProxyCtx,
+        mut e: pingora::BError,
+    ) -> pingora::BError {
+        let method = session.req_header().method.as_str();
+        let elapsed = ctx
+            .request_start()
+            .map(|start| start.elapsed())
+            .unwrap_or_default();
+        let decision = {
+            let policy = ctx.effective_retry_policy();
+            policy
+                .decide_retry(
+                    RetryTrigger::Connect,
+                    method,
+                    ctx.upstream_retry_count,
+                    elapsed,
+                )
+                .map(|backoff| (backoff, policy.max_retries()))
+        };
+
+        if let Some((backoff, max_retries)) = decision
+            && ctx.target_instance().is_some()
+        {
+            Self::commit_retry_attempt(ctx, peer, backoff, max_retries, "建连失败");
             e.set_retry(true);
-            let req_id = ctx.ensure_request_id().to_string();
-            log::warn!(
-                "[{}] 连接上游节点 {} (instance_id={}) 失败，触发自动重试 ({}/{}): {:?}",
-                req_id,
-                peer._address,
-                inst_id,
-                ctx.upstream_retry_count,
-                MAX_CONNECT_RETRIES,
-                e
-            );
+        } else {
+            e.set_retry(false);
+        }
+        e
+    }
+
+    /// 代理过程错误与状态码/超时重试评估。
+    pub(crate) fn handle_error_while_proxy(
+        &self,
+        peer: &pingora::upstreams::peer::HttpPeer,
+        session: &mut Session,
+        mut e: pingora::BError,
+        ctx: &mut ProxyCtx,
+        client_reused: bool,
+    ) -> pingora::BError {
+        if session.as_ref().retry_buffer_truncated() {
+            e.set_retry(false);
+            return e;
+        }
+        let method = session.req_header().method.as_str();
+        let elapsed = ctx
+            .request_start()
+            .map(|start| start.elapsed())
+            .unwrap_or_default();
+
+        let (trigger, reason) = if matches!(
+            e.etype(),
+            pingora::ErrorType::Custom(proxy_err::RETRY_ON_STATUS)
+        ) {
+            let Some(status) = ctx.take_retry_status_code() else {
+                e.set_retry(false);
+                return e;
+            };
+            (
+                RetryTrigger::Status(status),
+                format!("返回可重试状态码 {status}"),
+            )
+        } else if matches!(e.esource(), pingora::ErrorSource::Upstream)
+            && matches!(
+                e.etype(),
+                pingora::ErrorType::ReadTimedout | pingora::ErrorType::WriteTimedout
+            )
+        {
+            (RetryTrigger::Timeout, "代理读写超时".to_string())
+        } else if client_reused && matches!(e.retry, pingora::RetryType::ReusedOnly) {
+            (
+                RetryTrigger::ReusedConnection,
+                "复用上游连接失效".to_string(),
+            )
+        } else {
+            e.set_retry(false);
+            return e;
+        };
+
+        let decision = {
+            let policy = ctx.effective_retry_policy();
+            policy
+                .decide_retry(trigger, method, ctx.upstream_retry_count, elapsed)
+                .map(|backoff| (backoff, policy.max_retries()))
+        };
+        if let Some((backoff, max_retries)) = decision {
+            Self::commit_retry_attempt(ctx, peer, backoff, max_retries, &reason);
+            e.set_retry(true);
+        } else {
+            e.set_retry(false);
         }
         e
     }

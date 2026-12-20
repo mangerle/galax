@@ -8,8 +8,9 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 
 use galax_model::{
-    HeaderMatch, PluginDefinition, Predicates, RouteDefinition, RuntimeConfig, ServiceConfig,
-    ServiceName, StaticMountMode, TimeoutConfig, UpstreamTarget, static_alias_prefix_segments,
+    HeaderMatch, PluginDefinition, Predicates, RetryConfig, RouteDefinition, RuntimeConfig,
+    ServiceConfig, ServiceName, StaticMountMode, TimeoutConfig, UpstreamTarget,
+    static_alias_prefix_segments,
 };
 use galax_plugin::{CompiledPluginPipeline, GatewayPlugin, PluginPipelineLayout};
 use galax_router::{Route, RouteEntry, RouteRegistry};
@@ -23,6 +24,7 @@ use super::plugin_cache::{
 };
 use super::policy_slots::PolicySlotTable;
 use crate::proxy::dns::parse_direct_target;
+use crate::proxy::retry::CompiledRetryPolicy;
 use crate::static_site::StaticSiteRuntime;
 
 /// 路由编译上下文（收敛插件缓存、事务暂存区与可变槽位草稿，隔离锁外编译副作用）。
@@ -94,6 +96,7 @@ pub(crate) fn build_mcp_catchall_route(base: &RuntimeConfig) -> Option<RouteDefi
         strip_prefix: None,
         strip_index: None,
         timeout: None,
+        retry: None,
         static_mount: None,
     })
 }
@@ -208,6 +211,7 @@ struct RouteFingerprintFields<'a> {
     strip_index: Option<usize>,
     static_mount: Option<StaticMountMode>,
     timeout: Option<&'a TimeoutConfig>,
+    retry: Option<&'a RetryConfig>,
 }
 
 /// 计算路由定义规范化指纹的公共字段哈希实现。
@@ -254,6 +258,21 @@ fn hash_route_fields<H: Hasher>(fields: &RouteFingerprintFields<'_>, hasher: &mu
                     keepalive.count.hash(hasher);
                 }
             }
+        }
+    }
+    match fields.retry {
+        None => 0u8.hash(hasher),
+        Some(retry) => {
+            1u8.hash(hasher);
+            retry.enabled.hash(hasher);
+            retry.max_retries.hash(hasher);
+            hash_string_list(retry.methods.as_deref(), hasher);
+            retry.on_connect.hash(hasher);
+            retry.on_timeout.hash(hasher);
+            retry.on_status.hash(hasher);
+            retry.backoff_ms.hash(hasher);
+            retry.max_backoff_ms.hash(hasher);
+            retry.total_budget_ms.hash(hasher);
         }
     }
 }
@@ -322,6 +341,7 @@ fn route_definition_fingerprint(def: &RouteDefinition) -> u64 {
             strip_index: def.strip_index,
             static_mount: def.static_mount,
             timeout: def.timeout.as_ref(),
+            retry: def.retry.as_ref(),
         },
         &mut hasher,
     );
@@ -340,6 +360,7 @@ fn route_fingerprint_from_route(route: &Route) -> u64 {
             strip_index: route.strip_index,
             static_mount: route.static_mount,
             timeout: route.timeout.as_ref(),
+            retry: route.retry.as_ref(),
         },
         &mut hasher,
     );
@@ -396,6 +417,7 @@ impl RouteCompileState<'_> {
             direct_target: preparse_direct_target(route),
             service_slot,
             timeout_slot,
+            retry_policy: route.retry.as_ref().map(CompiledRetryPolicy::from_config),
             static_target,
             metrics,
             definition_fingerprint,
@@ -662,6 +684,7 @@ pub(crate) fn build_dynamic_routes(
             strip_prefix: Some(1),
             strip_index: None,
             timeout: None,
+            retry: None,
             static_mount: None,
         };
         let route = Arc::new(Route::from(def));
@@ -682,6 +705,7 @@ pub(crate) fn build_dynamic_routes(
                     direct_target: preparse_direct_target(&route),
                     service_slot,
                     timeout_slot: None,
+                    retry_policy: None,
                     static_target: None,
                     metrics,
                     definition_fingerprint: route_fingerprint_from_route(&route),

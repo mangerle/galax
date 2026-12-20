@@ -18,6 +18,7 @@ use galax_router::{RouteEntry, RouteRegistry};
 
 use super::builder::{PluginChain, PluginInstanceCache, PolicySlotTable};
 use crate::metrics::RouteMetricCache;
+use crate::proxy::retry::CompiledRetryPolicy;
 use crate::proxy::timeout::{GlobalTimeouts, PrecomputedPeerPolicy};
 use crate::static_site::StaticSiteRuntime;
 use crate::tls::TlsCertificateManager;
@@ -119,6 +120,8 @@ pub struct CompiledRoute {
     /// 显式配置了 `route.timeout` 的路由在 [`PolicySnapshot::route_timeout_policies`]
     /// 中的预合并超时槽位，避免在数据面现场重算四级超时。
     pub timeout_slot: Option<u32>,
+    /// 显式配置了 `route.retry` 的路由级编译重试策略；未配置时回落服务级或默认策略。
+    pub(crate) retry_policy: Option<CompiledRetryPolicy>,
     /// `static://` 路由编译期目标；非静态路由为 `None`。
     pub(crate) static_target: Option<CompiledStaticTarget>,
     pub metrics: RouteMetricCache,
@@ -136,6 +139,7 @@ pub(crate) struct ServiceRuntimePolicy {
     pub(crate) lb: CompiledLbBinding,
     pub(crate) timeout: Option<TimeoutConfig>,
     pub(crate) peer_policies: ProtocolPeerPolicies,
+    pub(crate) retry_policy: Option<CompiledRetryPolicy>,
 }
 
 impl ServiceRuntimePolicy {

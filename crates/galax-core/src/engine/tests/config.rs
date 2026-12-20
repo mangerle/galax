@@ -13,6 +13,7 @@ async fn test_route_metrics_evicted_when_route_removed_by_generation() {
         strip_prefix: None,
         strip_index: None,
         timeout: None,
+        retry: None,
         static_mount: None,
     };
     let mut config = RuntimeConfig::default();
@@ -63,6 +64,7 @@ async fn test_gateway_new_and_atomic_apply() {
         strip_prefix: None,
         strip_index: None,
         timeout: None,
+        retry: None,
         static_mount: None,
     });
 
@@ -83,6 +85,7 @@ async fn test_gateway_new_and_atomic_apply() {
         strip_prefix: None,
         strip_index: None,
         timeout: None,
+        retry: None,
         static_mount: None,
     });
 
@@ -132,6 +135,7 @@ async fn test_gateway_new_and_atomic_apply() {
         strip_prefix: None,
         strip_index: None,
         timeout: None,
+        retry: None,
         static_mount: None,
     });
 
@@ -199,6 +203,7 @@ async fn test_apply_config_events_service_change_rebuilds_routes() {
         strip_prefix: None,
         strip_index: None,
         timeout: None,
+        retry: None,
         static_mount: None,
     });
     config.services.insert(
@@ -209,6 +214,7 @@ async fn test_apply_config_events_service_change_rebuilds_routes() {
             tls: false,
             health_check: None,
             timeout: None,
+            retry: None,
         },
     );
 
@@ -271,6 +277,7 @@ async fn test_apply_config_events_service_timeout_rebuilds_explicit_route_policy
         strip_prefix: None,
         strip_index: None,
         timeout: None,
+        retry: None,
         static_mount: None,
     });
     config.services.insert(
@@ -285,6 +292,7 @@ async fn test_apply_config_events_service_timeout_rebuilds_explicit_route_policy
                 read: Some(2),
                 ..Default::default()
             }),
+            retry: None,
         },
     );
 
@@ -350,6 +358,7 @@ async fn test_stale_config_local_revision_does_not_overwrite_newer_runtime_state
         strip_prefix: None,
         strip_index: None,
         timeout: None,
+        retry: None,
         static_mount: None,
     });
     let gw = Gateway::new(RuntimeConfig::default(), TimeoutConfig::default(), None).unwrap();
@@ -372,6 +381,7 @@ async fn test_stale_config_local_revision_does_not_overwrite_newer_runtime_state
         strip_prefix: None,
         strip_index: None,
         timeout: None,
+        retry: None,
         static_mount: None,
     });
     gw.apply_config_events(
@@ -425,6 +435,7 @@ async fn test_update_global_timeouts_keeps_route_registry_unchanged() {
             tls: false,
             health_check: None,
             timeout: None,
+            retry: None,
         },
     );
     let gw = Gateway::new(config, TimeoutConfig::default(), None).unwrap();
@@ -521,6 +532,7 @@ async fn test_failed_compile_does_not_pollute_policy_slots_or_plugin_cache() {
             ..Default::default()
         }),
         static_mount: None,
+        retry: None,
     });
     let gw = Gateway::new(initial, TimeoutConfig::default(), None).unwrap();
     let before = gw.engine.state.load_full();
@@ -558,6 +570,7 @@ async fn test_failed_compile_does_not_pollute_policy_slots_or_plugin_cache() {
         strip_prefix: None,
         strip_index: None,
         timeout: None,
+        retry: None,
         static_mount: None,
     });
     broken.routes.push(RouteDefinition {
@@ -576,6 +589,7 @@ async fn test_failed_compile_does_not_pollute_policy_slots_or_plugin_cache() {
         strip_prefix: None,
         strip_index: None,
         timeout: None,
+        retry: None,
         static_mount: None,
     });
     assert!(
@@ -648,6 +662,7 @@ async fn test_route_timeout_premerged_slot_updates_with_service_without_rebuildi
             ..Default::default()
         }),
         static_mount: None,
+        retry: None,
     });
     config.services.insert(
         "svc1".to_string(),
@@ -660,6 +675,7 @@ async fn test_route_timeout_premerged_slot_updates_with_service_without_rebuildi
                 read: Some(8),
                 ..Default::default()
             }),
+            retry: None,
         },
     );
 
@@ -735,6 +751,7 @@ async fn test_lb_binding_cell_refreshes_and_seeds_from_ready_registry() {
         strip_prefix: None,
         strip_index: None,
         timeout: None,
+        retry: None,
         static_mount: None,
     });
     config.services.insert(
@@ -745,6 +762,7 @@ async fn test_lb_binding_cell_refreshes_and_seeds_from_ready_registry() {
             tls: false,
             health_check: None,
             timeout: None,
+            retry: None,
         },
     );
     config.discovery_sources = vec![DiscoveryConfig::Static {

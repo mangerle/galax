@@ -18,6 +18,7 @@ use crate::ProxyCtx;
 use crate::engine::{ProxyEngine, RouteExecutor};
 use crate::error::{GatewayErrorResponse, respond_short_circuit};
 use crate::mcp::McpSessionHandler;
+use crate::tracing_ctx::{TRACEPARENT_HEADER, TRACESTATE_HEADER};
 use galax_plugin::PluginCtx;
 
 /// 上游代理失败时的错误信息载体（收敛多参列表）。
@@ -114,6 +115,12 @@ impl RouteExecutor {
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
         apply_dns_host_header(upstream_request, ctx);
+        if let Some(trace) = ctx.trace_ctx() {
+            let _ = upstream_request.insert_header(TRACEPARENT_HEADER, trace.format_traceparent());
+            if let Some(tracestate) = trace.tracestate() {
+                let _ = upstream_request.insert_header(TRACESTATE_HEADER, tracestate);
+            }
+        }
         let directives = ctx.plugin.upstream_header_directives();
         if directives.strip_content_length() {
             let _ = upstream_request.remove_header(&CONTENT_LENGTH);

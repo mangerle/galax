@@ -18,6 +18,7 @@ fn build_registry(route_count: usize) -> RouteRegistry {
             strip_prefix: None,
             strip_index: None,
             timeout: None,
+            retry: None,
             static_mount: None,
         })
         .collect();
@@ -39,6 +40,7 @@ fn build_host_registry(route_count: usize) -> RouteRegistry {
             strip_prefix: None,
             strip_index: None,
             timeout: None,
+            retry: None,
             static_mount: None,
         })
         .collect();
@@ -131,6 +133,7 @@ fn route_matching(c: &mut Criterion) {
         strip_prefix: None,
         strip_index: None,
         timeout: None,
+        retry: None,
         static_mount: None,
     };
     c.bench_function("incremental_upsert_1000_routes", |bencher| {

@@ -22,6 +22,7 @@ fn service(policy: LbPolicy) -> ServiceConfig {
         tls: false,
         health_check: None,
         timeout: None,
+        retry: None,
     }
 }
 

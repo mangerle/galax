@@ -1,6 +1,6 @@
 //! 启动配置模型按职责域拆分的公开入口。
 
-use galax_model::{DiscoveryConfig, TimeoutConfig};
+use galax_model::{DiscoveryConfig, TimeoutConfig, TracingConfig};
 use serde::{Deserialize, Serialize};
 
 mod console;
@@ -54,6 +54,8 @@ pub struct GatewayConfig {
     pub log: LogConfig,
     #[serde(default)]
     pub observability: ObservabilityConfig,
+    #[serde(default)]
+    pub tracing: TracingConfig,
     #[serde(default)]
     pub console: NodeRegistrationConfig,
 }

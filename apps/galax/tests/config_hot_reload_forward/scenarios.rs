@@ -156,6 +156,7 @@ async fn test_config_store_hot_reload_and_forward() -> Result<()> {
                 tls: false,
                 health_check: Some(fast_check.clone()),
                 timeout: None,
+                retry: None,
             },
         )
         .await?;
@@ -181,6 +182,7 @@ async fn test_config_store_hot_reload_and_forward() -> Result<()> {
                 tls: false,
                 health_check: Some(recover),
                 timeout: None,
+                retry: None,
             },
         )
         .await?;
@@ -203,6 +205,7 @@ async fn test_config_store_hot_reload_and_forward() -> Result<()> {
                 tls: false,
                 health_check: None,
                 timeout: None,
+                retry: None,
             },
         )
         .await?;
@@ -465,6 +468,7 @@ async fn test_config_store_hot_reload_and_forward() -> Result<()> {
                 tls: false,
                 health_check: None,
                 timeout: None,
+                retry: None,
             },
         )
         .await?;

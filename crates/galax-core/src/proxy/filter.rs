@@ -22,6 +22,7 @@ use super::plugin_runner::{RequestPluginOutcome, run_request_filters};
 use crate::ProxyCtx;
 use crate::engine::{CompiledRoute, LifecycleState, ProxyEngine, RouteExecutor};
 use crate::error::{GatewayErrorResponse, respond_short_circuit};
+use crate::tracing_ctx::{TRACEPARENT_HEADER, TRACESTATE_HEADER, TraceContext};
 
 /// 读取请求头供路由谓词匹配，并对 HTTP/2 缺失 `Host` 头时回退读取 `:authority` 伪头主机名。
 fn lookup_route_header<'a>(
@@ -95,6 +96,20 @@ impl ProxyEngine {
             } else {
                 ctx.set_client_ip_raw(raw_ip.to_string());
             }
+        }
+
+        // 3. 启用分布式链路追踪时，按 W3C Trace Context 规范提取或生成 traceparent 上下文
+        if self.tracing.is_enabled() {
+            let headers = &session.req_header().headers;
+            let traceparent = headers
+                .get(TRACEPARENT_HEADER)
+                .and_then(|v| v.to_str().ok());
+            let tracestate = headers.get(TRACESTATE_HEADER).and_then(|v| v.to_str().ok());
+            ctx.set_trace_ctx(TraceContext::extract_or_start(
+                traceparent,
+                tracestate,
+                self.tracing.sample_ratio(),
+            ));
         }
 
         // 认证凭据标记由实际执行认证的插件写入；响应缓存仍自行检查原始 Authorization/Cookie

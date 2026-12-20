@@ -68,6 +68,12 @@ pub fn validate_service_entity(name: &str, service: &ServiceConfig) -> ConfigVal
         )));
     }
 
+    if let Some(ref retry) = service.retry {
+        retry
+            .validate(&format!("服务 [{}]", name))
+            .map_err(validation_err)?;
+    }
+
     Ok(())
 }
 

@@ -5,6 +5,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
+use crate::retry::RetryConfig;
 use crate::timeout::TimeoutConfig;
 use crate::upstream::UpstreamProtocol;
 
@@ -317,6 +318,9 @@ pub struct ServiceConfig {
     /// 服务级超时与 TCP Keepalive 保活配置
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<TimeoutConfig>,
+    /// 服务级上游重试与弹性策略配置
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry: Option<RetryConfig>,
 }
 
 #[cfg(test)]

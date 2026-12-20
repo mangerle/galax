@@ -1706,6 +1706,8 @@ dependencies = [
  "pingora-http",
  "pingora-load-balancing",
  "prometheus",
+ "rand 0.10.4",
+ "reqwest 0.13.5",
  "serde",
  "serde_json",
  "tempfile",

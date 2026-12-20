@@ -158,6 +158,7 @@ fn build_static_route(
         strip_index: None,
         static_mount: Some(mount),
         timeout: None,
+        retry: None,
     }
 }
 

@@ -22,6 +22,7 @@ fn cfg_with_port(port: u16) -> GatewayConfig {
         timeout: TimeoutConfig::default(),
         log: LogConfig::default(),
         observability: ObservabilityConfig::default(),
+        tracing: galax_model::TracingConfig::default(),
         console: NodeRegistrationConfig::default(),
     }
 }
