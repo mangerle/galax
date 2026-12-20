@@ -43,10 +43,9 @@ impl ProxyEngine {
             .target_instance()
             .map(|inst| format!("{}:{}", inst.ip, inst.port));
         let span = GatewaySpan {
-            trace_id: trace.trace_id_hex(),
-            span_id: trace.span_id_hex(),
-            parent_span_id: trace.parent_span_id_hex(),
-            name: format!("{method} {path}"),
+            trace_id: trace.trace_id_bytes(),
+            span_id: trace.span_id_bytes(),
+            parent_span_id: trace.parent_span_id_bytes(),
             start_time_unix_nano: trace.start_time_unix_nano(),
             end_time_unix_nano: current_unix_nanos(),
             method: method.to_string(),
@@ -177,8 +176,10 @@ impl ProxyEngine {
         let grpc_status_state = ctx.plugin.extension::<GrpcStatusState>();
         let grpc_status = grpc_status_state.map(|state| state.status());
         let grpc_message = grpc_status_state.and_then(|state| state.message());
-        let trace_id = ctx.trace_ctx().map(|t| t.trace_id_hex());
-        let span_id = ctx.trace_ctx().map(|t| t.span_id_hex());
+        let trace_id_buf = ctx.trace_ctx().map(|t| t.trace_id_hex());
+        let span_id_buf = ctx.trace_ctx().map(|t| t.span_id_hex());
+        let trace_id = trace_id_buf.as_ref().map(|h| h.as_str()).unwrap_or("-");
+        let span_id = span_id_buf.as_ref().map(|h| h.as_str()).unwrap_or("-");
 
         match ctx.lifecycle() {
             RequestLifecycle::ShortCircuited(_) | RequestLifecycle::McpControl { .. } => {
@@ -187,8 +188,8 @@ impl ProxyEngine {
                 tracing::info!(
                     target: "access",
                     request_id = %req_id,
-                    trace_id = %trace_id.as_deref().unwrap_or("-"),
-                    span_id = %span_id.as_deref().unwrap_or("-"),
+                    trace_id = %trace_id,
+                    span_id = %span_id,
                     client_ip = %client_ip,
                     method = %method,
                     uri = %uri,
@@ -206,8 +207,8 @@ impl ProxyEngine {
                 tracing::warn!(
                     target: "access",
                     request_id = %req_id,
-                    trace_id = %trace_id.as_deref().unwrap_or("-"),
-                    span_id = %span_id.as_deref().unwrap_or("-"),
+                    trace_id = %trace_id,
+                    span_id = %span_id,
                     client_ip = %client_ip,
                     method = %method,
                     uri = %uri,
@@ -227,8 +228,8 @@ impl ProxyEngine {
                 tracing::info!(
                     target: "access",
                     request_id = %req_id,
-                    trace_id = %trace_id.as_deref().unwrap_or("-"),
-                    span_id = %span_id.as_deref().unwrap_or("-"),
+                    trace_id = %trace_id,
+                    span_id = %span_id,
                     client_ip = %client_ip,
                     method = %method,
                     uri = %uri,

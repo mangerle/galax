@@ -116,7 +116,8 @@ impl RouteExecutor {
     ) -> pingora::Result<()> {
         apply_dns_host_header(upstream_request, ctx);
         if let Some(trace) = ctx.trace_ctx() {
-            let _ = upstream_request.insert_header(TRACEPARENT_HEADER, trace.format_traceparent());
+            let traceparent = trace.format_traceparent();
+            let _ = upstream_request.insert_header(TRACEPARENT_HEADER, traceparent.as_str());
             if let Some(tracestate) = trace.tracestate() {
                 let _ = upstream_request.insert_header(TRACESTATE_HEADER, tracestate);
             }

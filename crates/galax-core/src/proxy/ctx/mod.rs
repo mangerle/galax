@@ -44,8 +44,6 @@ pub struct ColdCtx {
     pub retry_status_code: Option<u16>,
     /// 触发 gRPC 状态码重试的上游 `grpc-status` 码
     pub retry_grpc_status_code: Option<u8>,
-    /// W3C `traceparent` 分布式链路追踪上下文（仅在 `tracing.enabled=true` 时按需初始化）
-    pub trace_ctx: Option<TraceContext>,
     /// MCP 控制面/数据面请求状态
     pub mcp_ctx: Option<McpCtx>,
     /// 路由阶段同代际快照预匹配的 MCP 端点与快照句柄，避免进入控制面后二次加载/重匹配。
@@ -80,6 +78,8 @@ pub struct ProxyCtx {
     request_body_stage: RequestBodyStage,
     /// 本请求已解析的负载均衡器句柄（供重试、被动健康检查与日志阶段复用）
     resolved_lb: Option<Arc<ServiceLoadBalancer>>,
+    /// W3C `traceparent` 分布式链路追踪上下文（直接内联避免开启追踪时击穿 `ColdCtx` 零堆分配设计）
+    trace_ctx: Option<TraceContext>,
     /// 冷路径/MCP 按需扩展上下文
     cold: Option<Box<ColdCtx>>,
 }
@@ -103,6 +103,7 @@ impl ProxyCtx {
             lifecycle: RequestLifecycle::Routing,
             request_body_stage: RequestBodyStage::Pending,
             resolved_lb: None,
+            trace_ctx: None,
             cold: None,
         }
     }
@@ -462,14 +463,15 @@ impl ProxyCtx {
     }
 
     /// 写入当前请求的 W3C 分布式链路追踪上下文。
+    #[inline]
     pub(crate) fn set_trace_ctx(&mut self, trace_ctx: TraceContext) {
-        self.cold.get_or_insert_with(Default::default).trace_ctx = Some(trace_ctx);
+        self.trace_ctx = Some(trace_ctx);
     }
 
     /// 读取当前请求的 W3C 分布式链路追踪上下文。
     #[inline]
     pub(crate) fn trace_ctx(&self) -> Option<&TraceContext> {
-        self.cold.as_deref().and_then(|c| c.trace_ctx.as_ref())
+        self.trace_ctx.as_ref()
     }
 
     /// 按「路由级 > 服务级 > 默认兼容策略」解析当前请求的编译期重试策略（零分配）。

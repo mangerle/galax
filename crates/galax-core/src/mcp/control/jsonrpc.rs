@@ -3,6 +3,7 @@ use super::{
     respond_mcp_short_circuit,
 };
 use crate::ProxyCtx;
+use crate::tracing_ctx::HexArray;
 use galax_mcp::{DispatchOutcome, McpCallerView, MethodDispatcher, SessionRegistry};
 use pingora::Result;
 use pingora::proxy::Session;
@@ -13,7 +14,7 @@ use pingora::proxy::Session;
 /// 避免前置全服务表扫描与缺失自定义头时回退默认头。
 struct SessionMcpCallerView<'a> {
     headers: &'a http::HeaderMap,
-    trace_id: Option<String>,
+    trace_id: Option<HexArray<32>>,
 }
 
 impl McpCallerView for SessionMcpCallerView<'_> {
@@ -24,7 +25,7 @@ impl McpCallerView for SessionMcpCallerView<'_> {
 
     #[inline]
     fn trace_id(&self) -> Option<&str> {
-        self.trace_id.as_deref()
+        self.trace_id.as_ref().map(HexArray::as_str)
     }
 }
 
