@@ -186,7 +186,7 @@ impl PolicySlotTable {
         discovered: &HashSet<ServiceName>,
         lb_registry: &LoadBalancerRegistry,
         global_timeouts: &GlobalTimeouts,
-    ) -> Arc<[ServiceRuntimePolicy]> {
+    ) -> anyhow::Result<Arc<[ServiceRuntimePolicy]>> {
         self.ensure_service_slots(services, discovered);
         self.build_service_policies_readonly(services, lb_registry, global_timeouts)
     }
@@ -203,7 +203,7 @@ impl PolicySlotTable {
         lb_registry: &LoadBalancerRegistry,
         global_timeouts: &GlobalTimeouts,
         previous: &[ServiceRuntimePolicy],
-    ) -> Arc<[ServiceRuntimePolicy]> {
+    ) -> anyhow::Result<Arc<[ServiceRuntimePolicy]>> {
         self.ensure_service_slots(services, discovered);
         let names = &self.service_slots.names_by_slot;
         if previous.len() > names.len() {
@@ -228,7 +228,7 @@ impl PolicySlotTable {
             let retry_policy = cfg
                 .and_then(|c| c.retry.as_ref())
                 .map(CompiledRetryPolicy::from_config);
-            let upstream_tls = compile_service_upstream_tls(name, cfg);
+            let upstream_tls = compile_service_upstream_tls(name, cfg)?;
             policies.push(ServiceRuntimePolicy {
                 lb: CompiledLbBinding::new(policy, lb_registry.get_ready(name)),
                 timeout: timeout.cloned(),
@@ -237,7 +237,7 @@ impl PolicySlotTable {
                 upstream_tls,
             });
         }
-        policies.into()
+        Ok(policies.into())
     }
 
     /// 只读构建与当前已登记槽位对齐的 [`ServiceRuntimePolicy`] 切片（不新增槽位）。
@@ -246,7 +246,7 @@ impl PolicySlotTable {
         services: &BTreeMap<String, ServiceConfig>,
         lb_registry: &LoadBalancerRegistry,
         global_timeouts: &GlobalTimeouts,
-    ) -> Arc<[ServiceRuntimePolicy]> {
+    ) -> anyhow::Result<Arc<[ServiceRuntimePolicy]>> {
         let names = &self.service_slots.names_by_slot;
         let mut policies = Vec::with_capacity(names.len());
         for name in names {
@@ -256,13 +256,41 @@ impl PolicySlotTable {
             let retry_policy = cfg
                 .and_then(|c| c.retry.as_ref())
                 .map(CompiledRetryPolicy::from_config);
-            let upstream_tls = compile_service_upstream_tls(name, cfg);
+            let upstream_tls = compile_service_upstream_tls(name, cfg)?;
             policies.push(ServiceRuntimePolicy {
                 lb: CompiledLbBinding::new(policy, lb_registry.get_ready(name)),
                 timeout: timeout.cloned(),
                 peer_policies: ProtocolPeerPolicies::from_timeouts(None, timeout, global_timeouts),
                 retry_policy,
                 upstream_tls,
+            });
+        }
+        Ok(policies.into())
+    }
+
+    /// 仅按新的全局超时基线重算各服务三协议 Peer 策略并重新播种 LB 绑定。
+    ///
+    /// 直接复用上一代已编译的 `retry_policy` 与 `upstream_tls`，避免全局超时热更新重复读取磁盘证书文件。
+    pub(crate) fn rebuild_service_policies_with_timeouts(
+        &self,
+        previous: &[ServiceRuntimePolicy],
+        lb_registry: &LoadBalancerRegistry,
+        global_timeouts: &GlobalTimeouts,
+    ) -> Arc<[ServiceRuntimePolicy]> {
+        let names = &self.service_slots.names_by_slot;
+        let mut policies = Vec::with_capacity(previous.len());
+        for (slot, previous_policy) in previous.iter().enumerate() {
+            let name = names.get(slot).map(String::as_str).unwrap_or_default();
+            policies.push(ServiceRuntimePolicy {
+                lb: CompiledLbBinding::new(previous_policy.lb.policy, lb_registry.get_ready(name)),
+                timeout: previous_policy.timeout.clone(),
+                peer_policies: ProtocolPeerPolicies::from_timeouts(
+                    None,
+                    previous_policy.timeout.as_ref(),
+                    global_timeouts,
+                ),
+                retry_policy: previous_policy.retry_policy.clone(),
+                upstream_tls: previous_policy.upstream_tls.clone(),
             });
         }
         policies.into()
@@ -326,17 +354,57 @@ impl PolicySlotTable {
     }
 }
 
-/// 预编译服务级上游 TLS / mTLS 凭据；若加载失败则记录中文错误日志并安全降级为默认 TLS，避免阻断其他服务热更新。
+/// 预编译服务级上游 TLS / mTLS 凭据。
+///
+/// # 设计原理（Why）
+/// 上游 mTLS 属于安全边界配置：若证书文件缺失或 PEM 解析失败，必须向上抛出错误阻断
+/// 本次配置提交并保留上一代可用快照，严禁静默降级为无双向认证的普通 TLS。
 fn compile_service_upstream_tls(
     name: &str,
     cfg: Option<&ServiceConfig>,
-) -> Option<crate::engine::generation::CompiledUpstreamTls> {
-    let tls_cfg = cfg?.upstream_tls.as_ref()?;
-    match crate::engine::generation::CompiledUpstreamTls::from_config(name, tls_cfg) {
-        Ok(compiled) => Some(compiled),
-        Err(err) => {
-            log::error!("编译服务 [{name}] 上游 mTLS 配置失败，已降级为默认上游 TLS: {err:#}");
-            None
-        }
+) -> anyhow::Result<Option<crate::engine::generation::CompiledUpstreamTls>> {
+    let Some(tls_cfg) = cfg.and_then(|c| c.upstream_tls.as_ref()) else {
+        return Ok(None);
+    };
+    crate::engine::generation::CompiledUpstreamTls::from_config(name, tls_cfg).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use galax_model::UpstreamTlsConfig;
+
+    #[test]
+    fn invalid_upstream_mtls_cert_fails_policy_build_instead_of_silent_downgrade() {
+        let mut services = BTreeMap::new();
+        services.insert(
+            "secure-svc".to_string(),
+            ServiceConfig {
+                upstream_tls: Some(UpstreamTlsConfig {
+                    client_cert: Some("/nonexistent/galax-client.crt".to_string()),
+                    client_key: Some("/nonexistent/galax-client.key".to_string()),
+                    ca_cert: None,
+                    verify_cert: true,
+                    verify_hostname: true,
+                }),
+                ..Default::default()
+            },
+        );
+        let mut slots = PolicySlotTable::default();
+        let lb_registry = LoadBalancerRegistry::default();
+        let global_timeouts = GlobalTimeouts::from_config(&TimeoutConfig::default());
+        let err = slots
+            .ensure_and_build_service_policies(
+                &services,
+                &HashSet::new(),
+                &lb_registry,
+                &global_timeouts,
+            )
+            .err()
+            .expect("损坏或缺失的上游 mTLS 证书必须阻断策略构建，不得静默降级");
+        assert!(
+            err.to_string().contains("secure-svc"),
+            "错误信息必须附带服务名上下文: {err}"
+        );
     }
 }

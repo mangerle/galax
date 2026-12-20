@@ -87,12 +87,9 @@ pub(crate) fn try_build_state(
         prev_dynamic_routes: None,
         policy_slots: Some(&mut policy_slots),
     });
-    let service_policies = policy_slots.ensure_and_build_service_policies(
-        &base.services,
-        discovered,
-        lb_registry,
-        global_timeouts,
-    );
+    let service_policies = policy_slots
+        .ensure_and_build_service_policies(&base.services, discovered, lb_registry, global_timeouts)
+        .map_err(BuildError::generic)?;
     let route_timeout_policies =
         policy_slots.build_route_timeout_policies(&service_policies, global_timeouts);
     let default_peer_policies = DefaultPeerPolicies::from_global(global_timeouts);
@@ -253,12 +250,14 @@ pub(crate) fn try_rebuild_state_selective(
     let service_policies =
         if compact_slots || need_lb || prev.service_policies().len() < policy_slots.service_count()
         {
-            policy_slots.ensure_and_build_service_policies(
-                &base.services,
-                discovered,
-                lb_registry,
-                global_timeouts,
-            )
+            policy_slots
+                .ensure_and_build_service_policies(
+                    &base.services,
+                    discovered,
+                    lb_registry,
+                    global_timeouts,
+                )
+                .map_err(BuildError::generic)?
         } else {
             policy_slots.refresh_service_policy_bindings(prev.service_policies(), lb_registry)
         };
@@ -345,11 +344,10 @@ pub(crate) fn build_timeout_update_patch(
     current: &GatewayGeneration,
     new_global: GlobalTimeouts,
 ) -> GenerationPatch {
-    let control_meta = current.control_meta().clone();
     let lb_registry = current.runtime().lb_registry.as_ref();
     let policy_slots = current.policy_slots();
-    let service_policies = policy_slots.build_service_policies_readonly(
-        &control_meta.services,
+    let service_policies = policy_slots.rebuild_service_policies_with_timeouts(
+        current.service_policies(),
         lb_registry,
         &new_global,
     );

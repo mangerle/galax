@@ -307,7 +307,7 @@ async fn compile_discovered_route_snapshots(
             &prev.runtime().lb_registry,
             prev.global_timeouts(),
             prev.service_policies(),
-        );
+        )?;
         // 发现变更仅追加服务槽位，不改写显式路由超时规格及既有服务超时，
         // 直接复用上一代预合并路由超时策略切片，避免 O(路由超时数) 重建。
         let route_timeout_policies = prev.route_timeout_policies().clone();
