@@ -12,6 +12,6 @@ pub use galax_model::ServiceInstance;
 pub use metrics::DiscoveryMetrics;
 pub use sources::{
     CompositeDiscoveryClient, DnsDiscoveryClient, DnsDiscoveryParams, EurekaDiscoveryClient,
-    EurekaDiscoveryParams, NacosDiscoveryClient, NacosDiscoveryParams, StaticDiscoveryClient,
-    build_nacos_client_props,
+    EurekaDiscoveryParams, KubernetesDiscoveryClient, KubernetesDiscoveryParams,
+    NacosDiscoveryClient, NacosDiscoveryParams, StaticDiscoveryClient, build_nacos_client_props,
 };

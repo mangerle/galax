@@ -65,6 +65,37 @@ pub fn validate_discovery_source_entity(src: &DiscoveryConfig) -> ConfigValidati
                 id
             )));
         }
+        DiscoveryConfig::Kubernetes {
+            api_server,
+            namespace,
+            ca_cert_path,
+            ..
+        } => {
+            if let Some(server) = api_server
+                && server.trim().is_empty()
+            {
+                return Err(validation_err(format!(
+                    "发现源 [{}] 的 Kubernetes api_server 不能为空字符串",
+                    id
+                )));
+            }
+            if let Some(ns) = namespace
+                && ns.trim().is_empty()
+            {
+                return Err(validation_err(format!(
+                    "发现源 [{}] 的 Kubernetes namespace 不能为空字符串",
+                    id
+                )));
+            }
+            if let Some(ca) = ca_cert_path
+                && ca.trim().is_empty()
+            {
+                return Err(validation_err(format!(
+                    "发现源 [{}] 的 Kubernetes ca_cert_path 不能为空字符串",
+                    id
+                )));
+            }
+        }
         _ => {}
     }
     Ok(())

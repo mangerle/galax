@@ -9,6 +9,7 @@ use super::change::{ConfigChangeSource, PollPolicy, PollingSource};
 use super::contracts::{ConfigBackend, ConfigRuntime, ConfigStoreResult, StoreError};
 use super::etcd::{EtcdConfigParams, EtcdConfigStore};
 use super::file::FileConfigStore;
+use super::kubernetes::{KubernetesGatewayParams, KubernetesGatewayStore};
 use super::mysql::{self, MysqlConfigStore};
 use super::nacos::{NacosConfigParams, NacosConfigStore};
 
@@ -101,6 +102,38 @@ impl DynamicConfigSpec {
                 );
                 let backend = Arc::new(EtcdConfigStore::new(params).await?);
                 let source = Arc::new(backend.change_source());
+                (backend, source)
+            }
+            DynamicConfigSpec::Kubernetes {
+                namespace,
+                gateway_class_name,
+                gateway_name,
+                api_server,
+                bearer_token,
+                ca_cert_path,
+                insecure_skip_tls_verify,
+                auto_register_discovery,
+                poll,
+            } => {
+                log::info!(
+                    "正在初始化 Kubernetes Gateway API 动态配置 [namespace={:?}, class={}, gateway={:?}, auto_discovery={}, poll={:?}]",
+                    namespace,
+                    gateway_class_name,
+                    gateway_name,
+                    auto_register_discovery,
+                    poll
+                );
+                let backend = Arc::new(KubernetesGatewayStore::new(KubernetesGatewayParams {
+                    namespace: namespace.clone(),
+                    gateway_class_name: gateway_class_name.clone(),
+                    gateway_name: gateway_name.clone(),
+                    api_server: api_server.clone(),
+                    bearer_token: bearer_token.clone(),
+                    ca_cert_path: ca_cert_path.clone(),
+                    insecure_skip_tls_verify: *insecure_skip_tls_verify,
+                    auto_register_discovery: *auto_register_discovery,
+                })?);
+                let source = Arc::new(PollingSource::new(backend.clone(), PollPolicy::from(poll)));
                 (backend, source)
             }
         };

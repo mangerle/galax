@@ -178,17 +178,25 @@ fn validate_source(source: &DiscoveryConfig) -> ConfigStoreResult<()> {
         .map_err(|error| StoreError::Validation(error.message().to_string()))
 }
 
-/// 序列化为面向控制台/外部展示的 JSON，对所有含密码的发现源变体统一脱敏。
+/// 序列化为面向控制台/外部展示的 JSON，对所有含密码或 Token 的发现源变体统一脱敏。
 fn to_redacted_json(source: &DiscoveryConfig) -> serde_json::Value {
     let mut value = serde_json::to_value(source).unwrap_or(serde_json::json!(null));
-    let has_password = match source {
+    match source {
         DiscoveryConfig::Nacos { password, .. } | DiscoveryConfig::Eureka { password, .. } => {
-            password.is_some()
+            if password.is_some()
+                && let Some(object) = value.as_object_mut()
+            {
+                object.insert("password".to_string(), serde_json::json!(SECRET_MASK));
+            }
         }
-        DiscoveryConfig::Static { .. } | DiscoveryConfig::Dns { .. } => false,
-    };
-    if has_password && let Some(object) = value.as_object_mut() {
-        object.insert("password".to_string(), serde_json::json!(SECRET_MASK));
+        DiscoveryConfig::Kubernetes { bearer_token, .. } => {
+            if bearer_token.is_some()
+                && let Some(object) = value.as_object_mut()
+            {
+                object.insert("bearer_token".to_string(), serde_json::json!(SECRET_MASK));
+            }
+        }
+        DiscoveryConfig::Static { .. } | DiscoveryConfig::Dns { .. } => {}
     }
     value
 }
@@ -223,10 +231,28 @@ fn restore_redacted_secrets(new_source: &mut DiscoveryConfig, original: &Discove
                 *new_password = old_password.clone();
             }
         }
+        (
+            DiscoveryConfig::Kubernetes {
+                bearer_token: new_token,
+                ..
+            },
+            DiscoveryConfig::Kubernetes {
+                bearer_token: old_token,
+                ..
+            },
+        ) => {
+            if new_token
+                .as_ref()
+                .is_some_and(|token| token.expose_secret() == SECRET_MASK)
+            {
+                *new_token = old_token.clone();
+            }
+        }
         (DiscoveryConfig::Static { .. }, _)
         | (DiscoveryConfig::Dns { .. }, _)
         | (DiscoveryConfig::Nacos { .. }, _)
-        | (DiscoveryConfig::Eureka { .. }, _) => {}
+        | (DiscoveryConfig::Eureka { .. }, _)
+        | (DiscoveryConfig::Kubernetes { .. }, _) => {}
     }
 }
 

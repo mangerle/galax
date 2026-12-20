@@ -85,9 +85,49 @@ pub enum DynamicConfigSpec {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         password: Option<SecretString>,
     },
+    /// 基于 Kubernetes Gateway API (`gateway.networking.k8s.io/v1`) 的单二进制直连配置源。
+    ///
+    /// 直接从 K8s API Server 同步 `Gateway` 与 `HTTPRoute` 资源并编译为 Galax [`DynamicConfig`]，
+    /// 无需独立的 xDS Controller 或外部数据库；默认自动注入对应的 Kubernetes EndpointSlice 发现源。
+    Kubernetes {
+        /// 监听的命名空间；省略时监听全集群
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        namespace: Option<String>,
+        /// 目标 GatewayClass 名称，默认 "galax"
+        #[serde(default = "DynamicConfigSpec::default_k8s_gateway_class")]
+        gateway_class_name: String,
+        /// 可选精确过滤单个 Gateway 名称
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gateway_name: Option<String>,
+        /// K8s API Server 地址；省略时自动读取 In-Cluster 环境变量
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        api_server: Option<String>,
+        /// Bearer Token；省略时自动读取 ServiceAccount Token 文件
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bearer_token: Option<SecretString>,
+        /// CA 根证书路径；省略时自动尝试读取 ServiceAccount CA 证书
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ca_cert_path: Option<String>,
+        /// 是否跳过 TLS 证书校验（仅建议用于本地测试环境，默认 false）
+        #[serde(default)]
+        insecure_skip_tls_verify: bool,
+        /// 是否自动注册对应的 Kubernetes EndpointSlice 服务发现源（默认 true）
+        #[serde(default = "DynamicConfigSpec::default_true")]
+        auto_register_discovery: bool,
+        /// 轮询同步调度策略
+        #[serde(default)]
+        poll: PollPolicyConfig,
+    },
 }
 
 impl DynamicConfigSpec {
+    fn default_k8s_gateway_class() -> String {
+        "galax".to_string()
+    }
+
+    fn default_true() -> bool {
+        true
+    }
     /// 返回用于系统信息展示的动态配置源类型与不含凭据的定位信息。
     ///
     /// 将脱敏展示逻辑收敛在配置源规格定义旁，避免 `galax-common` 等基础层为了展示
@@ -107,6 +147,20 @@ impl DynamicConfigSpec {
             Self::Etcd { endpoints, key, .. } => (
                 "Etcd".to_string(),
                 format!("{} (key={})", endpoints.join(","), key),
+            ),
+            Self::Kubernetes {
+                namespace,
+                gateway_class_name,
+                gateway_name,
+                ..
+            } => (
+                "Kubernetes".to_string(),
+                format!(
+                    "namespace={}, class={}, gateway={}",
+                    namespace.as_deref().unwrap_or("*"),
+                    gateway_class_name,
+                    gateway_name.as_deref().unwrap_or("*")
+                ),
             ),
         }
     }
@@ -153,6 +207,28 @@ impl std::fmt::Debug for DynamicConfigSpec {
                 .field("key", key)
                 .field("username", username)
                 .field("password", &"******")
+                .finish(),
+            Self::Kubernetes {
+                namespace,
+                gateway_class_name,
+                gateway_name,
+                api_server,
+                bearer_token: _,
+                ca_cert_path,
+                insecure_skip_tls_verify,
+                auto_register_discovery,
+                poll,
+            } => f
+                .debug_struct("Kubernetes")
+                .field("namespace", namespace)
+                .field("gateway_class_name", gateway_class_name)
+                .field("gateway_name", gateway_name)
+                .field("api_server", api_server)
+                .field("bearer_token", &"******")
+                .field("ca_cert_path", ca_cert_path)
+                .field("insecure_skip_tls_verify", insecure_skip_tls_verify)
+                .field("auto_register_discovery", auto_register_discovery)
+                .field("poll", poll)
                 .finish(),
         }
     }

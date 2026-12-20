@@ -4,6 +4,7 @@ pub mod contracts;
 pub mod etcd;
 mod factory;
 pub mod file;
+pub mod kubernetes;
 mod metrics;
 pub mod mysql;
 pub mod nacos;
@@ -24,6 +25,7 @@ pub use contracts::{
 };
 pub use etcd::{EtcdChangeSource, EtcdConfigParams, EtcdConfigStore};
 pub use file::{FileChangeSource, FileConfigStore};
+pub use kubernetes::{KubernetesGatewayParams, KubernetesGatewayStore};
 pub use mysql::MysqlConfigStore;
 pub use nacos::{NacosChangeSource, NacosConfigParams, NacosConfigStore};
 pub use view_handle::ConfigViewHandle;

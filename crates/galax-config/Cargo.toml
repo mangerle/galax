@@ -28,6 +28,7 @@ etcd-client = { workspace = true }
 notify = { workspace = true }
 notify-debouncer-mini = { workspace = true }
 parking_lot = { workspace = true }
+reqwest = { workspace = true }
 fs2 = { workspace = true }
 prometheus = { workspace = true }
 url = { workspace = true }

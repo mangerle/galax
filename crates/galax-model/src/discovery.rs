@@ -201,6 +201,39 @@ pub enum DiscoveryConfig {
         /// 认证密码,可选
         password: Option<SecretString>,
     },
+    /// Kubernetes EndpointSlice 服务发现:直连 K8s API Server 拉取 `discovery.k8s.io/v1` EndpointSlice。
+    ///
+    /// 支持 In-Cluster 模式（自动读取 `KUBERNETES_SERVICE_HOST` 与 ServiceAccount Token/CA）
+    /// 与显式集群外配置，无需独立 Controller 或 xDS 协议即可实现单二进制云原生接入。
+    Kubernetes {
+        /// 源唯一标识,用于动态配置仓库 CRUD 与运行期增删定位
+        #[serde(default)]
+        id: String,
+        /// 是否启用该服务发现源(默认 true)
+        #[serde(default = "DiscoveryConfig::default_enabled")]
+        enabled: bool,
+        /// 监听的命名空间；省略时监听全集群 EndpointSlice
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        namespace: Option<String>,
+        /// 可选标签选择器，例如 "app=order"
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label_selector: Option<String>,
+        /// K8s API Server 地址（如 "https://10.96.0.1:443"）；省略时自动读取 In-Cluster 环境变量
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        api_server: Option<String>,
+        /// Bearer Token；省略时自动读取 ServiceAccount Token 文件
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bearer_token: Option<SecretString>,
+        /// 自定义 CA 根证书路径；省略时自动尝试读取 ServiceAccount CA 证书
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ca_cert_path: Option<String>,
+        /// 是否跳过 TLS 证书校验（仅建议用于本地自签测试环境，默认 false）
+        #[serde(default)]
+        insecure_skip_tls_verify: bool,
+        /// EndpointSlice 周期刷新间隔（秒），默认 5
+        #[serde(default = "DiscoveryConfig::default_k8s_refresh_interval")]
+        refresh_interval_secs: u64,
+    },
 }
 
 impl DiscoveryConfig {
@@ -219,6 +252,11 @@ impl DiscoveryConfig {
         5
     }
 
+    /// Kubernetes EndpointSlice 刷新间隔默认值(秒)
+    fn default_k8s_refresh_interval() -> u64 {
+        5
+    }
+
     /// 获取是否启用该服务发现源
     pub fn is_enabled(&self) -> bool {
         match self {
@@ -226,6 +264,7 @@ impl DiscoveryConfig {
             DiscoveryConfig::Nacos { enabled, .. } => *enabled,
             DiscoveryConfig::Dns { enabled, .. } => *enabled,
             DiscoveryConfig::Eureka { enabled, .. } => *enabled,
+            DiscoveryConfig::Kubernetes { enabled, .. } => *enabled,
         }
     }
 
@@ -236,6 +275,7 @@ impl DiscoveryConfig {
             DiscoveryConfig::Nacos { enabled, .. } => *enabled = is_enabled,
             DiscoveryConfig::Dns { enabled, .. } => *enabled = is_enabled,
             DiscoveryConfig::Eureka { enabled, .. } => *enabled = is_enabled,
+            DiscoveryConfig::Kubernetes { enabled, .. } => *enabled = is_enabled,
         }
     }
 
@@ -246,20 +286,22 @@ impl DiscoveryConfig {
             DiscoveryConfig::Nacos { id, .. } => id,
             DiscoveryConfig::Dns { id, .. } => id,
             DiscoveryConfig::Eureka { id, .. } => id,
+            DiscoveryConfig::Kubernetes { id, .. } => id,
         }
     }
 
-    /// 返回源类型名称("Static" / "Nacos" / "Dns" / "Eureka"),供控制台展示与日志。
+    /// 返回源类型名称("Static" / "Nacos" / "Dns" / "Eureka" / "Kubernetes"),供控制台展示与日志。
     pub fn type_name(&self) -> &'static str {
         match self {
             DiscoveryConfig::Static { .. } => "Static",
             DiscoveryConfig::Nacos { .. } => "Nacos",
             DiscoveryConfig::Dns { .. } => "Dns",
             DiscoveryConfig::Eureka { .. } => "Eureka",
+            DiscoveryConfig::Kubernetes { .. } => "Kubernetes",
         }
     }
 
-    /// 若 id 为空,按类型兜底生成(Static 用服务名、Nacos 用 server_addr、Dns 用 service_name、Eureka 用首个 service_url),
+    /// 若 id 为空,按类型兜底生成(Static 用服务名、Nacos 用 server_addr、Dns 用 service_name、Eureka 用首个 service_url、Kubernetes 用 namespace),
     /// 保证动态配置仓库持久化与运行期增删可定位。生产环境建议显式提供 id。
     pub fn ensure_id(&mut self) {
         match self {
@@ -293,6 +335,12 @@ impl DiscoveryConfig {
                         .map(|s| s.as_str())
                         .unwrap_or("localhost");
                     *id = format!("eureka-{}", first);
+                }
+            }
+            DiscoveryConfig::Kubernetes { id, namespace, .. } => {
+                if id.is_empty() {
+                    let ns = namespace.as_deref().unwrap_or("all");
+                    *id = format!("k8s-{ns}");
                 }
             }
         }

@@ -2,8 +2,8 @@
 
 use crate::client::DiscoveryClient;
 use crate::{
-    DiscoveryResult, DnsDiscoveryClient, EurekaDiscoveryClient, NacosDiscoveryClient,
-    StaticDiscoveryClient,
+    DiscoveryResult, DnsDiscoveryClient, EurekaDiscoveryClient, KubernetesDiscoveryClient,
+    NacosDiscoveryClient, StaticDiscoveryClient,
 };
 use galax_model::DiscoveryConfig;
 use std::sync::Arc;
@@ -111,6 +111,39 @@ pub async fn build_discovery_client_from_config(
                 password: password
                     .as_ref()
                     .map(|value| value.expose_secret().to_string()),
+            })
+            .await?;
+            Ok(Arc::new(client) as Arc<dyn DiscoveryClient>)
+        }
+        DiscoveryConfig::Kubernetes {
+            namespace,
+            label_selector,
+            api_server,
+            bearer_token,
+            ca_cert_path,
+            insecure_skip_tls_verify,
+            refresh_interval_secs,
+            ..
+        } => {
+            log::info!(
+                "构造 Kubernetes EndpointSlice 发现客户端(id={}, namespace={:?}, label_selector={:?}, api_server={:?}, refresh_interval={}s)",
+                client_id,
+                namespace,
+                label_selector,
+                api_server,
+                refresh_interval_secs
+            );
+            let client = KubernetesDiscoveryClient::new(crate::KubernetesDiscoveryParams {
+                id: client_id,
+                namespace: namespace.clone(),
+                label_selector: label_selector.clone(),
+                api_server: api_server.clone(),
+                bearer_token: bearer_token
+                    .as_ref()
+                    .map(|value| value.expose_secret().to_string()),
+                ca_cert_path: ca_cert_path.clone(),
+                insecure_skip_tls_verify: *insecure_skip_tls_verify,
+                refresh_interval_secs: *refresh_interval_secs,
             })
             .await?;
             Ok(Arc::new(client) as Arc<dyn DiscoveryClient>)

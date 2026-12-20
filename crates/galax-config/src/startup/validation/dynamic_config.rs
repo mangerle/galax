@@ -95,6 +95,57 @@ impl DynamicConfigSpec {
                     _ => anyhow::bail!("动态配置源 Etcd 的 username 与 password 必须成对配置"),
                 }
             }
+            DynamicConfigSpec::Kubernetes {
+                namespace,
+                gateway_class_name,
+                gateway_name,
+                api_server,
+                ca_cert_path,
+                poll,
+                ..
+            } => {
+                if gateway_class_name.trim().is_empty() {
+                    anyhow::bail!("动态配置源 Kubernetes 的 gateway_class_name 不能为空");
+                }
+                if let Some(ns) = namespace
+                    && ns.trim().is_empty()
+                {
+                    anyhow::bail!("动态配置源 Kubernetes 的 namespace 不能为空字符串");
+                }
+                if let Some(gw) = gateway_name
+                    && gw.trim().is_empty()
+                {
+                    anyhow::bail!("动态配置源 Kubernetes 的 gateway_name 不能为空字符串");
+                }
+                if let Some(server) = api_server {
+                    validate_http_endpoint(
+                        server,
+                        "动态配置源 Kubernetes 的 api_server",
+                        true,
+                        false,
+                    )?;
+                }
+                if let Some(ca) = ca_cert_path
+                    && ca.trim().is_empty()
+                {
+                    anyhow::bail!("动态配置源 Kubernetes 的 ca_cert_path 不能为空字符串");
+                }
+                if poll.interval_ms < 100 {
+                    anyhow::bail!("动态配置源 Kubernetes 的 poll.interval_ms 不能小于 100 毫秒");
+                }
+                if poll.interval_ms > 3_600_000 {
+                    anyhow::bail!(
+                        "动态配置源 Kubernetes 的 poll.interval_ms 不能超过 3600000 毫秒(1 小时)"
+                    );
+                }
+                if poll.jitter_ms > poll.interval_ms {
+                    anyhow::bail!(
+                        "动态配置源 Kubernetes 的 poll.jitter_ms({}) 不能大于 poll.interval_ms({})",
+                        poll.jitter_ms,
+                        poll.interval_ms
+                    );
+                }
+            }
         }
         Ok(())
     }
