@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use galax_lb::{InFlightGuard, LbNode, ServiceLoadBalancer};
 use galax_mcp::{EndpointMatch, McpGatewaySnapshot};
-use galax_model::ServiceInstance;
+use galax_model::{ServiceInstance, UpstreamTarget};
 use galax_plugin::{ClientIpDisplay, CompiledPluginPipeline, PluginState, RequestCoreView};
 use galax_router::{Route, RouteEntry};
 
@@ -540,6 +540,22 @@ impl ProxyCtx {
         self.matched_entry
             .as_ref()
             .map_or("unmatched", |entry| entry.route.id.as_ref())
+    }
+
+    /// 提取当前请求的目标服务名（零分配借用），供错误响应、Span 与访问日志共享。
+    #[inline]
+    pub(crate) fn target_service(&self) -> &str {
+        if let Some(state) = self.mcp_ctx() {
+            return state.upstream_service.as_deref().unwrap_or("mcp");
+        }
+        self.route()
+            .map(|r| match &r.target {
+                UpstreamTarget::LoadBalance { service_name, .. } => service_name.as_str(),
+                UpstreamTarget::Direct { host, .. } => host.as_str(),
+                UpstreamTarget::Mcp => "mcp",
+                UpstreamTarget::Static { site_id } => site_id.as_str(),
+            })
+            .unwrap_or("未知服务")
     }
 }
 
