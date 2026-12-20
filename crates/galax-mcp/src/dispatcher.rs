@@ -7,6 +7,7 @@
 
 use crate::McpCtx;
 use crate::TransportMode;
+use crate::governance::{EmptyCallerView, McpCallerView};
 use crate::jsonrpc::{JsonRpcError, JsonRpcRequest, JsonRpcResponse, RequestId, error_code};
 use crate::protocol::method;
 use crate::service::McpRegistry;
@@ -91,15 +92,25 @@ pub enum DispatchOutcome {
 pub struct MethodDispatcher;
 
 impl MethodDispatcher {
-    /// 对一个 JSON-RPC 请求进行分发。
-    ///
-    /// `registry` 为当前生效的 MCP 服务注册表;`mcp_ctx` 已由调用方填入
-    /// `service_name`(从请求路径解析)。分发过程会按需向 `mcp_ctx` 写入
-    /// 数据面转发所需的方法/URI/body 与上游服务名。
+    /// 对一个 JSON-RPC 请求进行分发（使用空调用方视图，适用于无 HTTP 头上下文场景）。
     pub fn dispatch(
         registry: &McpRegistry,
         mcp_ctx: &mut McpCtx,
         request: &JsonRpcRequest,
+    ) -> DispatchOutcome {
+        Self::dispatch_with_caller(registry, mcp_ctx, request, &EmptyCallerView)
+    }
+
+    /// 对一个 JSON-RPC 请求进行分发，并在 `tools/call` 命中目标服务后按需通过 `caller` 视图读取治理头。
+    ///
+    /// `registry` 为当前生效的 MCP 服务注册表；`mcp_ctx` 已由调用方填入
+    /// `service_name`（从请求路径解析）。分发过程会按需向 `mcp_ctx` 写入
+    /// 数据面转发所需的方法/URI/body 与上游服务名。
+    pub fn dispatch_with_caller<V: McpCallerView + ?Sized>(
+        registry: &McpRegistry,
+        mcp_ctx: &mut McpCtx,
+        request: &JsonRpcRequest,
+        caller: &V,
     ) -> DispatchOutcome {
         // JSON-RPC 2.0 信封校验:jsonrpc 字段必须是 "2.0",其他任何值
         // ("1.0"、空串等)都构成 Invalid Request(-32600)。若不校验,
@@ -141,7 +152,7 @@ impl MethodDispatcher {
                     .and_then(|v| v.as_str());
                 handle_tools_list(registry, mcp_ctx.service_name.as_deref(), request, cursor)
             }
-            method::TOOLS_CALL => handle_tools_call(registry, mcp_ctx, request),
+            method::TOOLS_CALL => handle_tools_call(registry, mcp_ctx, request, caller),
             method::COMPLETION_COMPLETE => DispatchOutcome::Response(JsonRpcResponse::new(
                 id,
                 json!({ "completion": { "values": [], "total": 0 } }),
@@ -295,10 +306,11 @@ fn collect_paged_tools(
 }
 
 /// 处理 tools/call:解析工具名与参数,查表后转换 HTTP 请求信息写入 mcp_ctx。
-fn handle_tools_call(
+fn handle_tools_call<V: McpCallerView + ?Sized>(
     registry: &McpRegistry,
     mcp_ctx: &mut McpCtx,
     request: &JsonRpcRequest,
+    caller: &V,
 ) -> DispatchOutcome {
     let params = match request.params.as_ref() {
         Some(Value::Object(map)) => map,
@@ -356,10 +368,9 @@ fn handle_tools_call(
     };
 
     // 工具级 RBAC 权限校验、有界令牌桶限流与 W3C Trace 审计
-    if let Err(denied) =
-        service
-            .governor()
-            .evaluate_call(&service.id, &tool.tool_name, &mcp_ctx.caller)
+    if let Err(denied) = service
+        .governor()
+        .evaluate_call(&service.id, &tool.tool_name, caller)
     {
         return match denied {
             crate::governance::ToolGovernanceDenied::Forbidden(msg) => {

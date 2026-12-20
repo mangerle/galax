@@ -24,7 +24,9 @@ pub use budget::{McpMemoryBudget, McpMemoryReservation};
 pub use dispatcher::{DispatchOutcome, MethodDispatcher, ToolsListPayload};
 pub use galax_model::mcp::{McpUpstreamTarget, parse_mcp_upstream};
 pub use gateway::{McpGatewaySnapshot, McpUpstreamConfig};
-pub use governance::{McpCallerContext, McpToolGovernor, ToolGovernanceDenied, parse_comma_roles};
+pub use governance::{
+    EmptyCallerView, McpCallerContext, McpCallerView, McpToolGovernor, ToolGovernanceDenied,
+};
 pub use jsonrpc::{
     JsonRpcError, JsonRpcRequest, JsonRpcResponse, JsonRpcResponseRef, LATEST_PROTOCOL_VERSION,
     RequestId,
@@ -101,8 +103,6 @@ pub struct McpCtx {
     /// 是否 JSON-RPC 通知(请求无 id):转发照常发生,但不得向客户端回发响应
     /// (2025-03-26 规范:通知不得有响应)。
     pub is_notification: bool,
-    /// 调用方治理上下文（角色、调用方标识与关联 W3C `trace_id`）。
-    pub caller: McpCallerContext,
 }
 
 impl Default for McpCtx {
@@ -127,7 +127,6 @@ impl Default for McpCtx {
             request_reservation: McpMemoryReservation::default(),
             transport_mode: TransportMode::Streamable,
             is_notification: false,
-            caller: McpCallerContext::default(),
         }
     }
 }

@@ -3,12 +3,30 @@ use super::{
     respond_mcp_short_circuit,
 };
 use crate::ProxyCtx;
-use galax_mcp::{
-    DispatchOutcome, McpCallerContext, McpRegistry, MethodDispatcher, SessionRegistry,
-    parse_comma_roles,
-};
+use galax_mcp::{DispatchOutcome, McpCallerView, MethodDispatcher, SessionRegistry};
 use pingora::Result;
 use pingora::proxy::Session;
+
+/// 基于 Pingora 请求头的零拷贝 MCP 调用方只读视图。
+///
+/// 仅在 `tools/call` 命中目标服务后按该服务声明的 `role_header` / `caller_header` 按需查询，
+/// 避免前置全服务表扫描与缺失自定义头时回退默认头。
+struct SessionMcpCallerView<'a> {
+    headers: &'a http::HeaderMap,
+    trace_id: Option<String>,
+}
+
+impl McpCallerView for SessionMcpCallerView<'_> {
+    #[inline]
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).and_then(|v| v.to_str().ok())
+    }
+
+    #[inline]
+    fn trace_id(&self) -> Option<&str> {
+        self.trace_id.as_deref()
+    }
+}
 
 /// Streamable POST 与 SSE POST 公共分发上下文参数对象。
 pub(super) struct McpPostDispatch<'a> {
@@ -101,14 +119,17 @@ impl McpControlPlane {
         } else {
             galax_mcp::TransportMode::Streamable
         };
-        state.caller = Self::extract_mcp_caller_context(
-            session,
-            ctx,
-            mcp_registry,
-            state.service_name.as_deref(),
-        );
+        let caller_view = SessionMcpCallerView {
+            headers: &session.req_header().headers,
+            trace_id: ctx.trace_ctx().map(|t| t.trace_id_hex()),
+        };
 
-        let outcome = MethodDispatcher::dispatch(mcp_registry, &mut state, &request);
+        let outcome = MethodDispatcher::dispatch_with_caller(
+            mcp_registry,
+            &mut state,
+            &request,
+            &caller_view,
+        );
         // service/method 标签经白名单降基数,详见 metric_service_label/metric_method_label
         let svc_label = metric_service_label(
             mcp_registry,
@@ -144,61 +165,6 @@ impl McpControlPlane {
             DispatchOutcome::Forward => {
                 Self::forward_with_body_guard(session, ctx, state, sse_target).await
             }
-        }
-    }
-
-    /// 从 HTTP 请求头与 W3C Trace 上下文提取 MCP 调用方治理信息。
-    fn extract_mcp_caller_context(
-        session: &Session,
-        ctx: &ProxyCtx,
-        registry: &McpRegistry,
-        service_name: Option<&str>,
-    ) -> McpCallerContext {
-        let headers = &session.req_header().headers;
-        let role_header = service_name
-            .and_then(|name| registry.get(name))
-            .map(|svc| svc.governor().role_header())
-            .unwrap_or("X-Mcp-Role");
-        let caller_header = service_name
-            .and_then(|name| registry.get(name))
-            .map(|svc| svc.governor().caller_header())
-            .unwrap_or("X-Mcp-Caller");
-
-        let roles = headers
-            .get(role_header)
-            .and_then(|v| v.to_str().ok())
-            .map(parse_comma_roles)
-            .unwrap_or_default();
-        let caller_id = headers
-            .get(caller_header)
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let trace_id = ctx.trace_ctx().map(|t| t.trace_id_hex());
-
-        // 聚合入口下不同服务可能配置不同的自定义头，按需收集非默认头值
-        let mut custom_headers = Vec::new();
-        if service_name.is_none() {
-            for svc in registry.services_map().values() {
-                for custom_name in [svc.governor().role_header(), svc.governor().caller_header()] {
-                    if !custom_name.eq_ignore_ascii_case("X-Mcp-Role")
-                        && !custom_name.eq_ignore_ascii_case("X-Mcp-Caller")
-                        && !custom_headers
-                            .iter()
-                            .any(|(k, _): &(String, String)| k.eq_ignore_ascii_case(custom_name))
-                        && let Some(val) = headers.get(custom_name).and_then(|v| v.to_str().ok())
-                    {
-                        custom_headers.push((custom_name.to_ascii_lowercase(), val.to_string()));
-                    }
-                }
-            }
-        }
-
-        McpCallerContext {
-            roles,
-            caller_id,
-            trace_id,
-            custom_headers,
         }
     }
 

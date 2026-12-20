@@ -16,62 +16,75 @@ use galax_model::{McpToolGovernanceConfig, McpToolRateLimitRule, McpToolRbacRule
 /// 单个 MCP 服务限流桶最大条目数，防高基数伪造调用方 Key 触发 OOM。
 const MAX_TOOL_BUCKETS: usize = 4096;
 
-/// 调用方治理上下文（由 `galax-core` 在请求入口从 HTTP 请求头与 W3C Trace 上下文提取）。
+/// MCP 工具治理按需读取请求头与链路追踪 ID 的只读视图。
+///
+/// # 设计原理（Why）
+/// 在聚合入口分发 `tools/call` 之前尚未确定目标服务及其声明的 `role_header` / `caller_header`。
+/// 通过只读视图将请求头读取推迟到目标服务定位之后：
+/// - 严格仅读取目标服务声明的自定义头，彻底消除缺失自定义头时回退默认头导致的 RBAC 绕过；
+/// - `initialize` / `ping` / `tools/list` 等非 `tools/call` 方法完全跳过头解析与全服务遍历；
+/// - 角色解析直接流式比对借用切片，热路径零 `Vec<String>` 分配。
+pub trait McpCallerView {
+    /// 按头名（大小写不敏感）读取原始请求头值。
+    fn header(&self, name: &str) -> Option<&str>;
+
+    /// 返回当前请求关联的 W3C `trace_id`（若启用链路追踪）。
+    fn trace_id(&self) -> Option<&str> {
+        None
+    }
+}
+
+/// 空调用方视图（无任何请求头与追踪 ID），供默认分发路径与单元测试复用。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EmptyCallerView;
+
+impl McpCallerView for EmptyCallerView {
+    #[inline]
+    fn header(&self, _name: &str) -> Option<&str> {
+        None
+    }
+}
+
+/// 基于内存键值表构造的调用方上下文（实现 [`McpCallerView`]），便于单元测试与离线校验。
 #[derive(Debug, Clone, Default)]
 pub struct McpCallerContext {
-    /// 调用方携带的角色列表（已拆分、去空白）。
-    pub roles: Vec<String>,
-    /// 调用方唯一标识（用于按调用方独立限流与中文审计日志）。
-    pub caller_id: Option<String>,
-    /// 关联的 W3C `trace_id`（32 位十六进制字符串，用于串联多跳工具调用链）。
-    pub trace_id: Option<String>,
-    /// 当服务配置了自定义 `role_header` / `caller_header` 时的原始头值查找表（小写头名 -> 头值）。
-    pub custom_headers: Vec<(String, String)>,
+    /// 请求头键值表（按头名大小写不敏感精确匹配，绝不跨头回退）。
+    headers: Vec<(String, String)>,
+    /// 关联的 W3C `trace_id`（32 位十六进制字符串）。
+    trace_id: Option<String>,
 }
 
 impl McpCallerContext {
-    /// 按服务配置的 `role_header` 提取生效角色集合（小写归一化）。
-    pub(crate) fn effective_roles(&self, role_header: &str) -> Vec<String> {
-        let lower_header = role_header.trim().to_ascii_lowercase();
-        if let Some((_, raw)) = self
-            .custom_headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(&lower_header))
-        {
-            return parse_comma_roles(raw);
-        }
-        self.roles
-            .iter()
-            .map(|r| r.trim().to_ascii_lowercase())
-            .filter(|r| !r.is_empty())
-            .collect()
+    /// 创建空调用方上下文。
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// 按服务配置的 `caller_header` 提取调用方标识。
-    pub(crate) fn effective_caller<'a>(&'a self, caller_header: &str) -> &'a str {
-        let lower_header = caller_header.trim().to_ascii_lowercase();
-        if let Some((_, raw)) = self
-            .custom_headers
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(&lower_header))
-            && !raw.trim().is_empty()
-        {
-            return raw.trim();
-        }
-        self.caller_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("anonymous")
+    /// 附加一条请求头（链式构造）。
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+
+    /// 设置关联的 W3C `trace_id`（链式构造）。
+    pub fn with_trace_id(mut self, trace_id: impl Into<String>) -> Self {
+        self.trace_id = Some(trace_id.into());
+        self
     }
 }
 
-/// 将逗号分隔的角色头值拆分为小写角色列表。
-pub fn parse_comma_roles(raw: &str) -> Vec<String> {
-    raw.split(',')
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty())
-        .collect()
+impl McpCallerView for McpCallerContext {
+    fn header(&self, name: &str) -> Option<&str> {
+        let target = name.trim();
+        self.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(target))
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn trace_id(&self) -> Option<&str> {
+        self.trace_id.as_deref()
+    }
 }
 
 /// 工具级治理拒绝原因。
@@ -114,7 +127,7 @@ impl CompiledToolPattern {
 #[derive(Debug, Clone)]
 struct CompiledRbacRule {
     pattern: CompiledToolPattern,
-    allowed_roles: HashSet<String>,
+    allowed_roles: Vec<Box<str>>,
 }
 
 #[derive(Debug, Clone)]
@@ -166,8 +179,8 @@ impl McpToolGovernor {
             .collect();
 
         Self {
-            role_header: cfg.role_header.clone(),
-            caller_header: cfg.caller_header.clone(),
+            role_header: cfg.role_header.trim().to_string(),
+            caller_header: cfg.caller_header.trim().to_string(),
             rbac_rules,
             rate_limit_rules,
             buckets: DashMap::new(),
@@ -186,23 +199,38 @@ impl McpToolGovernor {
     }
 
     /// 对单次 `tools/call` 执行 RBAC 权限校验、工具级令牌桶限流与结构化中文审计。
-    pub fn evaluate_call(
+    ///
+    /// # Errors
+    /// 当调用方缺少所需角色时返回 [`ToolGovernanceDenied::Forbidden`]，
+    /// 触发令牌桶限流时返回 [`ToolGovernanceDenied::RateLimited`]。
+    pub fn evaluate_call<V: McpCallerView + ?Sized>(
         &self,
         service_id: &str,
         tool_name: &str,
-        caller: &McpCallerContext,
+        caller: &V,
     ) -> Result<(), ToolGovernanceDenied> {
-        let caller_id = caller.effective_caller(&self.caller_header);
-        let trace_id = caller.trace_id.as_deref().unwrap_or("-");
+        let caller_id = caller
+            .header(&self.caller_header)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("anonymous");
+        let trace_id = caller.trace_id().unwrap_or("-");
 
-        // 1. RBAC 权限校验（命中首条匹配规则即生效；若未配置或未命中则默认放行）
+        // 1. RBAC 权限校验（严格按本服务配置的 role_header 读取，命中首条匹配规则即生效）
         if !self.rbac_rules.is_empty() {
-            let caller_roles = caller.effective_roles(&self.role_header);
+            let raw_roles = caller.header(&self.role_header);
             for rule in &self.rbac_rules {
                 if rule.pattern.matches(tool_name) {
-                    let allowed = caller_roles
-                        .iter()
-                        .any(|role| rule.allowed_roles.contains(role));
+                    let allowed = raw_roles.is_some_and(|raw| {
+                        raw.split(',')
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .any(|role| {
+                                rule.allowed_roles
+                                    .iter()
+                                    .any(|allowed| allowed.eq_ignore_ascii_case(role))
+                            })
+                    });
                     if !allowed {
                         let reason = format!(
                             "调用方 [{}] 无权调用 MCP 工具 [{}/{}]，缺少所需角色",
@@ -254,7 +282,7 @@ impl McpToolGovernor {
         }
 
         if self.audit_enabled {
-            log::info!(
+            log::debug!(
                 "MCP 工具调用审计[放行]: service={}, tool={}, caller={}, trace_id={}",
                 service_id,
                 tool_name,
@@ -296,11 +324,13 @@ impl McpToolGovernor {
 }
 
 fn compile_rbac_rule(rule: &McpToolRbacRule) -> CompiledRbacRule {
+    let mut seen = HashSet::new();
     let allowed_roles = rule
         .allowed_roles
         .iter()
         .map(|r| r.trim().to_ascii_lowercase())
-        .filter(|r| !r.is_empty())
+        .filter(|r| !r.is_empty() && seen.insert(r.clone()))
+        .map(String::into_boxed_str)
         .collect();
     CompiledRbacRule {
         pattern: CompiledToolPattern::compile(&rule.tool_pattern),
@@ -338,25 +368,52 @@ mod tests {
         };
         let gov = McpToolGovernor::from_config(&cfg);
 
-        let reader = McpCallerContext {
-            roles: vec!["Reader".to_string()],
-            caller_id: Some("alice".to_string()),
-            trace_id: Some("0123456789abcdef0123456789abcdef".to_string()),
-            custom_headers: Vec::new(),
-        };
+        let reader = McpCallerContext::new()
+            .with_header("X-Mcp-Role", "Reader")
+            .with_header("X-Mcp-Caller", "alice")
+            .with_trace_id("0123456789abcdef0123456789abcdef");
         assert!(gov.evaluate_call("orders", "get_order", &reader).is_ok());
         assert!(matches!(
             gov.evaluate_call("orders", "delete_order", &reader),
             Err(ToolGovernanceDenied::Forbidden(_))
         ));
 
-        let admin = McpCallerContext {
-            roles: vec!["admin".to_string()],
-            caller_id: Some("bob".to_string()),
-            trace_id: None,
-            custom_headers: Vec::new(),
-        };
+        let admin = McpCallerContext::new()
+            .with_header("X-Mcp-Role", "admin")
+            .with_header("X-Mcp-Caller", "bob");
         assert!(gov.evaluate_call("orders", "delete_order", &admin).is_ok());
+    }
+
+    #[test]
+    fn custom_role_header_does_not_fallback_to_default_header() {
+        let cfg = McpToolGovernanceConfig {
+            role_header: "X-Internal-Role".to_string(),
+            caller_header: "X-Internal-Caller".to_string(),
+            rbac: vec![McpToolRbacRule {
+                tool_pattern: "*".to_string(),
+                allowed_roles: vec!["admin".to_string()],
+            }],
+            ..Default::default()
+        };
+        let gov = McpToolGovernor::from_config(&cfg);
+
+        // 仅携带默认 X-Mcp-Role 而缺失自定义 X-Internal-Role 时必须拒绝，防止聚合入口 RBAC 绕过
+        let spoofed = McpCallerContext::new()
+            .with_header("X-Mcp-Role", "admin")
+            .with_header("X-Mcp-Caller", "attacker");
+        assert!(matches!(
+            gov.evaluate_call("orders", "delete_order", &spoofed),
+            Err(ToolGovernanceDenied::Forbidden(_))
+        ));
+
+        // 正确携带自定义头时放行
+        let trusted = McpCallerContext::new()
+            .with_header("x-internal-role", "reader, ADMIN")
+            .with_header("x-internal-caller", "svc-a");
+        assert!(
+            gov.evaluate_call("orders", "delete_order", &trusted)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -371,14 +428,8 @@ mod tests {
             ..Default::default()
         };
         let gov = McpToolGovernor::from_config(&cfg);
-        let alice = McpCallerContext {
-            caller_id: Some("alice".to_string()),
-            ..Default::default()
-        };
-        let bob = McpCallerContext {
-            caller_id: Some("bob".to_string()),
-            ..Default::default()
-        };
+        let alice = McpCallerContext::new().with_header("X-Mcp-Caller", "alice");
+        let bob = McpCallerContext::new().with_header("X-Mcp-Caller", "bob");
 
         assert!(gov.evaluate_call("pay", "pay_create", &alice).is_ok());
         assert!(gov.evaluate_call("pay", "pay_create", &alice).is_ok());
