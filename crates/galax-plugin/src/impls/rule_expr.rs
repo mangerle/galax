@@ -109,7 +109,7 @@ impl ExprContext for SessionExprCtx<'_> {
     }
 }
 
-enum CompiledRequestAction {
+enum RuntimeRequestAction {
     Deny {
         status: u16,
         body: Bytes,
@@ -120,69 +120,38 @@ enum CompiledRequestAction {
     },
 }
 
-struct CompiledRequestRule {
+struct RuntimeRequestRule {
     when: BoolExpr,
-    action: CompiledRequestAction,
-}
-
-struct CompiledResponseRule {
-    when: BoolExpr,
-    name: HeaderName,
-    value: HeaderValue,
+    action: RuntimeRequestAction,
 }
 
 /// 基于预编译 CEL 风格安全表达式的轻量可编程插件（覆盖请求拦截/改写与响应头改写）。
 pub struct RuleExprPlugin {
-    request_rules: Vec<CompiledRequestRule>,
+    request_rules: Vec<RuntimeRequestRule>,
     response_rules: Vec<CompiledResponseRule>,
     phases: PluginPhases,
 }
 
 impl RuleExprPlugin {
     fn from_config(config: &RuleExprConfig) -> anyhow::Result<Self> {
-        validate_rule_expr_config(config)?;
-        let mut request_rules = Vec::new();
-        let mut response_rules = Vec::new();
-
-        for item in &config.rules {
-            let when = compile_bool_expr(&item.when)
-                .map_err(|err| anyhow::anyhow!("编译规则表达式失败: {err}"))?;
-            match &item.action {
-                RuleExprAction::Deny { status, message } => {
-                    request_rules.push(CompiledRequestRule {
-                        when,
-                        action: CompiledRequestAction::Deny {
-                            status: *status,
-                            body: Bytes::from(message.clone()),
-                        },
-                    });
-                }
-                RuleExprAction::SetHeader { name, value } => {
-                    request_rules.push(CompiledRequestRule {
-                        when,
-                        action: CompiledRequestAction::SetHeader {
-                            name: galax_plugin_schema::parse_header_name(
-                                name,
-                                "RuleExpr SetHeader 键",
-                            )?,
-                            value: HeaderValue::from_str(value)
-                                .map_err(|err| anyhow::anyhow!("非法 Header 值: {err}"))?,
-                        },
-                    });
-                }
-                RuleExprAction::SetResponseHeader { name, value } => {
-                    response_rules.push(CompiledResponseRule {
-                        when,
-                        name: galax_plugin_schema::parse_header_name(
-                            name,
-                            "RuleExpr SetResponseHeader 键",
-                        )?,
-                        value: HeaderValue::from_str(value)
-                            .map_err(|err| anyhow::anyhow!("非法响应 Header 值: {err}"))?,
-                    });
-                }
-            }
-        }
+        let compiled = compile_rule_expr_config(config)?;
+        let request_rules: Vec<RuntimeRequestRule> = compiled
+            .request_rules
+            .into_iter()
+            .map(|rule| RuntimeRequestRule {
+                when: rule.when,
+                action: match rule.action {
+                    CompiledRequestAction::Deny { status, message } => RuntimeRequestAction::Deny {
+                        status,
+                        body: Bytes::from(message),
+                    },
+                    CompiledRequestAction::SetHeader { name, value } => {
+                        RuntimeRequestAction::SetHeader { name, value }
+                    }
+                },
+            })
+            .collect();
+        let response_rules = compiled.response_rules;
 
         let phases = match (request_rules.is_empty(), response_rules.is_empty()) {
             (false, false) => PluginPhases::REQUEST_FILTER | PluginPhases::RESPONSE_FILTER,
@@ -213,34 +182,28 @@ impl GatewayPlugin for RuleExprPlugin {
         session: &'a mut Session,
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
-        HookOutput::Ready({
-            let mut pending_headers: Vec<(HeaderName, HeaderValue)> = Vec::new();
-            {
-                let expr_ctx = SessionExprCtx::for_request(session, ctx);
-                for rule in &self.request_rules {
-                    if !eval_bool(&rule.when, &expr_ctx) {
-                        continue;
-                    }
-                    match &rule.action {
-                        CompiledRequestAction::Deny { status, body } => {
-                            return HookOutput::Ready(Ok(PluginAction::ShortCircuit {
-                                status: *status,
-                                body: body.clone(),
-                                headers: None,
-                                reason: Some(Cow::Borrowed("命中 RuleExpr 拦截规则")),
-                            }));
-                        }
-                        CompiledRequestAction::SetHeader { name, value } => {
-                            pending_headers.push((name.clone(), value.clone()));
-                        }
-                    }
+        for rule in &self.request_rules {
+            let matched = eval_bool(&rule.when, &SessionExprCtx::for_request(session, ctx));
+            if !matched {
+                continue;
+            }
+            match &rule.action {
+                RuntimeRequestAction::Deny { status, body } => {
+                    return HookOutput::Ready(Ok(PluginAction::ShortCircuit {
+                        status: *status,
+                        body: body.clone(),
+                        headers: None,
+                        reason: Some(Cow::Borrowed("命中 RuleExpr 拦截规则")),
+                    }));
+                }
+                RuntimeRequestAction::SetHeader { name, value } => {
+                    let _ = session
+                        .req_header_mut()
+                        .insert_header(name.clone(), value.clone());
                 }
             }
-            for (name, value) in pending_headers {
-                let _ = session.req_header_mut().insert_header(name, value);
-            }
-            Ok(PluginAction::Continue)
-        })
+        }
+        HookOutput::Ready(Ok(PluginAction::Continue))
     }
 
     fn response_filter(
@@ -249,17 +212,14 @@ impl GatewayPlugin for RuleExprPlugin {
         upstream_response: &mut ResponseHeader,
         ctx: &mut PluginCtx,
     ) -> crate::PluginResult<()> {
-        let mut pending_headers: Vec<(HeaderName, HeaderValue)> = Vec::new();
-        {
-            let expr_ctx = SessionExprCtx::for_response(session, ctx, upstream_response);
-            for rule in &self.response_rules {
-                if eval_bool(&rule.when, &expr_ctx) {
-                    pending_headers.push((rule.name.clone(), rule.value.clone()));
-                }
+        for rule in &self.response_rules {
+            let matched = eval_bool(
+                &rule.when,
+                &SessionExprCtx::for_response(session, ctx, upstream_response),
+            );
+            if matched {
+                let _ = upstream_response.insert_header(rule.name.clone(), rule.value.clone());
             }
-        }
-        for (name, value) in pending_headers {
-            let _ = upstream_response.insert_header(name, value);
         }
         Ok(())
     }
@@ -376,6 +336,60 @@ mod tests {
         assert!(
             compile_bool_expr(r#"request.unknown == "x""#).is_err(),
             "未知字段必须被拒绝"
+        );
+    }
+
+    #[tokio::test]
+    async fn rule_expr_rejects_response_fields_in_request_action_and_applies_headers_sequentially()
+    {
+        let bad_cfg = RuleExprConfig {
+            rules: vec![RuleExprItem {
+                when: r#"response.status == "500""#.to_string(),
+                action: RuleExprAction::Deny {
+                    status: 403,
+                    message: "非法阶段引用".to_string(),
+                },
+            }],
+        };
+        assert!(
+            RuleExprPlugin::create_with_config(bad_cfg).is_err(),
+            "请求阶段动作不得引用 response.* 字段"
+        );
+
+        let chained_cfg = RuleExprConfig {
+            rules: vec![
+                RuleExprItem {
+                    when: r#"request.path == "/vip""#.to_string(),
+                    action: RuleExprAction::SetHeader {
+                        name: "X-Tier".to_string(),
+                        value: "gold".to_string(),
+                    },
+                },
+                RuleExprItem {
+                    when: r#"request.header["X-Tier"] == "gold""#.to_string(),
+                    action: RuleExprAction::SetHeader {
+                        name: "X-Chained".to_string(),
+                        value: "ok".to_string(),
+                    },
+                },
+            ],
+        };
+        let plugin = RuleExprPlugin::create_with_config(chained_cfg).expect("链式规则编译应成功");
+        let mut s = mock_session(b"GET /vip HTTP/1.1\r\nHost: api.local\r\n\r\n").await;
+        let mut state = crate::context::PluginState::default();
+        let mut ctx = PluginCtx::new(crate::context::RequestCoreView::default(), &mut state);
+        let act = plugin
+            .request_filter(&mut s, &mut ctx)
+            .resolve()
+            .await
+            .expect("求值不应报错");
+        assert!(matches!(act, PluginAction::Continue));
+        assert_eq!(
+            s.req_header()
+                .headers
+                .get("x-chained")
+                .and_then(|v| v.to_str().ok()),
+            Some("ok")
         );
     }
 }

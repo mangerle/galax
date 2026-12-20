@@ -139,8 +139,11 @@ impl KeySpec {
                 Ok(CompiledKeySpec::Header { name: header_name })
             }
             KeySpec::Expr { expr } => {
-                let compiled = galax_model::compile_value_expr(expr)
-                    .map_err(|err| anyhow::anyhow!("限流 key.expr 表达式非法: {err}"))?;
+                let compiled = galax_model::compile_value_expr_for_phase(
+                    expr,
+                    galax_model::ExprPhase::Request,
+                )
+                .map_err(|err| anyhow::anyhow!("限流 key.expr 表达式非法: {err}"))?;
                 Ok(CompiledKeySpec::Expr { expr: compiled })
             }
         }

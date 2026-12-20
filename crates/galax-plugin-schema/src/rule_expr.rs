@@ -3,12 +3,13 @@
 //! 表达式解析与 AST 统一复用 [`galax_model::expr`]，与路由 `Predicates.expr`、
 //! `RateLimit` 动态 Key 提取共享同一套安全 CEL 风格语义。
 
-use http::header::HeaderValue;
+use http::header::{HeaderName, HeaderValue};
 use serde::Deserialize;
 
 pub use galax_model::{
-    BoolExpr, ExprContext, MAX_EXPR_DEPTH, MAX_EXPR_LEN, ValueExpr, compile_bool_expr,
-    compile_value_expr, eval_bool, eval_value,
+    BoolExpr, ExprContext, ExprPhase, MAX_EXPR_DEPTH, MAX_EXPR_LEN, ValueExpr, compile_bool_expr,
+    compile_bool_expr_for_phase, compile_value_expr, compile_value_expr_for_phase, eval_bool,
+    eval_value,
 };
 
 use crate::{PluginMeta, parse_header_name, parse_plugin_config};
@@ -65,35 +66,114 @@ fn default_deny_message() -> String {
     "请求被 RuleExpr 规则拦截".to_string()
 }
 
-/// 校验 RuleExpr 插件配置合法性（含全部表达式语法与动作参数校验）。
+/// 预编译后的请求阶段规则动作。
+#[derive(Debug, Clone)]
+pub enum CompiledRequestAction {
+    Deny {
+        status: u16,
+        message: String,
+    },
+    SetHeader {
+        name: HeaderName,
+        value: HeaderValue,
+    },
+}
+
+/// 预编译后的请求阶段规则条目。
+#[derive(Debug, Clone)]
+pub struct CompiledRequestRule {
+    pub when: BoolExpr,
+    pub action: CompiledRequestAction,
+}
+
+/// 预编译后的响应头阶段规则条目。
+#[derive(Debug, Clone)]
+pub struct CompiledResponseRule {
+    pub when: BoolExpr,
+    pub name: HeaderName,
+    pub value: HeaderValue,
+}
+
+/// 一次性完成校验与预编译的 RuleExpr 规则集。
+///
+/// # 设计原理（Why）
+/// 将 schema 校验与插件实例编译统一为单次解析输出，避免加载期先校验编译一遍再丢弃、
+/// 构造插件时又重新解析一遍；同时按动作类型绑定 [`ExprPhase`]，在编译期阻断请求阶段
+/// 动作误引用 `response.*` 字段。
+#[derive(Debug, Clone)]
+pub struct CompiledRuleExprConfig {
+    pub request_rules: Vec<CompiledRequestRule>,
+    pub response_rules: Vec<CompiledResponseRule>,
+}
+
+/// 校验并单次编译 RuleExpr 插件配置（按动作阶段执行编译期字段约束）。
 ///
 /// # Errors
-/// 规则列表为空、任意表达式语法非法、拒绝状态码越界或请求/响应头名/值非法时返回中文错误。
-pub fn validate_rule_expr_config(config: &RuleExprConfig) -> anyhow::Result<()> {
+/// 规则列表为空、任意表达式语法非法、引用当前阶段不可用字段、拒绝状态码越界或头名/值非法时返回中文错误。
+pub fn compile_rule_expr_config(config: &RuleExprConfig) -> anyhow::Result<CompiledRuleExprConfig> {
     if config.rules.is_empty() {
         anyhow::bail!("RuleExpr rules 不能为空");
     }
+    let mut request_rules = Vec::new();
+    let mut response_rules = Vec::new();
+
     for (idx, rule) in config.rules.iter().enumerate() {
-        compile_bool_expr(&rule.when)
+        let phase = match &rule.action {
+            RuleExprAction::Deny { .. } | RuleExprAction::SetHeader { .. } => ExprPhase::Request,
+            RuleExprAction::SetResponseHeader { .. } => ExprPhase::Response,
+        };
+        let when = compile_bool_expr_for_phase(&rule.when, phase)
             .map_err(|err| anyhow::anyhow!("第 {} 条规则表达式非法: {err}", idx + 1))?;
         match &rule.action {
-            RuleExprAction::Deny { status, .. } => {
+            RuleExprAction::Deny { status, message } => {
                 if !(400..=599).contains(status) {
                     anyhow::bail!(
                         "第 {} 条规则 Deny status 须在 400..=599 范围内，当前: {status}",
                         idx + 1
                     );
                 }
+                request_rules.push(CompiledRequestRule {
+                    when,
+                    action: CompiledRequestAction::Deny {
+                        status: *status,
+                        message: message.clone(),
+                    },
+                });
             }
-            RuleExprAction::SetHeader { name, value }
-            | RuleExprAction::SetResponseHeader { name, value } => {
-                parse_header_name(name, "RuleExpr Header 键")?;
-                HeaderValue::from_str(value)
-                    .map_err(|err| anyhow::anyhow!("RuleExpr Header 值非法 [{value}]: {err}"))?;
+            RuleExprAction::SetHeader { name, value } => {
+                request_rules.push(CompiledRequestRule {
+                    when,
+                    action: CompiledRequestAction::SetHeader {
+                        name: parse_header_name(name, "RuleExpr SetHeader 键")?,
+                        value: HeaderValue::from_str(value).map_err(|err| {
+                            anyhow::anyhow!("RuleExpr Header 值非法 [{value}]: {err}")
+                        })?,
+                    },
+                });
+            }
+            RuleExprAction::SetResponseHeader { name, value } => {
+                response_rules.push(CompiledResponseRule {
+                    when,
+                    name: parse_header_name(name, "RuleExpr SetResponseHeader 键")?,
+                    value: HeaderValue::from_str(value).map_err(|err| {
+                        anyhow::anyhow!("RuleExpr 响应 Header 值非法 [{value}]: {err}")
+                    })?,
+                });
             }
         }
     }
-    Ok(())
+    Ok(CompiledRuleExprConfig {
+        request_rules,
+        response_rules,
+    })
+}
+
+/// 校验 RuleExpr 插件配置合法性（委托 [`compile_rule_expr_config`] 执行单源校验）。
+///
+/// # Errors
+/// 规则列表为空、任意表达式语法非法、拒绝状态码越界或请求/响应头名/值非法时返回中文错误。
+pub fn validate_rule_expr_config(config: &RuleExprConfig) -> anyhow::Result<()> {
+    compile_rule_expr_config(config).map(|_| ())
 }
 
 /// 从 JSON 参数解析并校验 RuleExpr 插件配置。

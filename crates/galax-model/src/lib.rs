@@ -48,8 +48,9 @@ pub use config::{
 };
 pub use discovery::{DiscoveryConfig, IpVersion, ServiceInstance};
 pub use expr::{
-    BoolExpr, ExprContext, ExprSpec, MAX_EXPR_DEPTH, MAX_EXPR_LEN, ValueExpr, compile_bool_expr,
-    compile_value_expr, eval_bool, eval_value,
+    BoolExpr, ExprContext, ExprPhase, ExprSpec, MAX_EXPR_DEPTH, MAX_EXPR_LEN, ValueExpr,
+    compile_bool_expr, compile_bool_expr_for_phase, compile_value_expr,
+    compile_value_expr_for_phase, eval_bool, eval_value,
 };
 pub use mcp::{
     DEFAULT_PATH_PREFIX, McpUpstreamTarget, RESERVED_SERVICE_NAMES, SseEndpointMode,

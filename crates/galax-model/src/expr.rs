@@ -19,6 +19,33 @@ pub const MAX_EXPR_DEPTH: usize = 32;
 /// `concat(...)` 最大参数个数上限。
 const MAX_CONCAT_ARGS: usize = 16;
 
+/// 规则表达式求值所处的生命周期阶段，用于在编译期静态拒绝当前阶段不可用的字段。
+///
+/// # 设计原理（Why）
+/// 不同执行阶段可见的请求/响应元数据不同（例如路由匹配阶段尚未解析 `client_ip` 且不存在 `response`）。
+/// 将阶段约束前移至编译期，可防止非法字段在运行期由默认实现静默返回空串导致 `!=` 恒真等隐蔽逻辑故障。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExprPhase {
+    /// 路由匹配阶段（支持 `request.method` / `path` / `host` / `header` / `query`）。
+    RouteMatch,
+    /// 请求过滤与限流阶段（支持全部 `request.*`，不支持 `response.*`）。
+    Request,
+    /// 响应过滤阶段（支持全部 `request.*` 与 `response.*`）。
+    Response,
+}
+
+impl ExprPhase {
+    #[inline]
+    fn allows_client_ip(self) -> bool {
+        !matches!(self, Self::RouteMatch)
+    }
+
+    #[inline]
+    fn allows_response(self) -> bool {
+        matches!(self, Self::Response)
+    }
+}
+
 /// 表达式求值所需的请求/响应只读视图（由路由层与插件层各自零拷贝实现）。
 pub trait ExprContext {
     fn method(&self) -> &str {
@@ -91,9 +118,9 @@ impl PartialEq for ExprSpec {
 impl Eq for ExprSpec {}
 
 impl ExprSpec {
-    /// 编译规则表达式字符串；语法非法或超出安全限制时返回中文错误。
+    /// 编译路由匹配阶段规则表达式字符串；语法非法、引用路由阶段不可用字段或超出安全限制时返回中文错误。
     pub fn new(source: &str) -> Result<Self, String> {
-        let compiled = compile_bool_expr(source)?;
+        let compiled = compile_bool_expr_for_phase(source, ExprPhase::RouteMatch)?;
         Ok(Self {
             source: source.to_string(),
             compiled,
@@ -166,16 +193,25 @@ pub fn eval_bool(expr: &BoolExpr, ctx: &dyn ExprContext) -> bool {
     }
 }
 
-/// 将规则表达式文本编译为不可变布尔 AST。
+/// 将规则表达式文本编译为不可变布尔 AST（允许全阶段字段，等价于 [`ExprPhase::Response`]）。
 ///
 /// # Errors
 /// 表达式为空、超长、嵌套过深或存在语法/未知变量错误时返回中文错误。
 pub fn compile_bool_expr(input: &str) -> Result<BoolExpr, String> {
+    compile_bool_expr_for_phase(input, ExprPhase::Response)
+}
+
+/// 按指定生命周期阶段将规则表达式文本编译为不可变布尔 AST。
+///
+/// # Errors
+/// 表达式为空、超长、嵌套过深、存在语法错误或引用了当前 `phase` 不可用字段时返回中文错误。
+pub fn compile_bool_expr_for_phase(input: &str, phase: ExprPhase) -> Result<BoolExpr, String> {
     let tokens = tokenize_checked(input)?;
     let mut parser = Parser {
         tokens: &tokens,
         pos: 0,
         depth: 0,
+        phase,
     };
     let expr = parser.parse_or()?;
     if parser.pos < parser.tokens.len() {
@@ -187,7 +223,7 @@ pub fn compile_bool_expr(input: &str) -> Result<BoolExpr, String> {
     Ok(expr)
 }
 
-/// 将值提取表达式文本编译为不可变值 AST（用于动态限流 Key 提取等场景）。
+/// 将值提取表达式文本编译为不可变值 AST（允许全阶段字段，等价于 [`ExprPhase::Response`]）。
 ///
 /// 支持 `request.header["X-Tenant"]`、`request.query["uid"]`、`request.client_ip`、
 /// `concat(request.header["X-Tenant"], ":", request.path)` 等写法。
@@ -195,11 +231,20 @@ pub fn compile_bool_expr(input: &str) -> Result<BoolExpr, String> {
 /// # Errors
 /// 表达式为空、超长、嵌套过深或存在语法/未知变量错误时返回中文错误。
 pub fn compile_value_expr(input: &str) -> Result<ValueExpr, String> {
+    compile_value_expr_for_phase(input, ExprPhase::Response)
+}
+
+/// 按指定生命周期阶段将值提取表达式文本编译为不可变值 AST。
+///
+/// # Errors
+/// 表达式为空、超长、嵌套过深、存在语法错误或引用了当前 `phase` 不可用字段时返回中文错误。
+pub fn compile_value_expr_for_phase(input: &str, phase: ExprPhase) -> Result<ValueExpr, String> {
     let tokens = tokenize_checked(input)?;
     let mut parser = Parser {
         tokens: &tokens,
         pos: 0,
         depth: 0,
+        phase,
     };
     let expr = parser.parse_value()?;
     if parser.pos < parser.tokens.len() {
@@ -305,10 +350,19 @@ fn tokenize(input: &str) -> Result<Vec<Token>, String> {
                 let mut s = String::new();
                 let mut closed = false;
                 while i < bytes.len() {
-                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    if bytes[i] == b'\\' {
                         i += 1;
-                        s.push(bytes[i] as char);
-                        i += 1;
+                        let escaped = input[i..]
+                            .chars()
+                            .next()
+                            .ok_or_else(|| "规则表达式字符串字面量转义截断".to_string())?;
+                        match escaped {
+                            'n' => s.push('\n'),
+                            'r' => s.push('\r'),
+                            't' => s.push('\t'),
+                            other => s.push(other),
+                        }
+                        i += escaped.len_utf8();
                     } else if bytes[i] == quote {
                         i += 1;
                         closed = true;
@@ -347,6 +401,7 @@ struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
     depth: usize,
+    phase: ExprPhase,
 }
 
 impl<'a> Parser<'a> {
@@ -492,7 +547,12 @@ impl<'a> Parser<'a> {
             "method" => Ok(ValueExpr::Method),
             "path" => Ok(ValueExpr::Path),
             "host" => Ok(ValueExpr::Host),
-            "client_ip" => Ok(ValueExpr::ClientIp),
+            "client_ip" => {
+                if !self.phase.allows_client_ip() {
+                    return Err("当前路由匹配阶段不支持访问 request.client_ip 字段".to_string());
+                }
+                Ok(ValueExpr::ClientIp)
+            }
             "header" => {
                 self.expect(&Token::LBracket)?;
                 let Some(Token::Str(key)) = self.next().cloned() else {
@@ -516,6 +576,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_response_field(&mut self) -> Result<ValueExpr, String> {
+        if !self.phase.allows_response() {
+            return Err("当前请求/路由阶段不支持访问 response.* 字段".to_string());
+        }
         self.expect(&Token::Dot)?;
         let Some(Token::Ident(field)) = self.next().cloned() else {
             return Err("response. 后缺少合法字段名".to_string());
@@ -572,5 +635,41 @@ mod tests {
             compile_bool_expr(r#"response.status == "503" && starts_with(request.path, "/v1/")"#)
                 .expect("编译响应状态表达式应成功");
         assert!(eval_bool(&resp_expr, &MockCtx));
+    }
+
+    #[test]
+    fn escaped_multibyte_utf8_in_string_literal_does_not_panic() {
+        let expr = compile_bool_expr(r#"request.header["X-Note"] == "测试\中文字""#)
+            .expect("含多字节 UTF-8 转义字符的表达式必须安全解析");
+        assert!(matches!(
+            expr,
+            BoolExpr::Eq(_, ValueExpr::Literal(ref lit)) if lit == "测试中文字"
+        ));
+    }
+
+    #[test]
+    fn phase_validation_rejects_unavailable_fields_at_compile_time() {
+        assert!(
+            ExprSpec::new(r#"response.status != "200""#).is_err(),
+            "路由匹配阶段必须拒绝 response.*"
+        );
+        assert!(
+            ExprSpec::new(r#"request.client_ip == "10.0.0.1""#).is_err(),
+            "路由匹配阶段必须拒绝 request.client_ip"
+        );
+        assert!(
+            compile_bool_expr_for_phase(r#"response.header["X-Foo"] == "bar""#, ExprPhase::Request)
+                .is_err(),
+            "请求阶段必须拒绝 response.*"
+        );
+        assert!(
+            compile_value_expr_for_phase(r#"response.status"#, ExprPhase::Request).is_err(),
+            "请求阶段值表达式必须拒绝 response.*"
+        );
+        assert!(
+            compile_bool_expr_for_phase(r#"request.client_ip == "10.0.0.1""#, ExprPhase::Request)
+                .is_ok(),
+            "请求阶段允许访问 request.client_ip"
+        );
     }
 }
