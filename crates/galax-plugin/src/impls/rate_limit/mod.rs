@@ -137,6 +137,11 @@ enum RateLimitMode {
         name: HeaderName,
         entries: BoundedLimiterCache<String>,
     },
+    /// 按预编译 CEL 风格值表达式动态提取限流 Key 分桶。
+    KeyedExpr {
+        expr: galax_model::ValueExpr,
+        entries: BoundedLimiterCache<String>,
+    },
 }
 
 struct RateLimitRuntimeConfig {
@@ -230,6 +235,20 @@ impl GatewayPlugin for RateLimitPlugin {
                         entries.get_or_init_header_key(key, || rt.template.new_instance());
                     (name.as_str(), limiter.try_acquire())
                 }
+                RateLimitMode::KeyedExpr { expr, entries } => {
+                    let expr_ctx =
+                        crate::impls::rule_expr::SessionExprCtx::for_request(session, ctx);
+                    let evaluated = galax_model::eval_value(expr, &expr_ctx);
+                    let trimmed = evaluated.trim();
+                    let key = if trimmed.is_empty() {
+                        "__missing__"
+                    } else {
+                        trimmed
+                    };
+                    let limiter = entries
+                        .get_or_init_header_key(Cow::Borrowed(key), || rt.template.new_instance());
+                    ("expr", limiter.try_acquire())
+                }
             };
 
             match decision {
@@ -298,6 +317,10 @@ impl GatewayPluginWithConfig for RateLimitPlugin {
                 },
                 CompiledKeySpec::Header { name } => RateLimitMode::KeyedHeader {
                     name,
+                    entries: Self::build_bounded_cache(),
+                },
+                CompiledKeySpec::Expr { expr } => RateLimitMode::KeyedExpr {
+                    expr,
                     entries: Self::build_bounded_cache(),
                 },
             },

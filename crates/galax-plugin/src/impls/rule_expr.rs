@@ -1,12 +1,13 @@
-//! RuleExpr 规则表达式插件数据面实现。
+//! RuleExpr 规则表达式插件数据面实现（支持请求阶段拦截/改写 + 响应头阶段改写）。
 //!
-//! 在配置加载期完成全部表达式 AST 与 HTTP 头名/头值预编译，请求热路径执行零分配微秒级求值。
+//! 在配置加载期完成全部表达式 AST 与 HTTP 头名/头值预编译，请求与响应热路径执行微秒级求值。
 
 use std::borrow::Cow;
 use std::sync::Arc;
 
 use bytes::Bytes;
 use http::header::{HeaderName, HeaderValue};
+use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
 
 use crate::context::{PluginCtx, RequestInfo};
@@ -16,7 +17,99 @@ use crate::traits::{
 
 pub use galax_plugin_schema::rule_expr::*;
 
-enum CompiledAction {
+/// 基于 Pingora `Session`、可选 `ResponseHeader` 与 `PluginCtx` 的零拷贝 [`ExprContext`] 视图，
+/// 供 `RuleExprPlugin` 与 `RateLimitPlugin` 共享复用。
+pub(crate) struct SessionExprCtx<'a> {
+    session: &'a Session,
+    ctx: &'a PluginCtx<'a>,
+    response: Option<&'a ResponseHeader>,
+}
+
+impl<'a> SessionExprCtx<'a> {
+    pub(crate) fn for_request(session: &'a Session, ctx: &'a PluginCtx<'a>) -> Self {
+        Self {
+            session,
+            ctx,
+            response: None,
+        }
+    }
+
+    pub(crate) fn for_response(
+        session: &'a Session,
+        ctx: &'a PluginCtx<'a>,
+        response: &'a ResponseHeader,
+    ) -> Self {
+        Self {
+            session,
+            ctx,
+            response: Some(response),
+        }
+    }
+}
+
+impl ExprContext for SessionExprCtx<'_> {
+    fn method(&self) -> &str {
+        self.session.req_header().method.as_str()
+    }
+
+    fn path(&self) -> &str {
+        self.session.req_header().uri.path()
+    }
+
+    fn host(&self) -> Cow<'_, str> {
+        self.session
+            .req_header()
+            .headers
+            .get(http::header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(Cow::Borrowed)
+            .unwrap_or(Cow::Borrowed(""))
+    }
+
+    fn client_ip(&self) -> Cow<'_, str> {
+        self.ctx.client_ip_str()
+    }
+
+    fn header(&self, lower_name: &str) -> Cow<'_, str> {
+        self.session
+            .req_header()
+            .headers
+            .get(lower_name)
+            .and_then(|v| v.to_str().ok())
+            .map(Cow::Borrowed)
+            .unwrap_or(Cow::Borrowed(""))
+    }
+
+    fn query(&self, name: &str) -> Cow<'_, str> {
+        if let Some(query) = self.session.req_header().uri.query() {
+            for pair in query.split('&') {
+                if let Some((k, v)) = pair.split_once('=')
+                    && galax_model::url_util::percent_decode(k) == name
+                {
+                    return Cow::Owned(galax_model::url_util::percent_decode(v));
+                }
+            }
+        }
+        Cow::Borrowed("")
+    }
+
+    fn response_status(&self) -> Cow<'_, str> {
+        match self.response {
+            Some(resp) => Cow::Owned(resp.status.as_u16().to_string()),
+            None => Cow::Borrowed(""),
+        }
+    }
+
+    fn response_header(&self, lower_name: &str) -> Cow<'_, str> {
+        self.response
+            .and_then(|resp| resp.headers.get(lower_name))
+            .and_then(|v| v.to_str().ok())
+            .map(Cow::Borrowed)
+            .unwrap_or(Cow::Borrowed(""))
+    }
+}
+
+enum CompiledRequestAction {
     Deny {
         status: u16,
         body: Bytes,
@@ -27,89 +120,82 @@ enum CompiledAction {
     },
 }
 
-struct CompiledRule {
+struct CompiledRequestRule {
     when: BoolExpr,
-    action: CompiledAction,
+    action: CompiledRequestAction,
 }
 
-/// 基于预编译 CEL 风格安全表达式的轻量可编程插件。
+struct CompiledResponseRule {
+    when: BoolExpr,
+    name: HeaderName,
+    value: HeaderValue,
+}
+
+/// 基于预编译 CEL 风格安全表达式的轻量可编程插件（覆盖请求拦截/改写与响应头改写）。
 pub struct RuleExprPlugin {
-    rules: Vec<CompiledRule>,
+    request_rules: Vec<CompiledRequestRule>,
+    response_rules: Vec<CompiledResponseRule>,
+    phases: PluginPhases,
 }
 
 impl RuleExprPlugin {
     fn from_config(config: &RuleExprConfig) -> anyhow::Result<Self> {
         validate_rule_expr_config(config)?;
-        let mut rules = Vec::with_capacity(config.rules.len());
-        for item in &config.rules {
-            let when = compile_bool_expr(&item.when)?;
-            let action = match &item.action {
-                RuleExprAction::Deny { status, message } => CompiledAction::Deny {
-                    status: *status,
-                    body: Bytes::from(message.clone()),
-                },
-                RuleExprAction::SetHeader { name, value } => CompiledAction::SetHeader {
-                    name: galax_plugin_schema::parse_header_name(name, "RuleExpr SetHeader 键")?,
-                    value: HeaderValue::from_str(value)
-                        .map_err(|err| anyhow::anyhow!("非法 Header 值: {err}"))?,
-                },
-            };
-            rules.push(CompiledRule { when, action });
-        }
-        Ok(Self { rules })
-    }
-}
+        let mut request_rules = Vec::new();
+        let mut response_rules = Vec::new();
 
-fn eval_value<'a>(expr: &'a ValueExpr, session: &'a Session, ctx: &'a PluginCtx) -> Cow<'a, str> {
-    let req = session.req_header();
-    match expr {
-        ValueExpr::Literal(s) => Cow::Borrowed(s.as_str()),
-        ValueExpr::Method => Cow::Borrowed(req.method.as_str()),
-        ValueExpr::Path => Cow::Borrowed(req.uri.path()),
-        ValueExpr::Host => req
-            .headers
-            .get(http::header::HOST)
-            .and_then(|v| v.to_str().ok())
-            .map(Cow::Borrowed)
-            .unwrap_or(Cow::Borrowed("")),
-        ValueExpr::ClientIp => ctx.client_ip_str(),
-        ValueExpr::Header(lower_key) => req
-            .headers
-            .get(lower_key.as_str())
-            .and_then(|v| v.to_str().ok())
-            .map(Cow::Borrowed)
-            .unwrap_or(Cow::Borrowed("")),
-        ValueExpr::Query(key) => {
-            if let Some(query) = req.uri.query() {
-                for pair in query.split('&') {
-                    if let Some((k, v)) = pair.split_once('=')
-                        && galax_model::url_util::percent_decode(k) == *key
-                    {
-                        return Cow::Owned(galax_model::url_util::percent_decode(v));
-                    }
+        for item in &config.rules {
+            let when = compile_bool_expr(&item.when)
+                .map_err(|err| anyhow::anyhow!("编译规则表达式失败: {err}"))?;
+            match &item.action {
+                RuleExprAction::Deny { status, message } => {
+                    request_rules.push(CompiledRequestRule {
+                        when,
+                        action: CompiledRequestAction::Deny {
+                            status: *status,
+                            body: Bytes::from(message.clone()),
+                        },
+                    });
+                }
+                RuleExprAction::SetHeader { name, value } => {
+                    request_rules.push(CompiledRequestRule {
+                        when,
+                        action: CompiledRequestAction::SetHeader {
+                            name: galax_plugin_schema::parse_header_name(
+                                name,
+                                "RuleExpr SetHeader 键",
+                            )?,
+                            value: HeaderValue::from_str(value)
+                                .map_err(|err| anyhow::anyhow!("非法 Header 值: {err}"))?,
+                        },
+                    });
+                }
+                RuleExprAction::SetResponseHeader { name, value } => {
+                    response_rules.push(CompiledResponseRule {
+                        when,
+                        name: galax_plugin_schema::parse_header_name(
+                            name,
+                            "RuleExpr SetResponseHeader 键",
+                        )?,
+                        value: HeaderValue::from_str(value)
+                            .map_err(|err| anyhow::anyhow!("非法响应 Header 值: {err}"))?,
+                    });
                 }
             }
-            Cow::Borrowed("")
         }
-    }
-}
 
-fn eval_bool(expr: &BoolExpr, session: &Session, ctx: &PluginCtx) -> bool {
-    match expr {
-        BoolExpr::Or(a, b) => eval_bool(a, session, ctx) || eval_bool(b, session, ctx),
-        BoolExpr::And(a, b) => eval_bool(a, session, ctx) && eval_bool(b, session, ctx),
-        BoolExpr::Not(inner) => !eval_bool(inner, session, ctx),
-        BoolExpr::Eq(a, b) => eval_value(a, session, ctx) == eval_value(b, session, ctx),
-        BoolExpr::Ne(a, b) => eval_value(a, session, ctx) != eval_value(b, session, ctx),
-        BoolExpr::StartsWith(a, b) => {
-            eval_value(a, session, ctx).starts_with(eval_value(b, session, ctx).as_ref())
-        }
-        BoolExpr::EndsWith(a, b) => {
-            eval_value(a, session, ctx).ends_with(eval_value(b, session, ctx).as_ref())
-        }
-        BoolExpr::Contains(a, b) => {
-            eval_value(a, session, ctx).contains(eval_value(b, session, ctx).as_ref())
-        }
+        let phases = match (request_rules.is_empty(), response_rules.is_empty()) {
+            (false, false) => PluginPhases::REQUEST_FILTER | PluginPhases::RESPONSE_FILTER,
+            (false, true) => PluginPhases::REQUEST_FILTER,
+            (true, false) => PluginPhases::RESPONSE_FILTER,
+            (true, true) => PluginPhases::REQUEST_FILTER,
+        };
+
+        Ok(Self {
+            request_rules,
+            response_rules,
+            phases,
+        })
     }
 }
 
@@ -119,7 +205,7 @@ impl GatewayPlugin for RuleExprPlugin {
     }
 
     fn phases(&self) -> PluginPhases {
-        PluginPhases::REQUEST_FILTER
+        self.phases
     }
 
     fn request_filter<'a>(
@@ -129,21 +215,24 @@ impl GatewayPlugin for RuleExprPlugin {
     ) -> HookOutput<'a, PluginAction> {
         HookOutput::Ready({
             let mut pending_headers: Vec<(HeaderName, HeaderValue)> = Vec::new();
-            for rule in &self.rules {
-                if !eval_bool(&rule.when, session, ctx) {
-                    continue;
-                }
-                match &rule.action {
-                    CompiledAction::Deny { status, body } => {
-                        return HookOutput::Ready(Ok(PluginAction::ShortCircuit {
-                            status: *status,
-                            body: body.clone(),
-                            headers: None,
-                            reason: Some(Cow::Borrowed("命中 RuleExpr 拦截规则")),
-                        }));
+            {
+                let expr_ctx = SessionExprCtx::for_request(session, ctx);
+                for rule in &self.request_rules {
+                    if !eval_bool(&rule.when, &expr_ctx) {
+                        continue;
                     }
-                    CompiledAction::SetHeader { name, value } => {
-                        pending_headers.push((name.clone(), value.clone()));
+                    match &rule.action {
+                        CompiledRequestAction::Deny { status, body } => {
+                            return HookOutput::Ready(Ok(PluginAction::ShortCircuit {
+                                status: *status,
+                                body: body.clone(),
+                                headers: None,
+                                reason: Some(Cow::Borrowed("命中 RuleExpr 拦截规则")),
+                            }));
+                        }
+                        CompiledRequestAction::SetHeader { name, value } => {
+                            pending_headers.push((name.clone(), value.clone()));
+                        }
                     }
                 }
             }
@@ -152,6 +241,27 @@ impl GatewayPlugin for RuleExprPlugin {
             }
             Ok(PluginAction::Continue)
         })
+    }
+
+    fn response_filter(
+        &self,
+        session: &mut Session,
+        upstream_response: &mut ResponseHeader,
+        ctx: &mut PluginCtx,
+    ) -> crate::PluginResult<()> {
+        let mut pending_headers: Vec<(HeaderName, HeaderValue)> = Vec::new();
+        {
+            let expr_ctx = SessionExprCtx::for_response(session, ctx, upstream_response);
+            for rule in &self.response_rules {
+                if eval_bool(&rule.when, &expr_ctx) {
+                    pending_headers.push((rule.name.clone(), rule.value.clone()));
+                }
+            }
+        }
+        for (name, value) in pending_headers {
+            let _ = upstream_response.insert_header(name, value);
+        }
+        Ok(())
     }
 }
 
@@ -173,7 +283,7 @@ mod tests {
     use crate::impls::test_support::mock_session;
 
     #[tokio::test]
-    async fn rule_expr_denies_unauthorized_delete_and_sets_header_for_vip() {
+    async fn rule_expr_handles_request_deny_set_header_and_response_header() {
         let config = RuleExprConfig {
             rules: vec![
                 RuleExprItem {
@@ -193,9 +303,19 @@ mod tests {
                         value: "high".to_string(),
                     },
                 },
+                RuleExprItem {
+                    when: r#"response.status == "200" && request.query["tier"] == "gold""#
+                        .to_string(),
+                    action: RuleExprAction::SetResponseHeader {
+                        name: "X-Served-Tier".to_string(),
+                        value: "gold".to_string(),
+                    },
+                },
             ],
         };
         let plugin = RuleExprPlugin::create_with_config(config).expect("编译合法规则应成功");
+        assert!(plugin.phases().contains(PluginPhases::REQUEST_FILTER));
+        assert!(plugin.phases().contains(PluginPhases::RESPONSE_FILTER));
 
         // 1. 非 admin DELETE 请求被 403 短路
         let mut s1 = mock_session(
@@ -214,7 +334,7 @@ mod tests {
             PluginAction::ShortCircuit { status: 403, .. }
         ));
 
-        // 2. query tier=gold 命中 SetHeader 规则
+        // 2. query tier=gold 命中 SetHeader 与 SetResponseHeader 规则
         let mut s2 =
             mock_session(b"GET /api/items?tier=gold HTTP/1.1\r\nHost: api.local\r\n\r\n").await;
         let mut state2 = crate::context::PluginState::default();
@@ -231,6 +351,17 @@ mod tests {
                 .get("x-priority")
                 .and_then(|v| v.to_str().ok()),
             Some("high")
+        );
+
+        let mut resp = ResponseHeader::build(200, None).expect("构造测试响应头");
+        plugin
+            .response_filter(&mut s2, &mut resp, &mut ctx2)
+            .expect("响应阶段求值不应报错");
+        assert_eq!(
+            resp.headers
+                .get("x-served-tier")
+                .and_then(|v| v.to_str().ok()),
+            Some("gold")
         );
     }
 

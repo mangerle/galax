@@ -98,6 +98,11 @@ pub enum KeySpec {
         /// 请求头名称
         name: String,
     },
+    /// 按 CEL 风格值表达式动态提取限流 Key（如 `concat(request.header["X-Tenant"], ":", request.path)`）。
+    Expr {
+        /// 值提取表达式
+        expr: String,
+    },
 }
 
 /// 构建期预编译后的限流 Key 提取规格,消除热路径 `HeaderName` 字符串查找与校验开销。
@@ -110,13 +115,16 @@ pub enum CompiledKeySpec {
     Header {
         name: HeaderName,
     },
+    Expr {
+        expr: galax_model::ValueExpr,
+    },
 }
 
 impl KeySpec {
-    /// 校验配置期 Key 规格并在构造期预编译 HTTP 请求头名。
+    /// 校验配置期 Key 规格并在构造期预编译 HTTP 请求头名或动态值表达式。
     ///
     /// # Errors
-    /// `Header` 维度的 `name` 不是合法 HTTP 头名时返回中文错误。
+    /// `Header` 维度的 `name` 不是合法 HTTP 头名，或 `Expr` 表达式非法时返回中文错误。
     pub fn compile(&self) -> anyhow::Result<CompiledKeySpec> {
         match self {
             KeySpec::Ip {
@@ -130,6 +138,11 @@ impl KeySpec {
                 let header_name = parse_header_name(name, "限流 key.header.name")?;
                 Ok(CompiledKeySpec::Header { name: header_name })
             }
+            KeySpec::Expr { expr } => {
+                let compiled = galax_model::compile_value_expr(expr)
+                    .map_err(|err| anyhow::anyhow!("限流 key.expr 表达式非法: {err}"))?;
+                Ok(CompiledKeySpec::Expr { expr: compiled })
+            }
         }
     }
 }
@@ -140,6 +153,7 @@ impl CompiledKeySpec {
         match self {
             CompiledKeySpec::Ip { .. } => "ip",
             CompiledKeySpec::Header { .. } => "header",
+            CompiledKeySpec::Expr { .. } => "expr",
         }
     }
 }

@@ -283,3 +283,51 @@ async fn test_new_config_generation_does_not_mutate_old_instance() {
         "旧实例不得被新代际配置修改"
     );
 }
+
+#[tokio::test]
+async fn rate_limit_key_expr_isolates_buckets_by_tenant_and_path() {
+    let config = RateLimitConfig {
+        algorithm: AlgorithmSpec::TokenBucket {
+            capacity: 1,
+            refill_rate: 1,
+        },
+        key: Some(super::KeySpec::Expr {
+            expr: r#"concat(request.header["X-Tenant"], ":", request.path)"#.to_string(),
+        }),
+        rejected_status: 429,
+        rejected_message: default_rejected_message(),
+    };
+    let plugin = RateLimitPlugin::create_with_config(config).expect("编译动态表达式限流应成功");
+
+    async fn call(plugin: &Arc<dyn GatewayPlugin>, path: &str, tenant: &str) -> PluginAction {
+        let raw = format!("GET {path} HTTP/1.1\r\nHost: api.local\r\nX-Tenant: {tenant}\r\n\r\n");
+        let mut session = crate::impls::test_support::mock_session(raw.as_bytes()).await;
+        let mut state = crate::context::PluginState::default();
+        let mut ctx =
+            crate::context::PluginCtx::new(crate::context::RequestCoreView::default(), &mut state);
+        plugin
+            .request_filter(&mut session, &mut ctx)
+            .resolve()
+            .await
+            .expect("限流插件执行不应报错")
+    }
+
+    assert!(matches!(
+        call(&plugin, "/orders", "t1").await,
+        PluginAction::Continue
+    ));
+    assert!(matches!(
+        call(&plugin, "/orders", "t1").await,
+        PluginAction::ShortCircuit { status: 429, .. }
+    ));
+    // 同租户不同路径拥有独立限流桶
+    assert!(matches!(
+        call(&plugin, "/items", "t1").await,
+        PluginAction::Continue
+    ));
+    // 不同租户同路径拥有独立限流桶
+    assert!(matches!(
+        call(&plugin, "/orders", "t2").await,
+        PluginAction::Continue
+    ));
+}

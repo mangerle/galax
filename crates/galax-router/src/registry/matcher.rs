@@ -181,13 +181,146 @@ fn route_matches<F>(
 where
     F: FnMut(&HeaderName, &mut dyn FnMut(&str) -> bool),
 {
-    route.matches_predicates_borrowed_ext(
+    if !route.matches_predicates_borrowed_ext(
         req.method_bit,
         req.method,
-        get_headers,
+        &mut *get_headers,
         |q_name, check| query.matches(q_name, check),
         req.skip_host_check,
-    )
+    ) {
+        return false;
+    }
+
+    // 5. CEL 风格复杂路由表达式断言（仅当路由配置了 predicates.expr 时按需执行，零热路径开销）
+    if let Some(expr) = &route.predicates.expr {
+        let expr_ctx = RouterExprCtx {
+            method: req.method,
+            path: req.path,
+            get_headers: std::cell::RefCell::new(get_headers),
+            query: std::cell::RefCell::new(query),
+        };
+        if !expr.matches(&expr_ctx) {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// 路由匹配阶段的轻量 [`galax_model::ExprContext`] 视图，零额外克隆复用当前请求回调。
+struct RouterExprCtx<'a, 'q, F> {
+    method: &'a str,
+    path: &'a str,
+    get_headers: std::cell::RefCell<&'a mut F>,
+    query: std::cell::RefCell<&'a mut ParsedQuery<'q>>,
+}
+
+impl<F> galax_model::ExprContext for RouterExprCtx<'_, '_, F>
+where
+    F: FnMut(&HeaderName, &mut dyn FnMut(&str) -> bool),
+{
+    fn method(&self) -> &str {
+        self.method
+    }
+
+    fn path(&self) -> &str {
+        self.path
+    }
+
+    fn host(&self) -> std::borrow::Cow<'_, str> {
+        let mut found = None;
+        (self.get_headers.borrow_mut())(&http::header::HOST, &mut |raw| {
+            found = Some(raw.to_string());
+            false
+        });
+        found
+            .map(std::borrow::Cow::Owned)
+            .unwrap_or(std::borrow::Cow::Borrowed(""))
+    }
+
+    fn header(&self, lower_name: &str) -> std::borrow::Cow<'_, str> {
+        let Ok(name) = HeaderName::from_bytes(lower_name.as_bytes()) else {
+            return std::borrow::Cow::Borrowed("");
+        };
+        let mut found = None;
+        (self.get_headers.borrow_mut())(&name, &mut |raw| {
+            found = Some(raw.to_string());
+            false
+        });
+        found
+            .map(std::borrow::Cow::Owned)
+            .unwrap_or(std::borrow::Cow::Borrowed(""))
+    }
+
+    fn query(&self, name: &str) -> std::borrow::Cow<'_, str> {
+        let mut found = None;
+        let _ = self.query.borrow_mut().matches(name, &mut |val| {
+            found = Some(val.to_string());
+            true
+        });
+        found
+            .map(std::borrow::Cow::Owned)
+            .unwrap_or(std::borrow::Cow::Borrowed(""))
+    }
+}
+
+#[cfg(test)]
+mod expr_tests {
+    use crate::RouteRegistry;
+    use galax_model::{ExprSpec, Predicates, RouteDefinition};
+    use http::{HeaderMap, HeaderValue};
+
+    #[test]
+    fn route_predicates_expr_matches_complex_header_or_query_logic() {
+        let mut canary_def = RouteDefinition::new("r-canary", "lb://order-canary");
+        canary_def.order = 0;
+        canary_def.predicates = Predicates {
+            path: Some(vec!["/api/**".to_string()]),
+            expr: Some(
+                ExprSpec::new(
+                    r#"request.header["X-Env"] == "canary" || request.query["beta"] == "1""#,
+                )
+                .expect("合法路由表达式"),
+            ),
+            ..Default::default()
+        };
+
+        let mut stable_def = RouteDefinition::new("r-stable", "lb://order-stable");
+        stable_def.order = 10;
+        stable_def.predicates = Predicates {
+            path: Some(vec!["/api/**".to_string()]),
+            ..Default::default()
+        };
+
+        let reg = RouteRegistry::new(vec![canary_def, stable_def]).expect("构建路由表");
+
+        // 1. 携带 beta=1 命中灰度路由
+        let empty_headers = HeaderMap::new();
+        let m1 = reg
+            .match_route("/api/orders", "GET", Some("beta=1"), |name| {
+                empty_headers.get(name).and_then(|v| v.to_str().ok())
+            })
+            .expect("应命中路由");
+        assert_eq!(m1.0.id.as_ref(), "r-canary");
+
+        // 2. 携带 X-Env: canary 命中灰度路由
+        let mut canary_headers = HeaderMap::new();
+        canary_headers.insert("x-env", HeaderValue::from_static("canary"));
+        let m2 = reg
+            .match_route("/api/orders", "GET", None, |name| {
+                canary_headers.get(name).and_then(|v| v.to_str().ok())
+            })
+            .expect("应命中路由");
+        assert_eq!(m2.0.id.as_ref(), "r-canary");
+
+        // 3. 普通请求落入稳定路由
+        let m3 = reg
+            .match_route("/api/orders", "GET", None, |name| {
+                empty_headers.get(name).and_then(|v| v.to_str().ok())
+            })
+            .expect("应命中路由");
+        assert_eq!(m3.0.id.as_ref(), "r-stable");
+    }
 }
 
 /// 将 `matchit` 路径参数迭代器转换为拥有的参数对列表。
