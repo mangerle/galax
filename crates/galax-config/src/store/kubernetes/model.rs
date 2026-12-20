@@ -168,6 +168,28 @@ pub(super) struct HttpRouteFilter {
     pub response_header_modifier: Option<HttpHeaderFilter>,
     #[serde(default)]
     pub url_rewrite: Option<HttpUrlRewriteFilter>,
+    #[serde(default)]
+    pub request_mirror: Option<HttpRequestMirrorFilter>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct HttpRequestMirrorFilter {
+    #[serde(default)]
+    pub backend_ref: Option<HttpBackendRef>,
+    #[serde(default)]
+    pub percent: Option<i32>,
+    #[serde(default)]
+    pub fraction: Option<HttpFraction>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct HttpFraction {
+    #[serde(default)]
+    pub numerator: i32,
+    #[serde(default)]
+    pub denominator: Option<i32>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

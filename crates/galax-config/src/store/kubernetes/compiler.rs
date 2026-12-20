@@ -71,7 +71,7 @@ pub(super) fn compile_gateway_api_to_config(
                 continue;
             };
 
-            let plugins = compile_filters_to_plugins(&rule.filters);
+            let plugins = compile_filters_to_plugins(hr_ns, &rule.filters);
             let strip_prefix_override = detect_replace_prefix_root(&rule.filters);
             let default_matches = [HttpRouteMatch::default()];
             let matches: &[HttpRouteMatch] = if rule.matches.is_empty() {
@@ -383,32 +383,67 @@ fn build_value_matcher(match_type: Option<&str>, value: &str) -> HeaderMatch {
     HeaderMatch::Exact(value.to_string())
 }
 
-/// 将 `RequestHeaderModifier` / `ResponseHeaderModifier` 翻译为 Galax `Header` 插件。
-fn compile_filters_to_plugins(filters: &[HttpRouteFilter]) -> Vec<PluginDefinition> {
-    let mut rules = Vec::new();
+/// 将 `RequestHeaderModifier` / `ResponseHeaderModifier` / `RequestMirror` 翻译为 Galax 原生插件。
+fn compile_filters_to_plugins(
+    route_ns: &str,
+    filters: &[HttpRouteFilter],
+) -> Vec<PluginDefinition> {
+    let mut plugins = Vec::new();
+    let mut header_rules = Vec::new();
     for filter in filters {
         if filter
             .filter_type
             .eq_ignore_ascii_case("RequestHeaderModifier")
             && let Some(modifier) = &filter.request_header_modifier
         {
-            push_header_rules(&mut rules, "request", modifier);
+            push_header_rules(&mut header_rules, "request", modifier);
         } else if filter
             .filter_type
             .eq_ignore_ascii_case("ResponseHeaderModifier")
             && let Some(modifier) = &filter.response_header_modifier
         {
-            push_header_rules(&mut rules, "response", modifier);
+            push_header_rules(&mut header_rules, "response", modifier);
+        } else if filter.filter_type.eq_ignore_ascii_case("RequestMirror")
+            && let Some(mirror) = &filter.request_mirror
+            && let Some(backend) = &mirror.backend_ref
+            && !backend.name.trim().is_empty()
+        {
+            let target_ns = backend
+                .namespace
+                .as_deref()
+                .map(effective_namespace)
+                .unwrap_or(route_ns);
+            let port = backend.port.unwrap_or(80);
+            let target = format!(
+                "http://{}.{target_ns}.svc.cluster.local:{port}",
+                backend.name.trim()
+            );
+            let sample_rate = if let Some(frac) = &mirror.fraction {
+                let denom = frac.denominator.unwrap_or(100).max(1);
+                (f64::from(frac.numerator) / f64::from(denom)).clamp(0.0, 1.0)
+            } else if let Some(pct) = mirror.percent {
+                (f64::from(pct) / 100.0).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            plugins.push(PluginDefinition {
+                name: "TrafficMirror".to_string(),
+                args: Some(json!({
+                    "target": target,
+                    "sample_rate": sample_rate,
+                })),
+                order: 10,
+            });
         }
     }
-    if rules.is_empty() {
-        return Vec::new();
+    if !header_rules.is_empty() {
+        plugins.push(PluginDefinition {
+            name: "Header".to_string(),
+            args: Some(json!({ "rules": header_rules })),
+            order: 0,
+        });
     }
-    vec![PluginDefinition {
-        name: "Header".to_string(),
-        args: Some(json!({ "rules": rules })),
-        order: 0,
-    }]
+    plugins
 }
 
 fn push_header_rules(out: &mut Vec<serde_json::Value>, target: &str, modifier: &HttpHeaderFilter) {

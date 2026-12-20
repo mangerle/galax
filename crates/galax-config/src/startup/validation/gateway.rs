@@ -80,6 +80,14 @@ impl GatewayConfig {
         fs::metadata(&self.tls.key)
             .with_context(|| format!("tls.key 文件不存在: {}", self.tls.key))?;
         validate_private_key_permissions(&self.tls.key, "tls.key")?;
+        if let Some(ca_path) = self.tls.client_ca_cert.as_deref() {
+            if ca_path.trim().is_empty() {
+                anyhow::bail!("tls.client_ca_cert 路径不能为空字符串");
+            }
+            fs::metadata(ca_path).with_context(|| {
+                format!("tls.client_ca_cert 客户端 CA 证书文件不存在: {ca_path}")
+            })?;
+        }
         Ok(())
     }
 

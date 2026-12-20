@@ -72,6 +72,13 @@ const SAMPLE_HTTPROUTES_V1: &str = r#"{
                 "urlRewrite": {
                   "path": { "type": "ReplacePrefixMatch", "replacePrefixMatch": "/" }
                 }
+              },
+              {
+                "type": "RequestMirror",
+                "requestMirror": {
+                  "backendRef": { "name": "order-shadow", "port": 8088 },
+                  "percent": 25
+                }
               }
             ],
             "backendRefs": [
@@ -206,8 +213,29 @@ async fn k8s_gateway_store_loads_compiles_and_hot_reloads_from_mock_api_server()
         Some(&HeaderMatch::Exact("cn".to_string()))
     );
     assert_eq!(r.strip_prefix, Some(2));
-    assert_eq!(r.plugins.len(), 1);
-    assert_eq!(r.plugins[0].name, "Header");
+    assert_eq!(r.plugins.len(), 2);
+    assert!(r.plugins.iter().any(|p| p.name == "Header"));
+    let mirror = r
+        .plugins
+        .iter()
+        .find(|p| p.name == "TrafficMirror")
+        .expect("RequestMirror 过滤器应翻译为 TrafficMirror 插件");
+    assert_eq!(
+        mirror
+            .args
+            .as_ref()
+            .and_then(|v| v.get("target"))
+            .and_then(|v| v.as_str()),
+        Some("http://order-shadow.prod.svc.cluster.local:8088")
+    );
+    assert_eq!(
+        mirror
+            .args
+            .as_ref()
+            .and_then(|v| v.get("sample_rate"))
+            .and_then(|v| v.as_f64()),
+        Some(0.25)
+    );
 
     // 验证自动注入了 Kubernetes EndpointSlice 发现源
     assert_eq!(snap1.discovery_sources.len(), 1);

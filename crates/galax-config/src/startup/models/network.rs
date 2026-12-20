@@ -59,6 +59,12 @@ pub struct TlsConfig {
     pub key: String,
     #[serde(default)]
     pub enable_h2: bool,
+    /// 下游 mTLS 客户端 CA 根证书 PEM 文件路径；设置后自动开启客户端证书校验。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_ca_cert: Option<String>,
+    /// 开启 mTLS 时是否强制要求客户端提供证书（默认 true；false 表示可选校验）。
+    #[serde(default = "default_true")]
+    pub client_auth_required: bool,
 }
 
 impl TlsConfig {
@@ -80,6 +86,8 @@ impl Default for TlsConfig {
             cert: String::new(),
             key: String::new(),
             enable_h2: false,
+            client_ca_cert: None,
+            client_auth_required: true,
         }
     }
 }

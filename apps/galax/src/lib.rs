@@ -46,6 +46,22 @@ fn setup_gateway_proxy(
         if config.tls.enable_h2 {
             settings.enable_h2();
         }
+        if let Some(ca_path) = config.tls.client_ca_cert.as_deref() {
+            settings
+                .set_ca_file(ca_path)
+                .with_context(|| format!("加载下游 mTLS 客户端 CA 证书失败: {ca_path}"))?;
+            let mode = if config.tls.client_auth_required {
+                pingora::tls::ssl::SslVerifyMode::PEER
+                    | pingora::tls::ssl::SslVerifyMode::FAIL_IF_NO_PEER_CERT
+            } else {
+                pingora::tls::ssl::SslVerifyMode::PEER
+            };
+            settings.set_verify(mode);
+            info!(
+                "已启用下游 mTLS 双向认证: ca={}, 强制客户端证书={}",
+                ca_path, config.tls.client_auth_required
+            );
+        }
         svc.add_tls_with_settings(&addr, None, settings);
         info!("已启用 HTTPS 监听: {}", addr);
     }
