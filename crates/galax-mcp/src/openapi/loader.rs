@@ -270,7 +270,7 @@ pub fn build_registry_with_reuse(
                 }
             }
         };
-        runtimes.push(Arc::new(runtime));
+        runtimes.push(Arc::new(runtime.with_governance(&svc.tool_governance)));
     }
     McpRegistry::new(runtimes)
 }
@@ -546,6 +546,7 @@ paths:
                 exclude: Vec::new(),
             },
             upstream: Some("lb://demo".to_string()),
+            tool_governance: Default::default(),
         }];
         let registry = build_registry(&services, &PrefetchedOpenapi::new());
         assert!(!registry.is_empty());

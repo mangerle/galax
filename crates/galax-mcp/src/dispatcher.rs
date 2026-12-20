@@ -355,6 +355,22 @@ fn handle_tools_call(
         },
     };
 
+    // 工具级 RBAC 权限校验、有界令牌桶限流与 W3C Trace 审计
+    if let Err(denied) =
+        service
+            .governor()
+            .evaluate_call(&service.id, &tool.tool_name, &mcp_ctx.caller)
+    {
+        return match denied {
+            crate::governance::ToolGovernanceDenied::Forbidden(msg) => {
+                dispatch_error(request, error_code::FORBIDDEN, msg)
+            }
+            crate::governance::ToolGovernanceDenied::RateLimited(msg) => {
+                dispatch_error(request, error_code::RATE_LIMITED, msg)
+            }
+        };
+    }
+
     // upstream 未配置 -> INVALID_PARAMS
     let Some(upstream) = service.upstream.clone() else {
         return dispatch_error(

@@ -79,6 +79,7 @@ fn dynamic_config_with_mcp_services_validates() {
             exclude: vec![],
         },
         upstream: Some("petstore".to_string()),
+        tool_governance: Default::default(),
     });
     assert!(config.validate().is_ok());
 }
@@ -136,6 +137,7 @@ fn dynamic_config_rejects_reserved_mcp_id() {
                 exclude: vec![],
             },
             upstream: None,
+            tool_governance: Default::default(),
         });
         let err = config.validate().unwrap_err();
         assert!(
@@ -161,6 +163,7 @@ fn dynamic_config_rejects_mcp_id_with_underscore() {
             exclude: vec![],
         },
         upstream: None,
+        tool_governance: Default::default(),
     });
     let err = config.validate().unwrap_err();
     assert!(
@@ -193,6 +196,7 @@ fn dynamic_config_rejects_mcp_id_with_bad_chars() {
                 exclude: vec![],
             },
             upstream: None,
+            tool_governance: Default::default(),
         });
         let err = config.validate().unwrap_err();
         assert!(
@@ -218,6 +222,7 @@ fn dynamic_config_rejects_unknown_upstream() {
             exclude: vec![],
         },
         upstream: Some("nonexistent-svc".to_string()),
+        tool_governance: Default::default(),
     });
     let err = config.validate().unwrap_err();
     assert!(
@@ -243,6 +248,7 @@ fn dynamic_config_rejects_base_path_conflict_with_prefix() {
             exclude: vec![],
         },
         upstream: None,
+        tool_governance: Default::default(),
     });
     let err = config.validate().unwrap_err();
     assert!(
@@ -275,6 +281,7 @@ fn dynamic_config_rejects_base_path_duplicate_and_overlap() {
             exclude: vec![],
         },
         upstream: None,
+        tool_governance: Default::default(),
     });
     config.mcp_services.push(McpServiceConfig {
         id: "svc2".to_string(),
@@ -289,6 +296,7 @@ fn dynamic_config_rejects_base_path_duplicate_and_overlap() {
             exclude: vec![],
         },
         upstream: None,
+        tool_governance: Default::default(),
     });
     let err = config.validate().unwrap_err();
     assert!(

@@ -40,6 +40,7 @@ fn mcp_service(id: &str) -> McpServiceConfig {
             exclude: vec![],
         },
         upstream: None,
+        tool_governance: Default::default(),
     }
 }
 

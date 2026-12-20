@@ -208,6 +208,82 @@ pub struct McpServiceConfig {
     /// tools/call 转发的上游(复用 Galax 服务发现 + LB,如 petstore-service。支持裸名或带 lb:// 前缀)。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upstream: Option<String>,
+    /// 工具粒度 RBAC 权限控制、调用限流与审计治理策略。
+    #[serde(default, skip_serializing_if = "McpToolGovernanceConfig::is_default")]
+    pub tool_governance: McpToolGovernanceConfig,
+}
+
+/// MCP 工具级治理配置（RBAC 权限控制、工具级令牌桶限流与审计开关）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct McpToolGovernanceConfig {
+    /// 携带调用方角色的请求头名称，默认 `X-Mcp-Role`（支持逗号分隔多角色）。
+    #[serde(default = "default_mcp_role_header")]
+    pub role_header: String,
+    /// 携带调用方唯一标识的请求头名称，默认 `X-Mcp-Caller`（用于按调用方限流与审计）。
+    #[serde(default = "default_mcp_caller_header")]
+    pub caller_header: String,
+    /// 工具粒度 RBAC 规则列表（支持精确工具名、前缀通配 `prefix*` 与全局 `*`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rbac: Vec<McpToolRbacRule>,
+    /// 工具粒度限流规则列表。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rate_limits: Vec<McpToolRateLimitRule>,
+    /// 是否输出工具调用中文结构化审计日志（关联 W3C `trace_id`），默认 true。
+    #[serde(default = "default_enabled")]
+    pub audit_enabled: bool,
+}
+
+impl Default for McpToolGovernanceConfig {
+    fn default() -> Self {
+        Self {
+            role_header: default_mcp_role_header(),
+            caller_header: default_mcp_caller_header(),
+            rbac: Vec::new(),
+            rate_limits: Vec::new(),
+            audit_enabled: true,
+        }
+    }
+}
+
+impl McpToolGovernanceConfig {
+    /// 判断是否与默认配置完全一致，便于序列化时省略冗余段。
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+/// 单条 MCP 工具 RBAC 权限规则。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct McpToolRbacRule {
+    /// 工具名匹配模式：精确名（如 `delete_order`）、前缀通配（如 `order_*`）或 `*`。
+    pub tool_pattern: String,
+    /// 允许调用的角色列表（大小写不敏感）。
+    pub allowed_roles: Vec<String>,
+}
+
+/// 单条 MCP 工具限流规则（令牌桶）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct McpToolRateLimitRule {
+    /// 工具名匹配模式：精确名、前缀通配 `prefix*` 或 `*`。
+    pub tool_pattern: String,
+    /// 突发令牌桶容量（须 > 0）。
+    pub capacity: u32,
+    /// 每秒令牌补充速率（须 > 0）。
+    pub refill_per_sec: u32,
+    /// 是否按调用方（`caller_header`）独立分桶限流，默认 false（全局按工具限流）。
+    #[serde(default)]
+    pub per_caller: bool,
+}
+
+fn default_mcp_role_header() -> String {
+    "X-Mcp-Role".to_string()
+}
+
+fn default_mcp_caller_header() -> String {
+    "X-Mcp-Caller".to_string()
 }
 
 fn default_enabled() -> bool {

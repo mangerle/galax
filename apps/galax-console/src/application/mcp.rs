@@ -191,6 +191,7 @@ mod tests {
                     description: None,
                     base_path: None,
                     upstream: None,
+                    tool_governance: Default::default(),
                     openapi: OpenapiConfig {
                         source: OpenapiLocation::Inline {
                             content: "{}".to_string(),

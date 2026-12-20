@@ -491,6 +491,7 @@ async fn test_config_store_hot_reload_and_forward() -> Result<()> {
             exclude: vec![],
         },
         upstream: Some("lb://echo-svc".into()),
+        tool_governance: Default::default(),
     };
     env.store.upsert_mcp_service(mcp_svc.clone()).await?;
     wait_for(

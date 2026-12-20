@@ -3,8 +3,10 @@
 //! 由 `galax-core` 在构建 `GatewayState` 时,从 `McpServiceConfig` + OpenAPI 解析结果
 //! 装配,随 `ArcSwap` 热更新。分发器与 `galax-core` 转发链通过本类型查询工具与上游。
 
+use crate::governance::McpToolGovernor;
 use crate::openapi::ParsedToolPair;
 use crate::tools::McpRouteMetaInfo;
+use galax_model::McpToolGovernanceConfig;
 use rmcp::model::Tool;
 #[cfg(test)]
 use serde_json::Value;
@@ -28,6 +30,8 @@ pub struct McpServiceRuntime {
     pub meta_map: HashMap<String, Arc<McpRouteMetaInfo>>,
     /// 构建期预序列化的原始 JSON 切片，供 `tools/list` 热路径零深拷贝直出。
     tool_raw_values: Arc<[Box<RawValue>]>,
+    /// 工具级治理引擎（RBAC 权限控制、有界令牌桶限流与审计）。
+    governor: Arc<McpToolGovernor>,
 }
 
 /// 编译后的工具集合：协议工具、转发元数据索引与预序列化原始 JSON 一次性构建完成，
@@ -101,7 +105,19 @@ impl McpServiceRuntime {
             protocol_tools: parts.protocol_tools,
             meta_map: parts.meta_map,
             tool_raw_values: parts.tool_raw_values,
+            governor: Arc::new(McpToolGovernor::default()),
         }
+    }
+
+    /// 绑定工具级治理配置（RBAC、限流与审计）。
+    pub fn with_governance(mut self, config: &McpToolGovernanceConfig) -> Self {
+        self.governor = Arc::new(McpToolGovernor::from_config(config));
+        self
+    }
+
+    /// 返回当前服务的工具级治理引擎。
+    pub fn governor(&self) -> &McpToolGovernor {
+        &self.governor
     }
 
     /// 复用旧服务已编译工具集合，仅更新服务元数据（上游等），避免重新解析与序列化。

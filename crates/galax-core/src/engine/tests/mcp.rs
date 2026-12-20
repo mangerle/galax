@@ -35,6 +35,7 @@ fn test_mcp_route_generation_and_plugins() {
         enabled: true,
         base_path: Some("/petstore".to_string()),
         upstream: Some("http://petstore-backend:8080".to_string()),
+        tool_governance: Default::default(),
         openapi: OpenapiConfig {
             source: OpenapiLocation::Inline {
                 content: "{}".to_string(),
@@ -76,6 +77,7 @@ async fn test_mcp_route_executes_request_body_plugins() {
         enabled: true,
         base_path: None,
         upstream: Some("http://petstore-backend:8080".to_string()),
+        tool_governance: Default::default(),
         openapi: OpenapiConfig {
             source: OpenapiLocation::Inline {
                 content: "{}".to_string(),
@@ -135,6 +137,7 @@ async fn test_mcp_control_responses_use_route_cors_policy() {
         enabled: true,
         base_path: None,
         upstream: Some("http://petstore-backend:8080".to_string()),
+        tool_governance: Default::default(),
         openapi: OpenapiConfig {
             source: OpenapiLocation::Inline {
                 content: "{}".to_string(),
@@ -231,6 +234,7 @@ async fn test_service_change_refreshes_mcp_upstream_transport_snapshot() {
         description: None,
         base_path: None,
         upstream: Some("lb://petstore-service".to_string()),
+        tool_governance: Default::default(),
         openapi: OpenapiConfig {
             source: OpenapiLocation::Inline {
                 content: "{}".to_string(),

@@ -128,6 +128,7 @@ fn test_validate_mcp_rejects_empty_id() {
             exclude: vec![],
         },
         description: None,
+        tool_governance: Default::default(),
     };
     let err = validate_mcp_entity(&svc, "/mcp-servers").unwrap_err();
     assert_validation_error(err);

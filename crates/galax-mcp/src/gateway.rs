@@ -264,6 +264,7 @@ mod tests {
                 exclude: Vec::new(),
             },
             upstream: Some("lb://petstore-service".to_string()),
+            tool_governance: Default::default(),
         }];
 
         let snapshot = McpGatewaySnapshot::build(

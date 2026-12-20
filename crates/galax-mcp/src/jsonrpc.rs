@@ -25,6 +25,10 @@ pub mod error_code {
     pub const INVALID_PARAMS: i32 = -32602;
     /// 内部错误:方法执行过程中发生内部错误。
     pub const INTERNAL_ERROR: i32 = -32603;
+    /// 权限不足:调用方无权执行目标 MCP 工具（JSON-RPC 保留服务端错误区间）。
+    pub const FORBIDDEN: i32 = -32003;
+    /// 触发限流:目标 MCP 工具调用超过配额上限（JSON-RPC 保留服务端错误区间）。
+    pub const RATE_LIMITED: i32 = -32029;
 }
 
 /// JSON-RPC 请求标识,可为整数（含 JSON 浮点形式整数如 `1.0`）或字符串。
