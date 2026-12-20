@@ -165,6 +165,7 @@ pub mod request_transform;
 pub mod request_validator;
 pub mod response_cache;
 pub mod response_transform;
+pub mod rule_expr;
 pub mod time_based_access;
 pub mod traffic_mirror;
 pub mod traffic_routing;
