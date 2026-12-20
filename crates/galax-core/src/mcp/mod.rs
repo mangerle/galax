@@ -11,11 +11,14 @@ pub mod session;
 
 use crate::ProxyCtx;
 use crate::engine::{CompiledRoute, GatewayGeneration, MCP_ROUTE_ID};
+use crate::proxy::peer::PeerBuildSpec;
 use crate::proxy::proxy_err;
 use crate::proxy::short_circuit::respond_decorated_short_circuit;
+#[cfg(test)]
 use crate::proxy::timeout::PrecomputedPeerPolicy;
 use bytes::Bytes;
 pub use galax_mcp::{McpCtx, McpUpstreamTarget, TransportMode, parse_mcp_upstream};
+#[cfg(test)]
 use galax_model::UpstreamProtocol;
 use pingora::Result;
 use pingora::http::{RequestHeader, ResponseHeader};
@@ -82,6 +85,7 @@ fn record_mcp_tool_metrics(
 /// MCP `tools/call` 复用服务级超时语义（无路由级覆盖、非 WebSocket），直接读取同代际
 /// `PolicySnapshot` 中按服务预编译的 [`PrecomputedPeerPolicy`]，与普通 HTTP 代理共享
 /// 同一套四级超时优先级实现，避免在请求热路径重算超时或维护两套易漂移的解析逻辑。
+#[cfg(test)]
 pub(crate) fn resolve_mcp_peer_policy<'a>(
     generation: &'a GatewayGeneration,
     service_name: &str,
@@ -176,17 +180,20 @@ impl McpSessionHandler {
             Ok(res) => res,
             Err(e) => return Some(Err(e)),
         };
-        let mut peer = HttpPeer::new(socket_addr, is_tls, sni_domain);
-        let fallback_guard;
-        let generation: &GatewayGeneration = match ctx.generation() {
-            Some(snapshot) => snapshot,
-            None => {
-                fallback_guard = gateway.state.load();
-                &fallback_guard
-            }
-        };
-        resolve_mcp_peer_policy(generation, &service_name, protocol).apply_to(&mut peer);
-        Some(Ok(Box::new(peer)))
+        let peer = gateway.assemble_http_peer(
+            ctx,
+            PeerBuildSpec {
+                socket_addr,
+                sni_domain,
+                is_tls,
+                is_ws: false,
+                protocol,
+                timeout_slot: None,
+                service_slot: None,
+                service_name: Some(&service_name),
+            },
+        );
+        Some(Ok(peer))
     }
 
     /// MCP 请求体替换（将 JSON-RPC 入参转为下游 REST 上游请求体）。

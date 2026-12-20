@@ -14,6 +14,25 @@ use super::ProxyCtx;
 use super::proxy_err;
 use crate::engine::{GatewayGeneration, ProxyEngine};
 
+/// 上游 [`HttpPeer`] 统一装配规格（供 HTTP/WebSocket 与 MCP 数据面共享）。
+///
+/// # 设计原理（Why）
+/// 将 Peer 构建、四级超时策略应用、服务级上游 mTLS 凭据注入以及请求级读超时收紧收敛为
+/// 单一装配管线，彻底消除 HTTP 与 MCP 两条转发链路各自手写 Peer 构造导致的能力漂移。
+pub(crate) struct PeerBuildSpec<'a> {
+    pub(crate) socket_addr: SocketAddr,
+    pub(crate) sni_domain: String,
+    pub(crate) is_tls: bool,
+    pub(crate) is_ws: bool,
+    pub(crate) protocol: UpstreamProtocol,
+    /// 可选路由级自定义超时槽位（仅普通 HTTP 路由携带）。
+    pub(crate) timeout_slot: Option<u32>,
+    /// 可选服务策略槽位（热路径 O(1) 切片索引）。
+    pub(crate) service_slot: Option<u32>,
+    /// 无槽位时的服务名回退键（如 MCP 动态目标服务名）。
+    pub(crate) service_name: Option<&'a str>,
+}
+
 /// 零原子写快路径选点结果。
 enum ActivePickResult {
     /// 无需过滤/重试，已完成单次选点。
@@ -47,7 +66,71 @@ impl ProxyEngine {
         session: &mut Session,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<Box<HttpPeer>> {
+        Self::wait_pending_retry_backoff(ctx).await;
         ctx.route_executor().upstream_peer(self, session, ctx).await
+    }
+
+    /// 若上一次重试写入了退避时长，则在重新选点建连前异步等待退避窗口。
+    pub(crate) async fn wait_pending_retry_backoff(ctx: &mut ProxyCtx) {
+        if let Some(backoff) = ctx.take_pending_retry_backoff()
+            && !backoff.is_zero()
+        {
+            tokio::time::sleep(backoff).await;
+        }
+    }
+
+    /// 统一装配 [`HttpPeer`]：应用四级预计算超时、服务级上游 mTLS 凭据及请求级读超时收紧。
+    pub(crate) fn assemble_http_peer(
+        &self,
+        ctx: &ProxyCtx,
+        spec: PeerBuildSpec<'_>,
+    ) -> Box<HttpPeer> {
+        debug!(
+            "构建连接 Peer: 地址={}, TLS={}, SNI={:?}, 协议={:?}",
+            spec.socket_addr, spec.is_tls, spec.sni_domain, spec.protocol
+        );
+        let mut peer = HttpPeer::new(spec.socket_addr, spec.is_tls, spec.sni_domain);
+        let fallback_guard;
+        let state: &GatewayGeneration = match ctx.generation() {
+            Some(snapshot) => snapshot,
+            None => {
+                fallback_guard = self.state.load();
+                &fallback_guard
+            }
+        };
+        let service_policy = spec
+            .service_slot
+            .and_then(|slot| state.service_policy_by_slot(slot))
+            .or_else(|| {
+                spec.service_name
+                    .and_then(|name| state.service_policy_by_name(name))
+            });
+        let peer_policy = if let Some(timeout_slot) = spec.timeout_slot
+            && let Some(compiled) = state.route_timeout_policy_by_slot(timeout_slot)
+        {
+            compiled.for_protocol(spec.protocol, spec.is_ws)
+        } else if let Some(svc) = service_policy {
+            svc.peer_policy_for(spec.protocol, spec.is_ws)
+        } else {
+            state
+                .default_peer_policies()
+                .for_protocol(spec.protocol, spec.is_ws)
+        };
+        peer_policy.apply_to(&mut peer);
+        if spec.is_tls
+            && let Some(svc) = service_policy
+            && let Some(ref upstream_tls) = svc.upstream_tls
+        {
+            upstream_tls.apply_to(&mut peer);
+        }
+        // 仅允许请求级超时（如 gRPC grpc-timeout）向更短方向收紧读超时，防止外部请求绕过网关上限
+        if let Some(override_read) = ctx.plugin.upstream_read_timeout() {
+            peer.options.read_timeout = Some(match peer.options.read_timeout {
+                Some(configured) => configured.min(override_read),
+                None => override_read,
+            });
+        }
+        Box::new(peer)
     }
 
     /// 为已命中普通 HTTP 负载均衡路由的请求选点。

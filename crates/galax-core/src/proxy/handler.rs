@@ -7,15 +7,15 @@
 
 use std::time::Duration;
 
-use log::debug;
 use pingora::proxy::Session;
 use pingora::upstreams::peer::HttpPeer;
 
+use super::peer::PeerBuildSpec;
 use super::proxy_err;
 use super::request_body::run_request_body_stage;
 use super::short_circuit::record_plugin_short_circuit;
 use crate::ProxyCtx;
-use crate::engine::{GatewayGeneration, ProxyEngine};
+use crate::engine::ProxyEngine;
 use galax_model::{UpstreamProtocol, UpstreamTarget};
 use galax_plugin::{PluginCtx, PluginPhase};
 
@@ -23,17 +23,12 @@ use galax_plugin::{PluginCtx, PluginPhase};
 pub(super) struct HttpExecutor;
 
 impl HttpExecutor {
-    /// 挑选负载节点或直连目标并构建 [`HttpPeer`]，应用预计算的服务/路由级超时策略。
+    /// 挑选负载节点或直连目标并交由统一管线构建 [`HttpPeer`]。
     pub(super) async fn upstream_peer(
         engine: &ProxyEngine,
         session: &mut Session,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<Box<HttpPeer>> {
-        if let Some(backoff) = ctx.take_pending_retry_backoff()
-            && !backoff.is_zero()
-        {
-            tokio::time::sleep(backoff).await;
-        }
         enum TargetKind {
             LoadBalance {
                 is_tls: bool,
@@ -111,46 +106,19 @@ impl HttpExecutor {
             }
         };
 
-        debug!(
-            "构建连接 Peer: 地址={}, TLS={}, SNI={:?}, 协议={:?}",
-            socket_addr, is_tls, sni_domain, protocol
-        );
-        let mut peer = HttpPeer::new(socket_addr, is_tls, sni_domain);
-        let fallback_guard;
-        let state: &GatewayGeneration = match ctx.generation() {
-            Some(snapshot) => snapshot,
-            None => {
-                fallback_guard = engine.state.load();
-                &fallback_guard
-            }
-        };
-        let peer_policy = if let Some(timeout_slot) = timeout_slot
-            && let Some(compiled) = state.route_timeout_policy_by_slot(timeout_slot)
-        {
-            compiled.for_protocol(protocol, is_ws)
-        } else if let Some(service_slot) = service_slot
-            && let Some(svc) = state.service_policy_by_slot(service_slot)
-        {
-            svc.peer_policy_for(protocol, is_ws)
-        } else {
-            state.default_peer_policies().for_protocol(protocol, is_ws)
-        };
-        peer_policy.apply_to(&mut peer);
-        if is_tls
-            && let Some(service_slot) = service_slot
-            && let Some(svc) = state.service_policy_by_slot(service_slot)
-            && let Some(ref upstream_tls) = svc.upstream_tls
-        {
-            upstream_tls.apply_to(&mut peer);
-        }
-        // 仅允许请求级超时（如 gRPC grpc-timeout）向更短方向收紧读超时，防止外部请求绕过网关上限
-        if let Some(override_read) = ctx.plugin.upstream_read_timeout() {
-            peer.options.read_timeout = Some(match peer.options.read_timeout {
-                Some(configured) => configured.min(override_read),
-                None => override_read,
-            });
-        }
-        Ok(Box::new(peer))
+        Ok(engine.assemble_http_peer(
+            ctx,
+            PeerBuildSpec {
+                socket_addr,
+                sni_domain,
+                is_tls,
+                is_ws,
+                protocol,
+                timeout_slot,
+                service_slot,
+                service_name: None,
+            },
+        ))
     }
 
     /// 响应头阶段 HTTP 专属副作用：WebSocket 101 升级时计入活跃连接指标。
