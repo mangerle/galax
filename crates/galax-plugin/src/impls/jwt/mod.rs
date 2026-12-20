@@ -205,6 +205,7 @@ impl GatewayPlugin for JwtPlugin {
                     (!token.is_empty()).then(|| self.verify_token(token))
                 })
             };
+            let mut header_err: Option<&'static str> = None;
             if let Some(result) = header_attempt {
                 self.mark_auth_context(ctx);
                 match result {
@@ -221,31 +222,36 @@ impl GatewayPlugin for JwtPlugin {
                             log::debug!("Jwt 插件拦截: {}", err);
                             return Ok(PluginAction::reject(401, "Unauthorized", err));
                         }
-                        // 配置了 query 兜底时继续走候选链：header 无效不代表 query 令牌无效
+                        // 配置了 query 兜底时仅记录 header 失败原因，下方只校验 query 候选，
+                        // 避免对同一无效 header 令牌重复执行密码学验签。
+                        header_err = Some(err);
                     }
                 }
             }
 
-            // 2. 提取 token 候选(header 优先,叠加 query 全部同名取值)
-            let candidates = extract_token(
-                session,
-                &self.header_name,
-                &self.token_prefix,
-                &self.query_name,
-            );
-            if candidates.is_empty() {
+            // 2. 仅提取 query 兜底候选（header 已在快路径尝试完毕，不再重复提取与验签）
+            let query_limit =
+                MAX_TOKEN_CANDIDATES.saturating_sub(usize::from(header_err.is_some()));
+            let query_candidates = extract_query_tokens(session, &self.query_name, query_limit);
+            if query_candidates.is_empty() {
+                if let Some(err) = header_err {
+                    log::debug!("Jwt 插件拦截: {}", err);
+                    return Ok(PluginAction::reject(401, "Unauthorized", err));
+                }
                 log::debug!("Jwt 插件拦截: 未提供 JWT 凭证");
                 return Ok(PluginAction::reject(401, "Unauthorized", "缺少 JWT 凭证"));
             }
-            self.mark_auth_context(ctx);
+            if header_err.is_none() {
+                self.mark_auth_context(ctx);
+            }
 
             // 3. 逐个候选解码:任一通过即放行(重复参数/多来源下首个失效不再误拒)。
             //    全部失败取最后一次错误。
-            let mut last_msg: Option<&'static str> = None;
-            for (token, source) in &candidates {
+            let mut last_msg = header_err;
+            for token in &query_candidates {
                 match self.verify_token(token) {
                     Ok(verified) => {
-                        return self.complete_verified(session, ctx, source, verified);
+                        return self.complete_verified(session, ctx, &TokenSource::Query, verified);
                     }
                     Err(err) => last_msg = Some(err),
                 }
@@ -270,10 +276,38 @@ impl GatewayPluginWithConfig for JwtPlugin {
 
 crate::register_plugin!(JwtPlugin, galax_plugin_schema::jwt::META);
 
+/// 提取 query 兜底 JWT 候选并按上限截断，防止多同名参数导致验签 CPU 放大。
+fn extract_query_tokens(
+    session: &Session,
+    query_name: &Option<String>,
+    max_candidates: usize,
+) -> Vec<String> {
+    if max_candidates == 0 {
+        return Vec::new();
+    }
+    let Some(name) = query_name else {
+        return Vec::new();
+    };
+    let Some(q) = session.req_header().uri.query() else {
+        return Vec::new();
+    };
+    let mut candidates = Vec::with_capacity(max_candidates.min(2));
+    for v in query_values(q, name, false) {
+        if candidates.len() >= max_candidates {
+            log::debug!(
+                "Jwt 插件: 候选令牌数量达到上限 {}，已截断多余 query 令牌",
+                MAX_TOKEN_CANDIDATES
+            );
+            break;
+        }
+        candidates.push(v.into_owned());
+    }
+    candidates
+}
+
 /// 从请求头(优先)或 query 参数提取 JWT。header 取值时剥离指定前缀(如 `Bearer `)。
-/// 返回全部候选 (token, 来源):header 至多一个 + query 的**所有同名取值**,
-/// 供验签阶段逐个尝试——只取第一个 query 值会在重复参数(?token=stale&
-/// token=valid)时首个失效即误判 401,合法客户端或被复写 query 的代理被拒绝。
+/// 返回全部候选 (token, 来源):header 至多一个 + query 的**所有同名取值**（供单元测试校验提取与上限逻辑）。
+#[cfg(test)]
 fn extract_token(
     session: &Session,
     header_name: &HeaderName,
@@ -298,20 +332,9 @@ fn extract_token(
             }
         }
     }
-    // query 兜底(仅当配置了 query_name):限制最大候选数防验签 CPU 放大
-    if let Some(name) = query_name
-        && let Some(q) = session.req_header().uri.query()
-    {
-        for v in query_values(q, name, false) {
-            if candidates.len() >= MAX_TOKEN_CANDIDATES {
-                log::debug!(
-                    "Jwt 插件: 候选令牌数量达到上限 {}，已截断多余 query 令牌",
-                    MAX_TOKEN_CANDIDATES
-                );
-                break;
-            }
-            candidates.push((v.into_owned(), TokenSource::Query));
-        }
+    let query_limit = MAX_TOKEN_CANDIDATES.saturating_sub(candidates.len());
+    for token in extract_query_tokens(session, query_name, query_limit) {
+        candidates.push((token, TokenSource::Query));
     }
     candidates
 }

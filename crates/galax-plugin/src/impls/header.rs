@@ -2,6 +2,9 @@ use crate::context::PluginCtx;
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
+use bytes::Bytes;
+use http::HeaderValue;
+use http::header::{AUTHORIZATION, COOKIE, HeaderName};
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
 
@@ -10,10 +13,10 @@ pub use galax_plugin_schema::header::*;
 #[derive(Debug, Clone)]
 pub struct CompiledRule {
     pub action: HeaderAction,
-    pub name: http::header::HeaderName,
+    pub name: HeaderName,
     /// 预编码为共享 `Bytes` 的大小写头名，克隆时仅递增引用计数。
-    pub(super) case_name: bytes::Bytes,
-    pub value: Option<http::header::HeaderValue>,
+    pub(super) case_name: Bytes,
+    pub value: Option<HeaderValue>,
 }
 
 /// 请求头/响应头修饰插件（构建期按阶段拆桶为 `request_rules` 与 `response_rules`，热路径零 `target` 分支过滤）。
@@ -92,7 +95,7 @@ impl GatewayPlugin for HeaderPlugin {
     fn request_filter<'a>(
         &'a self,
         session: &'a mut Session,
-        _ctx: &'a mut PluginCtx,
+        ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
         HookOutput::Ready((|| -> crate::PluginResult<PluginAction> {
             let req_header = session.req_header_mut();
@@ -127,6 +130,13 @@ impl GatewayPlugin for HeaderPlugin {
                         }
                     }
                     HeaderAction::Remove => {
+                        // 若请求原本携带标准认证头且被本插件剥离，必须补标认证凭据标志，
+                        // 确保后续 ResponseCache 仍按 Fail-Closed 策略禁止写入共享缓存。
+                        if (rule.name == AUTHORIZATION || rule.name == COOKIE)
+                            && req_header.headers.contains_key(&rule.name)
+                        {
+                            ctx.set_has_auth_credentials(true);
+                        }
                         super::remove_all_req_headers(req_header, &rule.name);
                     }
                 }
@@ -263,6 +273,63 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("当操作类型为 Add 或 Set 时，Header 值不能为空")
+        );
+    }
+
+    #[tokio::test]
+    async fn removing_auth_headers_marks_auth_credentials_for_cache_isolation() {
+        use crate::context::{PluginState, RequestCoreView, RequestInfo};
+
+        let plugin = HeaderPlugin::new(vec![
+            HeaderRule {
+                action: HeaderAction::Remove,
+                target: HeaderTarget::Request,
+                name: "Authorization".to_string(),
+                value: None,
+            },
+            HeaderRule {
+                action: HeaderAction::Remove,
+                target: HeaderTarget::Request,
+                name: "Cookie".to_string(),
+                value: None,
+            },
+        ])
+        .unwrap();
+
+        let mut authed = crate::impls::test_support::mock_session(
+            b"GET /items HTTP/1.1\r\nHost: example.com\r\nAuthorization: Bearer secret\r\n\r\n",
+        )
+        .await;
+        let mut state = PluginState::with_active_slot(0);
+        let mut ctx = PluginCtx::new(RequestCoreView::default(), &mut state);
+        plugin
+            .request_filter(&mut authed, &mut ctx)
+            .resolve()
+            .await
+            .unwrap();
+        assert!(
+            authed.req_header().headers.get(AUTHORIZATION).is_none(),
+            "Authorization 请求头应被剥离"
+        );
+        assert!(
+            ctx.has_auth_credentials(),
+            "剥离实际存在的 Authorization 后必须标记认证凭据以保障缓存 Fail-Closed"
+        );
+
+        let mut anon = crate::impls::test_support::mock_session(
+            b"GET /items HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        )
+        .await;
+        let mut anon_state = PluginState::with_active_slot(0);
+        let mut anon_ctx = PluginCtx::new(RequestCoreView::default(), &mut anon_state);
+        plugin
+            .request_filter(&mut anon, &mut anon_ctx)
+            .resolve()
+            .await
+            .unwrap();
+        assert!(
+            !anon_ctx.has_auth_credentials(),
+            "原本未携带认证头的请求不得被误标为带认证凭据"
         );
     }
 }

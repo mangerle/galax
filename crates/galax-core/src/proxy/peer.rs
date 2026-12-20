@@ -275,7 +275,7 @@ impl ProxyEngine {
                 .get_or_create_load_balancer(service_name)
                 .await
                 .map_err(|_| pingora::Error::new_str(proxy_err::LOAD_BALANCER_ERROR))?;
-            // 懒加载成功后将 LB 写回跨代际共享绑定单元，使后续请求直接命中零原子写快路径
+            // 懒加载成功后将 LB 写回当前代际的绑定单元，使同代际后续请求直接命中零原子写快路径
             {
                 let fallback_guard;
                 let state: &GatewayGeneration = match ctx.generation() {

@@ -323,11 +323,11 @@ struct OriginalQuerySnapshot(String);
 ///
 /// # 设计原理（Why）
 /// Pingora 的 `insert_header` / `append_header` 会按头名大小写映射重新解析头名并从
-/// `HeaderName` 复制一份大小写字节；将插件配置期已解析的头名预编码为 `Bytes::from_owner`
-/// 共享对象后，热路径只做引用计数递增即可传入 Pingora，避免每请求重复分配头名字节。
+/// `HeaderName` 复制一份大小写字节；将插件配置期已解析的头名预编码为共享 `Bytes`
+/// 后，热路径只做引用计数递增即可传入 Pingora，避免每请求重复分配头名字节。
 #[inline]
 pub(super) fn shared_header_name_bytes(name: &http::header::HeaderName) -> bytes::Bytes {
-    bytes::Bytes::from_owner(name.as_str().as_bytes().to_vec())
+    bytes::Bytes::copy_from_slice(name.as_str().as_bytes())
 }
 
 /// 标记当前请求携带非标准或已剥离的认证凭据（认证插件通用共享语义）。

@@ -51,6 +51,12 @@ pub enum CompiledDirectTarget {
 /// 将 LB 句柄放入该代际绑定的 `OnceLock` 单元后，慢路径解析结果可原地写回，
 /// 后续请求直接 `OnceLock::get()` 零原子写借用，避免每次请求都进入注册表异步查找路径。
 /// 每代策略重建时按注册表当前就绪实例重新播种新单元，防止代际复用陈旧或已回收的 LB 引用。
+///
+/// # 代价与局限（Trade-offs）
+/// `OnceLock` 仅支持单次写入：若某服务的发现 watch 在当前代际存活期间异常关闭并由注册表
+/// 重建新 LB，当前代际内无法覆盖已写入的旧 `OnceLock`，该服务会先安全退化到慢路径
+/// （查注册表获取新 LB）直到下一次代际重建重新播种；以此换取热路径 `active_lb()` 直接
+/// 返回零守卫 `&ServiceLoadBalancer` 引用。
 #[derive(Clone)]
 pub struct CompiledLbBinding {
     pub(crate) lb: Arc<OnceLock<Arc<ServiceLoadBalancer>>>,
