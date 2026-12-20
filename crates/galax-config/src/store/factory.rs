@@ -123,16 +123,19 @@ impl DynamicConfigSpec {
                     auto_register_discovery,
                     poll
                 );
-                let backend = Arc::new(KubernetesGatewayStore::new(KubernetesGatewayParams {
-                    namespace: namespace.clone(),
-                    gateway_class_name: gateway_class_name.clone(),
-                    gateway_name: gateway_name.clone(),
-                    api_server: api_server.clone(),
-                    bearer_token: bearer_token.clone(),
-                    ca_cert_path: ca_cert_path.clone(),
-                    insecure_skip_tls_verify: *insecure_skip_tls_verify,
-                    auto_register_discovery: *auto_register_discovery,
-                })?);
+                let backend = Arc::new(
+                    KubernetesGatewayStore::new(KubernetesGatewayParams {
+                        namespace: namespace.clone(),
+                        gateway_class_name: gateway_class_name.clone(),
+                        gateway_name: gateway_name.clone(),
+                        api_server: api_server.clone(),
+                        bearer_token: bearer_token.clone(),
+                        ca_cert_path: ca_cert_path.clone(),
+                        insecure_skip_tls_verify: *insecure_skip_tls_verify,
+                        auto_register_discovery: *auto_register_discovery,
+                    })
+                    .await?,
+                );
                 let source = Arc::new(PollingSource::new(backend.clone(), PollPolicy::from(poll)));
                 (backend, source)
             }

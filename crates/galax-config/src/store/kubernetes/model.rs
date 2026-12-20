@@ -4,12 +4,14 @@
 
 use serde::Deserialize;
 
-/// K8s List 元数据（携带 `resourceVersion` 用于低成本变更探测）。
+/// K8s List 元数据（携带 `resourceVersion` 用于低成本变更探测，以及 `continue` 分页令牌）。
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct ListMeta {
     #[serde(default)]
     pub resource_version: String,
+    #[serde(default, rename = "continue")]
+    pub continue_token: String,
 }
 
 /// K8s 对象元数据子集。

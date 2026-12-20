@@ -61,7 +61,8 @@ impl KubernetesDiscoveryClient {
             bearer_token: params.bearer_token.as_deref(),
             ca_cert_path: params.ca_cert_path.as_deref(),
             insecure_skip_tls_verify: params.insecure_skip_tls_verify,
-        })?;
+        })
+        .await?;
         let backend = Arc::new(KubernetesPullBackend {
             id: params.id.clone(),
             conn,

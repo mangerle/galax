@@ -7,6 +7,10 @@ license.workspace = true
 repository.workspace = true
 description = "Galax 跨网关与管理端共享的无 Pingora 基础层：日志、运行信息、节点与运行态契约、通用工具"
 
+[features]
+default = []
+k8s-client = ["dep:reqwest", "dep:parking_lot"]
+
 [dependencies]
 galax-model = { path = "../galax-model" }
 serde = { workspace = true }
@@ -21,3 +25,5 @@ tracing-subscriber = { workspace = true }
 tracing-log = { workspace = true }
 tracing-appender = { workspace = true }
 sha2 = { workspace = true }
+reqwest = { workspace = true, optional = true }
+parking_lot = { workspace = true, optional = true }

@@ -1598,6 +1598,8 @@ dependencies = [
  "anyhow",
  "galax-model",
  "log",
+ "parking_lot 0.12.5",
+ "reqwest 0.13.5",
  "serde",
  "serde_json",
  "sha2",

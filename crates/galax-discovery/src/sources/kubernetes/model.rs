@@ -6,10 +6,20 @@ use std::collections::HashMap;
 
 use serde::Deserialize;
 
+/// K8s List 分页元数据。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct ListMeta {
+    #[serde(default, rename = "continue")]
+    pub continue_token: String,
+}
+
 /// EndpointSlice 列表响应（`/apis/discovery.k8s.io/v1/[namespaces/{ns}/]endpointslices`）。
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct EndpointSliceList {
+    #[serde(default)]
+    pub metadata: ListMeta,
     #[serde(default)]
     pub items: Vec<EndpointSlice>,
 }
