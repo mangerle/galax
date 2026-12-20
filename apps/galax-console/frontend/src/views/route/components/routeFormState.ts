@@ -7,6 +7,12 @@ import {
   type UiMatchItem,
 } from '../../../utils/routeCodec.ts';
 import {
+  createEmptyRetryForm,
+  hydrateRetryForm,
+  serializeRetryForm,
+  type RetryFormModel,
+} from '../../../utils/upstreamRetry.ts';
+import {
   createEmptyTimeoutForm,
   hydrateTimeoutForm,
   serializeTimeoutForm,
@@ -33,11 +39,14 @@ export interface RouteFormState {
   methods: string[];
   headers: UiMatchItem[];
   queries: UiMatchItem[];
+  expr: string;
   stripPrefix: number | null;
   stripIndex: number | null;
   timeout: TimeoutFormModel;
   timeoutEnabled: boolean;
   keepaliveEnabled: boolean;
+  retry: RetryFormModel;
+  retryEnabled: boolean;
   upstreamType: 'lb' | 'direct' | 'static';
   serviceName: string;
   directHost: string;
@@ -70,11 +79,14 @@ export function createEmptyRouteForm(): RouteFormState {
     methods: [],
     headers: [createEmptyMatchItem()],
     queries: [createEmptyMatchItem()],
+    expr: '',
     stripPrefix: null,
     stripIndex: null,
     timeout: createEmptyTimeoutForm(),
     timeoutEnabled: false,
     keepaliveEnabled: false,
+    retry: createEmptyRetryForm(),
+    retryEnabled: false,
     upstreamType: 'lb',
     serviceName: '',
     directHost: '',
@@ -107,6 +119,8 @@ export function joinDirectHost(protocol: string, host: string): string {
 export function hydrateRouteForm(record: RouteView): RouteFormState {
   const timeout = createEmptyTimeoutForm();
   const timeoutState = hydrateTimeoutForm(timeout, record.timeout);
+  const retry = createEmptyRetryForm();
+  const retryEnabled = hydrateRetryForm(retry, record.retry);
   const direct = splitDirectHost(record.directHost || '');
   return {
     name: record.name,
@@ -121,11 +135,14 @@ export function hydrateRouteForm(record: RouteView): RouteFormState {
     methods: record.methods ? [...record.methods] : [],
     headers: cloneMatchItems(record.headers),
     queries: cloneMatchItems(record.queries),
+    expr: record.expr || '',
     stripPrefix: record.stripPrefix ?? null,
     stripIndex: record.stripIndex ?? null,
     timeout,
     timeoutEnabled: timeoutState.enabled,
     keepaliveEnabled: timeoutState.keepaliveEnabled,
+    retry,
+    retryEnabled,
     upstreamType: record.upstreamType || 'lb',
     serviceName: record.serviceName || '',
     directHost: direct.host,
@@ -184,10 +201,12 @@ export function buildRouteDefinition(form: RouteFormState): RouteDefinitionDto {
     methods: form.methods,
     headers: form.headers,
     queries: form.queries,
+    expr: form.expr,
     stripPrefix: form.stripPrefix,
     stripIndex: form.stripIndex,
     timeout:
       serializeTimeoutForm(form.timeout, form.timeoutEnabled, form.keepaliveEnabled) ?? null,
+    retry: serializeRetryForm(form.retry, form.retryEnabled) ?? null,
     upstreamType: form.upstreamType,
     serviceName: form.serviceName,
     directHostVal,

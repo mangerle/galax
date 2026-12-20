@@ -219,6 +219,17 @@
     </a-form-item>
 
     <a-form-item
+      label="复杂路由规则表达式 (predicates.expr)"
+      tooltip='支持 CEL 风格安全表达式（&& / || / ! / == / != / starts_with / ends_with / contains）与 request.method / path / host / header["..."] / query["..."]'
+    >
+      <a-textarea
+        v-model:value="form.expr"
+        :auto-size="{ minRows: 2, maxRows: 4 }"
+        placeholder='可选，如 request.header["X-Env"] == "canary" || request.query["beta"] == "1"'
+      />
+    </a-form-item>
+
+    <a-form-item
       label="裁剪指定级数 (Strip Index)"
       tooltip="裁剪掉请求路径中的第 N 级（从 1 开始计算）。例如设置为 2 时，请求 /api/v1/user 裁剪第 2 级（v1）转发到后端将变为 /api/user。"
     >

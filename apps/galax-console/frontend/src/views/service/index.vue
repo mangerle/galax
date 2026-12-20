@@ -200,6 +200,7 @@ const typeOptions = [
   { label: 'Nacos (Nacos 服务发现)', value: 'Nacos' },
   { label: 'Eureka (Eureka 服务发现)', value: 'Eureka' },
   { label: 'Dns (DNS 域名发现)', value: 'Dns' },
+  { label: 'Kubernetes (K8s EndpointSlice)', value: 'Kubernetes' },
 ];
 
 const columns = [
@@ -265,6 +266,7 @@ function serviceTypeTone(type?: string): 'primary' | 'violet' | 'success' | 'war
   if (type === 'Nacos') return 'primary';
   if (type === 'Dns') return 'violet';
   if (type === 'Eureka') return 'success';
+  if (type === 'Kubernetes') return 'primary';
   return 'warning';
 }
 

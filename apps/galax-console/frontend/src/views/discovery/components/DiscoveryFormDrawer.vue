@@ -31,6 +31,9 @@
           <a-radio-button value="Dns">
             <GlobalOutlined class="option-icon" />DNS
           </a-radio-button>
+          <a-radio-button value="Kubernetes">
+            <DeploymentUnitOutlined class="option-icon" />Kubernetes
+          </a-radio-button>
         </a-radio-group>
       </a-form-item>
 
@@ -55,6 +58,11 @@
         v-else-if="formState.type === 'Dns'"
         :model-value="formState.dnsConfig"
       />
+      <KubernetesSourceFields
+        v-else-if="formState.type === 'Kubernetes'"
+        :model-value="formState.kubernetesConfig"
+        :mode="mode"
+      />
       <StaticSourceFields v-else :model-value="formState.staticConfig" />
     </a-form>
   </AppDrawer>
@@ -69,11 +77,13 @@ import {
   CloudServerOutlined,
   ClusterOutlined,
   CompassOutlined,
+  DeploymentUnitOutlined,
   GlobalOutlined,
 } from '@ant-design/icons-vue';
 import type { DiscoverySourceSummary } from '../../../types/console';
 import DnsSourceFields from './DnsSourceFields.vue';
 import EurekaSourceFields from './EurekaSourceFields.vue';
+import KubernetesSourceFields from './KubernetesSourceFields.vue';
 import NacosSourceFields from './NacosSourceFields.vue';
 import StaticSourceFields from './StaticSourceFields.vue';
 import {

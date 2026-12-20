@@ -9,6 +9,18 @@
       />
     </FormSection>
 
+    <FormSection
+      v-if="form.upstreamType !== 'static'"
+      title="上游重试与弹性策略"
+      description="配置路由级建连/超时/HTTP/gRPC 状态码重试与退避预算（优先于服务级配置）"
+      storage-key="route-retry"
+    >
+      <UpstreamRetryForm
+        v-model:enabled="form.retryEnabled"
+        :model-value="form.retry"
+      />
+    </FormSection>
+
     <FormSection title="目标服务" description="选择服务发现、静态直连或静态站点上游" storage-key="route-upstream">
     <a-form-item label="目标服务类型">
       <a-radio-group v-model:value="form.upstreamType">
@@ -106,6 +118,7 @@
 </template>
 
 <script setup lang="ts">
+import UpstreamRetryForm from '../../../components/UpstreamRetryForm.vue';
 import UpstreamTimeoutForm from '../../../components/UpstreamTimeoutForm.vue';
 import FormSection from '../../../components/FormSection.vue';
 import type { RouteFormState } from './routeFormState';

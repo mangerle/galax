@@ -206,6 +206,7 @@ const typeOptions = [
   { label: 'Nacos', value: 'Nacos' },
   { label: 'Eureka', value: 'Eureka' },
   { label: 'Dns', value: 'Dns' },
+  { label: 'Kubernetes', value: 'Kubernetes' },
 ];
 
 const statusOptions: Array<{ label: string; value: DiscoveryStatusFilter }> = [
@@ -285,6 +286,11 @@ const sourceDetail = (record: DiscoverySourceSummary): string => {
   if (record.type === 'Eureka') {
     const urls = Array.isArray(config.service_urls) ? config.service_urls : [];
     return urls.map((url) => String(url)).join(', ');
+  }
+  if (record.type === 'Kubernetes') {
+    const ns = config.namespace ? `ns=${String(config.namespace)}` : '全集群';
+    const api = config.api_server ? String(config.api_server) : 'In-Cluster';
+    return `${api} (${ns})`;
   }
   const services =
     config.services && typeof config.services === 'object'
@@ -378,6 +384,8 @@ const typeTone = (type: string): 'primary' | 'violet' | 'success' | 'warning' =>
       return 'violet';
     case 'Eureka':
       return 'success';
+    case 'Kubernetes':
+      return 'primary';
     default:
       return 'warning';
   }

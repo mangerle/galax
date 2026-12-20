@@ -112,6 +112,48 @@
       </a-row>
     </template>
 
+    <template v-else-if="record.type === 'Kubernetes'">
+      <a-row :gutter="16">
+        <a-col :xs="24" :sm="12">
+          <a-form-item label="API Server">
+            <span class="readonly-value mono-text">
+              {{ detail.kubernetesConfig.api_server || 'In-Cluster 自动发现' }}
+            </span>
+          </a-form-item>
+        </a-col>
+        <a-col :xs="24" :sm="12">
+          <a-form-item label="命名空间">
+            <span class="readonly-value mono-text">
+              {{ detail.kubernetesConfig.namespace || '全集群 (*)' }}
+            </span>
+          </a-form-item>
+        </a-col>
+      </a-row>
+      <a-row :gutter="16">
+        <a-col :xs="24" :sm="8">
+          <a-form-item label="标签选择器">
+            <span class="readonly-value mono-text">
+              {{ detail.kubernetesConfig.label_selector || '-' }}
+            </span>
+          </a-form-item>
+        </a-col>
+        <a-col :xs="24" :sm="8">
+          <a-form-item label="刷新周期 (秒)">
+            <span class="readonly-value numeric-text">
+              {{ detail.kubernetesConfig.refresh_interval_secs }}
+            </span>
+          </a-form-item>
+        </a-col>
+        <a-col :xs="24" :sm="8">
+          <a-form-item label="跳过 TLS 校验">
+            <span class="readonly-value">
+              {{ detail.kubernetesConfig.insecure_skip_tls_verify ? '是' : '否' }}
+            </span>
+          </a-form-item>
+        </a-col>
+      </a-row>
+    </template>
+
     <template v-else-if="record.type === 'Dns'">
       <a-row :gutter="16">
         <a-col :xs="24" :sm="12">
@@ -218,6 +260,7 @@ const TYPE_LABELS: Record<DiscoverySourceSummary['type'], string> = {
   Nacos: 'Nacos',
   Eureka: 'Eureka',
   Dns: 'DNS',
+  Kubernetes: 'Kubernetes (EndpointSlice)',
 };
 
 const instanceColumns = [

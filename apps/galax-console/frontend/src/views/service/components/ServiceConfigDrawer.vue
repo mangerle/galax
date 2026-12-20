@@ -102,6 +102,41 @@
         :model-value="formState.timeout"
         enable-hint="开启后可针对建连、读写和空闲连接自定义超时阈值，留空将采用全局默认配置"
       />
+
+      <a-divider orientation="left" class="section-divider">上游重试策略</a-divider>
+      <UpstreamRetryForm
+        v-model:enabled="enableRetry"
+        :model-value="formState.retry"
+        enable-hint="开启后作为该服务的默认重试策略（可被路由级 retry 覆盖）"
+      />
+
+      <a-divider orientation="left" class="section-divider">上游 mTLS 双向认证</a-divider>
+      <a-form-item label="自定义上游 TLS / mTLS 凭据">
+        <a-switch v-model:checked="enableUpstreamTls" />
+      </a-form-item>
+      <template v-if="enableUpstreamTls">
+        <a-form-item label="客户端证书路径 (client_cert)">
+          <a-input v-model:value="formState.upstreamTls.client_cert" placeholder="可选，与 client_key 成对配置，如 /etc/galax/certs/client.crt" />
+        </a-form-item>
+        <a-form-item label="客户端私钥路径 (client_key)">
+          <a-input v-model:value="formState.upstreamTls.client_key" placeholder="可选，与 client_cert 成对配置，如 /etc/galax/certs/client.key" />
+        </a-form-item>
+        <a-form-item label="上游 CA 根证书路径 (ca_cert)">
+          <a-input v-model:value="formState.upstreamTls.ca_cert" placeholder="可选，校验上游服务端证书的自定义 CA 路径" />
+        </a-form-item>
+        <a-row :gutter="16">
+          <a-col :xs="24" :sm="12">
+            <a-form-item label="校验服务端证书">
+              <a-switch v-model:checked="formState.upstreamTls.verify_cert" />
+            </a-form-item>
+          </a-col>
+          <a-col :xs="24" :sm="12">
+            <a-form-item label="校验服务端主机名">
+              <a-switch v-model:checked="formState.upstreamTls.verify_hostname" />
+            </a-form-item>
+          </a-col>
+        </a-row>
+      </template>
     </a-form>
   </AppDrawer>
 </template>
@@ -110,6 +145,7 @@
 import { reactive, ref, watch } from 'vue';
 import { message } from 'ant-design-vue';
 import AppDrawer from '../../../components/AppDrawer.vue';
+import UpstreamRetryForm from '../../../components/UpstreamRetryForm.vue';
 import UpstreamTimeoutForm from '../../../components/UpstreamTimeoutForm.vue';
 import { useFormDirty } from '../../../composables/useFormDirty';
 import { useMutationFeedback } from '../../../composables/useMutationFeedback';
@@ -118,7 +154,14 @@ import type {
   HealthCheckConfig,
   ServiceConfigPayload,
   ServiceSummary,
+  UpstreamTlsConfig,
 } from '../../../types/console';
+import {
+  createEmptyRetryForm,
+  hydrateRetryForm,
+  serializeRetryForm,
+  type RetryFormModel,
+} from '../../../utils/upstreamRetry';
 import {
   createEmptyTimeoutForm,
   hydrateTimeoutForm,
@@ -139,7 +182,17 @@ const emit = defineEmits<{
 const { submitting, runAction } = useMutationFeedback();
 const enableTimeout = ref(false);
 const enableKeepalive = ref(false);
+const enableRetry = ref(false);
+const enableUpstreamTls = ref(false);
 const formRef = ref();
+
+interface UpstreamTlsFormModel {
+  client_cert: string;
+  client_key: string;
+  ca_cert: string;
+  verify_cert: boolean;
+  verify_hostname: boolean;
+}
 
 interface ServiceConfigFormState {
   name: string;
@@ -151,6 +204,8 @@ interface ServiceConfigFormState {
   healthEnabled: boolean;
   healthCheck: HealthCheckConfig;
   timeout: TimeoutFormModel;
+  retry: RetryFormModel;
+  upstreamTls: UpstreamTlsFormModel;
 }
 
 const formState = reactive<ServiceConfigFormState>({
@@ -171,11 +226,21 @@ const formState = reactive<ServiceConfigFormState>({
     parallel: false,
   },
   timeout: createEmptyTimeoutForm(),
+  retry: createEmptyRetryForm(),
+  upstreamTls: {
+    client_cert: '',
+    client_key: '',
+    ca_cert: '',
+    verify_cert: true,
+    verify_hostname: true,
+  },
 });
 const { isDirty, resetBaseline } = useFormDirty(() => ({
   form: formState,
   enableTimeout: enableTimeout.value,
   enableKeepalive: enableKeepalive.value,
+  enableRetry: enableRetry.value,
+  enableUpstreamTls: enableUpstreamTls.value,
 }));
 
 watch(
@@ -210,6 +275,28 @@ watch(
     const timeoutState = hydrateTimeoutForm(formState.timeout, record.timeout);
     enableTimeout.value = timeoutState.enabled;
     enableKeepalive.value = timeoutState.keepaliveEnabled;
+
+    // 重试与上游 mTLS 配置加载
+    enableRetry.value = hydrateRetryForm(formState.retry, record.retry);
+    if (record.upstream_tls) {
+      enableUpstreamTls.value = true;
+      formState.upstreamTls = {
+        client_cert: record.upstream_tls.client_cert || '',
+        client_key: record.upstream_tls.client_key || '',
+        ca_cert: record.upstream_tls.ca_cert || '',
+        verify_cert: record.upstream_tls.verify_cert !== false,
+        verify_hostname: record.upstream_tls.verify_hostname !== false,
+      };
+    } else {
+      enableUpstreamTls.value = false;
+      formState.upstreamTls = {
+        client_cert: '',
+        client_key: '',
+        ca_cert: '',
+        verify_cert: true,
+        verify_hostname: true,
+      };
+    }
     resetBaseline();
   },
   { immediate: true }
@@ -231,6 +318,18 @@ function buildHealthCheckPayload(): HealthCheckConfig | null {
   return { ...base, path: hc.path || '/health' };
 }
 
+function buildUpstreamTlsPayload(): UpstreamTlsConfig | null {
+  if (!enableUpstreamTls.value) return null;
+  const u = formState.upstreamTls;
+  return {
+    client_cert: u.client_cert.trim() || null,
+    client_key: u.client_key.trim() || null,
+    ca_cert: u.ca_cert.trim() || null,
+    verify_cert: u.verify_cert,
+    verify_hostname: u.verify_hostname,
+  };
+}
+
 async function handleSubmit(): Promise<void> {
   try {
     await formRef.value.validate();
@@ -246,6 +345,8 @@ async function handleSubmit(): Promise<void> {
     health_check: buildHealthCheckPayload(),
     timeout:
       serializeTimeoutForm(formState.timeout, enableTimeout.value, enableKeepalive.value) ?? null,
+    retry: serializeRetryForm(formState.retry, enableRetry.value) ?? null,
+    upstream_tls: buildUpstreamTlsPayload(),
   };
 
   await runAction({

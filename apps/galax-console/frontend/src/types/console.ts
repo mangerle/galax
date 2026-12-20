@@ -46,6 +46,29 @@ export interface HealthCheckConfig {
   parallel: boolean;
 }
 
+/** 上游重试与弹性策略配置（路由级与服务级共用） */
+export interface RetryConfig {
+  enabled?: boolean | null;
+  max_retries?: number | null;
+  methods?: string[] | null;
+  on_connect?: boolean | null;
+  on_timeout?: boolean | null;
+  on_status?: number[] | null;
+  on_grpc_status?: number[] | null;
+  backoff_ms?: number | null;
+  max_backoff_ms?: number | null;
+  total_budget_ms?: number | null;
+}
+
+/** 上游 TLS / mTLS 双向认证配置（Galax -> 上游服务端） */
+export interface UpstreamTlsConfig {
+  client_cert?: string | null;
+  client_key?: string | null;
+  ca_cert?: string | null;
+  verify_cert?: boolean;
+  verify_hostname?: boolean;
+}
+
 /** 服务聚合展示数据 */
 export interface ServiceSummary {
   name: string;
@@ -59,6 +82,8 @@ export interface ServiceSummary {
   tls?: boolean;
   health_check?: HealthCheckConfig | null;
   timeout?: RouteTimeoutConfig | null;
+  retry?: RetryConfig | null;
+  upstream_tls?: UpstreamTlsConfig | null;
 }
 
 /** 服务级配置更新载荷 */
@@ -68,10 +93,12 @@ export interface ServiceConfigPayload {
   tls: boolean;
   health_check: HealthCheckConfig | null;
   timeout: RouteTimeoutConfig | null;
+  retry?: RetryConfig | null;
+  upstream_tls?: UpstreamTlsConfig | null;
 }
 
 /** 服务发现源类型 */
-export type DiscoverySourceType = 'Static' | 'Nacos' | 'Eureka' | 'Dns';
+export type DiscoverySourceType = 'Static' | 'Nacos' | 'Eureka' | 'Dns' | 'Kubernetes';
 
 /** 服务发现源展示数据 */
 export interface DiscoverySourceSummary {
@@ -104,6 +131,29 @@ export type OpenapiLocation =
   | { type: 'remote'; url: string; refresh_interval?: number }
   | { type: 'inline'; content: string };
 
+/** MCP 工具级 RBAC 规则 */
+export interface McpToolRbacRule {
+  tool_pattern: string;
+  allowed_roles: string[];
+}
+
+/** MCP 工具级限流规则 */
+export interface McpToolRateLimitRule {
+  tool_pattern: string;
+  capacity: number;
+  refill_per_sec: number;
+  per_caller?: boolean;
+}
+
+/** MCP 工具级治理配置 */
+export interface McpToolGovernanceConfig {
+  role_header?: string;
+  caller_header?: string;
+  rbac?: McpToolRbacRule[];
+  rate_limits?: McpToolRateLimitRule[];
+  audit_enabled?: boolean;
+}
+
 /** MCP 服务配置与运行态摘要 */
 export interface McpServiceSummary {
   id: string;
@@ -117,6 +167,7 @@ export interface McpServiceSummary {
     exclude?: string[];
   };
   upstream?: string | null;
+  tool_governance?: McpToolGovernanceConfig;
   toolCount: number;
   healthy: boolean;
   errorMsg?: string | null;
@@ -134,6 +185,7 @@ export interface McpServicePayload {
     exclude: string[];
   };
   upstream: string | null;
+  tool_governance?: McpToolGovernanceConfig;
 }
 
 /** MCP 工具参数 JSON Schema 属性 */

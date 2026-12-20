@@ -45,6 +45,17 @@ export interface DnsSourceForm {
   ip_version: string;
 }
 
+/** Kubernetes EndpointSlice 发现源子表单 */
+export interface KubernetesSourceForm {
+  namespace: string;
+  label_selector: string;
+  api_server: string;
+  bearer_token: string;
+  ca_cert_path: string;
+  insecure_skip_tls_verify: boolean;
+  refresh_interval_secs: number;
+}
+
 /** 发现源表单完整状态 */
 export interface DiscoveryFormState {
   type: DiscoverySourceType;
@@ -54,6 +65,7 @@ export interface DiscoveryFormState {
   nacosConfig: NacosSourceForm;
   eurekaConfig: EurekaSourceForm;
   dnsConfig: DnsSourceForm;
+  kubernetesConfig: KubernetesSourceForm;
 }
 
 /** 表单校验与载荷构建结果 */
@@ -146,6 +158,17 @@ export const createEmptyDnsForm = (): DnsSourceForm => ({
   ip_version: 'ipv4',
 });
 
+/** 创建空 Kubernetes 发现源表单 */
+export const createEmptyKubernetesForm = (): KubernetesSourceForm => ({
+  namespace: '',
+  label_selector: '',
+  api_server: '',
+  bearer_token: '',
+  ca_cert_path: '',
+  insecure_skip_tls_verify: false,
+  refresh_interval_secs: 5,
+});
+
 /** 创建默认发现源表单状态 */
 export const createEmptyDiscoveryForm = (): DiscoveryFormState => ({
   type: 'Static',
@@ -155,6 +178,7 @@ export const createEmptyDiscoveryForm = (): DiscoveryFormState => ({
   nacosConfig: createEmptyNacosForm(),
   eurekaConfig: createEmptyEurekaForm(),
   dnsConfig: createEmptyDnsForm(),
+  kubernetesConfig: createEmptyKubernetesForm(),
 });
 
 /** 从后端摘要记录回填发现源表单状态 */
@@ -164,6 +188,7 @@ export const hydrateDiscoveryForm = (record: DiscoverySourceSummary): DiscoveryF
   const rawEurekaUrls = Array.isArray(c.service_urls) ? c.service_urls : [];
   const eurekaUrls = rawEurekaUrls.map((url) => ({ url: String(url ?? '') }));
   const password = typeof c.password === 'string' ? c.password : '';
+  const bearerToken = typeof c.bearer_token === 'string' ? c.bearer_token : '';
 
   return {
     type: record.type,
@@ -191,6 +216,15 @@ export const hydrateDiscoveryForm = (record: DiscoverySourceSummary): DiscoveryF
       port: typeof c.port === 'number' ? c.port : undefined,
       resolve_interval_secs: typeof c.resolve_interval_secs === 'number' ? c.resolve_interval_secs : 30,
       ip_version: typeof c.ip_version === 'string' ? c.ip_version : 'ipv4',
+    },
+    kubernetesConfig: {
+      namespace: typeof c.namespace === 'string' ? c.namespace : '',
+      label_selector: typeof c.label_selector === 'string' ? c.label_selector : '',
+      api_server: typeof c.api_server === 'string' ? c.api_server : '',
+      bearer_token: record.type === 'Kubernetes' && bearerToken === '******' ? '******' : '',
+      ca_cert_path: typeof c.ca_cert_path === 'string' ? c.ca_cert_path : '',
+      insecure_skip_tls_verify: Boolean(c.insecure_skip_tls_verify),
+      refresh_interval_secs: typeof c.refresh_interval_secs === 'number' ? c.refresh_interval_secs : 5,
     },
   };
 };
@@ -296,6 +330,26 @@ export const buildNacosPayload = (
   };
 };
 
+/** 校验并构建 Kubernetes EndpointSlice 发现源提交载荷 */
+export const buildKubernetesPayload = (
+  common: CommonSourceFields,
+  form: KubernetesSourceForm
+): BuildPayloadResult => ({
+  ok: true,
+  payload: {
+    type: 'Kubernetes',
+    id: common.id,
+    enabled: common.enabled,
+    namespace: form.namespace.trim() || null,
+    label_selector: form.label_selector.trim() || null,
+    api_server: form.api_server.trim() || null,
+    bearer_token: form.bearer_token.trim() || null,
+    ca_cert_path: form.ca_cert_path.trim() || null,
+    insecure_skip_tls_verify: form.insecure_skip_tls_verify,
+    refresh_interval_secs: form.refresh_interval_secs || 5,
+  },
+});
+
 /** 统一校验发现源表单并构建提交载荷 */
 export const buildDiscoveryPayload = (form: DiscoveryFormState): BuildPayloadResult => {
   if (!form.id) {
@@ -311,5 +365,7 @@ export const buildDiscoveryPayload = (form: DiscoveryFormState): BuildPayloadRes
       return buildEurekaPayload(common, form.eurekaConfig);
     case 'Nacos':
       return buildNacosPayload(common, form.nacosConfig);
+    case 'Kubernetes':
+      return buildKubernetesPayload(common, form.kubernetesConfig);
   }
 };

@@ -5,6 +5,8 @@
  * 域名提取、LB/直连 URI 拆解及断言映射统一在前端 UI 视图层完成，避免后端维护重复 DTO。
  */
 
+import type { RetryConfig } from '../types/console.ts';
+
 export interface RouteHeaderMatch {
   match: 'exact' | 'prefix' | 'regex';
   value: string;
@@ -29,6 +31,8 @@ export interface RoutePredicates {
   /** 后端原生域名断言（支持精确域名与 *.example.com 通配），与 header.Host 分离存储 */
   host?: string[];
   query?: Record<string, RouteHeaderMatch>;
+  /** CEL 风格复杂路由匹配表达式 */
+  expr?: string;
 }
 
 export interface RouteDefinitionDto {
@@ -41,6 +45,7 @@ export interface RouteDefinitionDto {
   strip_index?: number | null;
   static_mount?: StaticMountMode | null;
   timeout?: RouteTimeoutConfig | null;
+  retry?: RetryConfig | null;
 }
 
 /** 静态资源路由挂载语义：root 按完整请求路径映射，alias 自动裁剪匹配到的挂载前缀。 */
@@ -65,9 +70,11 @@ export interface RouteView {
   methods: string[];
   headers: UiMatchItem[];
   queries: UiMatchItem[];
+  expr?: string;
   stripPrefix: number | null;
   stripIndex: number | null;
   timeout: RouteTimeoutConfig | null;
+  retry?: RetryConfig | null;
   upstreamType: 'lb' | 'direct' | 'static';
   serviceName: string;
   directHost: string;
@@ -215,9 +222,11 @@ export function routeDefToView(def: RouteDefinitionDto): RouteView {
     methods: def.predicates?.method ? [...def.predicates.method] : [],
     headers,
     queries,
+    expr: def.predicates?.expr ?? '',
     stripPrefix: def.strip_prefix ?? null,
     stripIndex: def.strip_index ?? null,
     timeout: def.timeout ?? null,
+    retry: def.retry ?? null,
     upstreamType,
     serviceName,
     directHost,
@@ -238,9 +247,11 @@ export interface RouteFormPayloadInput {
   methods: string[];
   headers: UiMatchItem[];
   queries: UiMatchItem[];
+  expr?: string;
   stripPrefix: number | null;
   stripIndex: number | null;
   timeout: RouteTimeoutConfig | null;
+  retry?: RetryConfig | null;
   upstreamType: 'lb' | 'direct' | 'static';
   serviceName: string;
   directHostVal: string;
@@ -319,6 +330,7 @@ export function routeFormToDef(input: RouteFormPayloadInput): RouteDefinitionDto
   if (cleanDomains.length > 0 && !input.hostMatcher) predicates.host = cleanDomains;
   if (Object.keys(header).length > 0) predicates.header = header;
   if (Object.keys(query).length > 0) predicates.query = query;
+  if (input.expr && input.expr.trim().length > 0) predicates.expr = input.expr.trim();
 
   return {
     id: input.name.trim(),
@@ -330,5 +342,6 @@ export function routeFormToDef(input: RouteFormPayloadInput): RouteDefinitionDto
     static_mount:
       input.upstreamType === 'static' && input.staticMount === 'alias' ? 'alias' : undefined,
     timeout: input.timeout ?? undefined,
+    retry: input.retry ?? undefined,
   };
 }

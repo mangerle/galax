@@ -146,6 +146,68 @@
         </a-col>
       </a-row>
 
+      <a-divider orientation="left">工具级治理（RBAC / 限流 / 审计）</a-divider>
+      <a-row :gutter="16">
+        <a-col :xs="24" :sm="10">
+          <a-form-item label="角色请求头">
+            <a-input v-model:value="formState.roleHeader" placeholder="默认 X-Mcp-Role" />
+          </a-form-item>
+        </a-col>
+        <a-col :xs="24" :sm="10">
+          <a-form-item label="调用方请求头">
+            <a-input v-model:value="formState.callerHeader" placeholder="默认 X-Mcp-Caller" />
+          </a-form-item>
+        </a-col>
+        <a-col :xs="24" :sm="4">
+          <a-form-item label="审计日志">
+            <a-switch v-model:checked="formState.auditEnabled" />
+          </a-form-item>
+        </a-col>
+      </a-row>
+
+      <a-form-item label="工具 RBAC 权限规则">
+        <div v-for="(rule, idx) in formState.rbacRules" :key="`rbac-${idx}`" class="gov-row">
+          <a-input
+            v-model:value="rule.tool_pattern"
+            placeholder="工具模式，如 delete_* 或 *"
+            style="width: 42%"
+          />
+          <a-select
+            v-model:value="rule.allowed_roles"
+            mode="tags"
+            placeholder="允许角色（回车添加）"
+            style="flex: 1"
+          />
+          <a-button danger size="small" @click="formState.rbacRules.splice(idx, 1)">删除</a-button>
+        </div>
+        <a-button type="dashed" block size="small" @click="addRbacRule">+ 添加 RBAC 规则</a-button>
+      </a-form-item>
+
+      <a-form-item label="工具级限流规则（令牌桶）">
+        <div v-for="(rule, idx) in formState.rateLimitRules" :key="`rl-${idx}`" class="gov-row">
+          <a-input
+            v-model:value="rule.tool_pattern"
+            placeholder="工具模式，如 pay_*"
+            style="width: 30%"
+          />
+          <a-input-number
+            v-model:value="rule.capacity"
+            :min="1"
+            placeholder="容量"
+            style="width: 18%"
+          />
+          <a-input-number
+            v-model:value="rule.refill_per_sec"
+            :min="1"
+            placeholder="速率/s"
+            style="width: 18%"
+          />
+          <a-checkbox v-model:checked="rule.per_caller">按调用方</a-checkbox>
+          <a-button danger size="small" @click="formState.rateLimitRules.splice(idx, 1)">删除</a-button>
+        </div>
+        <a-button type="dashed" block size="small" @click="addRateLimitRule">+ 添加限流规则</a-button>
+      </a-form-item>
+
       <div class="form-tip-box">
         SSE 路径规则：{{ formState.basePath || `/mcp-servers/${formState.name || '服务名'}` }}/sse
       </div>
@@ -167,6 +229,9 @@ import { getErrorMessage } from '../../../utils/request';
 import type {
   McpServicePayload,
   McpServiceSummary,
+  McpToolGovernanceConfig,
+  McpToolRateLimitRule,
+  McpToolRbacRule,
   OpenapiLocation,
 } from '../../../types/console';
 
@@ -187,6 +252,11 @@ interface McpFormState {
   include: string[];
   exclude: string[];
   basePath: string | undefined;
+  roleHeader: string;
+  callerHeader: string;
+  auditEnabled: boolean;
+  rbacRules: McpToolRbacRule[];
+  rateLimitRules: McpToolRateLimitRule[];
 }
 
 const props = withDefaults(
@@ -222,12 +292,18 @@ function createEmptyForm(): McpFormState {
     include: [],
     exclude: [],
     basePath: undefined,
+    roleHeader: 'X-Mcp-Role',
+    callerHeader: 'X-Mcp-Caller',
+    auditEnabled: true,
+    rbacRules: [],
+    rateLimitRules: [],
   };
 }
 
 function hydrateForm(record: McpServiceSummary): McpFormState {
   const source = record.openapi?.source;
   const sourceType: SourceType = source?.type ?? 'local';
+  const gov = record.tool_governance;
   return {
     name: record.id,
     enabled: record.enabled ?? true,
@@ -241,7 +317,33 @@ function hydrateForm(record: McpServiceSummary): McpFormState {
     include: [...(record.openapi?.include ?? [])],
     exclude: [...(record.openapi?.exclude ?? [])],
     basePath: record.base_path || undefined,
+    roleHeader: gov?.role_header || 'X-Mcp-Role',
+    callerHeader: gov?.caller_header || 'X-Mcp-Caller',
+    auditEnabled: gov?.audit_enabled !== false,
+    rbacRules: (gov?.rbac ?? []).map((r) => ({
+      tool_pattern: r.tool_pattern,
+      allowed_roles: [...r.allowed_roles],
+    })),
+    rateLimitRules: (gov?.rate_limits ?? []).map((r) => ({
+      tool_pattern: r.tool_pattern,
+      capacity: r.capacity,
+      refill_per_sec: r.refill_per_sec,
+      per_caller: Boolean(r.per_caller),
+    })),
   };
+}
+
+function addRbacRule(): void {
+  formState.rbacRules.push({ tool_pattern: '', allowed_roles: [] });
+}
+
+function addRateLimitRule(): void {
+  formState.rateLimitRules.push({
+    tool_pattern: '',
+    capacity: 10,
+    refill_per_sec: 10,
+    per_caller: false,
+  });
 }
 
 const formState = reactive<McpFormState>(createEmptyForm());
@@ -340,6 +442,30 @@ function buildOpenapiSource(form: McpFormState): OpenapiLocation {
   }
 }
 
+function buildToolGovernance(form: McpFormState): McpToolGovernanceConfig {
+  const rbac = form.rbacRules
+    .map((r) => ({
+      tool_pattern: r.tool_pattern.trim(),
+      allowed_roles: r.allowed_roles.map((x) => x.trim()).filter(Boolean),
+    }))
+    .filter((r) => r.tool_pattern.length > 0 && r.allowed_roles.length > 0);
+  const rate_limits = form.rateLimitRules
+    .map((r) => ({
+      tool_pattern: r.tool_pattern.trim(),
+      capacity: Number(r.capacity) || 1,
+      refill_per_sec: Number(r.refill_per_sec) || 1,
+      per_caller: Boolean(r.per_caller),
+    }))
+    .filter((r) => r.tool_pattern.length > 0);
+  return {
+    role_header: form.roleHeader.trim() || 'X-Mcp-Role',
+    caller_header: form.callerHeader.trim() || 'X-Mcp-Caller',
+    audit_enabled: form.auditEnabled,
+    rbac,
+    rate_limits,
+  };
+}
+
 async function handleFormSubmit(): Promise<void> {
   try {
     await formRef.value.validate();
@@ -358,6 +484,7 @@ async function handleFormSubmit(): Promise<void> {
       exclude: formState.exclude,
     },
     upstream: formState.upstream || null,
+    tool_governance: buildToolGovernance(formState),
   };
   emit('submit', payload);
 }
@@ -371,5 +498,12 @@ async function handleFormSubmit(): Promise<void> {
 
 .tip-gap {
   margin-top: var(--space-2);
+}
+
+.gov-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-bottom: var(--space-2);
 }
 </style>
