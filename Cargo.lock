@@ -1773,6 +1773,7 @@ dependencies = [
  "galax-model",
  "http",
  "log",
+ "mini-moka",
  "parking_lot 0.12.5",
  "reqwest 0.13.5",
  "rmcp",

@@ -115,8 +115,29 @@ impl McpServiceRuntime {
         self
     }
 
-    /// 返回当前服务的工具级治理引擎。
+    /// 绑定工具级治理配置；若前置快照中存在等价配置治理器则直接复用，避免配置热重载清空限流配额。
+    pub fn with_governance_reusing(
+        mut self,
+        config: &McpToolGovernanceConfig,
+        previous: Option<&Arc<McpToolGovernor>>,
+    ) -> Self {
+        if let Some(prev) = previous
+            && prev.matches_config(config)
+        {
+            self.governor = Arc::clone(prev);
+        } else {
+            self.governor = Arc::new(McpToolGovernor::from_config(config));
+        }
+        self
+    }
+
+    /// 返回当前服务的工具级治理引擎引用。
     pub fn governor(&self) -> &McpToolGovernor {
+        &self.governor
+    }
+
+    /// 返回当前服务的工具级治理引擎共享句柄（供跨代际配置复用）。
+    pub(crate) fn governor_arc(&self) -> &Arc<McpToolGovernor> {
         &self.governor
     }
 

@@ -8,13 +8,19 @@
 //! - 所有 RBAC 规则与通配符在快照构建期预编译，热路径零正则编译、零锁争用。
 
 use std::collections::HashSet;
-use std::time::Instant;
+use std::fmt::Write as _;
+use std::hash::{BuildHasher, RandomState};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use dashmap::DashMap;
 use galax_model::{McpToolGovernanceConfig, McpToolRateLimitRule, McpToolRbacRule};
+use mini_moka::sync::Cache;
+use parking_lot::Mutex;
 
 /// 单个 MCP 服务限流桶最大条目数，防高基数伪造调用方 Key 触发 OOM。
-const MAX_TOOL_BUCKETS: usize = 4096;
+const MAX_TOOL_BUCKETS: u64 = 4096;
+/// 空闲限流桶的自动过期回收时长。
+const TOOL_BUCKET_IDLE_TTL: Duration = Duration::from_secs(300);
 
 /// MCP 工具治理按需读取请求头与链路追踪 ID 的只读视图。
 ///
@@ -144,14 +150,100 @@ struct TokenBucket {
     last_refill: Instant,
 }
 
+/// 基于 `mini_moka` W-TinyLFU 自动驱逐与 64 分片冷启动锁的有界令牌桶表。
+///
+/// # 设计原理（Why）
+/// - 相比无淘汰上限的 `DashMap`（打满后永久拒绝所有新调用方形成自毁 DoS），`mini_moka` 在达到
+///   `MAX_TOOL_BUCKETS` 时自动 O(1) 驱逐冷桶并支持空闲 TTL 回收；
+/// - 64 分片互斥锁仅保护冷启动未命中创建路径，消除并发首建 TOCTOU 竞态；
+/// - 复用线程本地 `String` 缓冲区构造查询键，热路径命中零堆分配。
+struct BoundedToolBuckets {
+    cache: Cache<String, Arc<Mutex<TokenBucket>>>,
+    init_locks: Box<[Mutex<()>; 64]>,
+    hasher: RandomState,
+}
+
+impl std::fmt::Debug for BoundedToolBuckets {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BoundedToolBuckets")
+            .field("entry_count", &self.cache.entry_count())
+            .finish()
+    }
+}
+
+impl BoundedToolBuckets {
+    fn new(max_capacity: u64) -> Self {
+        Self {
+            cache: Cache::builder()
+                .max_capacity(max_capacity)
+                .time_to_idle(TOOL_BUCKET_IDLE_TTL)
+                .build(),
+            init_locks: Box::new(std::array::from_fn(|_| Mutex::new(()))),
+            hasher: RandomState::new(),
+        }
+    }
+
+    fn try_acquire(
+        &self,
+        rule_idx: usize,
+        tool_name: &str,
+        caller_id: Option<&str>,
+        capacity: f64,
+        refill_per_sec: f64,
+    ) -> bool {
+        thread_local! {
+            static BUCKET_KEY_BUF: std::cell::RefCell<String> =
+                const { std::cell::RefCell::new(String::new()) };
+        }
+        let now = Instant::now();
+        let bucket = BUCKET_KEY_BUF.with(|buf| {
+            let mut key = buf.borrow_mut();
+            key.clear();
+            let _ = write!(key, "{rule_idx}:{tool_name}");
+            if let Some(caller) = caller_id {
+                key.push(':');
+                key.push_str(caller);
+            }
+            if let Some(existing) = self.cache.get(&*key) {
+                return existing;
+            }
+            let shard = (self.hasher.hash_one(key.as_str()) as usize) & 63;
+            let _guard = self.init_locks[shard].lock();
+            if let Some(existing) = self.cache.get(&*key) {
+                return existing;
+            }
+            let created = Arc::new(Mutex::new(TokenBucket {
+                tokens: capacity,
+                last_refill: now,
+            }));
+            self.cache.insert(key.clone(), Arc::clone(&created));
+            created
+        });
+
+        let mut entry = bucket.lock();
+        let elapsed = now
+            .saturating_duration_since(entry.last_refill)
+            .as_secs_f64();
+        entry.tokens = (entry.tokens + elapsed * refill_per_sec).min(capacity);
+        entry.last_refill = now;
+        if entry.tokens >= 1.0 {
+            entry.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// 单个 MCP 服务的工具级治理引擎。
 #[derive(Debug)]
 pub struct McpToolGovernor {
+    source_config: McpToolGovernanceConfig,
     role_header: String,
     caller_header: String,
     rbac_rules: Vec<CompiledRbacRule>,
     rate_limit_rules: Vec<CompiledRateLimitRule>,
-    buckets: DashMap<String, TokenBucket>,
+    buckets: BoundedToolBuckets,
     audit_enabled: bool,
 }
 
@@ -164,6 +256,10 @@ impl Default for McpToolGovernor {
 impl McpToolGovernor {
     /// 从配置编译工具级治理引擎。
     pub fn from_config(cfg: &McpToolGovernanceConfig) -> Self {
+        Self::from_config_with_capacity(cfg, MAX_TOOL_BUCKETS)
+    }
+
+    fn from_config_with_capacity(cfg: &McpToolGovernanceConfig, max_buckets: u64) -> Self {
         let rbac_rules = cfg
             .rbac
             .iter()
@@ -179,13 +275,20 @@ impl McpToolGovernor {
             .collect();
 
         Self {
+            source_config: cfg.clone(),
             role_header: cfg.role_header.trim().to_string(),
             caller_header: cfg.caller_header.trim().to_string(),
             rbac_rules,
             rate_limit_rules,
-            buckets: DashMap::new(),
+            buckets: BoundedToolBuckets::new(max_buckets),
             audit_enabled: cfg.audit_enabled,
         }
+    }
+
+    /// 判断当前治理引擎是否与指定配置等价，供快照热重载复用原实例并保留限流桶状态。
+    #[inline]
+    pub fn matches_config(&self, cfg: &McpToolGovernanceConfig) -> bool {
+        &self.source_config == cfg
     }
 
     /// 返回配置的角色请求头名称。
@@ -252,17 +355,19 @@ impl McpToolGovernor {
             }
         }
 
-        // 2. 工具级令牌桶限流（命中首条匹配规则即生效）
+        // 2. 工具级令牌桶限流（命中首条匹配规则即生效，热路径借用线程本地键缓冲零分配）
         for (rule_idx, rule) in self.rate_limit_rules.iter().enumerate() {
             if !rule.pattern.matches(tool_name) {
                 continue;
             }
-            let bucket_key = if rule.per_caller {
-                format!("{rule_idx}:{tool_name}:{caller_id}")
-            } else {
-                format!("{rule_idx}:{tool_name}")
-            };
-            if !self.try_acquire_token(&bucket_key, rule.capacity, rule.refill_per_sec) {
+            let per_caller_id = rule.per_caller.then_some(caller_id);
+            if !self.buckets.try_acquire(
+                rule_idx,
+                tool_name,
+                per_caller_id,
+                rule.capacity,
+                rule.refill_per_sec,
+            ) {
                 let reason = format!(
                     "MCP 工具 [{}/{}] 触发调用限流（容量: {}, 速率: {}/s）",
                     service_id, tool_name, rule.capacity as u32, rule.refill_per_sec as u32
@@ -291,35 +396,6 @@ impl McpToolGovernor {
             );
         }
         Ok(())
-    }
-
-    fn try_acquire_token(&self, key: &str, capacity: f64, refill_per_sec: f64) -> bool {
-        let now = Instant::now();
-        if let Some(mut entry) = self.buckets.get_mut(key) {
-            let elapsed = now.duration_since(entry.last_refill).as_secs_f64();
-            entry.tokens = (entry.tokens + elapsed * refill_per_sec).min(capacity);
-            entry.last_refill = now;
-            if entry.tokens >= 1.0 {
-                entry.tokens -= 1.0;
-                return true;
-            }
-            return false;
-        }
-
-        // 桶数量达到有界上限时直接拒绝新建桶，防止高基数伪造 caller_header 导致内存膨胀
-        if self.buckets.len() >= MAX_TOOL_BUCKETS {
-            return false;
-        }
-
-        let initial_tokens = (capacity - 1.0).max(0.0);
-        self.buckets.insert(
-            key.to_string(),
-            TokenBucket {
-                tokens: initial_tokens,
-                last_refill: now,
-            },
-        );
-        true
     }
 }
 
@@ -439,5 +515,28 @@ mod tests {
         ));
         // 独立调用方拥有独立配额
         assert!(gov.evaluate_call("pay", "pay_create", &bob).is_ok());
+    }
+
+    #[test]
+    fn bounded_buckets_evict_instead_of_permanently_denying_new_callers() {
+        let cfg = McpToolGovernanceConfig {
+            rate_limits: vec![McpToolRateLimitRule {
+                tool_pattern: "*".to_string(),
+                capacity: 2,
+                refill_per_sec: 1,
+                per_caller: true,
+            }],
+            ..Default::default()
+        };
+        let gov = McpToolGovernor::from_config_with_capacity(&cfg, 8);
+        // 模拟超出桶容量上限的高基数调用方流量，新合法调用方不得被永久拒绝
+        for idx in 0..32 {
+            let caller =
+                McpCallerContext::new().with_header("X-Mcp-Caller", format!("caller-{idx}"));
+            assert!(
+                gov.evaluate_call("svc", "tool_a", &caller).is_ok(),
+                "达到桶容量上限时应由 W-TinyLFU 自动驱逐冷桶，不得永久拒绝新调用方 caller-{idx}"
+            );
+        }
     }
 }

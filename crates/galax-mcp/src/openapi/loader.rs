@@ -270,7 +270,12 @@ pub fn build_registry_with_reuse(
                 }
             }
         };
-        runtimes.push(Arc::new(runtime.with_governance(&svc.tool_governance)));
+        let prev_governor = previous
+            .and_then(|registry| registry.get(&svc.id))
+            .map(|old| old.governor_arc());
+        runtimes.push(Arc::new(
+            runtime.with_governance_reusing(&svc.tool_governance, prev_governor),
+        ));
     }
     McpRegistry::new(runtimes)
 }
