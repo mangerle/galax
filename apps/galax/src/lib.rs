@@ -234,9 +234,23 @@ pub fn assemble_server(
         }
         None => ServerConf::default(),
     };
+    let is_upgrade = opt.upgrade;
+    let upgrade_sock = pingora_conf.upgrade_sock.clone();
     let mut server = Server::new_with_opt_and_conf(Some(opt), pingora_conf);
-    // 先于 bootstrap 预绑定探测:端口被占用时在此 fail-fast,而非被 pingora 静默吞掉。
-    preflight_bind_check(&config)?;
+    if is_upgrade {
+        if upgrade_sock.trim().is_empty() {
+            anyhow::bail!(
+                "热升级模式 (-u/--upgrade) 必须在 pingora 配置段中设置非空的 upgrade_sock"
+            );
+        }
+        info!(
+            "检测到 -u/--upgrade 零停机热升级模式，跳过端口预绑定探测，将通过 upgrade_sock={} 继承旧进程监听套接字",
+            upgrade_sock
+        );
+    } else {
+        // 先于 bootstrap 预绑定探测:端口被占用时在此 fail-fast,而非被 pingora 静默吞掉。
+        preflight_bind_check(&config)?;
+    }
     server.bootstrap();
 
     setup_gateway_proxy(&mut server, gateway, &config)?;

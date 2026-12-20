@@ -367,6 +367,8 @@ async fn run_single_scenario(
     let gateway_path = tmp_dir.path().join("gateway.yaml");
     let log_path = tmp_dir.path().join("galax.log");
 
+    let upgrade_sock =
+        (scenario == Scenario::HotUpgrade).then(|| tmp_dir.path().join("upgrade.sock"));
     write_dynamic_yaml(&dynamic_path, scenario, upstream_ports, opts.route_count, 0)?;
     write_gateway_yaml(
         &gateway_path,
@@ -374,6 +376,7 @@ async fn run_single_scenario(
         opts.obs_port,
         opts.threads,
         &dynamic_path,
+        upgrade_sock.as_deref(),
     )?;
 
     let log_file = File::create(&log_path)
@@ -434,6 +437,8 @@ async fn run_single_scenario(
 
     let mut rounds = Vec::with_capacity(opts.repeat);
     let mut reload_seq = 1usize;
+    // 持有热升级后的新进程守卫，确保压测结束时由 RAII 确定性清理
+    let mut upgraded_children: Vec<ManagedChild> = Vec::new();
 
     for round_idx in 0..opts.repeat {
         let rev_before = if scenario == Scenario::HotReload {
@@ -443,6 +448,38 @@ async fn run_single_scenario(
         };
 
         let sampler = MemorySamplerHandle::start(galax.pid(), Duration::from_millis(250));
+
+        // 热升级场景：压测进行中拉起 `galax -u` 继承监听 FD，并向旧进程发 SIGQUIT 优雅排空
+        let upgrade_handle = if scenario == Scenario::HotUpgrade {
+            let old_pid = galax.pid();
+            let bin = galax_bin.to_path_buf();
+            let cfg_arg = gw_arg.clone();
+            let cwd = tmp_dir.path().to_path_buf();
+            let new_log_path = tmp_dir
+                .path()
+                .join(format!("galax-upgrade-{round_idx}.log"));
+            let pin = gw_cpu_pin.map(ToString::to_string);
+            Some(tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                let log_file = File::create(&new_log_path).ok();
+                let child = ManagedChild::spawn(
+                    "galax-upgraded",
+                    &bin,
+                    &["-u", "-c", cfg_arg.as_str()],
+                    Some(&cwd),
+                    log_file,
+                    pin.as_deref(),
+                )?;
+                // 等待新进程完成 FD 继承并就绪后，向旧进程发送 SIGQUIT 触发优雅退场
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                let _ = Command::new("kill")
+                    .args(["-QUIT", &old_pid.to_string()])
+                    .status();
+                Ok::<ManagedChild, anyhow::Error>(child)
+            }))
+        } else {
+            None
+        };
 
         // 热更新场景：后台定时原子覆盖 dynamic.yaml
         let reload_cancel = CancellationToken::new();
@@ -480,13 +517,23 @@ async fn run_single_scenario(
             target_qps: opts.target_qps,
             route_count: opts.route_count,
             jwt_token: Some(jwt_token.to_string()),
-            collect_per_sec: scenario == Scenario::HotReload,
+            collect_per_sec: matches!(scenario, Scenario::HotReload | Scenario::HotUpgrade),
         })
         .await?;
 
         reload_cancel.cancel();
         if let Some(handle) = reload_handle {
             reload_seq = handle.await.unwrap_or(reload_seq);
+        }
+        if let Some(handle) = upgrade_handle {
+            let new_child = handle.await.context("热升级后台任务异常退出")??;
+            out_line(&format!(
+                "  [热升级] 新进程 PID={} 已接管监听套接字，旧进程 PID={} 已发送 SIGQUIT 优雅排空",
+                new_child.pid(),
+                galax.pid()
+            ));
+            let old_child = std::mem::replace(&mut galax, new_child);
+            upgraded_children.push(old_child);
         }
 
         let mem = sampler.stop().await;
@@ -535,6 +582,7 @@ async fn run_single_scenario(
         });
     }
 
+    drop(upgraded_children);
     let median = aggregate_median(&rounds);
     Ok(ScenarioReport {
         name: scenario.as_str().to_string(),

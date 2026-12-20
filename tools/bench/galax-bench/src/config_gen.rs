@@ -23,6 +23,7 @@ pub enum Scenario {
     RateLimitReject,
     RoutesScale,
     HotReload,
+    HotUpgrade,
 }
 
 impl Scenario {
@@ -43,6 +44,7 @@ impl Scenario {
             Self::RateLimitReject => "ratelimit_reject",
             Self::RoutesScale => "routes_scale",
             Self::HotReload => "hot_reload",
+            Self::HotUpgrade => "hot_upgrade",
         }
     }
 
@@ -54,6 +56,7 @@ impl Scenario {
             Self::RateLimitReject => "高并发限流（429 本地短路）",
             Self::RoutesScale => "大规模路由表内存与匹配",
             Self::HotReload => "配置热更新期间 P99 抖动与零丢包",
+            Self::HotUpgrade => "Pingora 二进制零停机热升级 (-u)",
         }
     }
 
@@ -65,6 +68,7 @@ impl Scenario {
             "ratelimit_reject" => Ok(Self::RateLimitReject),
             "routes_scale" => Ok(Self::RoutesScale),
             "hot_reload" => Ok(Self::HotReload),
+            "hot_upgrade" => Ok(Self::HotUpgrade),
             other => anyhow::bail!("未知压测场景: {other}"),
         }
     }
@@ -88,14 +92,22 @@ pub fn make_hs256_jwt(secret: &str, ttl_secs: u64) -> Result<String> {
     Ok(format!("{signing_input}.{sig}"))
 }
 
-/// 写出静态启动配置 `gateway.yaml`。
+/// 写出静态启动配置 `gateway.yaml`（可选注入 `upgrade_sock` 支持 Pingora `-u` 热升级）。
 pub fn write_gateway_yaml(
     path: &Path,
     http_port: u16,
     obs_port: u16,
     threads: usize,
     dynamic_path: &Path,
+    upgrade_sock: Option<&Path>,
 ) -> Result<()> {
+    let upgrade_lines = match upgrade_sock {
+        Some(sock) => format!(
+            "\n  upgrade_sock: \"{}\"\n  grace_period_seconds: 5\n  graceful_shutdown_timeout_seconds: 3",
+            sock.display()
+        ),
+        None => String::new(),
+    };
     let content = format!(
         r#"http:
   enabled: true
@@ -111,7 +123,7 @@ background_threads: 1
 pingora:
   threads: {threads}
   daemon: false
-  upstream_keepalive_pool_size: 512
+  upstream_keepalive_pool_size: 512{upgrade_lines}
 
 timeout:
   connect: 3
@@ -184,7 +196,7 @@ pub fn write_dynamic_yaml(
         writeln!(w, "routes:")?;
 
         match scenario {
-            Scenario::Forward => {
+            Scenario::Forward | Scenario::HotUpgrade => {
                 writeln!(
                     w,
                     r#"  - id: "bench-forward"

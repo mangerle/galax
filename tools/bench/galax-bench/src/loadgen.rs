@@ -260,7 +260,10 @@ enum RequestPlan {
 impl RequestPlan {
     fn from_config(cfg: &LoadConfig) -> Result<Self> {
         match cfg.scenario {
-            Scenario::Forward | Scenario::RateLimitReject | Scenario::HotReload => Ok(Self::Fixed(
+            Scenario::Forward
+            | Scenario::RateLimitReject
+            | Scenario::HotReload
+            | Scenario::HotUpgrade => Ok(Self::Fixed(
                 b"GET /256 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n".to_vec(),
             )),
             Scenario::Jwt => {
