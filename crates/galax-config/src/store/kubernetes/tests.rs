@@ -226,7 +226,7 @@ async fn k8s_gateway_store_loads_compiles_and_hot_reloads_from_mock_api_server()
             .as_ref()
             .and_then(|v| v.get("target"))
             .and_then(|v| v.as_str()),
-        Some("http://order-shadow.prod.svc.cluster.local:8088")
+        Some("lb://prod/order-shadow:8088")
     );
     assert_eq!(
         mirror
@@ -275,4 +275,110 @@ fn galax_config_validate_check(config: &galax_model::DynamicConfig) {
     let mut cloned = config.clone();
     crate::store::validate_dynamic_config(&mut cloned)
         .expect("Gateway API 编译产物必须完全通过 DynamicConfig 语义校验");
+}
+
+#[test]
+fn gateway_api_compiler_rejects_empty_host_intersection_and_unknown_section() {
+    use super::compiler::{CompileOptions, compile_gateway_api_to_config};
+    use super::model::{
+        GatewayListener, GatewayResource, GatewaySpec, HttpBackendRef, HttpRouteResource,
+        HttpRouteRule, HttpRouteSpec, ObjectMeta, ParentReference,
+    };
+
+    let gateways = vec![GatewayResource {
+        metadata: ObjectMeta {
+            name: "main-gw".to_string(),
+            namespace: "prod".to_string(),
+        },
+        spec: GatewaySpec {
+            gateway_class_name: "galax".to_string(),
+            listeners: vec![GatewayListener {
+                name: "https".to_string(),
+                hostname: Some("api.example.com".to_string()),
+            }],
+        },
+    }];
+
+    let base_rule = HttpRouteRule {
+        matches: vec![],
+        filters: vec![],
+        backend_refs: vec![HttpBackendRef {
+            name: "svc-a".to_string(),
+            namespace: None,
+            port: Some(8080),
+            weight: Some(1),
+        }],
+    };
+
+    let httproutes = vec![
+        // 1. 域名与 Gateway 无交集，不得绑定
+        HttpRouteResource {
+            metadata: ObjectMeta {
+                name: "mismatch-host".to_string(),
+                namespace: "prod".to_string(),
+            },
+            spec: HttpRouteSpec {
+                parent_refs: vec![ParentReference {
+                    name: "main-gw".to_string(),
+                    namespace: None,
+                    section_name: Some("https".to_string()),
+                }],
+                hostnames: vec!["other.corp.local".to_string()],
+                rules: vec![base_rule.clone()],
+            },
+        },
+        // 2. sectionName 指向不存在的 listener，不得误判通配放行
+        HttpRouteResource {
+            metadata: ObjectMeta {
+                name: "missing-section".to_string(),
+                namespace: "prod".to_string(),
+            },
+            spec: HttpRouteSpec {
+                parent_refs: vec![ParentReference {
+                    name: "main-gw".to_string(),
+                    namespace: None,
+                    section_name: Some("nonexistent".to_string()),
+                }],
+                hostnames: vec!["api.example.com".to_string()],
+                rules: vec![base_rule.clone()],
+            },
+        },
+        // 3. 反向通配：Route 声明 *.example.com，Gateway 声明 api.example.com -> 交集应为 api.example.com
+        HttpRouteResource {
+            metadata: ObjectMeta {
+                name: "reverse-wildcard".to_string(),
+                namespace: "prod".to_string(),
+            },
+            spec: HttpRouteSpec {
+                parent_refs: vec![ParentReference {
+                    name: "main-gw".to_string(),
+                    namespace: None,
+                    section_name: Some("https".to_string()),
+                }],
+                hostnames: vec!["*.example.com".to_string()],
+                rules: vec![base_rule],
+            },
+        },
+    ];
+
+    let cfg = compile_gateway_api_to_config(
+        &gateways,
+        &httproutes,
+        &CompileOptions {
+            gateway_class_name: "galax".to_string(),
+            gateway_name: None,
+            namespace: Some("prod".to_string()),
+            api_server: None,
+            bearer_token: None,
+            ca_cert_path: None,
+            insecure_skip_tls_verify: false,
+            auto_register_discovery: false,
+        },
+    );
+    assert_eq!(cfg.routes.len(), 1, "仅反向通配交集路由应生效");
+    assert_eq!(cfg.routes[0].id, "k8s-prod-reverse-wildcard-r0-m0");
+    assert_eq!(
+        cfg.routes[0].predicates.host.as_deref(),
+        Some(&["api.example.com".to_string()][..])
+    );
 }

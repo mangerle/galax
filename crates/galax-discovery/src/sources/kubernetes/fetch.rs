@@ -266,7 +266,13 @@ pub(crate) fn parse_endpointslices_json(
             })
             .collect();
 
-        let primary_port = tcp_ports.first().and_then(|p| p.port).unwrap_or(0);
+        let Some(primary_port) = tcp_ports.first().and_then(|p| p.port) else {
+            log::debug!(
+                "EndpointSlice [{ns}/{}] 缺少有效 TCP 端口，跳过注入服务实例",
+                slice.metadata.name
+            );
+            continue;
+        };
         let fq_name = format!("{ns}/{svc_name}");
 
         // 记录短名归属，若全集群模式下不同命名空间存在同名服务，短名仅保留不冲突项

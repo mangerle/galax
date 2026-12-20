@@ -16,8 +16,8 @@ use galax_model::{
 use serde_json::json;
 
 use super::model::{
-    GatewayResource, HttpBackendRef, HttpHeaderFilter, HttpHeaderMatch, HttpPathMatch,
-    HttpQueryParamMatch, HttpRouteFilter, HttpRouteMatch, HttpRouteResource,
+    GatewayResource, HttpBackendRef, HttpHeaderFilter, HttpPathMatch, HttpRouteFilter,
+    HttpRouteMatch, HttpRouteResource,
 };
 
 /// Gateway API 编译选项。
@@ -38,6 +38,16 @@ struct MatchedGateway {
     listener_hosts: HashMap<String, Option<String>>,
     all_hosts: Vec<String>,
     has_wildcard_listener: bool,
+}
+
+/// Gateway 与 HTTPRoute 域名约束求交后的显式状态（非法状态不可表示）。
+enum EffectiveHosts {
+    /// 不限制 Host（通配）。
+    Wildcard,
+    /// 仅允许命中集合内的域名。
+    Restricted(Vec<String>),
+    /// 双方域名无交集：按 Gateway API 规范该 HTTPRoute 不得绑定。
+    EmptyIntersection,
 }
 
 /// 将 K8s `Gateway` 与 `HTTPRoute` 列表编译为标准 Galax [`DynamicConfig`]。
@@ -65,9 +75,21 @@ pub(super) fn compile_gateway_api_to_config(
             continue;
         };
 
-        let effective_hosts = resolve_effective_hosts(&hr.spec.hostnames, &gateway_hosts);
+        let effective_hosts = match resolve_effective_hosts(&hr.spec.hostnames, &gateway_hosts) {
+            EffectiveHosts::Wildcard => None,
+            EffectiveHosts::Restricted(hosts) => Some(hosts),
+            EffectiveHosts::EmptyIntersection => {
+                log::debug!(
+                    "HTTPRoute [{hr_ns}/{}] 与父 Gateway listener 域名交集为空，按规范跳过绑定",
+                    hr.metadata.name
+                );
+                continue;
+            }
+        };
         for (rule_idx, rule) in hr.spec.rules.iter().enumerate() {
-            let Some(uri) = select_primary_backend_uri(hr_ns, &rule.backend_refs) else {
+            let Some(uri) =
+                select_primary_backend_uri(hr_ns, &hr.metadata.name, rule_idx, &rule.backend_refs)
+            else {
                 continue;
             };
 
@@ -188,7 +210,7 @@ fn index_target_gateways(
     index
 }
 
-/// 返回匹配到的 Gateway 域名约束集合；若没有任何 `parentRef` 命中目标 Gateway 则返回 `None`。
+/// 返回匹配到的 Gateway 域名约束集合；若没有任何 `parentRef` 命中目标 Gateway 或具名 listener 则返回 `None`。
 /// `Some(None)` 表示父 Gateway 存在通配 listener（不限制 Host）。
 fn match_parent_gateways(
     hr: &HttpRouteResource,
@@ -208,22 +230,32 @@ fn match_parent_gateways(
         let Some(gw) = gateways.get(&(parent_ns.to_string(), parent.name.clone())) else {
             continue;
         };
-        matched_any = true;
         if let Some(section) = parent.section_name.as_deref().filter(|s| !s.is_empty()) {
             match gw.listener_hosts.get(section) {
                 Some(Some(h)) => {
+                    matched_any = true;
                     if !collected.contains(h) {
                         collected.push(h.clone());
                     }
                 }
-                _ => wildcard = true,
+                Some(None) => {
+                    matched_any = true;
+                    wildcard = true;
+                }
+                None => {
+                    // sectionName 指向不存在的 listener，按规范不命中该 parentRef
+                    continue;
+                }
             }
-        } else if gw.has_wildcard_listener {
-            wildcard = true;
         } else {
-            for h in &gw.all_hosts {
-                if !collected.contains(h) {
-                    collected.push(h.clone());
+            matched_any = true;
+            if gw.has_wildcard_listener {
+                wildcard = true;
+            } else {
+                for h in &gw.all_hosts {
+                    if !collected.contains(h) {
+                        collected.push(h.clone());
+                    }
                 }
             }
         }
@@ -242,7 +274,7 @@ fn match_parent_gateways(
 fn resolve_effective_hosts(
     route_hosts: &[String],
     gateway_hosts: &Option<Vec<String>>,
-) -> Option<Vec<String>> {
+) -> EffectiveHosts {
     let cleaned_route: Vec<String> = route_hosts
         .iter()
         .map(|h| h.trim().to_string())
@@ -250,46 +282,79 @@ fn resolve_effective_hosts(
         .collect();
 
     match (cleaned_route.is_empty(), gateway_hosts) {
-        (true, None) => None,
-        (true, Some(gw)) => Some(gw.clone()),
-        (false, None) => Some(cleaned_route),
+        (true, None) => EffectiveHosts::Wildcard,
+        (true, Some(gw)) => EffectiveHosts::Restricted(gw.clone()),
+        (false, None) => EffectiveHosts::Restricted(cleaned_route),
         (false, Some(gw)) => {
             let gw_set: HashSet<&str> = gw.iter().map(String::as_str).collect();
-            let intersected: Vec<String> = cleaned_route
-                .into_iter()
-                .filter(|h| {
-                    gw_set.contains(h.as_str())
-                        || gw
-                            .iter()
-                            .any(|pattern| galax_model::matches_wildcard_suffix(pattern, h))
-                })
-                .collect();
+            let mut intersected = Vec::new();
+            // 1. 保留被 Gateway 域名精确匹配或通配覆盖的 Route 域名
+            for h in &cleaned_route {
+                if (gw_set.contains(h.as_str())
+                    || gw
+                        .iter()
+                        .any(|pattern| galax_model::matches_wildcard_suffix(pattern, h)))
+                    && !intersected.contains(h)
+                {
+                    intersected.push(h.clone());
+                }
+            }
+            // 2. 反向通配：当 Route 声明 *.example.com 而 Gateway 声明更精确的 api.example.com 时保留后者
+            for g in gw {
+                if cleaned_route
+                    .iter()
+                    .any(|pattern| galax_model::matches_wildcard_suffix(pattern, g))
+                    && !intersected.contains(g)
+                {
+                    intersected.push(g.clone());
+                }
+            }
             if intersected.is_empty() {
-                Some(gw.clone())
+                EffectiveHosts::EmptyIntersection
             } else {
-                Some(intersected)
+                EffectiveHosts::Restricted(intersected)
             }
         }
     }
 }
 
+/// 将 K8s Service 坐标格式化为 Galax EndpointSlice 服务发现 `lb://` URI。
+fn format_lb_backend_uri(namespace: &str, service_name: &str, port: Option<u16>) -> String {
+    match port {
+        Some(p) if p > 0 => format!("lb://{namespace}/{service_name}:{p}"),
+        _ => format!("lb://{namespace}/{service_name}"),
+    }
+}
+
 /// 选择权重最高且非零的 `backendRef` 映射为 `lb://<ns>/<svc>[:<port>]`。
-fn select_primary_backend_uri(route_ns: &str, backends: &[HttpBackendRef]) -> Option<String> {
-    let chosen = backends
+fn select_primary_backend_uri(
+    route_ns: &str,
+    route_name: &str,
+    rule_idx: usize,
+    backends: &[HttpBackendRef],
+) -> Option<String> {
+    let valid: Vec<&HttpBackendRef> = backends
         .iter()
         .filter(|b| !b.name.trim().is_empty() && b.weight.unwrap_or(1) > 0)
+        .collect();
+    let chosen = valid
+        .iter()
+        .copied()
         .max_by_key(|b| b.weight.unwrap_or(1))?;
+    if valid.len() > 1 {
+        log::warn!(
+            "HTTPRoute [{route_ns}/{route_name}] 第 {rule_idx} 条规则配置了 {} 个有效 backendRefs，当前仅选择最高权重后端 [{}]",
+            valid.len(),
+            chosen.name.trim()
+        );
+    }
 
     let ns = chosen
         .namespace
         .as_deref()
         .map(effective_namespace)
         .unwrap_or(route_ns);
-    let svc = chosen.name.trim();
-    match chosen.port {
-        Some(port) if port > 0 => Some(format!("lb://{ns}/{svc}:{port}")),
-        _ => Some(format!("lb://{ns}/{svc}")),
-    }
+    Some(format_lb_backend_uri(ns, chosen.name.trim(), chosen.port))
 }
 
 /// 将 Gateway API `PathMatch` 翻译为 Galax 路由路径模式，并返回前缀段数（供 `ReplacePrefixMatch` 裁剪）。
@@ -330,8 +395,16 @@ fn compile_predicates(
         .filter(|s| !s.is_empty())
         .map(|s| vec![s.to_ascii_uppercase()]);
 
-    let header = compile_header_matches(&m.headers);
-    let query = compile_query_matches(&m.query_params);
+    let header = compile_kv_matches(
+        m.headers
+            .iter()
+            .map(|h| (h.name.as_str(), h.match_type.as_deref(), h.value.as_str())),
+    );
+    let query = compile_kv_matches(
+        m.query_params
+            .iter()
+            .map(|q| (q.name.as_str(), q.match_type.as_deref(), q.value.as_str())),
+    );
 
     Predicates {
         path: Some(vec![path_pattern]),
@@ -343,43 +416,34 @@ fn compile_predicates(
     }
 }
 
-fn compile_header_matches(items: &[HttpHeaderMatch]) -> Option<HashMap<String, HeaderMatch>> {
-    if items.is_empty() {
+fn compile_kv_matches<'a>(
+    items: impl ExactSizeIterator<Item = (&'a str, Option<&'a str>, &'a str)>,
+) -> Option<HashMap<String, HeaderMatch>> {
+    if items.len() == 0 {
         return None;
     }
     let mut map = HashMap::with_capacity(items.len());
-    for item in items {
-        let name = item.name.trim();
+    for (raw_name, match_type, value) in items {
+        let name = raw_name.trim();
         if name.is_empty() {
             continue;
         }
-        let matcher = build_value_matcher(item.match_type.as_deref(), &item.value);
+        let matcher = build_value_matcher(name, match_type, value);
         map.insert(name.to_string(), matcher);
     }
     (!map.is_empty()).then_some(map)
 }
 
-fn compile_query_matches(items: &[HttpQueryParamMatch]) -> Option<HashMap<String, HeaderMatch>> {
-    if items.is_empty() {
-        return None;
-    }
-    let mut map = HashMap::with_capacity(items.len());
-    for item in items {
-        let name = item.name.trim();
-        if name.is_empty() {
-            continue;
+fn build_value_matcher(name: &str, match_type: Option<&str>, value: &str) -> HeaderMatch {
+    if match_type.is_some_and(|t| t.eq_ignore_ascii_case("RegularExpression")) {
+        match RegexSpec::new(value) {
+            Ok(spec) => return HeaderMatch::Regex(spec),
+            Err(err) => {
+                log::warn!(
+                    "Gateway API 匹配项 [{name}] 的正则表达式 [{value}] 编译失败，已降级为精确匹配: {err}"
+                );
+            }
         }
-        let matcher = build_value_matcher(item.match_type.as_deref(), &item.value);
-        map.insert(name.to_string(), matcher);
-    }
-    (!map.is_empty()).then_some(map)
-}
-
-fn build_value_matcher(match_type: Option<&str>, value: &str) -> HeaderMatch {
-    if match_type.is_some_and(|t| t.eq_ignore_ascii_case("RegularExpression"))
-        && let Ok(spec) = RegexSpec::new(value)
-    {
-        return HeaderMatch::Regex(spec);
     }
     HeaderMatch::Exact(value.to_string())
 }
@@ -414,11 +478,7 @@ fn compile_filters_to_plugins(
                 .as_deref()
                 .map(effective_namespace)
                 .unwrap_or(route_ns);
-            let port = backend.port.unwrap_or(80);
-            let target = format!(
-                "http://{}.{target_ns}.svc.cluster.local:{port}",
-                backend.name.trim()
-            );
+            let target = format_lb_backend_uri(target_ns, backend.name.trim(), backend.port);
             let sample_rate = if let Some(frac) = &mirror.fraction {
                 let denom = frac.denominator.unwrap_or(100).max(1);
                 (f64::from(frac.numerator) / f64::from(denom)).clamp(0.0, 1.0)
