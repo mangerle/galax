@@ -23,6 +23,7 @@ fn service(policy: LbPolicy) -> ServiceConfig {
         health_check: None,
         timeout: None,
         retry: None,
+        upstream_tls: None,
     }
 }
 

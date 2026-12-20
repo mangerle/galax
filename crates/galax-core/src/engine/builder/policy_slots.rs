@@ -218,6 +218,7 @@ impl PolicySlotTable {
                 timeout: previous_policy.timeout.clone(),
                 peer_policies: previous_policy.peer_policies.clone(),
                 retry_policy: previous_policy.retry_policy.clone(),
+                upstream_tls: previous_policy.upstream_tls.clone(),
             });
         }
         for name in names.iter().skip(previous.len()) {
@@ -227,11 +228,13 @@ impl PolicySlotTable {
             let retry_policy = cfg
                 .and_then(|c| c.retry.as_ref())
                 .map(CompiledRetryPolicy::from_config);
+            let upstream_tls = compile_service_upstream_tls(name, cfg);
             policies.push(ServiceRuntimePolicy {
                 lb: CompiledLbBinding::new(policy, lb_registry.get_ready(name)),
                 timeout: timeout.cloned(),
                 peer_policies: ProtocolPeerPolicies::from_timeouts(None, timeout, global_timeouts),
                 retry_policy,
+                upstream_tls,
             });
         }
         policies.into()
@@ -253,11 +256,13 @@ impl PolicySlotTable {
             let retry_policy = cfg
                 .and_then(|c| c.retry.as_ref())
                 .map(CompiledRetryPolicy::from_config);
+            let upstream_tls = compile_service_upstream_tls(name, cfg);
             policies.push(ServiceRuntimePolicy {
                 lb: CompiledLbBinding::new(policy, lb_registry.get_ready(name)),
                 timeout: timeout.cloned(),
                 peer_policies: ProtocolPeerPolicies::from_timeouts(None, timeout, global_timeouts),
                 retry_policy,
+                upstream_tls,
             });
         }
         policies.into()
@@ -283,6 +288,7 @@ impl PolicySlotTable {
                 timeout: previous_policy.timeout.clone(),
                 peer_policies: previous_policy.peer_policies.clone(),
                 retry_policy: previous_policy.retry_policy.clone(),
+                upstream_tls: previous_policy.upstream_tls.clone(),
             });
         }
         policies.into()
@@ -317,5 +323,20 @@ impl PolicySlotTable {
             }
         }
         out.into()
+    }
+}
+
+/// 预编译服务级上游 TLS / mTLS 凭据；若加载失败则记录中文错误日志并安全降级为默认 TLS，避免阻断其他服务热更新。
+fn compile_service_upstream_tls(
+    name: &str,
+    cfg: Option<&ServiceConfig>,
+) -> Option<crate::engine::generation::CompiledUpstreamTls> {
+    let tls_cfg = cfg?.upstream_tls.as_ref()?;
+    match crate::engine::generation::CompiledUpstreamTls::from_config(name, tls_cfg) {
+        Ok(compiled) => Some(compiled),
+        Err(err) => {
+            log::error!("编译服务 [{name}] 上游 mTLS 配置失败，已降级为默认上游 TLS: {err:#}");
+            None
+        }
     }
 }

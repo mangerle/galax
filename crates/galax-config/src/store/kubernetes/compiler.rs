@@ -339,6 +339,7 @@ fn compile_predicates(
         header,
         host: hosts.clone(),
         query,
+        expr: None,
     }
 }
 

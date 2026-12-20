@@ -42,6 +42,8 @@ pub struct ColdCtx {
     pub pending_retry_backoff: Option<Duration>,
     /// 触发状态码重试的上游状态码（由 `upstream_response_filter` 写入，`error_while_proxy` 消费）
     pub retry_status_code: Option<u16>,
+    /// 触发 gRPC 状态码重试的上游 `grpc-status` 码
+    pub retry_grpc_status_code: Option<u8>,
     /// W3C `traceparent` 分布式链路追踪上下文（仅在 `tracing.enabled=true` 时按需初始化）
     pub trace_ctx: Option<TraceContext>,
     /// MCP 控制面/数据面请求状态
@@ -443,6 +445,20 @@ impl ProxyCtx {
         self.cold
             .as_deref_mut()
             .and_then(|c| c.retry_status_code.take())
+    }
+
+    /// 记录触发 gRPC 状态码重试的上游 `grpc-status` 码。
+    pub(crate) fn set_retry_grpc_status_code(&mut self, code: u8) {
+        self.cold
+            .get_or_insert_with(Default::default)
+            .retry_grpc_status_code = Some(code);
+    }
+
+    /// 取出并清空触发 gRPC 状态码重试的上游 `grpc-status` 码。
+    pub(crate) fn take_retry_grpc_status_code(&mut self) -> Option<u8> {
+        self.cold
+            .as_deref_mut()
+            .and_then(|c| c.retry_grpc_status_code.take())
     }
 
     /// 写入当前请求的 W3C 分布式链路追踪上下文。

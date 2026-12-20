@@ -321,6 +321,77 @@ pub struct ServiceConfig {
     /// 服务级上游重试与弹性策略配置
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry: Option<RetryConfig>,
+    /// 上游 TLS / mTLS 双向认证配置（Galax -> 上游服务端）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_tls: Option<UpstreamTlsConfig>,
+}
+
+/// 上游 TLS / mTLS 双向认证配置（Galax -> 上游服务）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamTlsConfig {
+    /// 客户端证书 PEM 文件路径（与 `client_key` 成对配置以启用上游 mTLS）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_cert: Option<String>,
+    /// 客户端私钥 PEM 文件路径（与 `client_cert` 成对配置以启用上游 mTLS）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_key: Option<String>,
+    /// 校验上游服务端证书的自定义 CA 根证书 PEM 文件路径。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_cert: Option<String>,
+    /// 是否校验上游服务端证书（默认 true）。
+    #[serde(default = "UpstreamTlsConfig::default_true")]
+    pub verify_cert: bool,
+    /// 是否校验上游服务端证书主机名（默认 true）。
+    #[serde(default = "UpstreamTlsConfig::default_true")]
+    pub verify_hostname: bool,
+}
+
+impl Default for UpstreamTlsConfig {
+    fn default() -> Self {
+        Self {
+            client_cert: None,
+            client_key: None,
+            ca_cert: None,
+            verify_cert: true,
+            verify_hostname: true,
+        }
+    }
+}
+
+impl UpstreamTlsConfig {
+    fn default_true() -> bool {
+        true
+    }
+
+    /// 校验上游 TLS / mTLS 配置的字段成对性与非空约束。
+    ///
+    /// # Errors
+    /// 当 `client_cert` 与 `client_key` 未成对配置，或路径为空字符串时返回中文错误描述。
+    pub fn validate(&self, owner: &str) -> Result<(), String> {
+        match (&self.client_cert, &self.client_key) {
+            (Some(cert), Some(key)) => {
+                if cert.trim().is_empty() {
+                    return Err(format!("{owner} 的 upstream_tls.client_cert 不能为空"));
+                }
+                if key.trim().is_empty() {
+                    return Err(format!("{owner} 的 upstream_tls.client_key 不能为空"));
+                }
+            }
+            (None, None) => {}
+            _ => {
+                return Err(format!(
+                    "{owner} 的 upstream_tls.client_cert 与 client_key 必须成对配置"
+                ));
+            }
+        }
+        if let Some(ca) = &self.ca_cert
+            && ca.trim().is_empty()
+        {
+            return Err(format!("{owner} 的 upstream_tls.ca_cert 不能为空"));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -331,6 +402,31 @@ mod tests {
     fn service_name_accepts_supported_characters() {
         let name = ServiceName::try_new("user-service.v2").expect("合法服务名");
         assert_eq!(name.as_str(), "user-service.v2");
+    }
+
+    #[test]
+    fn upstream_tls_requires_paired_client_cert_and_key() {
+        let valid = UpstreamTlsConfig {
+            client_cert: Some("/etc/certs/client.crt".to_string()),
+            client_key: Some("/etc/certs/client.key".to_string()),
+            ca_cert: Some("/etc/certs/ca.crt".to_string()),
+            verify_cert: true,
+            verify_hostname: true,
+        };
+        assert!(valid.validate("服务 [s1]").is_ok());
+
+        let unpaired = UpstreamTlsConfig {
+            client_cert: Some("/etc/certs/client.crt".to_string()),
+            client_key: None,
+            ..Default::default()
+        };
+        assert!(unpaired.validate("服务 [s1]").is_err());
+
+        let empty_ca = UpstreamTlsConfig {
+            ca_cert: Some("   ".to_string()),
+            ..Default::default()
+        };
+        assert!(empty_ca.validate("服务 [s1]").is_err());
     }
 
     #[test]

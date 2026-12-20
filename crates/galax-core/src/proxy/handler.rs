@@ -136,6 +136,13 @@ impl HttpExecutor {
             state.default_peer_policies().for_protocol(protocol, is_ws)
         };
         peer_policy.apply_to(&mut peer);
+        if is_tls
+            && let Some(service_slot) = service_slot
+            && let Some(svc) = state.service_policy_by_slot(service_slot)
+            && let Some(ref upstream_tls) = svc.upstream_tls
+        {
+            upstream_tls.apply_to(&mut peer);
+        }
         // 仅允许请求级超时（如 gRPC grpc-timeout）向更短方向收紧读超时，防止外部请求绕过网关上限
         if let Some(override_read) = ctx.plugin.upstream_read_timeout() {
             peer.options.read_timeout = Some(match peer.options.read_timeout {

@@ -270,6 +270,7 @@ fn hash_route_fields<H: Hasher>(fields: &RouteFingerprintFields<'_>, hasher: &mu
             retry.on_connect.hash(hasher);
             retry.on_timeout.hash(hasher);
             retry.on_status.hash(hasher);
+            retry.on_grpc_status.hash(hasher);
             retry.backoff_ms.hash(hasher);
             retry.max_backoff_ms.hash(hasher);
             retry.total_budget_ms.hash(hasher);
@@ -283,6 +284,7 @@ fn hash_predicates<H: Hasher>(predicates: &Predicates, hasher: &mut H) {
     hash_string_list(predicates.host.as_deref(), hasher);
     hash_match_map(predicates.header.as_ref(), hasher);
     hash_match_map(predicates.query.as_ref(), hasher);
+    predicates.expr.as_ref().map(|e| e.source()).hash(hasher);
 }
 
 fn hash_string_list<H: Hasher>(values: Option<&[String]>, hasher: &mut H) {

@@ -232,6 +232,7 @@ async fn test_route_retry_policy_triggers_status_retry_for_idempotent_method_onl
         on_connect: Some(true),
         on_timeout: Some(true),
         on_status: Some(vec![503]),
+        on_grpc_status: None,
         backoff_ms: Some(20),
         max_backoff_ms: Some(100),
         total_budget_ms: Some(2000),

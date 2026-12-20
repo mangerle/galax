@@ -38,6 +38,8 @@ pub(crate) enum RetryTrigger {
     Timeout,
     /// 上游返回命中白名单的 HTTP 状态码（如 502/503/504）。
     Status(u16),
+    /// 上游返回命中白名单的 gRPC 状态码（如 `14` UNAVAILABLE）。
+    GrpcStatus(u8),
     /// 复用连接池旧连接遭遇对端关闭（Pingora `RetryType::ReusedOnly`）。
     ReusedConnection,
 }
@@ -52,6 +54,7 @@ pub(crate) struct CompiledRetryPolicy {
     method_mask: u16,
     enforce_method_on_connect: bool,
     on_status: Vec<u16>,
+    on_grpc_status_mask: u32,
     backoff_ms: u64,
     max_backoff_ms: u64,
     total_budget: Option<Duration>,
@@ -68,6 +71,7 @@ impl Default for CompiledRetryPolicy {
             method_mask: DEFAULT_IDEMPOTENT_MASK,
             enforce_method_on_connect: false,
             on_status: Vec::new(),
+            on_grpc_status_mask: 0,
             backoff_ms: 0,
             max_backoff_ms: DEFAULT_MAX_BACKOFF_MS,
             total_budget: None,
@@ -93,6 +97,14 @@ impl CompiledRetryPolicy {
         let mut on_status = cfg.on_status.clone().unwrap_or_default();
         on_status.sort_unstable();
         on_status.dedup();
+        let mut on_grpc_status_mask = 0u32;
+        if let Some(grpc_codes) = cfg.on_grpc_status.as_deref() {
+            for &code in grpc_codes {
+                if (1..=16).contains(&code) {
+                    on_grpc_status_mask |= 1u32 << code;
+                }
+            }
+        }
         let backoff_ms = cfg.backoff_ms.unwrap_or(0);
         let max_backoff_ms = cfg
             .max_backoff_ms
@@ -107,16 +119,19 @@ impl CompiledRetryPolicy {
             method_mask,
             enforce_method_on_connect,
             on_status,
+            on_grpc_status_mask,
             backoff_ms,
             max_backoff_ms,
             total_budget: cfg.total_budget_ms.map(Duration::from_millis),
         }
     }
 
-    /// 是否配置了任意状态码重试规则（用于 `upstream_response_filter` 零开销短路）。
+    /// 是否配置了任意状态码（HTTP 或 gRPC）重试规则（用于 `upstream_response_filter` 零开销短路）。
     #[inline]
     pub(crate) fn has_status_retry(&self) -> bool {
-        self.enabled && self.max_retries > 0 && !self.on_status.is_empty()
+        self.enabled
+            && self.max_retries > 0
+            && (!self.on_status.is_empty() || self.on_grpc_status_mask != 0)
     }
 
     /// 返回允许的最大重试次数（用于日志展示）。
@@ -131,10 +146,16 @@ impl CompiledRetryPolicy {
         method_bit(method).is_some_and(|bit| (self.method_mask & bit) != 0)
     }
 
-    /// 判断状态码是否命中状态码重试白名单。
+    /// 判断 HTTP 状态码是否命中状态码重试白名单。
     #[inline]
     pub(crate) fn matches_status(&self, status: u16) -> bool {
         self.on_status.binary_search(&status).is_ok()
+    }
+
+    /// 判断 gRPC 状态码是否命中 gRPC 重试白名单（O(1) 位掩码查找）。
+    #[inline]
+    pub(crate) fn matches_grpc_status(&self, code: u8) -> bool {
+        (1..=16).contains(&code) && (self.on_grpc_status_mask & (1u32 << code)) != 0
     }
 
     /// 计算第 `next_attempt` 次重试（1-indexed）的指数退避时长。
@@ -168,6 +189,14 @@ impl CompiledRetryPolicy {
             }
             RetryTrigger::Timeout => self.on_timeout && self.allows_method(method),
             RetryTrigger::Status(code) => self.matches_status(code) && self.allows_method(method),
+            RetryTrigger::GrpcStatus(code) => {
+                let method_ok = if self.enforce_method_on_connect {
+                    self.allows_method(method)
+                } else {
+                    method.eq_ignore_ascii_case("POST") || self.allows_method(method)
+                };
+                self.matches_grpc_status(code) && method_ok
+            }
             RetryTrigger::ReusedConnection => self.allows_method(method),
         };
         if !allowed {
@@ -235,6 +264,7 @@ mod tests {
             on_connect: Some(true),
             on_timeout: Some(true),
             on_status: Some(vec![503, 502, 504]),
+            on_grpc_status: None,
             backoff_ms: Some(50),
             max_backoff_ms: Some(150),
             total_budget_ms: Some(300),
@@ -300,6 +330,25 @@ mod tests {
             policy
                 .decide_retry(RetryTrigger::Connect, "POST", 0, Duration::ZERO)
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn grpc_status_retry_allows_post_by_default_and_matches_mask() {
+        let policy = CompiledRetryPolicy::from_config(&RetryConfig {
+            max_retries: Some(2),
+            on_grpc_status: Some(vec![14, 4]),
+            backoff_ms: Some(25),
+            ..Default::default()
+        });
+        assert!(policy.has_status_retry());
+        assert_eq!(
+            policy.decide_retry(RetryTrigger::GrpcStatus(14), "POST", 0, Duration::ZERO),
+            Some(Duration::from_millis(25))
+        );
+        assert_eq!(
+            policy.decide_retry(RetryTrigger::GrpcStatus(7), "POST", 0, Duration::ZERO),
+            None
         );
     }
 }

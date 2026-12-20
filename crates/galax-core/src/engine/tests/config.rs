@@ -215,6 +215,7 @@ async fn test_apply_config_events_service_change_rebuilds_routes() {
             health_check: None,
             timeout: None,
             retry: None,
+            upstream_tls: None,
         },
     );
 
@@ -293,6 +294,7 @@ async fn test_apply_config_events_service_timeout_rebuilds_explicit_route_policy
                 ..Default::default()
             }),
             retry: None,
+            upstream_tls: None,
         },
     );
 
@@ -436,6 +438,7 @@ async fn test_update_global_timeouts_keeps_route_registry_unchanged() {
             health_check: None,
             timeout: None,
             retry: None,
+            upstream_tls: None,
         },
     );
     let gw = Gateway::new(config, TimeoutConfig::default(), None).unwrap();
@@ -676,6 +679,7 @@ async fn test_route_timeout_premerged_slot_updates_with_service_without_rebuildi
                 ..Default::default()
             }),
             retry: None,
+            upstream_tls: None,
         },
     );
 
@@ -763,6 +767,7 @@ async fn test_lb_binding_cell_refreshes_and_seeds_from_ready_registry() {
             health_check: None,
             timeout: None,
             retry: None,
+            upstream_tls: None,
         },
     );
     config.discovery_sources = vec![DiscoveryConfig::Static {

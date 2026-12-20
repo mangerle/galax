@@ -1,3 +1,4 @@
+use crate::expr::ExprSpec;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -137,6 +138,9 @@ pub struct Predicates {
     /// 查询参数匹配映射，键为参数名，值为匹配规则；多个键值对 AND。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub query: Option<HashMap<String, HeaderMatch>>,
+    /// CEL 风格复杂路由匹配表达式（在反序列化期预编译，热路径零分配求值）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expr: Option<ExprSpec>,
 }
 
 /// 通配符域名后缀匹配:`*.example.com` 匹配 `api.example.com`,不匹配 `example.com`。

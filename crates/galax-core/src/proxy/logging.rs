@@ -286,6 +286,24 @@ impl ProxyEngine {
             ctx.set_retry_status_code(status);
             return Err(pingora::Error::new_str(proxy_err::RETRY_ON_STATUS));
         }
+        // gRPC Trailers-Only 响应头携带 grpc-status（HTTP 200 但业务失败）时按 gRPC 重试策略触发
+        if let Some(grpc_code) = upstream_response
+            .headers
+            .get("grpc-status")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            && policy
+                .decide_retry(
+                    RetryTrigger::GrpcStatus(grpc_code),
+                    method,
+                    ctx.upstream_retry_count,
+                    elapsed,
+                )
+                .is_some()
+        {
+            ctx.set_retry_grpc_status_code(grpc_code);
+            return Err(pingora::Error::new_str(proxy_err::RETRY_ON_STATUS));
+        }
         Ok(())
     }
 
@@ -382,14 +400,20 @@ impl ProxyEngine {
             e.etype(),
             pingora::ErrorType::Custom(proxy_err::RETRY_ON_STATUS)
         ) {
-            let Some(status) = ctx.take_retry_status_code() else {
+            if let Some(grpc_code) = ctx.take_retry_grpc_status_code() {
+                (
+                    RetryTrigger::GrpcStatus(grpc_code),
+                    format!("返回可重试 gRPC 状态码 {grpc_code}"),
+                )
+            } else if let Some(status) = ctx.take_retry_status_code() {
+                (
+                    RetryTrigger::Status(status),
+                    format!("返回可重试状态码 {status}"),
+                )
+            } else {
                 e.set_retry(false);
                 return e;
-            };
-            (
-                RetryTrigger::Status(status),
-                format!("返回可重试状态码 {status}"),
-            )
+            }
         } else if matches!(e.esource(), pingora::ErrorSource::Upstream)
             && matches!(
                 e.etype(),

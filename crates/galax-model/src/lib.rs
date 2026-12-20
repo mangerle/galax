@@ -5,6 +5,7 @@
 
 pub mod config;
 pub mod discovery;
+pub mod expr;
 pub mod logging;
 pub mod mcp;
 pub mod nacos;
@@ -46,6 +47,10 @@ pub use config::{
     validate_service_entity, validate_services, validate_static_site_entity, validate_static_sites,
 };
 pub use discovery::{DiscoveryConfig, IpVersion, ServiceInstance};
+pub use expr::{
+    BoolExpr, ExprContext, ExprSpec, MAX_EXPR_DEPTH, MAX_EXPR_LEN, ValueExpr, compile_bool_expr,
+    compile_value_expr, eval_bool, eval_value,
+};
 pub use mcp::{
     DEFAULT_PATH_PREFIX, McpUpstreamTarget, RESERVED_SERVICE_NAMES, SseEndpointMode,
     parse_mcp_upstream, strip_upstream_prefix,
@@ -58,6 +63,7 @@ pub use route::{RouteDefinition, static_alias_prefix_segments};
 pub use secret::SecretString;
 pub use service::{
     HealthCheckConfig, HealthCheckType, LbPolicy, ServiceConfig, ServiceName, ServiceNameError,
+    UpstreamTlsConfig,
 };
 pub use static_site::{PrecompressedEncoding, StaticCacheRule, StaticMountMode, StaticSiteConfig};
 pub use timeout::{TcpKeepaliveConfig, TimeoutConfig};

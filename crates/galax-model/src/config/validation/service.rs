@@ -74,6 +74,12 @@ pub fn validate_service_entity(name: &str, service: &ServiceConfig) -> ConfigVal
             .map_err(validation_err)?;
     }
 
+    if let Some(ref upstream_tls) = service.upstream_tls {
+        upstream_tls
+            .validate(&format!("服务 [{}]", name))
+            .map_err(validation_err)?;
+    }
+
     Ok(())
 }
 

@@ -191,6 +191,7 @@ fn test_merge_routes_respects_service_tls_and_protocol() {
             health_check: None,
             timeout: None,
             retry: None,
+            upstream_tls: None,
         },
     );
 

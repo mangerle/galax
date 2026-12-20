@@ -43,6 +43,9 @@ pub struct RetryConfig {
     /// 命中指定上游 HTTP 状态码时触发重试（如 `[502, 503, 504]`，允许范围 `400..=599`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_status: Option<Vec<u16>>,
+    /// 命中指定上游 gRPC 状态码时触发重试（如 `[14]` 表示 UNAVAILABLE，允许范围 `1..=16`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_grpc_status: Option<Vec<u8>>,
     /// 首次重试前的初始退避间隔（毫秒，默认 `0` 立即重试；后续按 `backoff_ms * 2^(n-1)` 指数退避）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backoff_ms: Option<u64>,
@@ -93,6 +96,15 @@ impl RetryConfig {
                 }
             }
         }
+        if let Some(ref grpc_statuses) = self.on_grpc_status {
+            for &code in grpc_statuses {
+                if !(1..=16).contains(&code) {
+                    return Err(format!(
+                        "{owner} 的 retry.on_grpc_status 包含非法 gRPC 状态码 [{code}]，仅支持 1..=16"
+                    ));
+                }
+            }
+        }
         if let Some(backoff_ms) = self.backoff_ms
             && backoff_ms > MAX_RETRY_BACKOFF_MS
         {
@@ -138,6 +150,7 @@ mod tests {
             on_connect: Some(true),
             on_timeout: Some(true),
             on_status: Some(vec![502, 503, 504]),
+            on_grpc_status: Some(vec![4, 14]),
             backoff_ms: Some(50),
             max_backoff_ms: Some(500),
             total_budget_ms: Some(3000),
@@ -171,5 +184,17 @@ mod tests {
             ..Default::default()
         };
         assert!(bad_budget.validate("路由 r1").is_err());
+
+        let bad_grpc_zero = RetryConfig {
+            on_grpc_status: Some(vec![0]),
+            ..Default::default()
+        };
+        assert!(bad_grpc_zero.validate("路由 r1").is_err());
+
+        let bad_grpc_overflow = RetryConfig {
+            on_grpc_status: Some(vec![17]),
+            ..Default::default()
+        };
+        assert!(bad_grpc_overflow.validate("路由 r1").is_err());
     }
 }
