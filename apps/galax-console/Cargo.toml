@@ -33,6 +33,7 @@ thiserror = { workspace = true }
 log = { workspace = true }
 
 galax-config = { path = "../../crates/galax-config" }
+galax-k8s = { path = "../../crates/galax-k8s", features = ["gateway-api"] }
 async-trait = { workspace = true }
 prometheus = { workspace = true }
 

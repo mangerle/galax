@@ -6,8 +6,7 @@ use galax_model::{DiscoveryConfig, HeaderMatch};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use crate::startup::{DynamicConfigSpec, PollPolicyConfig};
-use crate::store::contracts::StoreError;
+use galax_config::{DynamicConfigSpec, PollPolicyConfig, StoreError, validate_dynamic_config};
 
 const SAMPLE_GATEWAYS_V1: &str = r#"{
   "apiVersion": "gateway.networking.k8s.io/v1",
@@ -191,8 +190,7 @@ async fn k8s_gateway_store_loads_compiles_and_hot_reloads_from_mock_api_server()
     spec.validate()
         .expect("合法 Kubernetes 配置源规格应通过校验");
 
-    let store = spec
-        .build()
+    let store = super::build_config_runtime(&spec)
         .await
         .expect("构建 K8s Gateway API 配置仓库应成功");
     let snap1 = store.snapshot();
@@ -282,7 +280,7 @@ async fn k8s_gateway_store_loads_compiles_and_hot_reloads_from_mock_api_server()
 
 fn galax_config_validate_check(config: &galax_model::DynamicConfig) {
     let mut cloned = config.clone();
-    crate::store::validate_dynamic_config(&mut cloned)
+    validate_dynamic_config(&mut cloned)
         .expect("Gateway API 编译产物必须完全通过 DynamicConfig 语义校验");
 }
 

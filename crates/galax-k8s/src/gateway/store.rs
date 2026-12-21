@@ -9,11 +9,11 @@ use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use async_trait::async_trait;
-use galax_k8s_client::{
+use crate::{
     K8sClientParams, K8sHttpClient, K8sHttpError, K8sWatchOutcome, MAX_K8S_LIST_PAGES,
     append_query_param,
 };
+use async_trait::async_trait;
 use galax_model::SecretString;
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
@@ -27,9 +27,8 @@ use super::model::{
     ReferenceGrantResource, SecretList, SecretResource, TlsRouteList, TlsRouteResource,
 };
 use super::status::{GatewayApiStatusPlan, reconcile_gateway_api_status};
-use crate::store::change::RevisionedBackend;
-use crate::store::contracts::{
-    ConfigBackend, ConfigModify, ConfigStoreResult, StoreError, VersionedConfig,
+use galax_config::{
+    ConfigBackend, ConfigModify, ConfigStoreResult, RevisionedBackend, StoreError, VersionedConfig,
 };
 
 /// `KubernetesGatewayStore` 构造参数。

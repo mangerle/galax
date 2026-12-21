@@ -85,10 +85,10 @@ fn effective_ns(ns: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use crate::store::kubernetes::model::{
+    use super::super::model::{
         ObjectMeta, ReferenceGrantFrom, ReferenceGrantSpec, ReferenceGrantTo,
     };
+    use super::*;
 
     #[test]
     fn cross_namespace_reference_requires_matching_grant() {

@@ -9,7 +9,6 @@ use super::change::{ConfigChangeSource, PollPolicy, PollingSource};
 use super::contracts::{ConfigBackend, ConfigRuntime, ConfigStoreResult, StoreError};
 use super::etcd::{EtcdConfigParams, EtcdConfigStore};
 use super::file::FileConfigStore;
-use super::kubernetes::{KubernetesGatewayParams, KubernetesGatewayStore, KubernetesWatchSource};
 use super::mysql::{self, MysqlConfigStore};
 use super::nacos::{NacosConfigParams, NacosConfigStore};
 
@@ -104,44 +103,10 @@ impl DynamicConfigSpec {
                 let source = Arc::new(backend.change_source());
                 (backend, source)
             }
-            DynamicConfigSpec::Kubernetes {
-                namespace,
-                gateway_class_name,
-                gateway_name,
-                api_server,
-                bearer_token,
-                ca_cert_path,
-                insecure_skip_tls_verify,
-                auto_register_discovery,
-                poll,
-            } => {
-                log::info!(
-                    "正在初始化 Kubernetes Gateway API 动态配置 [namespace={:?}, class={}, gateway={:?}, auto_discovery={}, poll={:?}]",
-                    namespace,
-                    gateway_class_name,
-                    gateway_name,
-                    auto_register_discovery,
-                    poll
-                );
-                let backend = Arc::new(
-                    KubernetesGatewayStore::new(KubernetesGatewayParams {
-                        namespace: namespace.clone(),
-                        gateway_class_name: gateway_class_name.clone(),
-                        gateway_name: gateway_name.clone(),
-                        api_server: api_server.clone(),
-                        bearer_token: bearer_token.clone(),
-                        ca_cert_path: ca_cert_path.clone(),
-                        insecure_skip_tls_verify: *insecure_skip_tls_verify,
-                        auto_register_discovery: *auto_register_discovery,
-                    })
-                    .await?,
-                );
-                let poll_policy = PollPolicy::from(poll);
-                let source = Arc::new(KubernetesWatchSource::new(
-                    backend.clone(),
-                    poll_policy.interval,
+            DynamicConfigSpec::Kubernetes { .. } => {
+                return Err(StoreError::Validation(
+                    "Kubernetes Gateway API 配置后端已独立至 galax-k8s crate，请通过 galax_k8s::gateway::build_config_runtime 装配".to_string(),
                 ));
-                (backend, source)
             }
         };
         let store = CachedConfigStore::new(backend, source).await?;

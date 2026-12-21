@@ -9,6 +9,7 @@ use galax_config::{
     ChangeMask, ConfigNotification, ConfigRuntime, ConfigView, ConfigViewHandle, DiscoveryDiff,
     DynamicConfigSpec,
 };
+use galax_k8s::gateway::build_config_runtime;
 use galax_model::DiscoveryConfig;
 
 /// 动态配置初始化句柄，供控制面循环消费事件。
@@ -54,7 +55,9 @@ pub(crate) async fn init_config_runtime(
     shutdown: &CancellationToken,
 ) -> anyhow::Result<ConfigRuntimeInit> {
     let store = cancellable_startup(shutdown, "构造配置仓库", async {
-        spec.build().await.map_err(anyhow::Error::from)
+        build_config_runtime(spec)
+            .await
+            .map_err(anyhow::Error::from)
     })
     .await?;
     config_view_handle

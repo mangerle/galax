@@ -8,8 +8,8 @@
 //! - 采用有界并发（`STATUS_RECONCILE_CONCURRENCY`）批量回写，并在独立后台协程中运行，
 //!   既避免数百条 Route 串行回写耗时过长，又绝不阻塞 Lease 续约或主 Watch 变更下发。
 
+use crate::K8sHttpClient;
 use futures::stream::{self, StreamExt};
-use galax_k8s_client::K8sHttpClient;
 use serde_json::{Value, json};
 
 use super::lease::format_rfc3339_utc_now;

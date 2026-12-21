@@ -9,15 +9,17 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::K8sWatchOutcome;
 use async_trait::async_trait;
 use galax_common::sleep_or_shutdown;
-use galax_k8s_client::K8sWatchOutcome;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use crate::store::change::{ChangeEmitter, ChangeSubscription, ConfigChangeSource};
-use crate::store::contracts::{ConfigBackend, ConfigStoreResult, RetryBackoff};
+use galax_config::store::RetryBackoff;
+use galax_config::{
+    ChangeEmitter, ChangeSubscription, ConfigBackend, ConfigChangeSource, ConfigStoreResult,
+};
 
 use super::store::{KubernetesGatewayStore, WatchedResource};
 

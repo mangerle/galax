@@ -9,6 +9,8 @@
 //! - 按 `error` / `token` / `watch` 拆分职责，支持持续消费长连接 Watch 流并保证 HTTP 410 连接复用。
 
 mod error;
+#[cfg(feature = "gateway-api")]
+pub mod gateway;
 mod token;
 mod watch;
 

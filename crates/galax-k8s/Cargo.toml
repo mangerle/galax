@@ -1,0 +1,43 @@
+[package]
+name = "galax-k8s"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Galax Kubernetes API 客户端与 Gateway API 声明式控制器"
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+# 启用 Kubernetes Gateway API 声明式配置后端、编译器、Watch 与 Leader Election Status 控制器。
+# 服务发现 crate（galax-discovery）仅需默认轻量客户端，无需引入配置存储与插件 Schema 依赖。
+gateway-api = [
+    "dep:async-trait",
+    "dep:base64",
+    "dep:futures",
+    "dep:galax-common",
+    "dep:galax-config",
+    "dep:galax-model",
+    "dep:galax-plugin-schema",
+    "dep:jiff",
+    "dep:tokio-util",
+]
+
+[dependencies]
+log = { workspace = true }
+parking_lot = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }
+
+# gateway-api 可选依赖
+async-trait = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
+futures = { workspace = true, optional = true }
+galax-common = { path = "../galax-common", optional = true }
+galax-config = { path = "../galax-config", optional = true }
+galax-model = { path = "../galax-model", optional = true }
+galax-plugin-schema = { path = "../galax-plugin-schema", optional = true }
+jiff = { workspace = true, optional = true }
+tokio-util = { workspace = true, optional = true }

@@ -14,7 +14,7 @@ members = [
     "crates/galax-lb",
     "crates/galax-mcp",
     "crates/galax-common",
-    "crates/galax-k8s-client",
+    "crates/galax-k8s",
     "crates/galax-plugin-schema"
 ]
 

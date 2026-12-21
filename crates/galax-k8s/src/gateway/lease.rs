@@ -5,7 +5,7 @@
 //! 本模块独立承载 Lease 抢占、续约与过期判定逻辑，使其在独立协程中以固定周期（5s）运行，
 //! 彻底与 Status HTTP 回写解耦，杜绝大规模 Route 回写饿死 Lease 续约引发的多副本脑裂。
 
-use galax_k8s_client::K8sHttpClient;
+use crate::K8sHttpClient;
 use jiff::Timestamp;
 use serde_json::Value;
 

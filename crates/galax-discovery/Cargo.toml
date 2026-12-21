@@ -9,7 +9,7 @@ repository.workspace = true
 
 [dependencies]
 galax-common = { path = "../galax-common" }
-galax-k8s-client = { path = "../galax-k8s-client" }
+galax-k8s = { path = "../galax-k8s" }
 galax-model = { path = "../galax-model" }
 tokio = { workspace = true }
 async-trait = { workspace = true }

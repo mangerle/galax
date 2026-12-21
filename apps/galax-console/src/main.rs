@@ -14,6 +14,7 @@ use galax_common::runtime_info::{
 };
 use galax_config::ConsoleServerConfig;
 use galax_console::{StandaloneConsoleConfig, run_standalone_console};
+use galax_k8s::gateway::build_config_runtime;
 
 fn main() -> Result<()> {
     let config_path = parse_config_path(std::env::args_os().skip(1))?;
@@ -43,8 +44,7 @@ fn main() -> Result<()> {
         .build()
         .context("创建独立管理端 Tokio 运行时失败")?;
     runtime.block_on(async move {
-        let config_store = dynamic_config
-            .build()
+        let config_store = build_config_runtime(&dynamic_config)
             .await
             .map_err(anyhow::Error::from)
             .context("构建动态配置仓库失败")?;

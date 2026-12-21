@@ -9,7 +9,6 @@ repository.workspace = true
 
 [dependencies]
 galax-common = { path = "../galax-common" }
-galax-k8s-client = { path = "../galax-k8s-client" }
 galax-model = { path = "../galax-model" }
 galax-plugin-schema = { path = "../galax-plugin-schema" }
 serde = { workspace = true }
@@ -32,8 +31,6 @@ parking_lot = { workspace = true }
 fs2 = { workspace = true }
 prometheus = { workspace = true }
 url = { workspace = true }
-jiff = { workspace = true }
-futures = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
