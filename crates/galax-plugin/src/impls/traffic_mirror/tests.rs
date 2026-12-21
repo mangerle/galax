@@ -132,7 +132,7 @@ fn test_load_balance_target_uses_injected_build_context() {
         }
     }
 
-    let plugin = TrafficMirrorPlugin::new(TrafficMirrorConfig {
+    let cfg = TrafficMirrorConfig {
         target: "lb://shadow-svc".to_string(),
         sample_rate: 1.0,
         mirror_body: false,
@@ -140,11 +140,15 @@ fn test_load_balance_target_uses_injected_build_context() {
         timeout_secs: 5,
         max_concurrent_mirrors: 1024,
         strip_headers: Vec::new(),
-    })
-    .expect("构造流量镜像插件");
-    assert!(plugin.build_target_url("/api").is_none());
+    };
+    let plugin_no_resolver = TrafficMirrorPlugin::new(cfg.clone()).expect("构造流量镜像插件");
+    assert!(plugin_no_resolver.build_target_url("/api").is_none());
 
-    plugin.attach_build_context(&PluginBuildContext::new(Some(Arc::new(TestResolver))));
+    let plugin = TrafficMirrorPlugin::with_context(
+        cfg,
+        &PluginBuildContext::new(Some(Arc::new(TestResolver))),
+    )
+    .expect("构造带解析器的流量镜像插件");
     assert_eq!(
         plugin.build_target_url("/api").as_deref(),
         Some("http://127.0.0.1:8080/api")

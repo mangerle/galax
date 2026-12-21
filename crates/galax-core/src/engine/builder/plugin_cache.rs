@@ -194,10 +194,7 @@ impl PluginInstanceCache {
             None => None,
         };
         let plugin = match forked {
-            Some(forked) => {
-                forked.attach_build_context(&self.context);
-                forked
-            }
+            Some(forked) => forked,
             None => create_plugin_with_context(def, &self.context)?,
         };
         staged.insert(

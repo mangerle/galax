@@ -35,8 +35,7 @@ pub use meta::{PluginDescriptor, PluginMeta, all_plugin_metas};
 pub use peer_candidates::{PeerCandidateIter, PeerCandidateSelection, PeerCandidates};
 pub use plugin_error::{PluginError, PluginResult};
 pub use runtime::{
-    BodyBudgetCell, BodyMemoryBudget, BodyMemoryReservation, PluginBuildContext,
-    ServiceEndpointResolver,
+    BodyMemoryBudget, BodyMemoryReservation, PluginBuildContext, ServiceEndpointResolver,
 };
 pub use traits::{
     AutoPluginCreator, CompiledPluginPipeline, GatewayPlugin, GatewayPluginWithConfig, HookOutput,

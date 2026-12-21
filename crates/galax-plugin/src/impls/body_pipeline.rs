@@ -1,6 +1,6 @@
 use crate::body_collector::{BodyCollectStep, SharedRequestBody};
 use crate::context::PluginCtx;
-use crate::runtime::{BodyBudgetCell, BodyMemoryBudget};
+use crate::runtime::BodyMemoryBudget;
 use crate::traits::{HookOutput, PluginAction};
 use bytes::Bytes;
 use pingora::proxy::Session;
@@ -152,13 +152,13 @@ pub(super) enum SharedBodyChunkOutcome {
 pub(super) fn drive_shared_body_chunk(
     plugin_name: &'static str,
     max_body_size: usize,
-    budget: &BodyBudgetCell,
+    budget: &BodyMemoryBudget,
     ctx: &mut PluginCtx,
     body: &mut Option<Bytes>,
     end_of_stream: bool,
 ) -> SharedBodyChunkOutcome {
     let _ = plugin_name;
-    match drive_shared_request_body(ctx, max_body_size, budget.get(), body, end_of_stream) {
+    match drive_shared_request_body(ctx, max_body_size, budget.clone(), body, end_of_stream) {
         BodyCollectStep::Buffering => SharedBodyChunkOutcome::Buffering,
         BodyCollectStep::ShortCircuit(action) => SharedBodyChunkOutcome::ShortCircuit(action),
         BodyCollectStep::Completed(bytes) if bytes.is_empty() => SharedBodyChunkOutcome::Empty,
@@ -230,37 +230,43 @@ mod tests {
         let budget = BodyMemoryBudget::new(64);
         let ctx_build = PluginBuildContext::new(None).with_body_budget(budget.clone());
 
-        let waf = WafLitePlugin::new(WafLiteConfig {
-            mode: WafMode::Block,
-            rules: vec![],
-            reject_status: 403,
-            inspect_body: true,
-            body_limit: 1024,
-        })
+        let waf = WafLitePlugin::with_context(
+            WafLiteConfig {
+                mode: WafMode::Block,
+                rules: vec![],
+                reject_status: 403,
+                inspect_body: true,
+                body_limit: 1024,
+            },
+            &ctx_build,
+        )
         .unwrap();
-        waf.attach_build_context(&ctx_build);
 
-        let validator = RequestValidatorPlugin::new(RequestValidatorConfig {
-            schema: serde_json::json!({
-                "type": "object",
-                "required": ["name"]
-            }),
-            reject_status: 400,
-            verbose_error: false,
-            max_body_size: 1024,
-        })
+        let validator = RequestValidatorPlugin::with_context(
+            RequestValidatorConfig {
+                schema: serde_json::json!({
+                    "type": "object",
+                    "required": ["name"]
+                }),
+                reject_status: 400,
+                verbose_error: false,
+                max_body_size: 1024,
+            },
+            &ctx_build,
+        )
         .unwrap();
-        validator.attach_build_context(&ctx_build);
 
-        let transform = RequestTransformPlugin::new(RequestTransformConfig {
-            operations: vec![TransformOp::Set {
-                path: "$.role".to_string(),
-                value: serde_json::json!("admin"),
-            }],
-            max_body_size: 1024,
-        })
+        let transform = RequestTransformPlugin::with_context(
+            RequestTransformConfig {
+                operations: vec![TransformOp::Set {
+                    path: "$.role".to_string(),
+                    value: serde_json::json!("admin"),
+                }],
+                max_body_size: 1024,
+            },
+            &ctx_build,
+        )
         .unwrap();
-        transform.attach_build_context(&ctx_build);
 
         // 构造真实 POST JSON 请求头：验证不篡改下游 Content-Length，同时共享单份 BodyBufferCollector 与配额
         let raw_req = b"POST /api/users HTTP/1.1\r\nHost: example.com\r\nContent-Type: application/json\r\nContent-Length: 16\r\n\r\n";

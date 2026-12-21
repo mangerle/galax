@@ -8,7 +8,6 @@ use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::{PluginCtx, RequestInfo};
 use crate::headers::X_CACHE;
 use crate::impls::u64_header_value;
-use crate::runtime::PluginBuildContext;
 use crate::traits::{
     GatewayPlugin, HookOutput, PluginAction, PluginErrorPolicy, PluginPhase, PluginPhases,
     ResponseBodyAction, ShortCircuitHeader,
@@ -25,13 +24,6 @@ use std::time::Instant;
 impl GatewayPlugin for ResponseCachePlugin {
     fn name(&self) -> &'static str {
         META.name
-    }
-
-    fn attach_build_context(&self, context: &PluginBuildContext) {
-        self.body_budget.set(context.body_budget());
-        if let Some(pool) = context.response_cache() {
-            self.cache.attach_shared_pool(pool.as_ref());
-        }
     }
 
     fn phases(&self) -> PluginPhases {
@@ -60,7 +52,7 @@ impl GatewayPlugin for ResponseCachePlugin {
             return Ok(None);
         }
         Ok(Some(Arc::new(Self {
-            cache: self.cache.fork_shared(),
+            cache: Arc::clone(&self.cache),
             runtime: build_runtime(&config)
                 .map_err(|error| crate::PluginError::construction(META.name, error))?,
             max_memory_bytes: config.max_memory_bytes,
@@ -217,7 +209,7 @@ impl ResponseCachePlugin {
         cache_key: &ResponseCacheKey,
         auth_policy: AuthCachePolicy,
     ) -> Option<PluginAction> {
-        let cache = self.cache.get();
+        let cache = self.cache.as_ref();
         let entry = cache.get(cache_key)?;
         let now = Instant::now();
         if entry.is_expired(now) {
@@ -290,7 +282,7 @@ impl ResponseCachePlugin {
             ttl,
             collector: BodyBufferCollector::with_budget_and_capacity(
                 self.runtime.max_body_size,
-                self.body_budget.get(),
+                self.body_budget.clone(),
                 content_length_hint,
             ),
         });
@@ -317,7 +309,7 @@ impl ResponseCachePlugin {
             entry.body.len(),
             entry.ttl.as_secs()
         );
-        self.cache.get().insert(cache_key.clone(), Arc::new(entry));
+        self.cache.insert(cache_key.clone(), Arc::new(entry));
     }
 }
 

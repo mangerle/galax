@@ -2,7 +2,7 @@ use super::transform_ops::{CompiledTransformOp, compile_transforms};
 use super::transform_patch::{JsonTransformFailure, StreamingPatchPlan, apply_patch_or_dom};
 use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::PluginCtx;
-use crate::runtime::{BodyBudgetCell, PluginBuildContext};
+use crate::runtime::{BodyMemoryBudget, PluginBuildContext};
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, PluginErrorPolicy, PluginPhase, PluginPhases,
     ResponseBodyAction,
@@ -32,11 +32,18 @@ pub struct ResponseTransformPlugin {
     status_codes: Vec<u16>,
     max_body_size: usize,
     fail_strategy: FailStrategy,
-    body_budget: BodyBudgetCell,
+    body_budget: BodyMemoryBudget,
 }
 
 impl ResponseTransformPlugin {
     pub fn new(config: ResponseTransformConfig) -> anyhow::Result<Self> {
+        Self::with_context(config, &PluginBuildContext::default())
+    }
+
+    pub fn with_context(
+        config: ResponseTransformConfig,
+        context: &PluginBuildContext,
+    ) -> anyhow::Result<Self> {
         validate_config_fields(&config)?;
 
         let operations = compile_transforms(&config.operations);
@@ -47,17 +54,13 @@ impl ResponseTransformPlugin {
             status_codes: config.status_codes,
             max_body_size: config.max_body_size,
             fail_strategy: config.fail_strategy,
-            body_budget: BodyBudgetCell::default(),
+            body_budget: context.body_budget(),
         })
     }
 }
 impl GatewayPlugin for ResponseTransformPlugin {
     fn name(&self) -> &'static str {
         META.name
-    }
-
-    fn attach_build_context(&self, context: &PluginBuildContext) {
-        self.body_budget.set(context.body_budget());
     }
 
     fn phases(&self) -> PluginPhases {
@@ -138,7 +141,7 @@ impl GatewayPlugin for ResponseTransformPlugin {
         let state = ResponseTransformState {
             collector: BodyBufferCollector::with_budget_and_capacity(
                 self.max_body_size,
-                self.body_budget.get(),
+                self.body_budget.clone(),
                 capacity_hint,
             ),
         };
@@ -275,9 +278,16 @@ impl GatewayPluginWithConfig for ResponseTransformPlugin {
     type Config = ResponseTransformConfig;
 
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
-        Ok(Arc::new(Self::new(config).map_err(|error| {
-            crate::PluginError::construction(META.name, error)
-        })?))
+        Self::create_with_config_and_context(config, &PluginBuildContext::default())
+    }
+
+    fn create_with_config_and_context(
+        config: Self::Config,
+        context: &PluginBuildContext,
+    ) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
+        Ok(Arc::new(Self::with_context(config, context).map_err(
+            |error| crate::PluginError::construction(META.name, error),
+        )?))
     }
 }
 

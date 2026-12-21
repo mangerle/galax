@@ -74,11 +74,9 @@ impl PluginRegistry {
                 plugin: name.clone(),
             }
         })?;
-        let plugin = creator
-            .create(args)
-            .map_err(|error| error.with_plugin(name))?;
-        plugin.attach_build_context(context);
-        Ok(plugin)
+        creator
+            .create(args, context)
+            .map_err(|error| error.with_plugin(name))
     }
 
     /// 校验插件配置能否成功构建,返回可读错误(未知插件名/配置解析失败)。
@@ -158,6 +156,7 @@ mod tests {
         fn create(
             &self,
             _args: Option<&serde_json::Value>,
+            _context: &PluginBuildContext,
         ) -> PluginResult<Arc<dyn GatewayPlugin>> {
             Ok(Arc::new(DummyPlugin("Dummy")) as Arc<dyn GatewayPlugin>)
         }
@@ -172,6 +171,7 @@ mod tests {
         fn create(
             &self,
             _args: Option<&serde_json::Value>,
+            _context: &PluginBuildContext,
         ) -> PluginResult<Arc<dyn GatewayPlugin>> {
             Err(PluginError::construction("Failing", "故意失败"))
         }

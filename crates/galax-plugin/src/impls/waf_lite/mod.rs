@@ -3,7 +3,7 @@ use super::body_pipeline::{
     hint_request_body_capacity, run_with_offload,
 };
 use crate::context::PluginCtx;
-use crate::runtime::{BodyBudgetCell, PluginBuildContext};
+use crate::runtime::{BodyMemoryBudget, PluginBuildContext};
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
@@ -75,11 +75,18 @@ pub struct WafLitePlugin {
     reject_status: u16,
     inspect_body: bool,
     body_limit: usize,
-    body_budget: BodyBudgetCell,
+    body_budget: BodyMemoryBudget,
 }
 
 impl WafLitePlugin {
     pub fn new(config: WafLiteConfig) -> anyhow::Result<Self> {
+        Self::with_context(config, &PluginBuildContext::default())
+    }
+
+    pub fn with_context(
+        config: WafLiteConfig,
+        context: &PluginBuildContext,
+    ) -> anyhow::Result<Self> {
         if !(200..=599).contains(&config.reject_status) {
             anyhow::bail!(
                 "无效的 HTTP 拦截状态码: {}, 必须落在 [200, 599] 范围内",
@@ -99,7 +106,7 @@ impl WafLitePlugin {
             reject_status: config.reject_status,
             inspect_body: config.inspect_body,
             body_limit: config.body_limit,
-            body_budget: BodyBudgetCell::default(),
+            body_budget: context.body_budget(),
         })
     }
 
@@ -157,7 +164,7 @@ impl WafLitePlugin {
         let full_bytes = match drive_shared_request_body(
             ctx,
             self.body_limit,
-            self.body_budget.get(),
+            self.body_budget.clone(),
             body,
             end_of_stream,
         ) {
@@ -191,10 +198,6 @@ impl GatewayPlugin for WafLitePlugin {
         } else {
             PluginPhases::REQUEST_FILTER
         }
-    }
-
-    fn attach_build_context(&self, context: &PluginBuildContext) {
-        self.body_budget.set(context.body_budget());
     }
 
     fn request_filter<'a>(
@@ -339,9 +342,16 @@ impl GatewayPluginWithConfig for WafLitePlugin {
     type Config = WafLiteConfig;
 
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
-        Ok(Arc::new(Self::new(config).map_err(|error| {
-            crate::PluginError::construction(META.name, error)
-        })?))
+        Self::create_with_config_and_context(config, &PluginBuildContext::default())
+    }
+
+    fn create_with_config_and_context(
+        config: Self::Config,
+        context: &PluginBuildContext,
+    ) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
+        Ok(Arc::new(Self::with_context(config, context).map_err(
+            |error| crate::PluginError::construction(META.name, error),
+        )?))
     }
 }
 

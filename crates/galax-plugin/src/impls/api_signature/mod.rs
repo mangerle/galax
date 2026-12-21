@@ -1,7 +1,7 @@
 use crate::body_collector::BodyCollectStep;
 use crate::context::{PluginCtx, RequestInfo};
 use crate::headers::{X_APP_KEY, X_BODY_SHA256, X_SIGNATURE, X_TIMESTAMP};
-use crate::runtime::{BodyBudgetCell, PluginBuildContext};
+use crate::runtime::{BodyMemoryBudget, PluginBuildContext};
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
@@ -168,7 +168,7 @@ pub struct ApiSignaturePlugin {
     // 声明 X-Body-Sha256 时请求体的缓冲上限(见配置 max_body_buffer_bytes)
     body_buffer_limit: usize,
     // 全局请求体内存预算单元格（防止高并发 X-Body-Sha256 缓冲绕过全局内存水位引发 OOM）
-    body_budget: BodyBudgetCell,
+    body_budget: BodyMemoryBudget,
 }
 
 impl ApiSignaturePlugin {
@@ -202,7 +202,7 @@ impl ApiSignaturePlugin {
             require_body_sha256,
             replay_guard,
             body_buffer_limit,
-            body_budget: BodyBudgetCell::default(),
+            body_budget: BodyMemoryBudget::default(),
         }
     }
 
@@ -383,10 +383,6 @@ impl GatewayPlugin for ApiSignaturePlugin {
         true
     }
 
-    fn attach_build_context(&self, context: &PluginBuildContext) {
-        self.body_budget.set(context.body_budget());
-    }
-
     fn request_filter<'a>(
         &'a self,
         session: &'a mut Session,
@@ -429,7 +425,7 @@ impl GatewayPlugin for ApiSignaturePlugin {
             let collected = match super::body_pipeline::drive_shared_request_body(
                 ctx,
                 self.body_buffer_limit,
-                self.body_budget.get(),
+                self.body_budget.clone(),
                 body,
                 end_of_stream,
             ) {
@@ -473,10 +469,17 @@ impl GatewayPluginWithConfig for ApiSignaturePlugin {
     type Config = ApiSignatureConfig;
 
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
+        Self::create_with_config_and_context(config, &PluginBuildContext::default())
+    }
+
+    fn create_with_config_and_context(
+        config: Self::Config,
+        context: &PluginBuildContext,
+    ) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
         validate_config(&config)
             .map_err(|error| crate::PluginError::validation(META.name, error))?;
         let require_body_sha256 = require_body_sha256(&config);
-        Ok(Arc::new(ApiSignaturePlugin::new(
+        let mut plugin = ApiSignaturePlugin::new(
             config.clock_skew_seconds.unwrap_or(300),
             config.app_secrets,
             require_body_sha256,
@@ -484,7 +487,9 @@ impl GatewayPluginWithConfig for ApiSignaturePlugin {
                 .max_body_buffer_bytes
                 .and_then(|n| usize::try_from(n).ok())
                 .unwrap_or(BODY_BUFFER_LIMIT),
-        )))
+        );
+        plugin.body_budget = context.body_budget();
+        Ok(Arc::new(plugin))
     }
 }
 

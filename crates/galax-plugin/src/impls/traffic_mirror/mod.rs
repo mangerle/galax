@@ -1,7 +1,7 @@
 use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::PluginCtx;
 use crate::runtime::{
-    BodyBudgetCell, BodyMemoryReservation, PluginBuildContext, ServiceEndpointResolver,
+    BodyMemoryBudget, BodyMemoryReservation, PluginBuildContext, ServiceEndpointResolver,
 };
 use crate::traits::{GatewayPlugin, GatewayPluginWithConfig};
 use bytes::Bytes;
@@ -90,10 +90,10 @@ pub struct TrafficMirrorPlugin {
     strip_headers: Vec<String>,
     /// 插件销毁或热更新淘汰时取消所有在途镜像任务，避免孤儿协程滞留
     shutdown: CancellationToken,
-    /// 由构建上下文单次注入的负载均衡端点解析器（无锁只读，消除热路径 RwLock 与 Arc::clone）。
-    resolver: OnceLock<Arc<dyn ServiceEndpointResolver>>,
+    /// 构造期一次性注入的负载均衡端点解析器（不可变只读，无 `OnceLock` 双轨）。
+    resolver: Option<Arc<dyn ServiceEndpointResolver>>,
     /// 当前网关实例共享的 Body 缓冲预算。
-    body_budget: BodyBudgetCell,
+    body_budget: BodyMemoryBudget,
     /// 最大并发镜像上限（用于构造有界分发通道容量）。
     max_concurrent: usize,
     /// 惰性初始化的有界镜像请求分发通道，彻底消除热路径 `Mutex<JoinSet>` 全局锁争用。
@@ -113,6 +113,14 @@ impl Drop for TrafficMirrorPlugin {
 
 impl TrafficMirrorPlugin {
     pub fn new(config: TrafficMirrorConfig) -> anyhow::Result<Self> {
+        Self::with_context(config, &PluginBuildContext::default())
+    }
+
+    /// 使用配置与网关构建上下文一次性初始化镜像插件与端点解析器。
+    pub fn with_context(
+        config: TrafficMirrorConfig,
+        context: &PluginBuildContext,
+    ) -> anyhow::Result<Self> {
         let target = parse_mirror_target(&config.target)?;
         validate_traffic_mirror_config(&config)?;
 
@@ -146,8 +154,8 @@ impl TrafficMirrorPlugin {
             semaphore: Arc::new(tokio::sync::Semaphore::new(max_concurrent)),
             strip_headers,
             shutdown: CancellationToken::new(),
-            resolver: OnceLock::new(),
-            body_budget: BodyBudgetCell::default(),
+            resolver: context.service_resolver(),
+            body_budget: context.body_budget(),
             max_concurrent,
             dispatch_tx: std::sync::OnceLock::new(),
             dispatcher_handle: parking_lot::Mutex::new(None),
@@ -167,7 +175,7 @@ impl TrafficMirrorPlugin {
                 Some(format!("{}{}", base, path))
             }
             MirrorTarget::LoadBalance { service, is_tls } => {
-                let resolver = self.resolver.get()?;
+                let resolver = self.resolver.as_ref()?;
                 let base = resolver.resolve_service_base_url(service, *is_tls)?;
                 Some(format!("{}{}", base.trim_end_matches('/'), path))
             }
@@ -309,9 +317,16 @@ impl GatewayPluginWithConfig for TrafficMirrorPlugin {
     type Config = TrafficMirrorConfig;
 
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
-        Ok(Arc::new(Self::new(config).map_err(|error| {
-            crate::PluginError::construction(META.name, error)
-        })?))
+        Self::create_with_config_and_context(config, &PluginBuildContext::default())
+    }
+
+    fn create_with_config_and_context(
+        config: Self::Config,
+        context: &PluginBuildContext,
+    ) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
+        Ok(Arc::new(Self::with_context(config, context).map_err(
+            |error| crate::PluginError::construction(META.name, error),
+        )?))
     }
 }
 

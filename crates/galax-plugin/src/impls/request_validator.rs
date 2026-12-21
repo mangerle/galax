@@ -4,7 +4,7 @@ use crate::impls::body_pipeline::{
     JsonBodyPreflightOptions, SharedBodyChunkOutcome, drive_shared_body_chunk,
     prepare_json_body_pipeline, set_cached_request_json,
 };
-use crate::runtime::{BodyBudgetCell, PluginBuildContext};
+use crate::runtime::{BodyMemoryBudget, PluginBuildContext};
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
@@ -38,7 +38,7 @@ pub struct RequestValidatorPlugin {
     reject_status: u16,
     verbose_error: bool,
     max_body_size: usize,
-    body_budget: BodyBudgetCell,
+    body_budget: BodyMemoryBudget,
 }
 
 impl RequestValidatorPlugin {
@@ -122,6 +122,13 @@ impl RequestValidatorPlugin {
     }
 
     pub fn new(config: RequestValidatorConfig) -> anyhow::Result<Self> {
+        Self::with_context(config, &PluginBuildContext::default())
+    }
+
+    pub fn with_context(
+        config: RequestValidatorConfig,
+        context: &PluginBuildContext,
+    ) -> anyhow::Result<Self> {
         // 单次完成字段校验、恒假静态检测与 Validator 编译，消除原本 2~3 次重复编译。
         let validator =
             galax_plugin_schema::request_validator::validate_and_compile_validator(&config)?;
@@ -133,17 +140,13 @@ impl RequestValidatorPlugin {
             reject_status: config.reject_status,
             verbose_error: config.verbose_error,
             max_body_size: config.max_body_size,
-            body_budget: BodyBudgetCell::default(),
+            body_budget: context.body_budget(),
         })
     }
 }
 impl GatewayPlugin for RequestValidatorPlugin {
     fn name(&self) -> &'static str {
         META.name
-    }
-
-    fn attach_build_context(&self, context: &PluginBuildContext) {
-        self.body_budget.set(context.body_budget());
     }
 
     fn phases(&self) -> PluginPhases {
@@ -265,9 +268,16 @@ impl GatewayPluginWithConfig for RequestValidatorPlugin {
     type Config = RequestValidatorConfig;
 
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
-        Ok(Arc::new(Self::new(config).map_err(|error| {
-            crate::PluginError::construction(META.name, error)
-        })?))
+        Self::create_with_config_and_context(config, &PluginBuildContext::default())
+    }
+
+    fn create_with_config_and_context(
+        config: Self::Config,
+        context: &PluginBuildContext,
+    ) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
+        Ok(Arc::new(Self::with_context(config, context).map_err(
+            |error| crate::PluginError::construction(META.name, error),
+        )?))
     }
 }
 

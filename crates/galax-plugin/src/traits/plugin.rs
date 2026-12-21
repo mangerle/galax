@@ -28,9 +28,6 @@ pub trait GatewayPlugin: Send + Sync {
     /// 插件名称（静态字符串切片，用于访问日志、指标标签与短路记录且零堆分配）。
     fn name(&self) -> &'static str;
 
-    /// 注入构建期运行依赖；纯内存插件使用默认空实现。
-    fn attach_build_context(&self, _context: &PluginBuildContext) {}
-
     /// 声明插件实际参与的代理生命周期阶段位掩码。
     fn phases(&self) -> PluginPhases {
         PluginPhases::EMPTY
@@ -185,11 +182,16 @@ pub trait PluginCreator: Send + Sync {
 
     /// 纯配置校验（仅反序列化与规则检查，禁止启动后台任务或执行网络/IO 副作用）。
     fn validate(&self, args: Option<&serde_json::Value>) -> PluginResult<()> {
-        self.create(args).map(|_| ())
+        self.create(args, &PluginBuildContext::default())
+            .map(|_| ())
     }
 
-    /// 根据配置参数实例化插件对象。
-    fn create(&self, args: Option<&serde_json::Value>) -> PluginResult<Arc<dyn GatewayPlugin>>;
+    /// 根据配置参数与构建期运行上下文一次性实例化插件对象（消除构造后二次 `OnceLock` 注入）。
+    fn create(
+        &self,
+        args: Option<&serde_json::Value>,
+        context: &PluginBuildContext,
+    ) -> PluginResult<Arc<dyn GatewayPlugin>>;
 }
 
 /// 具有强类型配置的内置插件特征。
@@ -201,10 +203,24 @@ pub trait GatewayPluginWithConfig: GatewayPlugin {
     /// 插件对应的配置结构体。
     type Config: serde::de::DeserializeOwned + Send + Sync;
 
-    /// 基于强类型配置创建插件实例。
+    /// 基于强类型配置创建插件实例（无运行期外部依赖的纯配置插件实现本方法即可）。
     fn create_with_config(config: Self::Config) -> PluginResult<Arc<dyn GatewayPlugin>>
     where
         Self: Sized;
+
+    /// 基于强类型配置与网关实例级构建上下文一次性创建插件实例。
+    ///
+    /// 需要全局 `BodyMemoryBudget`、共享 `ResponseCachePool` 或 `ServiceEndpointResolver` 的插件
+    /// 覆写本方法，在构造期一次性获取不可变依赖，彻底消除运行期 `OnceLock` 双轨与回退逻辑。
+    fn create_with_config_and_context(
+        config: Self::Config,
+        _context: &PluginBuildContext,
+    ) -> PluginResult<Arc<dyn GatewayPlugin>>
+    where
+        Self: Sized,
+    {
+        Self::create_with_config(config)
+    }
 }
 
 /// 自动根据 JSON Value 反序列化并校验/构造插件的通用创建器。
@@ -261,9 +277,14 @@ where
         })
     }
 
-    fn create(&self, args: Option<&serde_json::Value>) -> PluginResult<Arc<dyn GatewayPlugin>> {
+    fn create(
+        &self,
+        args: Option<&serde_json::Value>,
+        context: &PluginBuildContext,
+    ) -> PluginResult<Arc<dyn GatewayPlugin>> {
         let config = self.parse_config(args)?;
-        F::create_with_config(config).map_err(|error| error.with_plugin(self.name))
+        F::create_with_config_and_context(config, context)
+            .map_err(|error| error.with_plugin(self.name))
     }
 }
 

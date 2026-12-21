@@ -3,7 +3,7 @@ use super::body_pipeline::{
     mark_strip_upstream_content_length, replace_shared_request_body_and_release_reservation,
 };
 use crate::context::PluginCtx;
-use crate::runtime::{BodyBudgetCell, BodyMemoryBudget, BodyMemoryReservation, PluginBuildContext};
+use crate::runtime::{BodyMemoryBudget, BodyMemoryReservation, PluginBuildContext};
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
@@ -190,25 +190,32 @@ pub struct RequestDecompressionPlugin {
     algorithms: Vec<DecompressAlgo>,
     max_decompressed_size: usize,
     max_decompression_ratio: usize,
-    body_budget: BodyBudgetCell,
+    body_budget: BodyMemoryBudget,
 }
 
 impl RequestDecompressionPlugin {
     pub fn new(config: RequestDecompressionConfig) -> anyhow::Result<Self> {
+        Self::with_context(config, &PluginBuildContext::default())
+    }
+
+    pub fn with_context(
+        config: RequestDecompressionConfig,
+        context: &PluginBuildContext,
+    ) -> anyhow::Result<Self> {
         galax_plugin_schema::request_decompression::validate_config_fields(&config)?;
 
         Ok(Self {
             algorithms: config.algorithms,
             max_decompressed_size: config.max_decompressed_size,
             max_decompression_ratio: config.max_decompression_ratio,
-            body_budget: BodyBudgetCell::default(),
+            body_budget: context.body_budget(),
         })
     }
 
     /// 执行解压并进行安全校验
     #[cfg(test)]
     fn decompress(&self, algo: DecompressAlgo, input: &[u8]) -> Result<Vec<u8>, &'static str> {
-        let budget = self.body_budget.get();
+        let budget = self.body_budget.clone();
         let limits = DecompressLimits {
             max_decompressed_size: self.max_decompressed_size,
             max_decompression_ratio: self.max_decompression_ratio,
@@ -223,10 +230,6 @@ impl RequestDecompressionPlugin {
 impl GatewayPlugin for RequestDecompressionPlugin {
     fn name(&self) -> &'static str {
         META.name
-    }
-
-    fn attach_build_context(&self, context: &PluginBuildContext) {
-        self.body_budget.set(context.body_budget());
     }
 
     fn phases(&self) -> PluginPhases {
@@ -348,7 +351,7 @@ impl GatewayPlugin for RequestDecompressionPlugin {
         let effective_max_output = compressed_len.saturating_mul(max_ratio).min(max_size);
         let offload = compressed_len > DECOMPRESS_OFFLOAD_THRESHOLD
             || effective_max_output > DECOMPRESS_MAX_SIZE_OFFLOAD_THRESHOLD;
-        let budget = self.body_budget.get();
+        let budget = self.body_budget.clone();
         super::body_pipeline::run_with_offload(
             "RequestDecompression",
             "等待解压阻塞任务",
@@ -370,9 +373,16 @@ impl GatewayPluginWithConfig for RequestDecompressionPlugin {
     type Config = RequestDecompressionConfig;
 
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
-        Ok(Arc::new(Self::new(config).map_err(|error| {
-            crate::PluginError::construction(META.name, error)
-        })?))
+        Self::create_with_config_and_context(config, &PluginBuildContext::default())
+    }
+
+    fn create_with_config_and_context(
+        config: Self::Config,
+        context: &PluginBuildContext,
+    ) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
+        Ok(Arc::new(Self::with_context(config, context).map_err(
+            |error| crate::PluginError::construction(META.name, error),
+        )?))
     }
 }
 
@@ -464,14 +474,15 @@ mod tests {
     #[tokio::test]
     async fn test_decompressed_extra_memory_stays_reserved_until_ctx_drop() {
         let budget = BodyMemoryBudget::new(4096);
-        let plugin = RequestDecompressionPlugin::new(RequestDecompressionConfig {
-            algorithms: vec![DecompressAlgo::Gzip],
-            max_decompressed_size: 2048,
-            max_decompression_ratio: 100,
-        })
+        let plugin = RequestDecompressionPlugin::with_context(
+            RequestDecompressionConfig {
+                algorithms: vec![DecompressAlgo::Gzip],
+                max_decompressed_size: 2048,
+                max_decompression_ratio: 100,
+            },
+            &PluginBuildContext::new(None).with_body_budget(budget.clone()),
+        )
         .unwrap();
-        plugin
-            .attach_build_context(&PluginBuildContext::new(None).with_body_budget(budget.clone()));
 
         let raw_payload = vec![b'x'; 512];
         let mut encoder = GzEncoder::new(Vec::new(), GzLevel::best());

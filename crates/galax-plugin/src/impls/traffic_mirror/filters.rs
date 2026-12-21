@@ -29,13 +29,6 @@ impl GatewayPlugin for TrafficMirrorPlugin {
         }
     }
 
-    fn attach_build_context(&self, context: &PluginBuildContext) {
-        if let Some(resolver) = context.service_resolver() {
-            let _ = self.resolver.set(resolver);
-        }
-        self.body_budget.set(context.body_budget());
-    }
-
     fn request_filter<'a>(
         &'a self,
         session: &'a mut Session,
@@ -161,7 +154,7 @@ impl TrafficMirrorPlugin {
             target_url: request.target_url,
             method: request.method,
             headers,
-            collector: BodyBufferCollector::with_budget(self.body_limit, self.body_budget.get()),
+            collector: BodyBufferCollector::with_budget(self.body_limit, self.body_budget.clone()),
             shutdown: self.shutdown.clone(),
         }
     }

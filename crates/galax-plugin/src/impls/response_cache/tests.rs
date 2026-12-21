@@ -375,19 +375,34 @@ fn test_custom_bounds_not_overwritten_by_shared_pool_and_fork_keeps_budget() {
 
     let custom_budget = BodyMemoryBudget::new(2048);
     let pool = ResponseCachePool::new(1024, 4);
-    let custom_plugin = ResponseCachePlugin::new(ResponseCacheConfig {
-        max_entries: 16,
-        max_memory_bytes: 65_536,
-        ..Default::default()
-    })
-    .unwrap();
     let ctx = PluginBuildContext::new(None)
         .with_body_budget(custom_budget.clone())
         .with_response_cache(Arc::new(pool.clone()));
-    custom_plugin.attach_build_context(&ctx);
+    let custom_plugin = ResponseCachePlugin::with_context(
+        ResponseCacheConfig {
+            max_entries: 16,
+            max_memory_bytes: 65_536,
+            ..Default::default()
+        },
+        &ctx,
+    )
+    .unwrap();
 
+    let custom_key = ResponseCacheKey::from("k-custom".to_string());
+    custom_plugin.cache.insert(
+        custom_key.clone(),
+        Arc::new(CacheEntry {
+            status: 200,
+            headers: Arc::from(Vec::new()),
+            body: Bytes::from_static(b"v"),
+            etag: None,
+            last_modified: None,
+            created_at: Instant::now(),
+            ttl: Duration::from_secs(60),
+        }),
+    );
     assert!(
-        matches!(custom_plugin.cache, CacheStore::Custom(_)),
+        pool.cache().get(&custom_key).is_none(),
         "显式自定义容量配置的缓存不得被网关共享池覆盖"
     );
 
@@ -402,18 +417,11 @@ fn test_custom_bounds_not_overwritten_by_shared_pool_and_fork_keeps_budget() {
     let state = forked.as_ref().name();
     assert_eq!(state, "ResponseCache");
     // 验证 body_budget 通过 fork_with_config 保留
-    assert!(custom_plugin.body_budget.get().try_reserve(2048).is_some());
+    assert!(custom_plugin.body_budget.try_reserve(2048).is_some());
     assert_eq!(custom_budget.used_bytes(), 0);
-    let _hold = custom_plugin.body_budget.get().try_reserve(2048).unwrap();
+    let _hold = custom_plugin.body_budget.try_reserve(2048).unwrap();
     // 同一共享预算句柄上继续申请应失败
-    assert!(
-        custom_plugin
-            .body_budget
-            .clone()
-            .get()
-            .try_reserve(1)
-            .is_none()
-    );
+    assert!(custom_plugin.body_budget.clone().try_reserve(1).is_none());
 }
 
 #[test]

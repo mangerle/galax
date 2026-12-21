@@ -201,33 +201,6 @@ impl Drop for BodyMemoryReservation {
     }
 }
 
-/// 插件实例内的 Body 预算句柄。
-///
-/// 构建上下文在实例创建后注入预算；使用 `OnceLock` 实现无锁只读获取，
-/// 彻底消除请求热路径上的 `RwLock::read()` 开销。
-#[derive(Debug, Default, Clone)]
-pub struct BodyBudgetCell {
-    budget: std::sync::OnceLock<BodyMemoryBudget>,
-}
-
-impl BodyBudgetCell {
-    /// 写入当前网关实例预算（仅在构建上下文注入时设置一次）。
-    pub fn set(&self, budget: BodyMemoryBudget) {
-        let _ = self.budget.set(budget);
-    }
-
-    /// 无锁获取当前预算句柄；未显式注入时复用共享默认预算实例，避免每次新建 `Arc`。
-    #[inline]
-    pub fn get(&self) -> BodyMemoryBudget {
-        static DEFAULT_BODY_BUDGET: std::sync::OnceLock<BodyMemoryBudget> =
-            std::sync::OnceLock::new();
-        self.budget
-            .get()
-            .unwrap_or_else(|| DEFAULT_BODY_BUDGET.get_or_init(BodyMemoryBudget::default))
-            .clone()
-    }
-}
-
 /// 服务发现/负载均衡端点解析抽象：供 `TrafficMirror` 等异步插件解析 `lb://service` 目标。
 pub trait ServiceEndpointResolver: Send + Sync {
     /// 根据服务名与 TLS 标识选择一个健康实例并返回完整基地址（如 `http://10.0.0.1:8080`）。

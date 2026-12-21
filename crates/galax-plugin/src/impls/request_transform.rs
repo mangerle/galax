@@ -5,7 +5,7 @@ use crate::impls::body_pipeline::{
     JsonBodyPreflightOptions, SharedBodyChunkOutcome, drive_shared_body_chunk,
     prepare_json_body_pipeline, take_cached_request_json_if_matches,
 };
-use crate::runtime::{BodyBudgetCell, PluginBuildContext};
+use crate::runtime::{BodyMemoryBudget, PluginBuildContext};
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
@@ -45,11 +45,18 @@ pub struct RequestTransformPlugin {
     operations: Arc<Vec<CompiledTransformOp>>,
     patch_plan: Option<Arc<StreamingPatchPlan>>,
     max_body_size: usize,
-    body_budget: BodyBudgetCell,
+    body_budget: BodyMemoryBudget,
 }
 
 impl RequestTransformPlugin {
     pub fn new(config: RequestTransformConfig) -> anyhow::Result<Self> {
+        Self::with_context(config, &PluginBuildContext::default())
+    }
+
+    pub fn with_context(
+        config: RequestTransformConfig,
+        context: &PluginBuildContext,
+    ) -> anyhow::Result<Self> {
         validate_config_fields(&config)?;
 
         let compiled = compile_transforms(&config.operations);
@@ -58,7 +65,7 @@ impl RequestTransformPlugin {
             operations: Arc::new(compiled),
             patch_plan,
             max_body_size: config.max_body_size,
-            body_budget: BodyBudgetCell::default(),
+            body_budget: context.body_budget(),
         })
     }
 }
@@ -66,10 +73,6 @@ impl RequestTransformPlugin {
 impl GatewayPlugin for RequestTransformPlugin {
     fn name(&self) -> &'static str {
         META.name
-    }
-
-    fn attach_build_context(&self, context: &PluginBuildContext) {
-        self.body_budget.set(context.body_budget());
     }
 
     fn phases(&self) -> PluginPhases {
@@ -166,9 +169,16 @@ impl GatewayPluginWithConfig for RequestTransformPlugin {
     type Config = RequestTransformConfig;
 
     fn create_with_config(config: Self::Config) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
-        Ok(Arc::new(Self::new(config).map_err(|error| {
-            crate::PluginError::construction(META.name, error)
-        })?))
+        Self::create_with_config_and_context(config, &PluginBuildContext::default())
+    }
+
+    fn create_with_config_and_context(
+        config: Self::Config,
+        context: &PluginBuildContext,
+    ) -> crate::PluginResult<Arc<dyn GatewayPlugin>> {
+        Ok(Arc::new(Self::with_context(config, context).map_err(
+            |error| crate::PluginError::construction(META.name, error),
+        )?))
     }
 }
 
