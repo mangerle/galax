@@ -6,7 +6,6 @@
 //! - 将 `hmac_sha256`、`base64_decode`、`jwt_claim` 收敛为无副作用纯函数，配合输入长度上限保护，
 //!   防范畸形超大请求头引发的内存放大与 CPU 消耗。
 
-use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
@@ -260,6 +259,9 @@ fn parse_hh_mm(raw: &str, label: &str) -> Result<u16, String> {
     Ok(hour * 60 + minute)
 }
 
+/// 小写十六进制查找表，消除热路径 `write!` 格式化开销。
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
 /// 计算 `HMAC-SHA256(key = secret, data = message)` 并返回 64 位小写十六进制字符串。
 pub fn eval_hmac_sha256(message: &str, secret: &str) -> String {
     let Ok(mut mac) = HmacSha256::new_from_slice(secret.as_bytes()) else {
@@ -268,11 +270,26 @@ pub fn eval_hmac_sha256(message: &str, secret: &str) -> String {
     };
     mac.update(message.as_bytes());
     let digest = mac.finalize().into_bytes();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        let _ = write!(&mut hex, "{byte:02x}");
+    let mut hex = vec![0u8; digest.len() * 2];
+    for (idx, byte) in digest.iter().enumerate() {
+        hex[idx * 2] = HEX_DIGITS[(byte >> 4) as usize];
+        hex[idx * 2 + 1] = HEX_DIGITS[(byte & 0x0f) as usize];
     }
-    hex
+    // 字节均来自 ASCII 十六进制字符表，UTF-8 合法性由构造不变式保证
+    String::from_utf8(hex).unwrap_or_default()
+}
+
+/// 常量时间字节切片比较，用于防止 HMAC 签名比对的时序侧信道泄漏。
+#[inline]
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 /// 对输入执行 Base64 解码（自动兼容标准 Base64 与 URL-Safe Base64，带或不带填充）。
@@ -425,5 +442,9 @@ mod tests {
         assert_eq!(eval_jwt_claim(&token, "org.id"), "42");
         assert_eq!(eval_jwt_claim(&token, "missing"), "");
         assert_eq!(eval_jwt_claim("malformed-token", "sub"), "");
+
+        assert!(constant_time_eq(mac.as_bytes(), mac.as_bytes()));
+        assert!(!constant_time_eq(mac.as_bytes(), b"wrong"));
+        assert!(!constant_time_eq(b"abcd", b"abce"));
     }
 }
