@@ -6,7 +6,8 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use galax_common::k8s::{
@@ -23,7 +24,7 @@ use super::model::{
     GrpcRouteResource, HttpRouteList, HttpRouteResource, ListMeta, ReferenceGrantList,
     ReferenceGrantResource, SecretList, SecretResource, TlsRouteList, TlsRouteResource,
 };
-use super::status::{K8sLeaseElector, reconcile_gateway_api_status};
+use super::status::{GatewayApiStatusPlan, K8sLeaseElector, reconcile_gateway_api_status};
 use crate::store::change::RevisionedBackend;
 use crate::store::contracts::{
     ConfigBackend, ConfigModify, ConfigStoreResult, StoreError, VersionedConfig,
@@ -89,11 +90,46 @@ impl K8sListPage for SecretList {
     }
 }
 
-#[derive(Default)]
-struct ResourceVersionCache {
-    gateway_rv: String,
-    httproute_rv: String,
-    secret_rv: String,
+/// Gateway API 全量监听的 7 类资源枚举（统一 Watch 协程、resourceVersion 缓存与索引）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum WatchedResource {
+    GatewayClass = 0,
+    Gateway = 1,
+    HttpRoute = 2,
+    GrpcRoute = 3,
+    TlsRoute = 4,
+    ReferenceGrant = 5,
+    Secret = 6,
+}
+
+impl WatchedResource {
+    pub(super) const ALL: [Self; 7] = [
+        Self::GatewayClass,
+        Self::Gateway,
+        Self::HttpRoute,
+        Self::GrpcRoute,
+        Self::TlsRoute,
+        Self::ReferenceGrant,
+        Self::Secret,
+    ];
+
+    #[inline]
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::GatewayClass => "GatewayClass",
+            Self::Gateway => "Gateway",
+            Self::HttpRoute => "HTTPRoute",
+            Self::GrpcRoute => "GRPCRoute",
+            Self::TlsRoute => "TLSRoute",
+            Self::ReferenceGrant => "ReferenceGrant",
+            Self::Secret => "TLS Secret",
+        }
+    }
+
+    #[inline]
+    const fn index(self) -> usize {
+        self as usize
+    }
 }
 
 /// 基于 Kubernetes Gateway API 的声明式配置后端。
@@ -108,9 +144,11 @@ pub struct KubernetesGatewayStore {
     secrets_url: String,
     compile_opts: CompileOptions,
     lease_elector: K8sLeaseElector,
+    is_leader: Arc<AtomicBool>,
+    pending_status_plan: Mutex<Option<GatewayApiStatusPlan>>,
     revision_seq: AtomicU64,
     last_rv_fingerprint: Mutex<Option<u64>>,
-    rv_cache: Mutex<ResourceVersionCache>,
+    rv_cache: Mutex<[String; 7]>,
 }
 
 impl KubernetesGatewayStore {
@@ -181,52 +219,74 @@ impl KubernetesGatewayStore {
                 auto_register_discovery: params.auto_register_discovery,
             },
             lease_elector: K8sLeaseElector::new(lease_ns, lease_name, holder_id),
+            is_leader: Arc::new(AtomicBool::new(false)),
+            pending_status_plan: Mutex::new(None),
             revision_seq: AtomicU64::new(0),
             last_rv_fingerprint: Mutex::new(None),
-            rv_cache: Mutex::new(ResourceVersionCache::default()),
+            rv_cache: Mutex::new(Default::default()),
         })
     }
 
-    pub(super) fn latest_gateway_rv(&self) -> String {
-        self.rv_cache.lock().gateway_rv.clone()
+    pub(super) fn latest_rv(&self, res: WatchedResource) -> String {
+        self.rv_cache.lock()[res.index()].clone()
     }
 
-    pub(super) fn latest_httproute_rv(&self) -> String {
-        self.rv_cache.lock().httproute_rv.clone()
+    pub(super) fn update_rv(&self, res: WatchedResource, rv: String) {
+        if !rv.is_empty() {
+            self.rv_cache.lock()[res.index()] = rv;
+        }
     }
 
-    pub(super) fn latest_secret_rv(&self) -> String {
-        self.rv_cache.lock().secret_rv.clone()
+    fn resource_url(&self, res: WatchedResource) -> &str {
+        match res {
+            WatchedResource::GatewayClass => &self.gateway_classes_url,
+            WatchedResource::Gateway => &self.gateways_url,
+            WatchedResource::HttpRoute => &self.httproutes_url,
+            WatchedResource::GrpcRoute => &self.grpcroutes_url,
+            WatchedResource::TlsRoute => &self.tlsroutes_url,
+            WatchedResource::ReferenceGrant => &self.reference_grants_url,
+            WatchedResource::Secret => &self.secrets_url,
+        }
     }
 
-    pub(super) async fn watch_gateways(
+    pub(super) async fn watch_resource(
         &self,
+        res: WatchedResource,
         rv: &str,
         timeout_secs: u64,
     ) -> Result<K8sWatchOutcome, K8sHttpError> {
         self.k8s
-            .watch_once(&self.gateways_url, rv, timeout_secs, "Gateway")
+            .watch_once(self.resource_url(res), rv, timeout_secs, res.label())
             .await
     }
 
-    pub(super) async fn watch_httproutes(
-        &self,
-        rv: &str,
-        timeout_secs: u64,
-    ) -> Result<K8sWatchOutcome, K8sHttpError> {
-        self.k8s
-            .watch_once(&self.httproutes_url, rv, timeout_secs, "HTTPRoute")
-            .await
+    /// 独立周期续约 Lease，并在持有 Leader 租约时异步刷新待回写的 Status 计划。
+    pub(super) async fn renew_lease_and_flush_status(&self) {
+        let leader = self.lease_elector.try_acquire_or_renew(&self.k8s).await;
+        self.is_leader.store(leader, Ordering::Release);
+        if !leader {
+            return;
+        }
+        let Some(plan) = self.pending_status_plan.lock().take() else {
+            return;
+        };
+        reconcile_gateway_api_status(&self.k8s, &plan).await;
     }
 
-    pub(super) async fn watch_secrets(
-        &self,
-        rv: &str,
-        timeout_secs: u64,
-    ) -> Result<K8sWatchOutcome, K8sHttpError> {
-        self.k8s
-            .watch_once(&self.secrets_url, rv, timeout_secs, "TLS Secret")
-            .await
+    /// 若当前副本已是 Leader，立即异步刷出最新待回写 Status 计划（脱离 `load_config` 关键路径）。
+    pub(super) async fn flush_pending_status_if_leader(&self) {
+        if !self.is_leader.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(plan) = self.pending_status_plan.lock().take() else {
+            return;
+        };
+        reconcile_gateway_api_status(&self.k8s, &plan).await;
+    }
+
+    /// 返回当前最后一次加载的资源版本指纹，供 Watch 协调器抑制无实质变化的重复推送。
+    pub(super) fn last_fingerprint(&self) -> Option<u64> {
+        *self.last_rv_fingerprint.lock()
     }
 
     async fn fetch_list_required<L: K8sListPage>(
@@ -362,6 +422,12 @@ impl ConfigBackend for KubernetesGatewayStore {
 
         let fp =
             hash_resource_versions(&[&gw_rv, &hr_rv, &gc_rv, &grpc_rv, &tls_rv, &rg_rv, &sec_rv]);
+        let fp_changed = {
+            let mut guard = self.last_rv_fingerprint.lock();
+            let changed = *guard != Some(fp);
+            *guard = Some(fp);
+            changed
+        };
         let compiled = compile_gateway_api_snapshot(
             &GatewayApiSnapshot {
                 gateway_classes: &gateway_classes,
@@ -375,22 +441,27 @@ impl ConfigBackend for KubernetesGatewayStore {
             &self.compile_opts,
         );
 
-        // 仅在持有 Lease 租约的 Leader 副本上回写 Status（非 Leader 或无 Lease 权限时自动跳过）
-        if (!compiled.status_plan.gateway_classes.is_empty()
+        let has_status = !compiled.status_plan.gateway_classes.is_empty()
             || !compiled.status_plan.gateways.is_empty()
-            || !compiled.status_plan.routes.is_empty())
-            && self.lease_elector.try_acquire_or_renew(&self.k8s).await
-        {
-            reconcile_gateway_api_status(&self.k8s, &compiled.status_plan).await;
+            || !compiled.status_plan.routes.is_empty();
+        if has_status && fp_changed {
+            *self.pending_status_plan.lock() = Some(compiled.status_plan);
         }
 
-        let revision = self.revision_seq.fetch_add(1, Ordering::AcqRel) + 1;
-        *self.last_rv_fingerprint.lock() = Some(fp);
+        let revision = if fp_changed {
+            self.revision_seq.fetch_add(1, Ordering::AcqRel) + 1
+        } else {
+            self.revision_seq.load(Ordering::Acquire).max(1)
+        };
         {
             let mut cache = self.rv_cache.lock();
-            cache.gateway_rv = gw_rv;
-            cache.httproute_rv = hr_rv;
-            cache.secret_rv = sec_rv;
+            cache[WatchedResource::GatewayClass.index()] = gc_rv;
+            cache[WatchedResource::Gateway.index()] = gw_rv;
+            cache[WatchedResource::HttpRoute.index()] = hr_rv;
+            cache[WatchedResource::GrpcRoute.index()] = grpc_rv;
+            cache[WatchedResource::TlsRoute.index()] = tls_rv;
+            cache[WatchedResource::ReferenceGrant.index()] = rg_rv;
+            cache[WatchedResource::Secret.index()] = sec_rv;
         }
         Ok(VersionedConfig::new(compiled.config, revision))
     }
