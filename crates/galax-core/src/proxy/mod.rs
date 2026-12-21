@@ -79,6 +79,7 @@ impl ProxyHttp for ProxyEngine {
         ctx: &mut Self::CTX,
     ) -> pingora::Result<()> {
         ctx.upstream_reused = Some(reused);
+        ctx.tap_mark_upstream_connected(reused);
         self.resources
             .metrics
             .upstream_connections_counter(reused)
@@ -121,6 +122,7 @@ impl ProxyHttp for ProxyEngine {
         upstream_response: &mut ResponseHeader,
         ctx: &mut Self::CTX,
     ) -> pingora::Result<()> {
+        ctx.tap_mark_upstream_first_byte();
         self.handle_upstream_response_filter(session, upstream_response, ctx)
     }
 
@@ -172,6 +174,21 @@ impl ProxyHttp for ProxyEngine {
     ) -> bool {
         matches!(context, pingora::proxy::ProxyWarnLogContext::UpstreamRetry)
             && ctx.upstream_retry_count() > 0
+    }
+
+    /// 4.5 下游响应 Trailers 过滤阶段（感知 gRPC 流尾 `grpc-status` 并按需输出错误帧）
+    async fn response_trailer_filter(
+        &self,
+        _session: &mut Session,
+        upstream_trailers: &mut http::HeaderMap,
+        ctx: &mut Self::CTX,
+    ) -> pingora::Result<Option<bytes::Bytes>>
+    where
+        Self::CTX: Send + Sync,
+    {
+        Ok(ctx
+            .route_executor()
+            .response_trailer_filter(upstream_trailers, ctx))
     }
 
     /// 6. 上游建连失败自动重试阶段

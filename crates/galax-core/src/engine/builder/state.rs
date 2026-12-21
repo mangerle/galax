@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use galax_grpc_transcode::GrpcTranscodeRegistry;
 use galax_lb::LoadBalancerRegistry;
 use galax_model::{RuntimeConfig, ServiceName};
 
@@ -14,6 +15,7 @@ use crate::engine::{
     ControlConfigSnapshot, DefaultPeerPolicies, GatewayGeneration, GatewayGenerationRuntime,
     GenerationParts, GenerationPatch, PolicySnapshot, RouteSnapshot, RouteSnapshotParts,
 };
+use crate::l4::L4Snapshot;
 use crate::proxy::timeout::GlobalTimeouts;
 use crate::static_site::{StaticSiteRuntime, compile_static_sites};
 
@@ -67,11 +69,19 @@ pub(crate) fn try_build_state(
     let mut policy_slots = PolicySlotTable::default();
     let mut staged_plugins = PluginCacheStaged::default();
     let static_sites = Arc::new(compile_static_sites(base).map_err(BuildError::from_static_sites)?);
+    let grpc_transcode = match GrpcTranscodeRegistry::compile(&base.grpc_transcode_services) {
+        Ok(reg) => Arc::new(reg),
+        Err(err) => {
+            log::warn!("初始化编译 gRPC 自动转码注册表失败，已降级为空表: {err}");
+            Arc::new(GrpcTranscodeRegistry::default())
+        }
+    };
     let mut build_ctx = RouteBuildContext {
         instance_cache,
         staged_plugins: &mut staged_plugins,
         policy_slots: Some(&mut policy_slots),
         static_sites: static_sites.as_ref(),
+        grpc_transcode: Some(grpc_transcode.as_ref()),
     };
     let route_registry = build_compiled_route_registry(base, &mut build_ctx, None, false)
         .map_err(BuildError::from_route_registry)?
@@ -119,6 +129,7 @@ pub(crate) fn try_build_state(
         default_peer_policies,
         global_timeouts.clone(),
     );
+    let l4_snapshot = Arc::new(L4Snapshot::compile(&base.l4_routes));
     let generation = GatewayGeneration::initial(
         runtime,
         GenerationParts {
@@ -131,6 +142,8 @@ pub(crate) fn try_build_state(
                 &base.mcp_services,
                 prefetched,
             )),
+            l4_snapshot,
+            grpc_transcode,
             control_meta: Arc::new(ControlConfigSnapshot::from_runtime_config(base)),
         },
     );
@@ -154,6 +167,8 @@ pub(crate) struct SelectiveRebuildParams<'a> {
     pub need_lb: bool,
     pub need_tls: bool,
     pub need_mcp: bool,
+    pub need_l4: bool,
+    pub need_grpc_transcode: bool,
     pub global_plugins_unchanged: bool,
     pub prefetched: &'a PrefetchedOpenapi,
     pub instance_cache: &'a PluginInstanceCache,
@@ -178,6 +193,8 @@ pub(crate) fn try_rebuild_state_selective(
         need_lb,
         need_tls,
         need_mcp,
+        need_l4,
+        need_grpc_transcode,
         global_plugins_unchanged,
         prefetched,
         instance_cache,
@@ -205,12 +222,24 @@ pub(crate) fn try_rebuild_state_selective(
         (**prev_slots).clone()
     };
     let mut staged_plugins = PluginCacheStaged::default();
+    let grpc_transcode = if need_grpc_transcode {
+        match GrpcTranscodeRegistry::compile(&base.grpc_transcode_services) {
+            Ok(reg) => Arc::new(reg),
+            Err(err) => {
+                log::warn!("锁外编译 gRPC 自动转码注册表失败，保留上一代快照: {err}");
+                Arc::clone(prev.grpc_transcode())
+            }
+        }
+    } else {
+        Arc::clone(prev.grpc_transcode())
+    };
     let (route_registry, plugin_gc) = if need_route {
         let mut build_ctx = RouteBuildContext {
             instance_cache,
             staged_plugins: &mut staged_plugins,
             policy_slots: Some(&mut policy_slots),
             static_sites: static_sites.as_ref(),
+            grpc_transcode: Some(grpc_transcode.as_ref()),
         };
         // 静态站点已与 CompiledRoute 解耦（仅存 site_id），站点变更无需作废全量路由增量复用缓存
         let prev_for_route = (!compact_slots).then_some(prev.route_registry());
@@ -321,11 +350,18 @@ pub(crate) fn try_rebuild_state_selective(
         prev.default_peer_policies().clone(),
         global_timeouts.clone(),
     );
+    let l4_snapshot = if need_l4 {
+        Arc::new(L4Snapshot::compile(&base.l4_routes))
+    } else {
+        Arc::clone(prev.l4_snapshot())
+    };
     let patch = GenerationPatch::new()
         .with_routes(routes)
         .with_policies(policies)
         .with_tls_cert_manager(tls_cert_manager)
         .with_mcp(mcp)
+        .with_l4_snapshot(l4_snapshot)
+        .with_grpc_transcode(grpc_transcode)
         .with_control_meta(Arc::new(ControlConfigSnapshot::selective(
             base,
             prev.control_meta(),

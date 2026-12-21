@@ -49,6 +49,7 @@ fn build_100k_routes_baseline() {
         staged_plugins: &mut staged,
         policy_slots: None,
         static_sites: &empty_static_sites,
+        grpc_transcode: None,
     };
     let registry = build_compiled_route_registry(&config, &mut build_ctx, None, false)
         .expect("十万级路由应构建成功")

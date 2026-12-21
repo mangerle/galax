@@ -1,0 +1,528 @@
+//! 原生 L4 TCP / TLS SNI 透传代理引擎（基于 Pingora `ServerApp` + `ArcSwap<L4Snapshot>`）。
+//!
+//! # 设计原理（Why）
+//! - 通过实现 Pingora 原生 [`ServerApp`] 直接接管底层 TCP `Stream`，无需绕行 HTTP 解析器；
+//! - 端口内 SNI 路由表托管于 `ArcSwap<L4Snapshot>`，支持动态配置毫秒级无锁热更新；
+//! - 负载均衡型上游（`lb://service`）直接复用现有 [`LoadBalancerRegistry`] 选点、
+//!   主动健康检查与 RAII 在途连接守卫，保证 L4 与 L7 共享同一套服务发现与健康视图。
+
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
+
+use arc_swap::ArcSwap;
+use async_trait::async_trait;
+use galax_lb::{InFlightGuard, LbNode, LoadBalancerRegistry, ServiceLoadBalancer};
+use pingora::apps::ServerApp;
+use pingora::protocols::Stream;
+use pingora::server::ShutdownWatch;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::net::TcpStream;
+
+use crate::engine::GatewayGeneration;
+
+pub mod snapshot;
+pub mod sni;
+
+pub use snapshot::{CompiledL4Route, CompiledL4Upstream, L4Snapshot};
+
+use sni::{SniParseResult, extract_sni_from_client_hello};
+
+/// TLS ClientHello 预读缓冲最大字节数（16 KiB，覆盖 RFC 8446 单个 TLS Record 上限）。
+const MAX_SNI_PEEK_BYTES: usize = 16 * 1024;
+/// TLS ClientHello 预读超时（防止慢速空连接占满文件描述符）。
+const SNI_PEEK_TIMEOUT: Duration = Duration::from_secs(3);
+/// L4 上游 TCP 建连超时。
+const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// L4 快照来源：生产路径直读单一不可变 [`GatewayGeneration`]，单测支持独立 [`L4Snapshot`]。
+enum L4SnapshotSource {
+    Generation(Arc<ArcSwap<GatewayGeneration>>),
+    #[cfg(test)]
+    Standalone(Arc<ArcSwap<L4Snapshot>>),
+}
+
+impl L4SnapshotSource {
+    #[inline]
+    fn load(&self) -> Arc<L4Snapshot> {
+        match self {
+            Self::Generation(state) => Arc::clone(state.load().l4_snapshot()),
+            #[cfg(test)]
+            Self::Standalone(snap) => snap.load_full(),
+        }
+    }
+}
+
+/// 单次 L4 建连成功后的上游连接及被动健康上报句柄。
+struct ConnectedUpstream {
+    stream: TcpStream,
+    _in_flight_guard: Option<InFlightGuard>,
+}
+
+/// 绑定到单个静态监听端口的 Pingora L4 代理应用。
+pub struct L4ProxyApp {
+    listen_port: u16,
+    snapshot_source: L4SnapshotSource,
+    lb_registry: Arc<LoadBalancerRegistry>,
+}
+
+impl L4ProxyApp {
+    /// 构造直读单一不可变 [`GatewayGeneration`] 真理源的 L4 代理应用。
+    pub(crate) fn from_generation_state(
+        listen_port: u16,
+        state: Arc<ArcSwap<GatewayGeneration>>,
+        lb_registry: Arc<LoadBalancerRegistry>,
+    ) -> Self {
+        Self {
+            listen_port,
+            snapshot_source: L4SnapshotSource::Generation(state),
+            lb_registry,
+        }
+    }
+
+    /// 供单元测试直接注入独立 `L4Snapshot` 的构造器。
+    #[cfg(test)]
+    pub fn new(
+        listen_port: u16,
+        snapshot: Arc<ArcSwap<L4Snapshot>>,
+        lb_registry: Arc<LoadBalancerRegistry>,
+    ) -> Self {
+        Self {
+            listen_port,
+            snapshot_source: L4SnapshotSource::Standalone(snapshot),
+            lb_registry,
+        }
+    }
+
+    /// 拨号连接 L4 上游：负载均衡目标支持最多 2 次建连重试，并向 LB 上报被动健康结果。
+    async fn dial_upstream(&self, route: &CompiledL4Route) -> Option<ConnectedUpstream> {
+        match &route.upstream {
+            CompiledL4Upstream::Direct(addr) => {
+                match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(addr)).await
+                {
+                    Ok(Ok(stream)) => {
+                        let _ = stream.set_nodelay(true);
+                        Some(ConnectedUpstream {
+                            stream,
+                            _in_flight_guard: None,
+                        })
+                    }
+                    Ok(Err(err)) => {
+                        log::warn!("L4 路由 [{}] 连接直连上游 [{addr}] 失败: {err}", route.id);
+                        None
+                    }
+                    Err(_) => {
+                        log::warn!("L4 路由 [{}] 连接直连上游 [{addr}] 超时", route.id);
+                        None
+                    }
+                }
+            }
+            CompiledL4Upstream::LoadBalanced(service) => {
+                let lb = self
+                    .lb_registry
+                    .get_or_create_load_balancer(service)
+                    .await
+                    .ok()?;
+                self.dial_lb_with_retry(&route.id, lb).await
+            }
+        }
+    }
+
+    async fn dial_lb_with_retry(
+        &self,
+        route_id: &str,
+        lb: Arc<ServiceLoadBalancer>,
+    ) -> Option<ConnectedUpstream> {
+        const MAX_CONNECT_ATTEMPTS: usize = 2;
+        let mut failed_id: Option<String> = None;
+
+        for attempt in 0..MAX_CONNECT_ATTEMPTS {
+            let Some((node, track_conns)) = pick_l4_candidate(&lb, failed_id.as_deref()) else {
+                break;
+            };
+
+            let inst_id = node.instance.instance_id.clone();
+            let addr = format!("{}:{}", node.instance.ip, node.instance.port);
+            let guard = track_conns.then(|| LbNode::acquire_in_flight_owned(node));
+
+            match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(&addr)).await {
+                Ok(Ok(stream)) => {
+                    let _ = stream.set_nodelay(true);
+                    lb.record_passive_outcome(&inst_id, true);
+                    return Some(ConnectedUpstream {
+                        stream,
+                        _in_flight_guard: guard,
+                    });
+                }
+                Ok(Err(err)) => {
+                    lb.record_passive_outcome(&inst_id, false);
+                    log::warn!(
+                        "L4 路由 [{route_id}] 第 {} 次连接上游 [{addr}] 失败: {err}",
+                        attempt + 1
+                    );
+                    failed_id = Some(inst_id);
+                }
+                Err(_) => {
+                    lb.record_passive_outcome(&inst_id, false);
+                    log::warn!(
+                        "L4 路由 [{route_id}] 第 {} 次连接上游 [{addr}] 超时",
+                        attempt + 1
+                    );
+                    failed_id = Some(inst_id);
+                }
+            }
+        }
+        None
+    }
+
+    /// 核心双向透传处理（独立抽离为泛型 `AsyncRead + AsyncWrite`，便于端到端单测覆盖）。
+    async fn handle_stream<S>(&self, mut downstream: S, shutdown: &ShutdownWatch)
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+    {
+        let snap = self.snapshot_source.load();
+        let mut peek_buf = Vec::new();
+        let mut detected_sni: Option<String> = None;
+
+        if snap.port_needs_sni_sniff(self.listen_port) {
+            peek_buf.reserve(1024);
+            let mut tmp = [0u8; 2048];
+            let deadline = tokio::time::Instant::now() + SNI_PEEK_TIMEOUT;
+            loop {
+                let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remain.is_zero() {
+                    log::debug!("L4 端口 [{}] 等待 TLS ClientHello 超时", self.listen_port);
+                    break;
+                }
+                match tokio::time::timeout(remain, downstream.read(&mut tmp)).await {
+                    Ok(Ok(0)) => return,
+                    Ok(Ok(n)) => {
+                        let take = n.min(MAX_SNI_PEEK_BYTES.saturating_sub(peek_buf.len()));
+                        peek_buf.extend_from_slice(&tmp[..take]);
+                        match extract_sni_from_client_hello(&peek_buf) {
+                            SniParseResult::Found(host) => {
+                                detected_sni = Some(host);
+                                break;
+                            }
+                            SniParseResult::Incomplete if peek_buf.len() < MAX_SNI_PEEK_BYTES => {
+                                continue;
+                            }
+                            SniParseResult::NotTls
+                            | SniParseResult::NoSni
+                            | SniParseResult::Incomplete => break,
+                        }
+                    }
+                    Ok(Err(_)) | Err(_) => return,
+                }
+            }
+        }
+
+        let Some(route) = snap.match_route(self.listen_port, detected_sni.as_deref()) else {
+            log::debug!(
+                "L4 端口 [{}] 未匹配任何路由 (sni={:?})，关闭连接",
+                self.listen_port,
+                detected_sni
+            );
+            return;
+        };
+
+        let Some(mut connected) = self.dial_upstream(&route).await else {
+            return;
+        };
+
+        // 先将窥探 SNI 时预读的 ClientHello 原始字节一字不差地发送给上游
+        if !peek_buf.is_empty() && connected.stream.write_all(&peek_buf).await.is_err() {
+            return;
+        }
+
+        let mut shutdown_rx = shutdown.clone();
+        let origin = Instant::now();
+        let last_activity_ms = AtomicU64::new(0);
+        let mut tracked_downstream = ActivityTrackedStream {
+            inner: downstream,
+            origin,
+            last_activity_ms: &last_activity_ms,
+        };
+        let copy_fut =
+            tokio::io::copy_bidirectional(&mut tracked_downstream, &mut connected.stream);
+        tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => {}
+            _ = wait_for_idle_timeout(origin, &last_activity_ms, route.idle_timeout) => {
+                log::debug!("L4 路由 [{}] 连接达到读写空闲超时 ({:?})，关闭会话", route.id, route.idle_timeout);
+            }
+            _ = copy_fut => {}
+        }
+    }
+}
+
+/// 从已编译后端集合中排除指定失败实例 ID；无其他候选时返回 `None`，严禁重复拨号同一故障节点。
+fn select_excluding_id(
+    set: &galax_lb::CompiledBackendSet,
+    excluded_id: &str,
+) -> Option<(Arc<LbNode>, bool)> {
+    let indices: Vec<usize> = set
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, n)| n.instance.instance_id != excluded_id)
+        .map(|(i, _)| i)
+        .collect();
+    if indices.is_empty() {
+        return None;
+    }
+    set.choose_by_indices(&indices, None)
+        .map(|n| (n, set.track_conns))
+}
+
+/// 为 L4 建连选取候选节点：若传入已失败实例 ID 且无其他健康节点，返回 `None` 避免重复拨打同一故障节点。
+fn pick_l4_candidate(
+    lb: &ServiceLoadBalancer,
+    excluded_id: Option<&str>,
+) -> Option<(Arc<LbNode>, bool)> {
+    let Some(excluded) = excluded_id else {
+        return lb.select_primary(None);
+    };
+    let set = lb.healthy_nodes_for_policy(lb.policy());
+    select_excluding_id(&set, excluded)
+}
+
+/// 包装底层双向流：任一方向发生实际字节读写即以 `Relaxed` 原子写入刷新最近活跃时间戳，
+/// 避免将空闲超时误写为最大连接寿命；直接借用栈上 `AtomicU64`，零额外 `Arc` 堆分配。
+struct ActivityTrackedStream<'a, S> {
+    inner: S,
+    origin: Instant,
+    last_activity_ms: &'a AtomicU64,
+}
+
+impl<S> ActivityTrackedStream<'_, S> {
+    #[inline]
+    fn touch(&self) {
+        self.last_activity_ms
+            .store(self.origin.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ActivityTrackedStream<'_, S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(poll, Poll::Ready(Ok(()))) && buf.filled().len() > before {
+            self.touch();
+        }
+        poll
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for ActivityTrackedStream<'_, S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let poll = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(n)) = poll
+            && n > 0
+        {
+            self.touch();
+        }
+        poll
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// 真正基于读写活跃度的空闲超时等待器：活跃连接持续推进不会被掐断，静默超期后精准触发。
+async fn wait_for_idle_timeout(
+    origin: Instant,
+    last_activity_ms: &AtomicU64,
+    idle_timeout: Duration,
+) {
+    let timeout_ms = idle_timeout.as_millis().max(1) as u64;
+    loop {
+        let now_ms = origin.elapsed().as_millis() as u64;
+        let last_ms = last_activity_ms.load(Ordering::Relaxed);
+        let idle_ms = now_ms.saturating_sub(last_ms);
+        if idle_ms >= timeout_ms {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(timeout_ms - idle_ms)).await;
+    }
+}
+
+#[async_trait]
+impl ServerApp for L4ProxyApp {
+    async fn process_new(self: &Arc<Self>, io: Stream, shutdown: &ShutdownWatch) -> Option<Stream> {
+        self.handle_stream(io, shutdown).await;
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::l4::sni::build_test_client_hello;
+    use galax_model::{L4Protocol, L4RouteDefinition};
+    use std::collections::HashMap;
+    use tokio::net::TcpListener;
+
+    async fn spawn_echo_tcp_server() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("绑定测试 TCP 回显端口失败");
+        let addr = listener.local_addr().unwrap().to_string();
+        let handle = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    if let Ok(n) = sock.read(&mut buf).await
+                        && n > 0
+                    {
+                        let _ = sock.write_all(&buf[..n]).await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+        (addr, handle)
+    }
+
+    #[tokio::test]
+    async fn l4_tls_sni_passthrough_preserves_raw_client_hello_bytes() {
+        let (upstream_a, h_a) = spawn_echo_tcp_server().await;
+        let (upstream_b, h_b) = spawn_echo_tcp_server().await;
+
+        let snap = Arc::new(ArcSwap::from_pointee(L4Snapshot::compile(&[
+            L4RouteDefinition {
+                id: "sni-a".to_string(),
+                listen_port: 8443,
+                protocol: L4Protocol::TlsPassthrough,
+                sni_hosts: vec!["db.example.com".to_string()],
+                upstream: upstream_a,
+                idle_timeout_secs: Some(10),
+            },
+            L4RouteDefinition {
+                id: "sni-wild".to_string(),
+                listen_port: 8443,
+                protocol: L4Protocol::TlsPassthrough,
+                sni_hosts: vec!["*.internal.local".to_string()],
+                upstream: upstream_b,
+                idle_timeout_secs: Some(10),
+            },
+        ])));
+
+        let lb_registry = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
+        let app = Arc::new(L4ProxyApp::new(8443, snap, lb_registry));
+        let (_tx, shutdown) = tokio::sync::watch::channel(false);
+
+        let (mut client, server_side) = tokio::io::duplex(4096);
+        let app_bg = Arc::clone(&app);
+        let task = tokio::spawn(async move {
+            app_bg.handle_stream(server_side, &shutdown).await;
+        });
+
+        let hello = build_test_client_hello(Some("pg.internal.local"));
+        client
+            .write_all(&hello)
+            .await
+            .expect("写入 ClientHello 失败");
+        let mut echoed = vec![0u8; hello.len()];
+        client
+            .read_exact(&mut echoed)
+            .await
+            .expect("读取上游透传回显失败");
+        assert_eq!(
+            echoed, hello,
+            "预读的 ClientHello 原始字节必须一字不差地转发给上游"
+        );
+
+        drop(client);
+        let _ = task.await;
+        h_a.abort();
+        h_b.abort();
+    }
+
+    #[tokio::test]
+    async fn wait_for_idle_timeout_resets_on_activity() {
+        let origin = Instant::now();
+        let last_activity_ms = Arc::new(AtomicU64::new(0));
+        let idle_timeout = Duration::from_millis(80);
+
+        let touch_ref = Arc::clone(&last_activity_ms);
+        let writer = tokio::spawn(async move {
+            for _ in 0..3 {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                touch_ref.store(origin.elapsed().as_millis() as u64, Ordering::Relaxed);
+            }
+        });
+
+        let wait_start = Instant::now();
+        wait_for_idle_timeout(origin, &last_activity_ms, idle_timeout).await;
+        let elapsed = wait_start.elapsed();
+        let _ = writer.await;
+
+        assert!(
+            elapsed >= Duration::from_millis(160),
+            "持续活跃期间空闲超时必须被刷新，实际等待仅 {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn select_excluding_id_does_not_redial_only_failed_instance() {
+        let inst = Arc::new(galax_model::ServiceInstance {
+            instance_id: "only-1".to_string(),
+            service_name: "pg".to_string(),
+            ip: "127.0.0.1".to_string(),
+            port: 15432,
+            weight: 100,
+            metadata: HashMap::new(),
+            sni_host: None,
+        });
+        let single = galax_lb::CompiledBackendSet::compile(
+            vec![Arc::new(LbNode::new(inst))],
+            galax_model::LbPolicy::RoundRobin,
+        );
+        assert!(
+            select_excluding_id(&single, "only-1").is_none(),
+            "单实例失败后必须返回 None，严禁重复拨号同一故障节点"
+        );
+
+        let inst1 = Arc::new(galax_model::ServiceInstance {
+            instance_id: "node-1".to_string(),
+            service_name: "pg".to_string(),
+            ip: "127.0.0.1".to_string(),
+            port: 15432,
+            weight: 100,
+            metadata: HashMap::new(),
+            sni_host: None,
+        });
+        let inst2 = Arc::new(galax_model::ServiceInstance {
+            instance_id: "node-2".to_string(),
+            service_name: "pg".to_string(),
+            ip: "127.0.0.1".to_string(),
+            port: 15433,
+            weight: 100,
+            metadata: HashMap::new(),
+            sni_host: None,
+        });
+        let multi = galax_lb::CompiledBackendSet::compile(
+            vec![Arc::new(LbNode::new(inst1)), Arc::new(LbNode::new(inst2))],
+            galax_model::LbPolicy::RoundRobin,
+        );
+        let picked = select_excluding_id(&multi, "node-1").expect("多实例应切换到其他健康节点");
+        assert_eq!(picked.0.instance.instance_id, "node-2");
+    }
+}

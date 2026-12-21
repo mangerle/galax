@@ -17,6 +17,7 @@ use super::handler::HttpExecutor;
 use crate::ProxyCtx;
 use crate::engine::{ProxyEngine, RouteExecutor};
 use crate::error::{GatewayErrorResponse, respond_short_circuit};
+use crate::grpc_transcode::GrpcTranscodeHandler;
 use crate::mcp::McpSessionHandler;
 use crate::tracing_ctx::{TRACEPARENT_HEADER, TRACESTATE_HEADER};
 
@@ -62,6 +63,9 @@ impl RouteExecutor {
                 .await
                 .unwrap_or_else(|| Err(ProxyErrorCode::McpUpstreamMissing.into_pingora_error())),
             Self::Static => Err(ProxyErrorCode::StaticRouteNoUpstream.into_pingora_error()),
+            Self::GrpcTranscode => {
+                GrpcTranscodeHandler::on_upstream_peer(engine, session, ctx).await
+            }
         }
     }
 
@@ -79,6 +83,7 @@ impl RouteExecutor {
                 super::static_files::handle_static_request(session, ctx).await?;
                 Ok(true)
             }
+            Self::GrpcTranscode => Ok(false),
         }
     }
 
@@ -110,6 +115,9 @@ impl RouteExecutor {
                 Ok(())
             }
             Self::Static => Ok(()),
+            Self::GrpcTranscode => {
+                GrpcTranscodeHandler::on_request_body_filter(ctx, body, end_of_stream)
+            }
         }
     }
 
@@ -137,6 +145,8 @@ impl RouteExecutor {
         }
         if matches!(self, Self::Mcp) {
             McpSessionHandler::on_upstream_request_filter(ctx, upstream_request);
+        } else if matches!(self, Self::GrpcTranscode) {
+            GrpcTranscodeHandler::on_upstream_request_filter(ctx, upstream_request);
         }
         Ok(())
     }
@@ -153,6 +163,9 @@ impl RouteExecutor {
             Self::Http => HttpExecutor::on_response_header(engine, ctx),
             Self::Mcp => McpSessionHandler::on_response_filter(ctx, upstream_response),
             Self::Static => {}
+            Self::GrpcTranscode => {
+                GrpcTranscodeHandler::on_response_filter(ctx, upstream_response);
+            }
         }
         if let Some(res) = ctx.with_plugin_ctx(|plugins, plugin_ctx| {
             super::plugin_runner::run_response_filters(
@@ -185,6 +198,24 @@ impl RouteExecutor {
                 Ok(None)
             }
             Self::Static => Ok(None),
+            Self::GrpcTranscode => {
+                GrpcTranscodeHandler::on_response_body_filter(ctx, body, end_of_stream);
+                Ok(None)
+            }
+        }
+    }
+
+    /// 上游 HTTP/2 响应 Trailers 过滤阶段（用于 gRPC 转码感知流尾 `grpc-status` 与错误帧输出）。
+    pub(crate) fn response_trailer_filter(
+        self,
+        upstream_trailers: &http::HeaderMap,
+        ctx: &mut ProxyCtx,
+    ) -> Option<bytes::Bytes> {
+        match self {
+            Self::GrpcTranscode => {
+                GrpcTranscodeHandler::on_response_trailer_filter(ctx, upstream_trailers)
+            }
+            Self::Http | Self::Mcp | Self::Static => None,
         }
     }
 
@@ -197,7 +228,7 @@ impl RouteExecutor {
         info: ProxyErrorInfo<'_>,
     ) -> pingora::Result<()> {
         match self {
-            Self::Http | Self::Static => {
+            Self::Http | Self::Static | Self::GrpcTranscode => {
                 if !info.responded {
                     respond_gateway_error(session, info.status_code, info.err_code, info.err_msg)
                         .await?;

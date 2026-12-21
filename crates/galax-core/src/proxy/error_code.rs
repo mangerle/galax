@@ -40,6 +40,12 @@ pub(crate) enum ProxyErrorCode {
     StaticRouteNoUpstream,
     /// 上游响应命中状态码重试规则（内部触发 `error_while_proxy` 重试信号）
     RetryOnStatus,
+    /// gRPC 转码请求体超过单请求大小上限（413）
+    GrpcRequestBodyTooLarge,
+    /// gRPC 转码请求体触发全局内存预算耗尽（503）
+    GrpcBodyBudgetExhausted,
+    /// gRPC 转码请求体编码失败（400）
+    GrpcRequestEncodeFailed,
 }
 
 impl ProxyErrorCode {
@@ -61,6 +67,9 @@ impl ProxyErrorCode {
             Self::PluginUpstreamPeerFilterError => "PluginUpstreamPeerFilterError",
             Self::StaticRouteNoUpstream => "StaticRouteNoUpstream",
             Self::RetryOnStatus => "RetryOnStatus",
+            Self::GrpcRequestBodyTooLarge => "GrpcRequestBodyTooLarge",
+            Self::GrpcBodyBudgetExhausted => "GrpcBodyBudgetExhausted",
+            Self::GrpcRequestEncodeFailed => "GrpcRequestEncodeFailed",
         }
     }
 
@@ -85,8 +94,22 @@ impl ProxyErrorCode {
             "PluginUpstreamPeerFilterError" => Some(Self::PluginUpstreamPeerFilterError),
             "StaticRouteNoUpstream" => Some(Self::StaticRouteNoUpstream),
             "RetryOnStatus" => Some(Self::RetryOnStatus),
+            "GrpcRequestBodyTooLarge" => Some(Self::GrpcRequestBodyTooLarge),
+            "GrpcBodyBudgetExhausted" => Some(Self::GrpcBodyBudgetExhausted),
+            "GrpcRequestEncodeFailed" => Some(Self::GrpcRequestEncodeFailed),
             _ => None,
         }
+    }
+
+    /// 是否属于网关本地请求校验/配额错误（非上游故障，不应计入 `upstream_error` 或触发熔断器 `on_proxy_error`）。
+    #[inline]
+    pub(crate) const fn is_local_request_error(self) -> bool {
+        matches!(
+            self,
+            Self::GrpcRequestBodyTooLarge
+                | Self::GrpcBodyBudgetExhausted
+                | Self::GrpcRequestEncodeFailed
+        )
     }
 
     /// 构造对应的 Pingora `BError`。
@@ -114,7 +137,11 @@ impl ProxyErrorCode {
             | Self::McpUpstreamMustBeLbService
             | Self::McpUpstreamCannotBeMcpScheme
             | Self::McpRouteDirectProxyForbidden => true,
-            Self::StaticRouteNoUpstream | Self::RetryOnStatus => false,
+            Self::StaticRouteNoUpstream
+            | Self::RetryOnStatus
+            | Self::GrpcRequestBodyTooLarge
+            | Self::GrpcBodyBudgetExhausted
+            | Self::GrpcRequestEncodeFailed => false,
         }
     }
 
@@ -159,6 +186,21 @@ impl ProxyErrorCode {
                 "UPSTREAM_RETRY_EXHAUSTED",
                 format!("上游服务 [{target_service}] 返回可重试异常状态且无法继续重试"),
             ),
+            Self::GrpcRequestBodyTooLarge => (
+                413,
+                "PAYLOAD_TOO_LARGE",
+                format!("gRPC 转码服务 [{target_service}] 请求体大小超过允许上限"),
+            ),
+            Self::GrpcBodyBudgetExhausted => (
+                503,
+                "BODY_BUDGET_EXHAUSTED",
+                format!("gRPC 转码服务 [{target_service}] 触发全局 Body 内存配额上限，请稍后重试"),
+            ),
+            Self::GrpcRequestEncodeFailed => (
+                400,
+                "GRPC_TRANSCODE_ENCODE_FAILED",
+                format!("gRPC 转码服务 [{target_service}] 请求参数或 JSON 体编码失败"),
+            ),
             Self::RouteMissing | Self::StaticRouteNoUpstream => (
                 500,
                 "GATEWAY_INTERNAL_ERROR",
@@ -189,14 +231,25 @@ mod tests {
             ProxyErrorCode::PluginUpstreamPeerFilterError,
             ProxyErrorCode::StaticRouteNoUpstream,
             ProxyErrorCode::RetryOnStatus,
+            ProxyErrorCode::GrpcRequestBodyTooLarge,
+            ProxyErrorCode::GrpcBodyBudgetExhausted,
+            ProxyErrorCode::GrpcRequestEncodeFailed,
         ];
         for code in all {
             let err = code.into_pingora_error();
             assert_eq!(ProxyErrorCode::from_error_type(err.etype()), Some(code));
             let (status, err_code, msg) = code.classify("orders");
-            assert!((500..=504).contains(&status));
+            assert!((400..=504).contains(&status));
             assert!(!err_code.is_empty());
             assert!(msg.contains("orders"));
         }
+
+        assert!(ProxyErrorCode::GrpcRequestBodyTooLarge.is_local_request_error());
+        assert!(ProxyErrorCode::GrpcBodyBudgetExhausted.is_local_request_error());
+        assert!(ProxyErrorCode::GrpcRequestEncodeFailed.is_local_request_error());
+        assert!(!ProxyErrorCode::NoAvailableInstance.is_local_request_error());
+        assert!(!ProxyErrorCode::LoadBalancerError.is_local_request_error());
+        assert!(!ProxyErrorCode::DnsResolveFailed.is_local_request_error());
+        assert!(!ProxyErrorCode::RetryOnStatus.is_local_request_error());
     }
 }

@@ -8,6 +8,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 
 use galax_discovery::CompositeDiscoveryClient;
+use galax_grpc_transcode::GrpcTranscodeRegistry;
 use galax_lb::{LoadBalancerRegistry, ServiceLoadBalancer};
 use galax_mcp::{McpGatewaySnapshot, SessionRegistry};
 use galax_model::{
@@ -17,6 +18,7 @@ use galax_model::{
 use galax_router::{RouteEntry, RouteRegistry};
 
 use super::builder::{PluginChain, PluginInstanceCache, PolicySlotTable};
+use crate::l4::L4Snapshot;
 use crate::metrics::RouteMetricCache;
 use crate::proxy::retry::CompiledRetryPolicy;
 use crate::proxy::timeout::{GlobalTimeouts, PrecomputedPeerPolicy};
@@ -25,6 +27,8 @@ use crate::tls::TlsCertificateManager;
 
 /// MCP 路由的统一 id: 所有 `mcp_services` 共享一条 catch-all 路由。
 pub(crate) const MCP_ROUTE_ID: &str = "__mcp_servers__";
+/// gRPC 自动转码合成路由 ID 前缀（展开为主路由树一等条目，共享插件链、槽位与指标）。
+pub(crate) const GRPC_ROUTE_ID_PREFIX: &str = "__grpc__:";
 
 /// 编译期预解析的直连目标，消除热路径 IPv6/端口解析与 `format!("{domain}:{port}")` 分配。
 #[derive(Clone)]
@@ -340,9 +344,18 @@ pub enum RouteExecutor {
     Http,
     Mcp,
     Static,
+    GrpcTranscode,
 }
 
 impl RouteExecutor {
+    /// 根据路由 ID 与目标固化协议执行器。
+    pub(crate) fn for_route(id: &str, target: &UpstreamTarget) -> Self {
+        if id.starts_with(GRPC_ROUTE_ID_PREFIX) {
+            return Self::GrpcTranscode;
+        }
+        Self::for_target(target)
+    }
+
     /// 根据路由目标固化协议执行器。
     pub(crate) fn for_target(target: &UpstreamTarget) -> Self {
         match target {
@@ -547,6 +560,8 @@ pub(crate) struct GenerationParts {
     pub(crate) policies: PolicySnapshot,
     pub(crate) tls_cert_manager: Arc<TlsCertificateManager>,
     pub(crate) mcp: Arc<McpGatewaySnapshot>,
+    pub(crate) l4_snapshot: Arc<L4Snapshot>,
+    pub(crate) grpc_transcode: Arc<GrpcTranscodeRegistry>,
     pub(crate) control_meta: Arc<ControlConfigSnapshot>,
 }
 
@@ -563,6 +578,8 @@ pub(crate) struct GenerationPatch {
     policies: Option<PolicySnapshot>,
     tls_cert_manager: Option<Arc<TlsCertificateManager>>,
     mcp: Option<Arc<McpGatewaySnapshot>>,
+    l4_snapshot: Option<Arc<L4Snapshot>>,
+    grpc_transcode: Option<Arc<GrpcTranscodeRegistry>>,
     control_meta: Option<Arc<ControlConfigSnapshot>>,
     applied_local_revision: Option<u64>,
 }
@@ -600,6 +617,21 @@ impl GenerationPatch {
         self
     }
 
+    /// 替换原生 L4 透传路由快照。
+    pub(crate) fn with_l4_snapshot(mut self, l4_snapshot: Arc<L4Snapshot>) -> Self {
+        self.l4_snapshot = Some(l4_snapshot);
+        self
+    }
+
+    /// 替换 HTTP/JSON ↔ gRPC 自动转码注册表快照。
+    pub(crate) fn with_grpc_transcode(
+        mut self,
+        grpc_transcode: Arc<GrpcTranscodeRegistry>,
+    ) -> Self {
+        self.grpc_transcode = Some(grpc_transcode);
+        self
+    }
+
     /// 替换控制面元信息快照。
     pub(crate) fn with_control_meta(mut self, control_meta: Arc<ControlConfigSnapshot>) -> Self {
         self.control_meta = Some(control_meta);
@@ -629,6 +661,10 @@ pub(crate) struct GatewayGeneration {
     tls_cert_manager: Arc<TlsCertificateManager>,
     /// MCP 注册表、自定义路径、统一前缀与 SSE 模式的单一不可变快照。
     mcp: Arc<McpGatewaySnapshot>,
+    /// 原生 L4 TCP / TLS SNI 透传路由快照（与 L7 路由同代际原子发布）。
+    l4_snapshot: Arc<L4Snapshot>,
+    /// HTTP/JSON ↔ gRPC 自动转码注册表快照（与 L7 路由同代际原子发布）。
+    grpc_transcode: Arc<GrpcTranscodeRegistry>,
     /// 与当前路由快照同版本的轻量化控制面元信息（不含全量 `routes` 列表）。
     control_meta: Arc<ControlConfigSnapshot>,
     /// 当前运行快照已应用的实例内本地修订号；0 表示尚未消费带序号的外部事件。
@@ -645,6 +681,8 @@ impl GatewayGeneration {
             policies: parts.policies,
             tls_cert_manager: parts.tls_cert_manager,
             mcp: parts.mcp,
+            l4_snapshot: parts.l4_snapshot,
+            grpc_transcode: parts.grpc_transcode,
             control_meta: parts.control_meta,
             applied_local_revision: 0,
         }
@@ -666,6 +704,12 @@ impl GatewayGeneration {
                 .tls_cert_manager
                 .unwrap_or_else(|| Arc::clone(&self.tls_cert_manager)),
             mcp: patch.mcp.unwrap_or_else(|| Arc::clone(&self.mcp)),
+            l4_snapshot: patch
+                .l4_snapshot
+                .unwrap_or_else(|| Arc::clone(&self.l4_snapshot)),
+            grpc_transcode: patch
+                .grpc_transcode
+                .unwrap_or_else(|| Arc::clone(&self.grpc_transcode)),
             control_meta: patch
                 .control_meta
                 .unwrap_or_else(|| Arc::clone(&self.control_meta)),
@@ -758,6 +802,18 @@ impl GatewayGeneration {
     #[inline]
     pub(crate) fn mcp(&self) -> &Arc<McpGatewaySnapshot> {
         &self.mcp
+    }
+
+    /// 当前代际的原生 L4 透传路由快照。
+    #[inline]
+    pub(crate) fn l4_snapshot(&self) -> &Arc<L4Snapshot> {
+        &self.l4_snapshot
+    }
+
+    /// 当前代际的 HTTP/JSON ↔ gRPC 自动转码注册表快照。
+    #[inline]
+    pub(crate) fn grpc_transcode(&self) -> &Arc<GrpcTranscodeRegistry> {
+        &self.grpc_transcode
     }
 
     /// 当前代际的轻量化控制面元信息快照。

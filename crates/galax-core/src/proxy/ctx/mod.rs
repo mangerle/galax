@@ -18,7 +18,9 @@ use galax_router::{Route, RouteEntry};
 
 use super::retry::{CompiledRetryPolicy, RetryState};
 use crate::engine::{CompiledRoute, GatewayGeneration, RouteExecutor, ServiceRuntimePolicy};
+use crate::grpc_transcode::GrpcTranscodeCtx;
 use crate::mcp::McpCtx;
+use crate::tap::TapProfiler;
 use crate::tracing_ctx::TraceContext;
 
 pub(crate) use core_request::CoreRequest;
@@ -34,7 +36,22 @@ enum RequestBodyStage {
     Applied,
 }
 
-/// 网关代理单一冷路径扩展状态（仅在连接重试、MCP 协议、路径改写或非标准 XFF IP 时按需堆分配，
+/// 互斥的扩展协议请求状态（编译期排除 MCP 与 gRPC 转码状态同时存在，并压缩 `ColdCtx` 体积）。
+#[derive(Default)]
+pub(crate) enum ProtocolState {
+    /// 普通 HTTP / WebSocket / 静态站点请求（无需扩展协议状态）
+    #[default]
+    None,
+    /// MCP 控制面/数据面请求状态与路由阶段同代际预匹配句柄
+    Mcp {
+        ctx: Option<Box<McpCtx>>,
+        dispatch: Option<(Arc<McpGatewaySnapshot>, EndpointMatch)>,
+    },
+    /// HTTP/JSON ↔ gRPC 自动转码请求状态
+    GrpcTranscode(Box<GrpcTranscodeCtx>),
+}
+
+/// 网关代理单一冷路径扩展状态（仅在连接重试、扩展协议、路径改写或非标准 XFF IP 时按需堆分配，
 /// 彻底消除 `ProxyCtx` 与 `CoreRequest` 双重冷盒堆分配）。
 #[derive(Default)]
 pub struct ColdCtx {
@@ -44,10 +61,10 @@ pub struct ColdCtx {
     pub original_path: Option<String>,
     /// 内聚的重试状态机（重试计数 + 排除实例列表 + 互斥跨钩子重试阶段）
     pub retry: RetryState,
-    /// MCP 控制面/数据面请求状态
-    pub mcp_ctx: Option<McpCtx>,
-    /// 路由阶段同代际快照预匹配的 MCP 端点与快照句柄，避免进入控制面后二次加载/重匹配。
-    pub mcp_dispatch: Option<(Arc<McpGatewaySnapshot>, EndpointMatch)>,
+    /// 互斥的扩展协议状态（MCP / gRPC 自动转码）
+    pub(crate) protocol: ProtocolState,
+    /// 仅在有活跃 `galaxctl tap` 订阅时激活的微秒级耗时瀑布采集器。
+    pub(crate) tap_profiler: Option<TapProfiler>,
 }
 
 /// 网关核心数据面代理上下文（实现 Pingora `ProxyHttp::CTX`）。
@@ -228,6 +245,11 @@ impl ProxyCtx {
     #[inline]
     pub(crate) fn is_long_connection(&self) -> bool {
         self.lifecycle.is_long_connection()
+    }
+
+    #[inline]
+    pub(crate) fn mark_long_connection(&mut self) {
+        self.lifecycle.mark_long_connection();
     }
 
     #[inline]
@@ -470,24 +492,51 @@ impl ProxyCtx {
 
     #[inline]
     pub fn mcp_ctx(&self) -> Option<&McpCtx> {
-        self.cold.as_deref().and_then(|c| c.mcp_ctx.as_ref())
+        match self.cold.as_deref().map(|c| &c.protocol) {
+            Some(ProtocolState::Mcp { ctx, .. }) => ctx.as_deref(),
+            _ => None,
+        }
     }
 
     #[inline]
     pub fn mcp_ctx_mut(&mut self) -> Option<&mut McpCtx> {
-        self.cold.as_deref_mut().and_then(|c| c.mcp_ctx.as_mut())
+        match self.cold.as_deref_mut().map(|c| &mut c.protocol) {
+            Some(ProtocolState::Mcp { ctx, .. }) => ctx.as_deref_mut(),
+            _ => None,
+        }
     }
 
     pub fn set_mcp_ctx(&mut self, state: McpCtx) {
-        self.cold.get_or_insert_with(Default::default).mcp_ctx = Some(state);
+        let protocol = &mut self.cold.get_or_insert_with(Default::default).protocol;
+        match protocol {
+            ProtocolState::Mcp { ctx, .. } => *ctx = Some(Box::new(state)),
+            _ => {
+                *protocol = ProtocolState::Mcp {
+                    ctx: Some(Box::new(state)),
+                    dispatch: None,
+                };
+            }
+        }
     }
 
     pub fn set_mcp_dispatch(&mut self, snapshot: Arc<McpGatewaySnapshot>, endpoint: EndpointMatch) {
-        self.cold.get_or_insert_with(Default::default).mcp_dispatch = Some((snapshot, endpoint));
+        let protocol = &mut self.cold.get_or_insert_with(Default::default).protocol;
+        match protocol {
+            ProtocolState::Mcp { dispatch, .. } => *dispatch = Some((snapshot, endpoint)),
+            _ => {
+                *protocol = ProtocolState::Mcp {
+                    ctx: None,
+                    dispatch: Some((snapshot, endpoint)),
+                };
+            }
+        }
     }
 
     pub fn take_mcp_dispatch(&mut self) -> Option<(Arc<McpGatewaySnapshot>, EndpointMatch)> {
-        self.cold.as_deref_mut().and_then(|c| c.mcp_dispatch.take())
+        match self.cold.as_deref_mut().map(|c| &mut c.protocol) {
+            Some(ProtocolState::Mcp { dispatch, .. }) => dispatch.take(),
+            _ => None,
+        }
     }
 
     /// 绑定当前请求选中的负载均衡节点及在途连接追踪开关。
@@ -507,6 +556,84 @@ impl ProxyCtx {
         self.in_flight_guard = None;
     }
 
+    /// 激活当前请求的 Tap 微秒级耗时瀑布采集器（仅在有活跃 Tap 订阅时调用）。
+    #[inline]
+    pub(crate) fn enable_tap_profiler(&mut self) {
+        self.cold.get_or_insert_with(Default::default).tap_profiler = Some(TapProfiler::default());
+    }
+
+    /// 可变借用当前请求的 Tap 采集器（无订阅时为 `None`）。
+    #[inline]
+    pub(crate) fn tap_profiler_mut(&mut self) -> Option<&mut TapProfiler> {
+        self.cold.as_mut().and_then(|c| c.tap_profiler.as_mut())
+    }
+
+    /// 取出当前请求的 Tap 采集器（用于 `logging` 阶段零克隆构造 [`TapEvent`]）。
+    #[inline]
+    pub(crate) fn take_tap_profiler(&mut self) -> Option<TapProfiler> {
+        self.cold.as_mut().and_then(|c| c.tap_profiler.take())
+    }
+
+    /// 单点 Tap 打点：开始路由匹配计时（无订阅时零 `Instant::now()` 开销）。
+    #[inline]
+    pub(crate) fn tap_start_route_match(&mut self) -> Option<Instant> {
+        self.tap_profiler_mut().map(|_| Instant::now())
+    }
+
+    /// 单点 Tap 打点：结束路由匹配计时。
+    #[inline]
+    pub(crate) fn tap_finish_route_match(&mut self, started: Option<Instant>) {
+        if let (Some(t0), Some(profiler)) = (started, self.tap_profiler_mut()) {
+            profiler.finish_route_match(t0);
+        }
+    }
+
+    /// 单点 Tap 打点：标记开始连接上游。
+    #[inline]
+    pub(crate) fn tap_mark_upstream_connect_start(&mut self) {
+        if let Some(profiler) = self.tap_profiler_mut() {
+            profiler.mark_upstream_connect_start();
+        }
+    }
+
+    /// 单点 Tap 打点：标记上游连接就绪。
+    #[inline]
+    pub(crate) fn tap_mark_upstream_connected(&mut self, reused: bool) {
+        if let Some(profiler) = self.tap_profiler_mut() {
+            profiler.mark_upstream_connected(reused);
+        }
+    }
+
+    /// 单点 Tap 打点：标记上游响应首字节到达。
+    #[inline]
+    pub(crate) fn tap_mark_upstream_first_byte(&mut self) {
+        if let Some(profiler) = self.tap_profiler_mut() {
+            profiler.mark_upstream_first_byte();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_grpc_transcode(&mut self, state: GrpcTranscodeCtx) {
+        self.cold.get_or_insert_with(Default::default).protocol =
+            ProtocolState::GrpcTranscode(Box::new(state));
+    }
+
+    #[inline]
+    pub(crate) fn grpc_transcode(&self) -> Option<&GrpcTranscodeCtx> {
+        match self.cold.as_deref().map(|c| &c.protocol) {
+            Some(ProtocolState::GrpcTranscode(state)) => Some(state),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn grpc_transcode_mut(&mut self) -> Option<&mut GrpcTranscodeCtx> {
+        match self.cold.as_deref_mut().map(|c| &mut c.protocol) {
+            Some(ProtocolState::GrpcTranscode(state)) => Some(state),
+            _ => None,
+        }
+    }
+
     /// 返回当前请求的路由 ID，未匹配路由时返回 `"unmatched"`。
     ///
     /// 直接借用锚定 `matched_entry` 中的 `Arc<Route>`，避免每请求克隆 `Arc<str>`。
@@ -522,6 +649,9 @@ impl ProxyCtx {
     pub(crate) fn target_service(&self) -> &str {
         if let Some(state) = self.mcp_ctx() {
             return state.upstream_service.as_deref().unwrap_or("mcp");
+        }
+        if let Some(tc) = self.grpc_transcode() {
+            return tc.matched.binding.service_id.as_str();
         }
         self.route()
             .map(|r| match &r.target {

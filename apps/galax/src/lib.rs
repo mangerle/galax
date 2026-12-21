@@ -8,7 +8,6 @@ use log::info;
 use pingora::server::configuration::ServerConf;
 use std::sync::Arc;
 
-use pingora::apps::http_app::HttpServer;
 use pingora::proxy::http_proxy_service_with_name;
 use pingora::server::Server;
 use pingora::server::configuration::Opt;
@@ -70,6 +69,21 @@ fn setup_gateway_proxy(
     Ok(())
 }
 
+/// 为启动配置中声明的每个原生 L4 监听端口注册 Pingora `ServerApp` 代理服务。
+fn setup_l4_proxies(server: &mut Server, gateway: &Arc<Gateway>, config: &GatewayConfig) {
+    for listener in &config.l4_listeners {
+        if listener.port == 0 {
+            continue;
+        }
+        let app = gateway.l4_proxy_app(listener.port);
+        let mut svc = Service::new(format!("GalaxL4Proxy-{}", listener.port), app);
+        let addr = socket_addr_string(listener.host, listener.port);
+        svc.add_tcp(&addr);
+        server.add_service(svc);
+        info!("已启用原生 L4 TCP/TLS SNI 透传监听: {}", addr);
+    }
+}
+
 /// 组装可观测性、控制台等后台服务时共享的运行时上下文。
 struct RuntimeServiceContext<'a> {
     server: &'a mut Server,
@@ -85,7 +99,7 @@ fn setup_observability(ctx: RuntimeServiceContext<'_>) -> Result<()> {
     if !ctx.config.observability.enabled {
         return Ok(());
     }
-    let app = HttpServer::new_app(observability::ObservabilityApp::new(
+    let app = observability::ObservabilityApp::new(
         ctx.gateway.clone(),
         ctx.config_view_handle.clone(),
         &ctx.config.observability,
@@ -93,7 +107,7 @@ fn setup_observability(ctx: RuntimeServiceContext<'_>) -> Result<()> {
             system_info: ctx.system_info.clone(),
             node_token: ctx.node_token.clone(),
         },
-    ));
+    );
     let mut svc = Service::new("Observability".to_string(), app);
     // 健康/指标接口低并发,用 background_threads(避免全局 pingora.threads=4 放大)
     svc.threads = Some(ctx.config.background_threads);
@@ -101,7 +115,7 @@ fn setup_observability(ctx: RuntimeServiceContext<'_>) -> Result<()> {
     svc.add_tcp(&addr);
     ctx.server.add_service(svc);
     info!(
-        "已启用可观测性管理: {} (/live /ready /health /metrics)",
+        "已启用可观测性管理: {} (/live /ready /health /metrics /internal/tap)",
         addr
     );
     Ok(())
@@ -165,6 +179,11 @@ fn preflight_bind_check(config: &GatewayConfig) -> Result<()> {
             config.observability.host,
             config.observability.port,
         ));
+    }
+    for l4 in &config.l4_listeners {
+        if l4.port != 0 {
+            listeners.push(("L4 透传", l4.host, l4.port));
+        }
     }
     for (label, host, port) in listeners {
         let addr = std::net::SocketAddr::new(host, port);
@@ -254,6 +273,7 @@ pub fn assemble_server(
     server.bootstrap();
 
     setup_gateway_proxy(&mut server, gateway, &config)?;
+    setup_l4_proxies(&mut server, gateway, &config);
     // 注册统一控制面后台服务（整合动态配置、路由自发现、健康检查、MCP 刷新）
     let node_heartbeat_task = build_node_heartbeat_task(&config, &system_info, &node_token)?;
     server.add_service(ControlPlaneService::new(

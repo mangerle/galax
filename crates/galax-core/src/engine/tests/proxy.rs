@@ -272,6 +272,7 @@ fn test_cleanup_orphan_plugins_exact_set_difference() {
         staged_plugins: &mut staged,
         policy_slots: None,
         static_sites: &empty_static_sites,
+        grpc_transcode: None,
     };
     let registry = build_compiled_route_registry(&base, &mut build_ctx, None, false)
         .unwrap()

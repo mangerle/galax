@@ -16,10 +16,12 @@ use crate::engine::RouteExecutor;
 pub(crate) enum RequestLifecycle {
     /// 入口阶段：尚未完成路由匹配与协议分流
     Routing,
-    /// 正在代理到上游（HTTP/WebSocket 或 MCP 数据面转发）
+    /// 正在代理到上游（HTTP/WebSocket、MCP 或 gRPC 转码转发）
     Proxying {
         /// 是否已计入 WebSocket 活跃连接指标（101 升级后置位，确保精确扣减）
         ws_active_counted: bool,
+        /// 是否为流式长连接（如 gRPC Server Streaming 转 SSE，日志阶段跳过耗时直方图）
+        long_connection: bool,
     },
     /// 本地静态资源响应
     LocalStatic(LocalStaticPhase),
@@ -64,9 +66,12 @@ impl RequestLifecycle {
     pub(crate) fn for_executor(executor: RouteExecutor) -> Self {
         match executor {
             RouteExecutor::Static => Self::LocalStatic(LocalStaticPhase::Resolving),
-            RouteExecutor::Http | RouteExecutor::Mcp => Self::Proxying {
-                ws_active_counted: false,
-            },
+            RouteExecutor::Http | RouteExecutor::Mcp | RouteExecutor::GrpcTranscode => {
+                Self::Proxying {
+                    ws_active_counted: false,
+                    long_connection: false,
+                }
+            }
         }
     }
 
@@ -143,15 +148,29 @@ impl RequestLifecycle {
         matches!(
             self,
             Self::Proxying {
-                ws_active_counted: true
+                ws_active_counted: true,
+                ..
             }
         )
     }
 
     #[inline]
     pub(crate) fn mark_ws_active_counted(&mut self) {
-        if let Self::Proxying { ws_active_counted } = self {
+        if let Self::Proxying {
+            ws_active_counted, ..
+        } = self
+        {
             *ws_active_counted = true;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_long_connection(&mut self) {
+        if let Self::Proxying {
+            long_connection, ..
+        } = self
+        {
+            *long_connection = true;
         }
     }
 
@@ -160,6 +179,9 @@ impl RequestLifecycle {
         matches!(
             self,
             Self::McpControl {
+                long_connection: true,
+                ..
+            } | Self::Proxying {
                 long_connection: true,
                 ..
             }

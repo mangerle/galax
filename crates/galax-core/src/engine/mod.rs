@@ -330,6 +330,21 @@ impl Gateway {
         self.engine.lifecycle.state()
     }
 
+    /// 订阅数据面实时流量透视事件流（RAII 守卫自动管理活跃订阅数，无订阅时数据面零开销）。
+    pub fn subscribe_tap(&self) -> crate::TapSubscription {
+        self.engine.resources.tap.subscribe()
+    }
+
+    /// 构造绑定到指定监听端口的原生 L4 TCP / TLS SNI 透传代理应用（直读单一 `GatewayGeneration` 真理源）。
+    pub fn l4_proxy_app(&self, listen_port: u16) -> crate::L4ProxyApp {
+        let lb_registry = Arc::clone(&self.engine.state.load().runtime().lb_registry);
+        crate::L4ProxyApp::from_generation_state(
+            listen_port,
+            Arc::clone(&self.engine.state),
+            lb_registry,
+        )
+    }
+
     /// 当前生效路由总数
     pub fn route_count(&self) -> usize {
         let state = self.engine.state.load();

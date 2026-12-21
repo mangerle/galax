@@ -76,6 +76,9 @@ impl ProxyEngine {
     ) -> pingora::Result<()> {
         ctx.mark_request_start(Instant::now());
         self.resources.metrics.active_requests.inc();
+        if self.resources.tap.has_subscribers() {
+            ctx.enable_tap_profiler();
+        }
 
         // 1. 仅当请求头已携带跟踪 ID 时记录，否则延后至实际消费（日志/错误追踪）时惰性生成
         if let Some(req_id) = session
@@ -145,12 +148,19 @@ impl ProxyEngine {
         if self.reject_ambiguous_host_header(session, ctx).await? {
             return Ok(true);
         }
-        if self.try_handle_acme_http01_challenge(session, ctx).await? {
+        let state = self.state.load();
+        if state.tls_cert_manager().has_acme_challenges()
+            && self
+                .try_handle_acme_http01_challenge(session, ctx, &state)
+                .await?
+        {
             return Ok(true);
         }
-        let Some(entry) = self.match_route_and_anchor_generation(session, ctx) else {
+        let match_t0 = ctx.tap_start_route_match();
+        let Some(entry) = self.match_route_and_anchor_generation(session, ctx, &state) else {
             return self.respond_route_not_found(session, ctx).await;
         };
+        ctx.tap_finish_route_match(match_t0);
 
         let route = &entry.route;
         debug!(
@@ -176,6 +186,7 @@ impl ProxyEngine {
         if self.run_request_plugins(session, ctx).await? {
             return Ok(true);
         }
+        ctx.tap_mark_upstream_connect_start();
 
         ctx.route_executor()
             .post_request_filter(self, session, ctx)
@@ -183,10 +194,14 @@ impl ProxyEngine {
     }
 
     /// 拦截并直接短路响应 ACME HTTP-01 挑战请求（`GET /.well-known/acme-challenge/{token}`）。
+    ///
+    /// 调用方已通过 `tls_cert_manager().has_acme_challenges()` 完成 O(1) 空表快逃逸，
+    /// 正常无续签窗口期完全不执行路径前缀匹配。
     async fn try_handle_acme_http01_challenge(
         &self,
         session: &mut Session,
         ctx: &mut ProxyCtx,
+        state: &crate::engine::GatewayGeneration,
     ) -> pingora::Result<bool> {
         const ACME_PREFIX: &str = "/.well-known/acme-challenge/";
         let req = session.req_header();
@@ -200,21 +215,32 @@ impl ProxyEngine {
             return Ok(false);
         }
 
-        let state = self.state.load();
         let Some(key_auth) = state.tls_cert_manager().acme_http_challenge(token) else {
             return Ok(false);
         };
 
-        let body = bytes::Bytes::copy_from_slice(key_auth.as_bytes());
-        let mut resp = ResponseHeader::build(200, Some(2))?;
-        resp.insert_header("content-type", "text/plain; charset=utf-8")?;
-        resp.insert_header("content-length", body.len().to_string())?;
-        session.write_response_header(Box::new(resp), false).await?;
-        session.write_response_body(Some(body), true).await?;
+        let acme_headers = [(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("text/plain; charset=utf-8"),
+        )];
+        respond_short_circuit(
+            session,
+            200,
+            bytes::Bytes::copy_from_slice(key_auth.as_bytes()),
+            Some(&acme_headers),
+        )
+        .await?;
         ctx.mark_short_circuit(
             200,
             "acme_http01",
             Some(Cow::Borrowed("ACME HTTP-01 挑战响应")),
+        );
+        super::short_circuit::record_short_circuit(
+            &self.resources.metrics,
+            ctx,
+            session,
+            "acme_http01",
+            200,
         );
         Ok(true)
     }
@@ -312,42 +338,53 @@ impl ProxyEngine {
         Ok(false)
     }
 
-    /// 加载唯一代际快照并按“静态路由树 -> 动态发现路由 -> MCP 兜底”顺序匹配；命中后将快照锚定到上下文。
+    /// 基于已加载的唯一代际快照按“静态路由树 -> 动态发现路由 -> MCP 兜底”顺序匹配；命中后将快照锚定到上下文。
     fn match_route_and_anchor_generation(
         &self,
         session: &Session,
         ctx: &mut ProxyCtx,
+        state: &Arc<crate::engine::GatewayGeneration>,
     ) -> Option<Arc<RouteEntry<CompiledRoute>>> {
-        // 先无原子写借用快照执行匹配，仅在命中路由后再 Arc::clone 锚定，消除 404 风暴全局原子写
-        let state = self.state.load();
         let req_header = session.req_header();
         let path = req_header.uri.path();
         let method = req_header.method.as_str();
 
         let headers = RouteHeaderLookup(req_header);
-        let (entry, mcp_dispatch) = if let Some(entry) = state
+        let (entry, mcp_dispatch, grpc_dispatch) = if let Some(entry) = state
             .route_registry()
             .match_route_fast_entry(path, method, req_header.uri.query(), &headers)
         {
-            let mcp_hint = if matches!(entry.payload.executor, crate::engine::RouteExecutor::Mcp) {
+            let mcp_hint = if matches!(entry.payload.executor, RouteExecutor::Mcp) {
                 Some((state.mcp().clone(), state.mcp().match_endpoint(path)))
             } else {
                 None
             };
-            (entry.clone(), mcp_hint)
+            let grpc_hint = if matches!(entry.payload.executor, RouteExecutor::GrpcTranscode) {
+                crate::grpc_transcode::GrpcTranscodeHandler::match_binding(
+                    state.grpc_transcode(),
+                    req_header,
+                    self.resources.body_budget.clone(),
+                )
+            } else {
+                None
+            };
+            (entry.clone(), mcp_hint, grpc_hint)
         } else if !state.dynamic_routes().is_empty()
             && let Some(first_seg) = path.split('/').find(|s| !s.is_empty())
             && let Some(dyn_entry) = state.dynamic_routes().get(first_seg)
         {
-            (dyn_entry.clone(), None)
+            (dyn_entry.clone(), None, None)
         } else {
-            let (entry, endpoint) = crate::mcp::match_fallback_route(&state, path)?;
-            (entry, Some((state.mcp().clone(), endpoint)))
+            let (entry, endpoint) = crate::mcp::match_fallback_route(state, path)?;
+            (entry, Some((state.mcp().clone(), endpoint)), None)
         };
 
-        ctx.set_generation(Arc::clone(&state));
+        ctx.set_generation(Arc::clone(state));
         if let Some((mcp_snapshot, endpoint)) = mcp_dispatch {
             ctx.set_mcp_dispatch(mcp_snapshot, endpoint);
+        }
+        if let Some(grpc_ctx) = grpc_dispatch {
+            ctx.set_grpc_transcode(grpc_ctx);
         }
         Some(entry)
     }
@@ -388,6 +425,7 @@ impl ProxyEngine {
         session: &mut Session,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<bool> {
+        let mut tap_timings = ctx.tap_profiler_mut().map(|_| Vec::new());
         let outcome = {
             let ProxyCtx {
                 core,
@@ -403,8 +441,17 @@ impl ProxyEngine {
                 ProxyCtx::build_view(core, Some(matched), cold.as_deref()),
                 plugin_state,
             );
-            run_request_filters(session, &matched.payload.plugins, &mut plugin_ctx).await
+            run_request_filters(
+                session,
+                &matched.payload.plugins,
+                &mut plugin_ctx,
+                tap_timings.as_mut(),
+            )
+            .await
         };
+        if let (Some(timings), Some(profiler)) = (tap_timings, ctx.tap_profiler_mut()) {
+            profiler.plugins.extend(timings);
+        }
 
         match outcome {
             RequestPluginOutcome::Continue => Ok(false),

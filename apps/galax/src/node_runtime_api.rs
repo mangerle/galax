@@ -50,7 +50,7 @@ impl NodeRuntimeApi {
         self.local_view.get().cloned()
     }
 
-    fn authorize_node(&self, headers: &http::HeaderMap) -> bool {
+    pub(crate) fn authorize_node(&self, headers: &http::HeaderMap) -> bool {
         headers
             .get(paths::NODE_TOKEN_HEADER)
             .and_then(|value| value.to_str().ok())

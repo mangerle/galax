@@ -286,6 +286,8 @@ impl Gateway {
                 need_lb: plan.need_lb,
                 need_tls: plan.need_tls,
                 need_mcp: plan.need_mcp,
+                need_l4: plan.need_l4,
+                need_grpc_transcode: plan.need_grpc_transcode,
                 global_plugins_unchanged: plan.global_plugins_unchanged,
                 prefetched: &prefetched,
                 instance_cache: &instance_cache,

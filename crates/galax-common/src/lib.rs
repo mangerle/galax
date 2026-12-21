@@ -18,6 +18,7 @@ pub mod retry;
 mod runtime;
 pub mod runtime_info;
 mod system_info;
+pub mod tap;
 
 pub use auth::constant_time_token_eq;
 pub use config_status::{

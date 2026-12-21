@@ -17,6 +17,8 @@ pub(super) struct RebuildPlan {
     pub(super) need_lb: bool,
     pub(super) need_tls: bool,
     pub(super) need_mcp: bool,
+    pub(super) need_l4: bool,
+    pub(super) need_grpc_transcode: bool,
     pub(super) global_plugins_unchanged: bool,
 }
 
@@ -27,6 +29,8 @@ impl RebuildPlan {
             need_lb: true,
             need_tls: true,
             need_mcp: true,
+            need_l4: true,
+            need_grpc_transcode: true,
             global_plugins_unchanged: false,
         }
     }
@@ -39,17 +43,20 @@ impl RebuildPlan {
                     ChangeMask::ROUTES
                         | ChangeMask::GLOBAL_PLUGINS
                         | ChangeMask::MCP
-                        | ChangeMask::STATIC_SITES,
+                        | ChangeMask::STATIC_SITES
+                        | ChangeMask::GRPC_TRANSCODE,
                 ),
             need_lb: is_full || effective_mask.contains(ChangeMask::SERVICES),
             need_tls: is_full || effective_mask.contains(ChangeMask::TLS),
             need_mcp: is_full || effective_mask.intersects(ChangeMask::MCP | ChangeMask::SERVICES),
+            need_l4: is_full || effective_mask.contains(ChangeMask::L4),
+            need_grpc_transcode: is_full || effective_mask.contains(ChangeMask::GRPC_TRANSCODE),
             global_plugins_unchanged,
         }
     }
 
     pub(super) fn dimensions(self) -> Vec<&'static str> {
-        let mut dims = Vec::with_capacity(4);
+        let mut dims = Vec::with_capacity(6);
         if self.need_route {
             dims.push("路由树+插件缓存");
         }
@@ -58,6 +65,12 @@ impl RebuildPlan {
         }
         if self.need_mcp {
             dims.push("MCP注册表");
+        }
+        if self.need_l4 {
+            dims.push("L4透传快照");
+        }
+        if self.need_grpc_transcode {
+            dims.push("gRPC转码注册表");
         }
         if self.need_lb {
             dims.push("LB策略+健康检查");

@@ -5,6 +5,7 @@ use galax_plugin::BodyMemoryBudget;
 use galax_plugin::ResponseCachePool;
 
 use crate::metrics::GatewayMetrics;
+use crate::tap::TapHub;
 
 /// 网关实例级有状态资源。
 ///
@@ -18,6 +19,7 @@ pub(crate) struct GatewayResources {
     pub(crate) mcp_sse_budget: McpMemoryBudget,
     pub(crate) response_cache: Arc<ResponseCachePool>,
     pub(crate) metrics: Arc<GatewayMetrics>,
+    pub(crate) tap: Arc<TapHub>,
 }
 
 impl GatewayResources {
@@ -34,6 +36,7 @@ impl GatewayResources {
             mcp_sse_budget: McpMemoryBudget::new(64 * 1024 * 1024),
             response_cache: Arc::new(ResponseCachePool::default()),
             metrics: Arc::new(GatewayMetrics::new()?),
+            tap: Arc::new(TapHub::new()),
         })
     }
 }

@@ -496,6 +496,7 @@ fn test_incremental_route_registry_reuses_arc_when_routes_unchanged() {
         staged_plugins: &mut staged,
         policy_slots: None,
         static_sites: &empty_static_sites,
+        grpc_transcode: None,
     };
     let reg1 = build_compiled_route_registry(&config, &mut build_ctx, None, false)
         .unwrap()

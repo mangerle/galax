@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 
+use galax_grpc_transcode::{GrpcTranscodeRegistry, to_router_pattern};
 use galax_model::{
     HeaderMatch, PluginDefinition, Predicates, RetryConfig, RouteDefinition, RuntimeConfig,
     ServiceConfig, ServiceName, StaticMountMode, TimeoutConfig, UpstreamTarget,
@@ -15,6 +16,7 @@ use galax_model::{
 use galax_plugin::{CompiledPluginPipeline, GatewayPlugin, PluginPipelineLayout};
 use galax_router::{Route, RouteEntry, RouteRegistry};
 
+use super::super::generation::GRPC_ROUTE_ID_PREFIX;
 use super::super::{
     CompiledDirectTarget, CompiledRoute, CompiledStaticTarget, MCP_ROUTE_ID, RouteExecutor,
 };
@@ -33,6 +35,8 @@ pub(crate) struct RouteBuildContext<'a> {
     pub staged_plugins: &'a mut PluginCacheStaged,
     pub policy_slots: Option<&'a mut PolicySlotTable>,
     pub static_sites: &'a HashMap<String, Arc<StaticSiteRuntime>>,
+    /// 当前代际的 gRPC 转码注册表；若存在则展开为标准主路由条目，自动挂载全局插件与槽位。
+    pub grpc_transcode: Option<&'a GrpcTranscodeRegistry>,
 }
 
 /// 动态发现兜底路由构建参数对象。
@@ -68,6 +72,35 @@ fn preparse_direct_target(route: &Route) -> Option<CompiledDirectTarget> {
         return None;
     };
     Some(parse_direct_target(host, *is_tls))
+}
+
+/// 将已编译的 gRPC 转码绑定展开为标准 `RouteDefinition`，进入主路由树、插件链与策略槽位体系。
+fn build_grpc_transcode_routes(registry: Option<&GrpcTranscodeRegistry>) -> Vec<RouteDefinition> {
+    let Some(reg) = registry else {
+        return Vec::new();
+    };
+    if reg.is_empty() {
+        return Vec::new();
+    }
+    reg.iter_bindings()
+        .enumerate()
+        .map(|(idx, b)| RouteDefinition {
+            id: format!("{GRPC_ROUTE_ID_PREFIX}{}:{idx}", b.service_id),
+            uri: b.upstream.clone(),
+            order: 0,
+            predicates: Predicates {
+                method: Some(vec![b.http_method.clone()]),
+                path: Some(vec![to_router_pattern(&b.path_template)]),
+                ..Default::default()
+            },
+            plugins: Vec::new(),
+            strip_prefix: None,
+            strip_index: None,
+            timeout: None,
+            retry: None,
+            static_mount: None,
+        })
+        .collect()
 }
 
 /// 构造唯一的一条 MCP catch-all 路由定义（仅当启用了至少一个 `mcp_services` 时）。
@@ -414,7 +447,7 @@ impl RouteCompileState<'_> {
             _ => None,
         };
         Ok(CompiledRoute {
-            executor: RouteExecutor::for_target(&route.target),
+            executor: RouteExecutor::for_route(route.id.as_ref(), &route.target),
             plugins,
             direct_target: preparse_direct_target(route),
             service_slot,
@@ -517,13 +550,19 @@ impl RouteCompileState<'_> {
 fn collect_incremental_route_diff(
     base: &RuntimeConfig,
     mcp_route: Option<&RouteDefinition>,
+    grpc_routes: &[RouteDefinition],
     prev_reg: &RouteRegistry<CompiledRoute>,
     static_sites: &HashMap<String, Arc<StaticSiteRuntime>>,
 ) -> (Vec<RouteDefinition>, Vec<String>) {
-    let total = base.routes.len() + usize::from(mcp_route.is_some());
+    let total = base.routes.len() + usize::from(mcp_route.is_some()) + grpc_routes.len();
     let mut new_ids = HashSet::with_capacity(total);
     let mut upserts = Vec::new();
-    for def in base.routes.iter().chain(mcp_route) {
+    for def in base
+        .routes
+        .iter()
+        .chain(mcp_route)
+        .chain(grpc_routes.iter())
+    {
         new_ids.insert(def.id.as_str());
         let fingerprint = route_definition_fingerprint(def);
         let unchanged = prev_reg.get_entry(def.id.as_str()).is_some_and(|old| {
@@ -564,11 +603,13 @@ pub(crate) fn build_compiled_route_registry(
     global_plugins_unchanged: bool,
 ) -> Result<CompiledRouteRegistry> {
     let mcp_route = build_mcp_catchall_route(base);
+    let grpc_routes = build_grpc_transcode_routes(build_ctx.grpc_transcode);
 
     if global_plugins_unchanged && let Some(prev_reg) = prev {
         let (upserts, removals) = collect_incremental_route_diff(
             base,
             mcp_route.as_ref(),
+            &grpc_routes,
             prev_reg,
             build_ctx.static_sites,
         );
@@ -617,9 +658,13 @@ pub(crate) fn build_compiled_route_registry(
         static_sites: build_ctx.static_sites,
         pipeline_layouts: HashMap::new(),
     };
-    RouteRegistry::with_payload_refs(base.routes.iter().chain(mcp_route.as_ref()), |route| {
-        state.compile_route(route)
-    })
+    RouteRegistry::with_payload_refs(
+        base.routes
+            .iter()
+            .chain(mcp_route.as_ref())
+            .chain(grpc_routes.iter()),
+        |route| state.compile_route(route),
+    )
     .map(|registry| CompiledRouteRegistry {
         registry: Arc::new(registry),
         plugin_gc: PluginCacheGcPlan::Full,

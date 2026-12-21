@@ -4,11 +4,14 @@ mod control;
 mod engine;
 mod error;
 mod fs_capabilities;
+mod grpc_transcode;
+pub mod l4;
 mod mcp;
 mod observability;
 mod proxy;
 mod resources;
 mod static_site;
+mod tap;
 mod tls;
 
 pub(crate) use observability::{
@@ -20,7 +23,9 @@ pub use control::{
 };
 pub use engine::{Gateway, LifecycleState, ProxyEngine};
 pub use error::{GatewayErrorResponse, respond_short_circuit};
+pub use l4::{L4ProxyApp, L4Snapshot};
 pub use proxy::ProxyCtx;
 pub use proxy::path::rewrite_path;
 pub use proxy::set_access_log_query_policy;
+pub use tap::{TapHub, TapSubscription};
 pub use tls::{GatewayTlsAcceptor, TlsCertificateManager};

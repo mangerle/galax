@@ -1,5 +1,8 @@
 //! 请求生命周期收尾模块：指标回收、插件日志钩子、被动健康检查、OTLP Span 投递与结构化访问日志。
 
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use galax_common::tap::{TapEvent, is_tap_sensitive_header};
 use galax_plugin::PluginPhase;
 use pingora::proxy::Session;
 
@@ -24,7 +27,71 @@ impl ProxyEngine {
             Self::record_logging_metrics(&self.resources.metrics, session, ctx);
         Self::run_logging_plugins_and_passive_health(session, e, ctx);
         self.emit_trace_span(session, ctx);
+        self.emit_tap_event(session, ctx);
         Self::emit_access_log(session, ctx, recorded_elapsed_secs);
+    }
+
+    /// 若当前存在活跃 `galaxctl tap` 订阅者，构造脱敏诊断事件并异步无阻塞广播。
+    fn emit_tap_event(&self, session: &Session, ctx: &mut ProxyCtx) {
+        if !self.resources.tap.has_subscribers() {
+            return;
+        }
+        let Some(profiler) = ctx.take_tap_profiler() else {
+            return;
+        };
+        let req = session.req_header();
+        let timestamp_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let total_us = ctx
+            .request_start()
+            .map(|t| t.elapsed().as_micros() as u64)
+            .unwrap_or(0);
+        let host = req
+            .headers
+            .get(http::header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_string();
+        let mut request_headers = Vec::with_capacity(req.headers.len().min(32));
+        for (name, val) in req.headers.iter().take(32) {
+            let lower = name.as_str();
+            let display_val = if is_tap_sensitive_header(lower) {
+                "***".to_string()
+            } else {
+                val.to_str().unwrap_or("<binary>").to_string()
+            };
+            request_headers.push((lower.to_string(), display_val));
+        }
+
+        let pq_str = req
+            .uri
+            .path_and_query()
+            .map(|pq| pq.as_str())
+            .unwrap_or_else(|| req.uri.path());
+        let event = TapEvent {
+            timestamp_ms,
+            request_id: ctx.request_id_str().to_string(),
+            method: req.method.as_str().to_string(),
+            uri: access_log_uri(pq_str).into_owned(),
+            host,
+            client_ip: ctx.client_ip_display().to_string(),
+            route_id: ctx.route_id().to_string(),
+            upstream_service: ctx.target_service().to_string(),
+            upstream_peer: ctx
+                .target_instance()
+                .map(|inst| format!("{}:{}", inst.ip, inst.port)),
+            status: ctx.final_status(),
+            short_circuit_plugin: ctx.short_circuit_plugin().map(ToString::to_string),
+            route_match_us: profiler.route_match_us,
+            plugins: profiler.plugins,
+            upstream_connect_us: profiler.upstream_connect_us,
+            upstream_ttfb_us: profiler.upstream_ttfb_us,
+            total_us,
+            request_headers,
+        };
+        self.resources.tap.publish(event);
     }
 
     /// 当链路追踪开启、配置了 OTLP 导出器且当前请求被采样时，非阻塞投递已完成 Span。

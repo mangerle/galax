@@ -1,13 +1,19 @@
 //! 可观测性端点应用:在独立管理端口上提供健康检查、Prometheus 指标与节点内部运行态查询。
 
+use std::sync::Arc;
+use std::time::Duration;
+
 use async_trait::async_trait;
 use http::Response;
-use pingora::apps::http_app::ServeHttp;
+use pingora::apps::{HttpServerApp, ReusedHttpStream};
+use pingora::http::ResponseHeader;
 use pingora::protocols::http::ServerSession;
+use pingora::server::ShutdownWatch;
 use prometheus::{Encoder, TextEncoder};
-use std::sync::Arc;
+use tokio_util::bytes::Bytes;
 
 use crate::node_runtime_api::NodeRuntimeApi;
+use galax_common::tap::TapFilter;
 use galax_common::{ConfigApplyFailure, SystemInfo, paths};
 use galax_config::{ConfigViewHandle, ObservabilityConfig};
 use galax_core::Gateway;
@@ -122,9 +128,9 @@ fn encode_metrics_payload(runtime: &Gateway, config_view: &ConfigViewHandle) -> 
     (encoder.format_type().to_string(), buffer)
 }
 
-#[async_trait]
-impl ServeHttp for ObservabilityApp {
-    async fn response(&self, http_session: &mut ServerSession) -> Response<Vec<u8>> {
+impl ObservabilityApp {
+    /// 处理常规一次性 HTTP 响应端点（健康检查、指标、节点内部运行态快照）。
+    async fn handle_unary_response(&self, http_session: &mut ServerSession) -> Response<Vec<u8>> {
         let path = http_session.req_header().uri.path();
         let query = http_session.req_header().uri.query();
         if path.starts_with(paths::PREFIX) {
@@ -132,10 +138,8 @@ impl ServeHttp for ObservabilityApp {
             return self.node_runtime_api.response(path, query, &headers).await;
         }
         if path == self.paths.live.as_str() {
-            // liveness:进程存活即 200,最轻量
             text_response(200, "ok")
         } else if path == self.paths.ready.as_str() {
-            // readiness:已成功应用配置才放行
             if self.runtime.is_ready() {
                 text_response(200, "ready")
             } else {
@@ -149,6 +153,145 @@ impl ServeHttp for ObservabilityApp {
             text_response(404, "not found")
         }
     }
+
+    /// 处理 `GET /internal/tap` 实时流量透视 SSE 流（受 `x-galax-node-token` 鉴权保护）。
+    async fn handle_tap_sse(&self, http: &mut ServerSession, shutdown: &ShutdownWatch) {
+        let headers = http.req_header().headers.clone();
+        if !self.node_runtime_api.authorize_node(&headers) {
+            let resp = text_response(401, "节点内部接口鉴权失败");
+            let _ = write_http_response(http, resp).await;
+            return;
+        }
+
+        let filter = parse_tap_filter(http.req_header().uri.query());
+        let Ok(mut header) = ResponseHeader::build(200, Some(4)) else {
+            return;
+        };
+        let _ = header.insert_header("content-type", "text/event-stream; charset=utf-8");
+        let _ = header.insert_header("cache-control", "no-cache");
+        let _ = header.insert_header("connection", "keep-alive");
+        let _ = header.insert_header("x-accel-buffering", "no");
+
+        if http.write_response_header(Box::new(header)).await.is_err() {
+            return;
+        }
+        if http
+            .write_response_body(Bytes::from_static(b": galax tap connected\n\n"), false)
+            .await
+            .is_err()
+        {
+            return;
+        }
+
+        let mut sub = self.runtime.subscribe_tap();
+        let mut shutdown_rx = shutdown.clone();
+        let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
+        heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = heartbeat.tick() => {
+                    if http
+                        .write_response_body(Bytes::from_static(b": keepalive\n\n"), false)
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                maybe_ev = sub.recv() => {
+                    let Some(ev) = maybe_ev else {
+                        break;
+                    };
+                    if !filter.matches(&ev) {
+                        continue;
+                    }
+                    let Ok(json_line) = serde_json::to_string(&*ev) else {
+                        continue;
+                    };
+                    let frame = format!("data: {json_line}\n\n");
+                    if http.write_response_body(Bytes::from(frame), false).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = http.write_response_body(Bytes::new(), true).await;
+    }
+}
+
+#[async_trait]
+impl HttpServerApp for ObservabilityApp {
+    async fn process_new_http(
+        self: &Arc<Self>,
+        mut http: ServerSession,
+        shutdown: &ShutdownWatch,
+    ) -> Option<ReusedHttpStream> {
+        match http.read_request().await {
+            Ok(true) => {}
+            Ok(false) | Err(_) => return None,
+        }
+
+        if http.req_header().uri.path() == paths::TAP {
+            self.handle_tap_sse(&mut http, shutdown).await;
+            return None;
+        }
+
+        let resp = self.handle_unary_response(&mut http).await;
+        let _ = write_http_response(&mut http, resp).await;
+        None
+    }
+}
+
+async fn write_http_response(
+    http: &mut ServerSession,
+    resp: Response<Vec<u8>>,
+) -> pingora::Result<()> {
+    let status = resp.status().as_u16();
+    let mut header = ResponseHeader::build(status, Some(resp.headers().len()))?;
+    for (k, v) in resp.headers() {
+        header.append_header(k.clone(), v.as_bytes())?;
+    }
+    let body = Bytes::from(resp.into_body());
+    http.write_response_header(Box::new(header)).await?;
+    http.write_response_body(body, true).await?;
+    Ok(())
+}
+
+fn parse_tap_filter(query: Option<&str>) -> TapFilter {
+    let mut filter = TapFilter::default();
+    let Some(q) = query else {
+        return filter;
+    };
+    for (k, v) in url::form_urlencoded::parse(q.as_bytes()) {
+        let val = v.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match k.as_ref() {
+            "route" => filter.route = Some(val.to_string()),
+            "method" => filter.method = Some(val.to_string()),
+            "status_min" => filter.status_min = val.parse::<u16>().ok(),
+            "header" => {
+                if let Some((hn, hv)) = val.split_once('=') {
+                    filter.header_name = Some(hn.trim().to_string());
+                    if !hv.trim().is_empty() {
+                        filter.header_value = Some(hv.trim().to_string());
+                    }
+                } else {
+                    filter.header_name = Some(val.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    filter
 }
 
 /// 将最近发布失败投影为无鉴权 `/health` 使用的脱敏摘要。

@@ -53,6 +53,7 @@ fn test_build_plugin_cache_sorts_by_order() {
         staged_plugins: &mut staged,
         policy_slots: None,
         static_sites: &empty_static_sites,
+        grpc_transcode: None,
     };
     let registry = build_compiled_route_registry(&base, &mut build_ctx, None, false)
         .unwrap()
@@ -104,6 +105,7 @@ fn test_build_plugin_cache_fails_on_unknown_plugin() {
         staged_plugins: &mut staged,
         policy_slots: None,
         static_sites: &empty_static_sites,
+        grpc_transcode: None,
     };
     let err = match build_compiled_route_registry(&base, &mut build_ctx, None, false) {
         Err(e) => e,
@@ -148,6 +150,7 @@ fn test_merge_routes_avoids_duplicate_uri() {
         staged_plugins: &mut staged,
         policy_slots: None,
         static_sites: &empty_static_sites,
+        grpc_transcode: None,
     };
     let route_registry = build_compiled_route_registry(&base, &mut build_ctx, None, false)
         .unwrap()
@@ -207,6 +210,7 @@ fn test_merge_routes_respects_service_tls_and_protocol() {
         staged_plugins: &mut staged,
         policy_slots: None,
         static_sites: &empty_static_sites,
+        grpc_transcode: None,
     };
     let empty_registry = build_compiled_route_registry(&base, &mut build_ctx, None, false)
         .unwrap()
@@ -259,6 +263,7 @@ fn test_identical_route_plugins_share_layout_but_isolate_instances() {
         staged_plugins: &mut staged,
         policy_slots: None,
         static_sites: &empty_static_sites,
+        grpc_transcode: None,
     };
     let registry = build_compiled_route_registry(&config, &mut build_ctx, None, false)
         .expect("同配置双路由应构建成功")

@@ -195,6 +195,12 @@ impl TlsCertificateManager {
         self
     }
 
+    /// 是否存在活跃的 ACME HTTP-01 挑战记录（供热路径 O(1) 空表快逃逸）。
+    #[inline]
+    pub fn has_acme_challenges(&self) -> bool {
+        !self.acme_challenges.is_empty()
+    }
+
     /// 查找指定 ACME HTTP-01 挑战令牌对应的 `key_authorization`。
     #[inline]
     pub fn acme_http_challenge(&self, token: &str) -> Option<&str> {

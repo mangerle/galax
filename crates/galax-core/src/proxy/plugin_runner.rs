@@ -4,8 +4,10 @@
 //! 避免请求、请求体、响应头和响应体阶段各自维护一套循环与错误分支。
 
 use std::borrow::Cow;
+use std::time::Instant;
 
 use bytes::Bytes;
+use galax_common::tap::TapPluginTiming;
 use galax_plugin::{
     CompiledPluginPipeline, HookOutput, PluginAction, PluginCtx, PluginPhase, ResponseBodyAction,
     ShortCircuitHeaders,
@@ -32,21 +34,31 @@ pub(crate) enum RequestPluginOutcome {
     Failed { index: usize, error: anyhow::Error },
 }
 
-/// 执行 `request_filter` 插件链。
+/// 执行 `request_filter` 插件链（可选采集每个插件的微秒级耗时供 `galaxctl tap` 展示）。
 pub(crate) async fn run_request_filters(
     session: &mut Session,
     pipeline: &CompiledPluginPipeline,
     ctx: &mut PluginCtx<'_>,
+    mut tap_timings: Option<&mut Vec<TapPluginTiming>>,
 ) -> RequestPluginOutcome {
     for (index, (slot, plugin)) in pipeline
         .phase_plugins(PluginPhase::RequestFilter)
         .enumerate()
     {
         ctx.set_active_slot(slot);
+        let started = tap_timings.as_ref().map(|_| Instant::now());
         let result = match plugin.request_filter(session, ctx) {
             HookOutput::Ready(result) => result,
             HookOutput::Pending(future) => future.await,
         };
+        if let (Some(timings), Some(t0)) = (tap_timings.as_deref_mut(), started) {
+            crate::tap::TapProfiler::record_plugin_timing(
+                timings,
+                plugin.name(),
+                "request_filter",
+                t0,
+            );
+        }
         match result {
             Ok(PluginAction::Continue) => {}
             Ok(PluginAction::ShortCircuit {
