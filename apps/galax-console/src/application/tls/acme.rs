@@ -9,8 +9,82 @@
 //!   DNS-01 挑战通过 [`DnsChallengeProvider`] 抽象支持通配符证书与通用 Webhook 对接云厂商 DNS；
 //! - 签发成功后原子更新 `CertificateConfig` 并借助 `ChangeMask::TLS` 毫秒级热推送给全集群数据面。
 
+use std::collections::HashSet;
+use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use parking_lot::Mutex;
+use reqwest::redirect::Policy;
+use reqwest::{Client, Url};
+
+/// 单次 DNS-01 传播等待上限（秒），防恶意参数长期挂起请求。
+const MAX_PROPAGATION_WAIT_SECS: u64 = 300;
+/// X.509 CN 字段标准最大长度（RFC 5280）。
+const MAX_X509_CN_BYTES: usize = 64;
+
+/// 进程级按 `certificate_id` 的签发互斥集合（RAII 守卫 Drop 自动释放）。
+fn inflight_cert_issues() -> &'static Mutex<HashSet<String>> {
+    static SET: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+struct CertIssueGuard(String);
+
+impl CertIssueGuard {
+    fn acquire(cert_id: &str) -> anyhow::Result<Self> {
+        let mut guard = inflight_cert_issues().lock();
+        if !guard.insert(cert_id.to_string()) {
+            anyhow::bail!("证书 [{cert_id}] 正在签发或续签中，请勿并发重复提交");
+        }
+        Ok(Self(cert_id.to_string()))
+    }
+}
+
+impl Drop for CertIssueGuard {
+    fn drop(&mut self) {
+        inflight_cert_issues().lock().remove(&self.0);
+    }
+}
+
+/// 校验 ACME 与 Webhook 出站 URL：强制 HTTPS（允许本机回环 HTTP 供本地测试），禁用 userinfo 与云元数据地址。
+fn validate_acme_url(raw: &str, label: &str) -> anyhow::Result<()> {
+    let parsed =
+        Url::parse(raw.trim()).map_err(|err| anyhow::anyhow!("{label} URL 非法: {err}"))?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        anyhow::bail!("{label} URL 禁止包含 userinfo 凭据");
+    }
+    let Some(host) = parsed.host_str() else {
+        anyhow::bail!("{label} URL 缺少主机名");
+    };
+    let clean_host = host.trim_start_matches('[').trim_end_matches(']');
+    let is_loopback = clean_host.eq_ignore_ascii_case("localhost")
+        || clean_host
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    match parsed.scheme() {
+        "https" => {}
+        "http" if is_loopback => {}
+        other => {
+            anyhow::bail!("{label} 仅允许 HTTPS 协议（本地测试回环地址除外），当前协议: {other}");
+        }
+    }
+    if let Ok(ip) = clean_host.parse::<IpAddr>() {
+        let forbidden = match ip {
+            IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified() || v4.is_multicast(),
+            IpAddr::V6(v6) => {
+                v6.is_unicast_link_local()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || v6.to_ipv4_mapped().is_some_and(|m| m.is_link_local())
+            }
+        };
+        if forbidden {
+            anyhow::bail!("{label} 禁止指向链路本地/云元数据/未指定地址: {ip}");
+        }
+    }
+    Ok(())
+}
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -25,7 +99,6 @@ use openssl::pkey::{PKey, Private};
 use openssl::stack::Stack;
 use openssl::x509::extension::SubjectAlternativeName;
 use openssl::x509::{X509, X509NameBuilder, X509ReqBuilder};
-use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -172,7 +245,21 @@ impl DnsChallengeProvider for WebhookDnsProvider {
         if let Some(tok) = self.auth_token.as_deref().filter(|s| !s.is_empty()) {
             req = req.bearer_auth(tok);
         }
-        let _ = tokio::time::timeout(ACME_HTTP_TIMEOUT, req.send()).await;
+        match tokio::time::timeout(ACME_HTTP_TIMEOUT, req.send()).await {
+            Ok(Ok(resp)) if !resp.status().is_success() => {
+                log::warn!(
+                    "DNS-01 Webhook 清理 TXT 记录返回异常状态码 {} [domain={domain}]",
+                    resp.status()
+                );
+            }
+            Ok(Err(err)) => {
+                log::warn!("DNS-01 Webhook 清理 TXT 记录失败 [domain={domain}]: {err}");
+            }
+            Err(_) => {
+                log::warn!("DNS-01 Webhook 清理 TXT 记录超时 [domain={domain}]");
+            }
+            Ok(Ok(_)) => {}
+        }
         Ok(())
     }
 }
@@ -186,7 +273,7 @@ pub fn certificate_days_until_expiry(cert_pem: &str) -> Option<i64> {
         .saturating_mul(86_400)
         .saturating_add(i64::from(diff.secs));
     let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
-    Some((expire_secs - now_secs) / 86_400)
+    Some(expire_secs.saturating_sub(now_secs) / 86_400)
 }
 
 /// 批量评估全部证书是否进入续签窗口（默认距过期 <= 30 天）。
@@ -215,12 +302,14 @@ pub async fn issue_or_renew_certificate(
     req: &AcmeIssueRequest,
 ) -> anyhow::Result<AcmeIssueResult> {
     validate_issue_request(req)?;
+    let _issue_guard = CertIssueGuard::acquire(req.certificate_id.trim())?;
     let directory_url = req
         .directory_url
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or(LETS_ENCRYPT_PROD_DIRECTORY);
+    validate_acme_url(directory_url, "ACME Directory")?;
 
     let client = shared_acme_http_client()?;
     let dir: Value = tokio::time::timeout(ACME_HTTP_TIMEOUT, client.get(directory_url).send())
@@ -236,9 +325,14 @@ pub async fn issue_or_renew_certificate(
     let new_nonce_url = require_dir_field(&dir, "newNonce")?;
     let new_account_url = require_dir_field(&dir, "newAccount")?;
     let new_order_url = require_dir_field(&dir, "newOrder")?;
+    validate_acme_url(&new_nonce_url, "ACME newNonce")?;
+    validate_acme_url(&new_account_url, "ACME newAccount")?;
+    validate_acme_url(&new_order_url, "ACME newOrder")?;
 
-    // 1. 生成 ECDSA P-256 账户密钥与 JWK 摘要（RFC 7638）
-    let acct = AcmeAccountKey::generate()?;
+    // 1. 在阻塞线程池生成 ECDSA P-256 账户密钥与 JWK 摘要（RFC 7638）
+    let acct = tokio::task::spawn_blocking(AcmeAccountKey::generate)
+        .await
+        .map_err(|err| anyhow::anyhow!("ACME 账户密钥生成任务异常: {err}"))??;
     let mut nonce = fetch_nonce(client, &new_nonce_url).await?;
 
     // 2. 注册/复用 ACME 账户
@@ -288,6 +382,10 @@ pub async fn issue_or_renew_certificate(
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("ACME newOrder 响应缺少 finalize 地址"))?
         .to_string();
+    validate_acme_url(&finalize_url, "ACME finalize")?;
+    if let Some(ref o_url) = order_url {
+        validate_acme_url(o_url, "ACME order")?;
+    }
     let authz_urls: Vec<String> = order_body
         .get("authorizations")
         .and_then(|v| v.as_array())
@@ -297,6 +395,9 @@ pub async fn issue_or_renew_certificate(
                 .collect()
         })
         .unwrap_or_default();
+    for url in &authz_urls {
+        validate_acme_url(url, "ACME authorization")?;
+    }
 
     // 4. 逐域名完成 HTTP-01 或 DNS-01 挑战校验
     for authz_url in &authz_urls {
@@ -334,6 +435,7 @@ pub async fn issue_or_renew_certificate(
             .and_then(|v| v.as_str())
             .ok_or_else(|| anyhow::anyhow!("ACME 挑战缺少 url"))?
             .to_string();
+        validate_acme_url(&chal_url, "ACME challenge")?;
         let key_auth = format!("{token}.{}", acct.jwk_thumbprint);
 
         match &req.challenge {
@@ -367,8 +469,12 @@ pub async fn issue_or_renew_certificate(
         }
     }
 
-    // 5. 生成域名私钥与 DER CSR 并提交 finalize
-    let (domain_key_pem, csr_der) = generate_domain_key_and_csr(&req.domains)?;
+    // 5. 在阻塞线程池生成域名私钥与 DER CSR 并提交 finalize
+    let domains_for_csr = req.domains.clone();
+    let (domain_key_pem, csr_der) =
+        tokio::task::spawn_blocking(move || generate_domain_key_and_csr(&domains_for_csr))
+            .await
+            .map_err(|err| anyhow::anyhow!("ACME CSR 生成任务异常: {err}"))??;
     let finalize_payload = json!({ "csr": URL_SAFE_NO_PAD.encode(&csr_der) });
     let (_h, mut final_order, next_nonce) = post_jws(
         client,
@@ -381,8 +487,11 @@ pub async fn issue_or_renew_certificate(
     .await?;
     nonce = next_nonce.unwrap_or(nonce);
 
-    // 轮询等待订单状态变为 valid 并获取 certificate 下载地址
+    // 轮询等待订单状态变为 valid 并获取 certificate 下载地址（invalid 立即早退）
     for _ in 0..MAX_CHALLENGE_POLL_ATTEMPTS {
+        if final_order.get("status").and_then(|v| v.as_str()) == Some("invalid") {
+            anyhow::bail!("ACME 订单状态变为 invalid: {final_order}");
+        }
         if final_order
             .get("certificate")
             .and_then(|v| v.as_str())
@@ -404,6 +513,7 @@ pub async fn issue_or_renew_certificate(
         .get("certificate")
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("ACME 订单签发完成但未返回 certificate 下载地址"))?;
+    validate_acme_url(cert_url, "ACME certificate")?;
     let cert_pem = download_certificate_pem(client, cert_url, &acct, &kid, &nonce).await?;
 
     // 6. 原子写入/更新 CertificateConfig，借助 ChangeMask::TLS 毫秒级热推送全集群数据面
@@ -443,13 +553,27 @@ fn validate_issue_request(req: &AcmeIssueRequest) -> anyhow::Result<()> {
     if req.domains.is_empty() || req.domains.iter().any(|d| d.trim().is_empty()) {
         anyhow::bail!("ACME domains 不能为空且不得包含空域名");
     }
+    if req.domains[0].trim().len() > MAX_X509_CN_BYTES {
+        anyhow::bail!("主域名长度超过 X.509 CN 上限 ({MAX_X509_CN_BYTES} 字节)");
+    }
     if req.email.trim().is_empty() || !req.email.contains('@') {
         anyhow::bail!("ACME email 格式非法");
     }
-    if matches!(req.challenge, AcmeChallengeMethod::Http01)
-        && req.domains.iter().any(|d| d.contains('*'))
-    {
-        anyhow::bail!("通配符域名证书必须使用 dns-01-webhook 挑战方式，HTTP-01 不支持通配符");
+    match &req.challenge {
+        AcmeChallengeMethod::Http01 if req.domains.iter().any(|d| d.contains('*')) => {
+            anyhow::bail!("通配符域名证书必须使用 dns-01-webhook 挑战方式，HTTP-01 不支持通配符");
+        }
+        AcmeChallengeMethod::Dns01Webhook {
+            webhook_url,
+            propagation_wait_secs,
+            ..
+        } => {
+            validate_acme_url(webhook_url, "DNS-01 Webhook")?;
+            if *propagation_wait_secs > MAX_PROPAGATION_WAIT_SECS {
+                anyhow::bail!("DNS-01 传播等待时间不能超过 {MAX_PROPAGATION_WAIT_SECS} 秒");
+            }
+        }
+        AcmeChallengeMethod::Http01 => {}
     }
     Ok(())
 }
@@ -519,6 +643,8 @@ fn shared_acme_http_client() -> anyhow::Result<&'static Client> {
     CLIENT
         .get_or_init(|| {
             Client::builder()
+                .redirect(Policy::none())
+                .connect_timeout(Duration::from_secs(5))
                 .timeout(ACME_HTTP_TIMEOUT)
                 .user_agent("galax-console-acme/1.0")
                 .build()
