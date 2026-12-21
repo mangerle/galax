@@ -1,4 +1,4 @@
-//! 路由编译期目标与执行载荷契约（两元正交内核：`Proxy` + `Local`）。
+//! 路由编译期目标与执行载荷契约（三态开放内核：`Proxy` / `Local` / `Hybrid`）。
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -141,7 +141,7 @@ impl CompiledTarget {
 /// 单个路由的编译期执行载荷（仅含路由自身属性，与服务级策略和 LB 实例解耦）。
 #[derive(Clone)]
 pub struct CompiledRoute {
-    /// 编译期固化的两元正交执行目标（`Proxy` 或 `Local`）。
+    /// 编译期固化的三态开放执行目标（`Proxy` / `Local` / `Hybrid`）。
     pub(crate) target: CompiledTarget,
     pub plugins: PluginChain,
     /// 显式配置了 `route.timeout` 的路由在 `PolicySnapshot::route_timeout_policies`

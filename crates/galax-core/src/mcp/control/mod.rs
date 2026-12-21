@@ -111,19 +111,12 @@ impl McpControlPlane {
     ) -> Result<bool> {
         // 优先复用请求入口锚定的同代际快照，避免热重载瞬间跨代际读到不一致的路由与 MCP 注册表；
         // 仅在测试直接调用无锚定上下文时回落全局快照。
-        let (mcp, session_registry) = match ctx.generation.as_ref() {
-            Some(gen_state) => (
+        let (mcp, session_registry) = gateway.with_generation(ctx, |gen_state| {
+            (
                 gen_state.mcp().clone(),
                 gen_state.runtime().session_registry.clone(),
-            ),
-            None => {
-                let state = gateway.state.load();
-                (
-                    state.mcp().clone(),
-                    state.runtime().session_registry.clone(),
-                )
-            }
-        };
+            )
+        });
         let endpoint = mcp.match_endpoint(session.req_header().uri.path());
         let mcp_registry = mcp.registry();
 

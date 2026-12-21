@@ -43,7 +43,7 @@ impl ProxyEngine {
     /// 在当前请求的锚定代际（或兜底全局代际）视图中执行只读闭包，
     /// 统一收敛 `fallback_guard = self.state.load()` 样板。
     #[inline]
-    pub(super) fn with_generation<R>(
+    pub(crate) fn with_generation<R>(
         &self,
         ctx: &RequestState,
         f: impl FnOnce(&GatewayGeneration) -> R,
@@ -89,20 +89,14 @@ impl ProxyEngine {
         protocol_override: Option<UpstreamProtocol>,
         is_ws: bool,
     ) -> pingora::Result<Box<HttpPeer>> {
-        let timeout_slot = ctx
-            .matched_entry
-            .as_ref()
-            .ok_or_else(|| ProxyErrorCode::RouteMissing.into_pingora_error())?
-            .payload
-            .timeout_slot;
-
         // 按借用区分 `LoadBalance`（全 Copy 字段）与 `Direct`（直接借用 `&CompiledDirectTarget`
         // 解析，无需 `&mut ctx`），彻底消除直连域名路由的每请求 2 次 `Arc::clone` 原子写。
-        let lb_params = {
+        let (timeout_slot, service_slot, is_tls, protocol) = {
             let matched = ctx
                 .matched_entry
                 .as_ref()
                 .ok_or_else(|| ProxyErrorCode::RouteMissing.into_pingora_error())?;
+            let timeout_slot = matched.payload.timeout_slot;
             match matched
                 .payload
                 .target
@@ -113,7 +107,7 @@ impl ProxyEngine {
                     service_slot,
                     is_tls,
                     protocol,
-                } => Some((*service_slot, *is_tls, *protocol)),
+                } => (timeout_slot, *service_slot, *is_tls, *protocol),
                 CompiledUpstream::Direct {
                     target,
                     is_tls,
@@ -140,8 +134,6 @@ impl ProxyEngine {
             }
         };
 
-        let (service_slot, is_tls, protocol) =
-            lb_params.ok_or_else(|| ProxyErrorCode::RouteMissing.into_pingora_error())?;
         let effective_proto = protocol_override.unwrap_or(protocol);
         let (socket_addr, sni_domain, protocol) = self
             .select_matched_lb_peer(session, ctx, is_tls, effective_proto)

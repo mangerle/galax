@@ -1,9 +1,9 @@
 //! HTTP 协议代理执行器：实现普通 HTTP/WebSocket 路由的选点、请求/响应流式过滤与错误处理。
 //!
 //! # 设计原理（Why）
-//! [`HttpExecutor`] 仅承载 HTTP 协议专属逻辑；协议无关的插件流水线与协议分发由
-//! [`super::executor::RouteExecutor`] 统一调度，MCP 协议由 `mcp` 模块实现，避免单文件
-//! 同时维护两套协议与分发骨架。
+//! [`HttpExecutor`] 仅承载 HTTP 协议专属逻辑；协议无关的插件流水线与三态协议分发由
+//! [`super::executor`] 统一调度，扩展协议通过 [`super::protocol`] 开放契约接入，避免单文件
+//! 同时维护多套协议与分发骨架。
 
 use std::time::Duration;
 

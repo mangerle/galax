@@ -39,6 +39,21 @@ fn peer_sni(node: &LbNode, service_name: &str, is_tls: bool) -> String {
     }
 }
 
+/// 将已选节点解析为可直接用于 Pingora 的 `(SocketAddr, SNI)` 端点信息。
+fn resolve_selected_endpoint(
+    node: &LbNode,
+    service_name: &str,
+    is_tls: bool,
+) -> pingora::Result<(SocketAddr, String)> {
+    let socket_addr = peer_socket_addr(node, is_tls)?;
+    debug!(
+        "成功挑选微服务 [{}] 后端实例: {}",
+        service_name, socket_addr
+    );
+    let sni = peer_sni(node, service_name, is_tls);
+    Ok((socket_addr, sni))
+}
+
 impl ProxyEngine {
     /// 为已命中普通 HTTP 负载均衡路由的请求选点。
     ///
@@ -60,13 +75,7 @@ impl ProxyEngine {
                     _ => None,
                 })
                 .ok_or_else(|| ProxyErrorCode::RouteMissing.into_pingora_error())?;
-            let socket_addr = peer_socket_addr(&node, is_tls)?;
-            debug!(
-                "成功挑选微服务 [{}] 后端实例: {}",
-                service_name, socket_addr
-            );
-            let sni = peer_sni(&node, service_name, is_tls);
-            (socket_addr, sni)
+            resolve_selected_endpoint(&node, service_name, is_tls)?
         };
         ctx.bind_target_node(node, track_conns);
         Ok((socket_addr, sni, protocol))
@@ -204,13 +213,7 @@ impl ProxyEngine {
         is_tls: bool,
         protocol: UpstreamProtocol,
     ) -> pingora::Result<(SocketAddr, String, UpstreamProtocol)> {
-        let socket_addr = peer_socket_addr(&node, is_tls)?;
-        debug!(
-            "成功挑选微服务 [{}] 后端实例: {}",
-            service_name, socket_addr
-        );
-        let sni = peer_sni(&node, service_name, is_tls);
-
+        let (socket_addr, sni) = resolve_selected_endpoint(&node, service_name, is_tls)?;
         ctx.bind_target_node(node, track_conns);
         Ok((socket_addr, sni, protocol))
     }
