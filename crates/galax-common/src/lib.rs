@@ -27,7 +27,10 @@ pub use config_status::{
     NodeConfigApplyStatus,
 };
 pub use metrics::*;
-pub use net::{detect_local_ip_for_ip, detect_local_ip_for_url, is_safe_node_report_ip};
+pub use net::{
+    OutboundUrlPolicy, detect_local_ip_for_ip, detect_local_ip_for_url,
+    is_forbidden_metadata_or_link_local_ip, is_safe_node_report_ip, validate_outbound_url,
+};
 pub use node::NodeHeartbeat;
 pub use retry::{Jitter, RetryBackoff, sleep_or_shutdown};
 pub use runtime::{

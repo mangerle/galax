@@ -6,13 +6,13 @@
 //! - 数据面节点完全无需引入额外网络反射客户端，仅通过 `ChangeMask::GRPC_TRANSCODE` 无锁热切换即可生效。
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use bytes::{BufMut, BytesMut};
+use galax_common::{OutboundUrlPolicy, validate_outbound_url};
 use galax_config::{ChangeMask, ConfigRuntime, ConfigStoreResult, StoreError};
 use galax_grpc_transcode::{
     DescriptorInspection, GRPC_FRAME_HEADER_LEN, GrpcFrameDecoder, inspect_descriptor,
@@ -154,7 +154,7 @@ impl GrpcTranscodeApplication {
         services: &[String],
         custom_bindings: &[GrpcHttpBindingOverride],
     ) -> anyhow::Result<GrpcReflectResult> {
-        let base_url = validate_reflection_target(upstream)?;
+        let base_url = validate_reflection_target(upstream).await?;
         let (fds_bytes, file_count, version) = fetch_reflected_descriptor(&base_url).await?;
         let descriptor_base64 = STANDARD.encode(&fds_bytes);
         let source = ProtoDescriptorSource::InlineBase64 {
@@ -236,40 +236,18 @@ async fn normalize_and_validate_async(
     Ok(cfg)
 }
 
-fn is_forbidden_metadata_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_link_local() || v4.is_unspecified() || v4.is_multicast(),
-        IpAddr::V6(v6) => {
-            v6.is_unicast_link_local()
-                || v6.is_unspecified()
-                || v6.is_multicast()
-                || v6.to_ipv4_mapped().is_some_and(|m| m.is_link_local())
-        }
-    }
-}
-
-fn validate_reflection_target(raw: &str) -> anyhow::Result<String> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
-        anyhow::bail!(
-            "Reflection 目标地址必须为直连 http://host:port 或 https://host:port（当前: {trimmed}）"
-        );
-    }
-    let parsed = reqwest::Url::parse(trimmed)
-        .map_err(|err| anyhow::anyhow!("Reflection 目标 URL 非法: {err}"))?;
-    let Some(host) = parsed.host_str() else {
-        anyhow::bail!("Reflection 目标 URL 缺少主机名");
-    };
-    let clean_host = host.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = clean_host.parse::<IpAddr>()
-        && is_forbidden_metadata_ip(ip)
-    {
-        anyhow::bail!("禁止向链路本地/云元数据地址发起 gRPC Reflection 请求: {ip}");
-    }
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        anyhow::bail!("Reflection 目标 URL 不允许包含 userinfo 凭据");
-    }
-    Ok(trimmed.to_string())
+async fn validate_reflection_target(raw: &str) -> anyhow::Result<String> {
+    validate_outbound_url(
+        raw,
+        OutboundUrlPolicy {
+            label: "gRPC Reflection",
+            allow_plain_http: true,
+            allow_http_loopback: true,
+            resolve_dns: true,
+        },
+    )
+    .await
+    .map_err(|msg| anyhow::anyhow!(msg))
 }
 
 /// 进程级单例 HTTP/2（h2c 明文优先）客户端，禁重定向防 SSRF。
@@ -597,14 +575,28 @@ mod tests {
         );
     }
 
-    #[test]
-    fn validate_reflection_target_rejects_non_http_schemes() {
-        assert!(validate_reflection_target("lb://order-svc").is_err());
-        assert!(validate_reflection_target("file:///etc/passwd").is_err());
-        assert!(validate_reflection_target("http://169.254.169.254/latest/meta-data").is_err());
-        assert!(validate_reflection_target("http://user:pass@127.0.0.1:50051").is_err());
+    #[tokio::test]
+    async fn validate_reflection_target_rejects_non_http_schemes() {
+        assert!(validate_reflection_target("lb://order-svc").await.is_err());
+        assert!(
+            validate_reflection_target("file:///etc/passwd")
+                .await
+                .is_err()
+        );
+        assert!(
+            validate_reflection_target("http://169.254.169.254/latest/meta-data")
+                .await
+                .is_err()
+        );
+        assert!(
+            validate_reflection_target("http://user:pass@127.0.0.1:50051")
+                .await
+                .is_err()
+        );
         assert_eq!(
-            validate_reflection_target("http://127.0.0.1:50051/").unwrap(),
+            validate_reflection_target("http://127.0.0.1:50051/")
+                .await
+                .unwrap(),
             "http://127.0.0.1:50051"
         );
     }
