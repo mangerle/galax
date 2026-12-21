@@ -261,7 +261,7 @@ async fn test_vary_header_fail_closed_and_multi_headers() {
         .unwrap();
 
     assert!(
-        filters::disallowed_vary(&resp_uncovered.headers, &plugin.runtime.vary_headers).is_some(),
+        headers::disallowed_vary(&resp_uncovered.headers, &plugin.runtime.vary_headers).is_some(),
         "未配置的 Vary 维度必须拒绝缓存"
     );
     assert!(
@@ -281,7 +281,7 @@ async fn test_vary_header_fail_closed_and_multi_headers() {
     resp_covered.insert_header("Vary", "X-User, ").unwrap();
 
     assert!(
-        filters::disallowed_vary(&resp_covered.headers, &plugin.runtime.vary_headers).is_none(),
+        headers::disallowed_vary(&resp_covered.headers, &plugin.runtime.vary_headers).is_none(),
         "已覆盖的 Vary 维度必须允许缓存"
     );
     plugin.activate_pending_response(&mut ctx2, &resp_covered, 200, Duration::from_secs(60));
@@ -315,7 +315,7 @@ fn test_auth_cache_isolation_without_vary() {
     ctx.set_state(plugin.pending_state("auth_key".into(), true));
 
     assert!(
-        !filters::authenticated_response_is_cacheable(&ctx, None),
+        !auth_policy::authenticated_response_is_cacheable(&ctx, None),
         "带凭据请求在无 public/s-maxage 响应指令时不得写入共享缓存"
     );
     assert!(
@@ -418,7 +418,7 @@ fn test_custom_bounds_not_overwritten_by_shared_pool_and_fork_keeps_budget() {
 
 #[test]
 fn test_auth_cache_policy_blocks_mismatched_and_custom_auth_credentials() {
-    use super::filters::{AuthCachePolicy, evaluate_auth_cache_policy};
+    use super::auth_policy::{AuthCachePolicy, evaluate_auth_cache_policy};
     use pingora::http::RequestHeader;
 
     let only_auth_vary = ResponseCachePlugin::new(ResponseCacheConfig {
@@ -504,16 +504,16 @@ fn test_expired_entry_evicts_lazily_and_strict_shared_auth_directives() {
             .is_some_and(|e| !e.is_expired(now))
     );
 
-    assert!(!filters::cache_control_allows_shared_auth(Some(
+    assert!(!auth_policy::cache_control_allows_shared_auth(Some(
         "s-maxage=0"
     )));
-    assert!(!filters::cache_control_allows_shared_auth(Some(
+    assert!(!auth_policy::cache_control_allows_shared_auth(Some(
         "public-hint"
     )));
-    assert!(filters::cache_control_allows_shared_auth(Some(
+    assert!(auth_policy::cache_control_allows_shared_auth(Some(
         "s-maxage=10"
     )));
-    assert!(filters::cache_control_allows_shared_auth(Some(
+    assert!(auth_policy::cache_control_allows_shared_auth(Some(
         "private, must-revalidate"
     )));
 }

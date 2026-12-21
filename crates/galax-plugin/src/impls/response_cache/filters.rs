@@ -1,3 +1,8 @@
+use super::auth_policy::{
+    AuthCachePolicy, authenticated_cache_entry_can_serve, authenticated_response_is_cacheable,
+    evaluate_auth_cache_policy,
+};
+use super::headers::{disallowed_vary, is_hop_by_hop_cache_header, joined_cache_control};
 use super::*;
 use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::{PluginCtx, RequestInfo};
@@ -108,6 +113,11 @@ impl GatewayPlugin for ResponseCachePlugin {
         upstream_response: &mut ResponseHeader,
         ctx: &mut PluginCtx,
     ) -> crate::PluginResult<()> {
+        // 不可缓存请求（如 POST、no-store、NeverCache 认证请求）在 request_filter 未写入
+        // PendingCacheState，直接早退避免误写 X-Cache: MISS 与空跑头解析。
+        if !ctx.has_state::<PendingCacheState>() {
+            return Ok(());
+        }
         let runtime = &self.runtime;
         let _ = upstream_response.insert_header(X_CACHE, HeaderValue::from_static("MISS"));
         let status = upstream_response.status.as_u16();
@@ -311,93 +321,6 @@ impl ResponseCachePlugin {
     }
 }
 
-/// 认证请求在响应缓存中的隔离策略（强类型枚举，杜绝不同认证维度失配时的跨用户泄露）。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum AuthCachePolicy {
-    /// 无认证凭据的公开请求，允许常规共享缓存。
-    Public,
-    /// 请求携带的标准认证头（`Authorization` / `Cookie`）已全部纳入 `vary_headers`，
-    /// 仅在上游响应显式允许共享缓存（如 `Cache-Control: public`）时可读写缓存。
-    VaryAuthenticated,
-    /// 携带了未被 `vary_headers` 完整覆盖的标准认证头，或携带了 `ApiKey`/`ApiSignature`/
-    /// query/已剥离等非标准认证凭据，强制 Fail-Closed 禁止读写共享缓存。
-    NeverCache,
-}
-
-pub(super) fn evaluate_auth_cache_policy(
-    request: &RequestHeader,
-    ctx: &PluginCtx,
-    runtime: &ResponseCacheRuntime,
-) -> AuthCachePolicy {
-    if crate::impls::has_custom_auth_credentials(ctx) || crate::impls::original_query(ctx).is_some()
-    {
-        return AuthCachePolicy::NeverCache;
-    }
-    let has_authorization = request.headers.contains_key(http::header::AUTHORIZATION);
-    let has_cookie = request.headers.contains_key(http::header::COOKIE);
-    if !has_authorization && !has_cookie {
-        return if ctx.has_auth_credentials() {
-            AuthCachePolicy::NeverCache
-        } else {
-            AuthCachePolicy::Public
-        };
-    }
-    let vary_has_authorization = runtime.vary_headers.contains(&http::header::AUTHORIZATION);
-    let vary_has_cookie = runtime.vary_headers.contains(&http::header::COOKIE);
-    if (!has_authorization || vary_has_authorization) && (!has_cookie || vary_has_cookie) {
-        AuthCachePolicy::VaryAuthenticated
-    } else {
-        AuthCachePolicy::NeverCache
-    }
-}
-
-fn authenticated_cache_entry_can_serve(entry: &CacheEntry, auth_policy: AuthCachePolicy) -> bool {
-    match auth_policy {
-        AuthCachePolicy::Public => true,
-        AuthCachePolicy::NeverCache => false,
-        AuthCachePolicy::VaryAuthenticated => {
-            cache_control_allows_shared_auth(entry.headers.iter().find_map(|(name, value)| {
-                (name == http::header::CACHE_CONTROL)
-                    .then(|| value.to_str().ok())
-                    .flatten()
-            }))
-        }
-    }
-}
-
-pub(super) fn authenticated_response_is_cacheable(
-    ctx: &PluginCtx,
-    cache_control: Option<&str>,
-) -> bool {
-    let Some(state) = ctx.get_state::<PendingCacheState>() else {
-        return true;
-    };
-    if !state.has_auth_header {
-        return true;
-    }
-    cache_control_allows_shared_auth(cache_control)
-}
-
-/// 按 RFC 9111 指令粒度精确判定 `Cache-Control` 是否允许共享缓存认证响应（排除 `s-maxage=0` 与扩展指令子串误判）。
-pub(super) fn cache_control_allows_shared_auth(cache_control: Option<&str>) -> bool {
-    let Some(cc) = cache_control else {
-        return false;
-    };
-    cc.split(',').any(|raw_dir| {
-        let dir = raw_dir.trim();
-        if dir.eq_ignore_ascii_case("public") || dir.eq_ignore_ascii_case("must-revalidate") {
-            return true;
-        }
-        if let Some((name, val)) = dir.split_once('=')
-            && name.trim().eq_ignore_ascii_case("s-maxage")
-        {
-            let trimmed_val = val.trim().trim_matches('"');
-            return trimmed_val.parse::<u64>().is_ok_and(|secs| secs > 0);
-        }
-        false
-    })
-}
-
 fn conditional_not_modified_action(
     request: &RequestHeader,
     entry: &CacheEntry,
@@ -436,11 +359,12 @@ fn not_modified_action(
     cache_key: &ResponseCacheKey,
     age_secs: u64,
 ) -> PluginAction {
-    let validator_str = if validator == ETAG {
-        "ETag"
-    } else {
-        "Last-Modified"
-    };
+    log::debug!(
+        "ResponseCache: 命中条件验证 304 (Validator: {}, Key: {}, Age: {}s)",
+        validator.as_str(),
+        cache_key,
+        age_secs
+    );
     let mut headers: Vec<ShortCircuitHeader> = Vec::with_capacity(3);
     if let Ok(hv) = HeaderValue::from_str(value) {
         headers.push((validator, hv));
@@ -456,9 +380,7 @@ fn not_modified_action(
         status: 304,
         body: Bytes::new(),
         headers: Some(headers.into()),
-        reason: Some(Cow::Owned(format!(
-            "命中响应缓存 ({validator_str} 条件验证 304, Key: {cache_key})"
-        ))),
+        reason: Some(Cow::Borrowed("命中响应缓存 (304)")),
     }
 }
 
@@ -467,6 +389,11 @@ fn full_cache_hit_action(
     cache_key: &ResponseCacheKey,
     age_secs: u64,
 ) -> PluginAction {
+    log::debug!(
+        "ResponseCache: 命中完整响应缓存 (Key: {}, Age: {}s)",
+        cache_key,
+        age_secs
+    );
     let mut headers: Vec<ShortCircuitHeader> = Vec::with_capacity(entry.headers.len() + 2);
     for (name, value) in entry.headers.iter() {
         headers.push((name.clone(), value.clone()));
@@ -482,62 +409,8 @@ fn full_cache_hit_action(
         status: entry.status,
         body: entry.body.clone(),
         headers: Some(headers.into()),
-        reason: Some(Cow::Owned(format!(
-            "命中响应缓存 (Key: {cache_key}, Age: {age_secs}s)"
-        ))),
+        reason: Some(Cow::Borrowed("命中响应缓存")),
     }
-}
-
-pub(super) fn disallowed_vary(
-    headers: &http::HeaderMap,
-    configured_vary: &[HeaderName],
-) -> Option<String> {
-    headers
-        .get_all(http::header::VARY)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .map(str::trim)
-        .find(|value| {
-            !value.is_empty()
-                && (*value == "*"
-                    || !configured_vary
-                        .iter()
-                        .any(|header| header.as_str().eq_ignore_ascii_case(value)))
-        })
-        .map(str::to_ascii_lowercase)
-}
-
-fn joined_cache_control(headers: &http::HeaderMap) -> Option<String> {
-    let mut iter = headers
-        .get_all(http::header::CACHE_CONTROL)
-        .iter()
-        .filter_map(|value| value.to_str().ok());
-    let first = iter.next()?;
-    let Some(second) = iter.next() else {
-        return Some(first.to_string());
-    };
-    let mut joined = String::with_capacity(first.len() + second.len() + 2);
-    joined.push_str(first);
-    joined.push_str(", ");
-    joined.push_str(second);
-    for extra in iter {
-        joined.push_str(", ");
-        joined.push_str(extra);
-    }
-    Some(joined)
-}
-
-fn is_hop_by_hop_cache_header(name: &str) -> bool {
-    [
-        "connection",
-        "transfer-encoding",
-        "upgrade",
-        "set-cookie",
-        "x-cache",
-    ]
-    .iter()
-    .any(|candidate| name.eq_ignore_ascii_case(candidate))
 }
 
 fn mark_skip(ctx: &mut PluginCtx) {

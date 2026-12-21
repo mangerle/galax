@@ -105,14 +105,34 @@ impl ResponseCacheKey {
             key.push_str(query);
             return Self(key.into_boxed_str());
         }
-        let mut pairs = Vec::with_capacity(query.matches('&').count().saturating_add(1));
-        pairs.extend(query.split('&').filter(|pair| !pair.is_empty()));
-        if pairs.is_empty() {
+        // 查询参数不超过 16 个时在栈数组完成排序，避免每请求分配临时 Vec<&str>。
+        const STACK_QUERY_CAP: usize = 16;
+        let mut stack_pairs = [""; STACK_QUERY_CAP];
+        let mut stack_len = 0usize;
+        let mut heap_pairs: Option<Vec<&str>> = None;
+        for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+            if let Some(vec) = heap_pairs.as_mut() {
+                vec.push(pair);
+            } else if stack_len < STACK_QUERY_CAP {
+                stack_pairs[stack_len] = pair;
+                stack_len += 1;
+            } else {
+                let mut vec = Vec::with_capacity(STACK_QUERY_CAP * 2);
+                vec.extend_from_slice(&stack_pairs);
+                vec.push(pair);
+                heap_pairs = Some(vec);
+            }
+        }
+        let sorted: &mut [&str] = match heap_pairs.as_mut() {
+            Some(vec) => vec.as_mut_slice(),
+            None => &mut stack_pairs[..stack_len],
+        };
+        if sorted.is_empty() {
             return Self(key.into_boxed_str());
         }
-        pairs.sort_unstable();
+        sorted.sort_unstable();
         key.push('?');
-        for (index, pair) in pairs.into_iter().enumerate() {
+        for (index, pair) in sorted.iter().enumerate() {
             if index > 0 {
                 key.push('&');
             }
