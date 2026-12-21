@@ -12,6 +12,11 @@ use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 
+use crate::expr_builtins::{
+    CompiledCidr, CompiledExprRegex, CompiledTimeRange, eval_base64_decode, eval_hmac_sha256,
+    eval_jwt_claim,
+};
+
 /// 单条表达式最大长度限制（防超大输入 DoS）。
 pub const MAX_EXPR_LEN: usize = 2048;
 /// 表达式 AST 最大嵌套深度（防深层括号触发栈溢出）。
@@ -72,6 +77,10 @@ pub trait ExprContext {
     fn response_header(&self, _lower_name: &str) -> Cow<'_, str> {
         Cow::Borrowed("")
     }
+    /// 返回当前 Unix 秒时间戳（`None` 表示读取系统当前时间，供 `time_in_range` 单测注入确定性时钟）。
+    fn now_unix_secs(&self) -> Option<i64> {
+        None
+    }
 }
 
 /// 字符串值表达式节点。
@@ -87,6 +96,12 @@ pub enum ValueExpr {
     ResponseStatus,
     ResponseHeader(String),
     Concat(Vec<ValueExpr>),
+    /// `hmac_sha256(message, secret)`：输出小写十六进制 HMAC-SHA256 摘要。
+    HmacSha256(Box<ValueExpr>, Box<ValueExpr>),
+    /// `base64_decode(value)`：兼容标准与 URL-Safe Base64 解码为 UTF-8 字符串。
+    Base64Decode(Box<ValueExpr>),
+    /// `jwt_claim(token_expr, claim_path)`：提取 JWT Payload 指定字段（无验签）。
+    JwtClaim(Box<ValueExpr>, String),
 }
 
 /// 布尔表达式 AST 节点。
@@ -100,6 +115,12 @@ pub enum BoolExpr {
     StartsWith(ValueExpr, ValueExpr),
     EndsWith(ValueExpr, ValueExpr),
     Contains(ValueExpr, ValueExpr),
+    /// `regex_match(value, "pattern")`：编译期预编译正则匹配。
+    RegexMatch(ValueExpr, CompiledExprRegex),
+    /// `cidr_match(ip_value, "cidr")`：编译期预解析 IPv4/IPv6 CIDR 网段匹配。
+    CidrMatch(ValueExpr, CompiledCidr),
+    /// `time_in_range("HH:MM", "HH:MM" [, "IANA/Zone"])`：每日时间窗口判断。
+    TimeInRange(CompiledTimeRange),
 }
 
 /// 预编译布尔表达式契约包装（与 `RegexSpec` 对齐：反序列化期立即编译校验，按原始文本比较与回写）。
@@ -183,6 +204,19 @@ pub fn eval_value<'a, C: ExprContext + ?Sized>(expr: &'a ValueExpr, ctx: &'a C) 
             }
             Cow::Owned(out)
         }
+        ValueExpr::HmacSha256(msg, secret) => {
+            let msg_val = eval_value(msg, ctx);
+            let secret_val = eval_value(secret, ctx);
+            Cow::Owned(eval_hmac_sha256(msg_val.as_ref(), secret_val.as_ref()))
+        }
+        ValueExpr::Base64Decode(inner) => {
+            let raw = eval_value(inner, ctx);
+            Cow::Owned(eval_base64_decode(raw.as_ref()))
+        }
+        ValueExpr::JwtClaim(token_expr, claim_path) => {
+            let token = eval_value(token_expr, ctx);
+            Cow::Owned(eval_jwt_claim(token.as_ref(), claim_path))
+        }
     }
 }
 
@@ -204,6 +238,9 @@ pub fn eval_bool<C: ExprContext + ?Sized>(expr: &BoolExpr, ctx: &C) -> bool {
         BoolExpr::StartsWith(a, b) => eval_cmp(a, b, ctx, |lhs, rhs| lhs.starts_with(rhs)),
         BoolExpr::EndsWith(a, b) => eval_cmp(a, b, ctx, |lhs, rhs| lhs.ends_with(rhs)),
         BoolExpr::Contains(a, b) => eval_cmp(a, b, ctx, |lhs, rhs| lhs.contains(rhs)),
+        BoolExpr::RegexMatch(val, re) => re.is_match(eval_value(val, ctx).as_ref()),
+        BoolExpr::CidrMatch(val, cidr) => cidr.matches_ip_str(eval_value(val, ctx).as_ref()),
+        BoolExpr::TimeInRange(range) => range.contains_unix_secs(ctx.now_unix_secs()),
     }
 }
 
@@ -222,6 +259,10 @@ fn collect_bool_request_headers<'a>(expr: &'a BoolExpr, out: &mut Vec<&'a str>) 
             collect_value_request_headers(a, out);
             collect_value_request_headers(b, out);
         }
+        BoolExpr::RegexMatch(val, _) | BoolExpr::CidrMatch(val, _) => {
+            collect_value_request_headers(val, out);
+        }
+        BoolExpr::TimeInRange(_) => {}
     }
 }
 
@@ -236,6 +277,13 @@ fn collect_value_request_headers<'a>(expr: &'a ValueExpr, out: &mut Vec<&'a str>
             for part in parts {
                 collect_value_request_headers(part, out);
             }
+        }
+        ValueExpr::HmacSha256(a, b) => {
+            collect_value_request_headers(a, out);
+            collect_value_request_headers(b, out);
+        }
+        ValueExpr::Base64Decode(inner) | ValueExpr::JwtClaim(inner, _) => {
+            collect_value_request_headers(inner, out);
         }
         _ => {}
     }
@@ -524,20 +572,57 @@ impl<'a> Parser<'a> {
     fn parse_atom(&mut self) -> Result<BoolExpr, String> {
         if let Some(Token::Ident(fn_name)) = self.peek()
             && matches!(self.tokens.get(self.pos + 1), Some(Token::LParen))
-            && matches!(fn_name.as_str(), "starts_with" | "ends_with" | "contains")
         {
-            let name = fn_name.clone();
-            self.pos += 2;
-            let arg1 = self.parse_value()?;
-            self.expect(&Token::Comma)?;
-            let arg2 = self.parse_value()?;
-            self.expect(&Token::RParen)?;
-            return match name.as_str() {
-                "starts_with" => Ok(BoolExpr::StartsWith(arg1, arg2)),
-                "ends_with" => Ok(BoolExpr::EndsWith(arg1, arg2)),
-                "contains" => Ok(BoolExpr::Contains(arg1, arg2)),
-                _ => unreachable!(),
-            };
+            match fn_name.as_str() {
+                "starts_with" | "ends_with" | "contains" => {
+                    let name = fn_name.clone();
+                    self.pos += 2;
+                    let arg1 = self.parse_value()?;
+                    self.expect(&Token::Comma)?;
+                    let arg2 = self.parse_value()?;
+                    self.expect(&Token::RParen)?;
+                    return match name.as_str() {
+                        "starts_with" => Ok(BoolExpr::StartsWith(arg1, arg2)),
+                        "ends_with" => Ok(BoolExpr::EndsWith(arg1, arg2)),
+                        "contains" => Ok(BoolExpr::Contains(arg1, arg2)),
+                        _ => unreachable!(),
+                    };
+                }
+                "regex_match" => {
+                    self.pos += 2;
+                    let target = self.parse_value()?;
+                    self.expect(&Token::Comma)?;
+                    let pattern = self.expect_string_literal("regex_match 第 2 个参数")?;
+                    self.expect(&Token::RParen)?;
+                    let compiled = CompiledExprRegex::compile(&pattern)?;
+                    return Ok(BoolExpr::RegexMatch(target, compiled));
+                }
+                "cidr_match" => {
+                    self.pos += 2;
+                    let target = self.parse_value()?;
+                    self.expect(&Token::Comma)?;
+                    let cidr_lit = self.expect_string_literal("cidr_match 第 2 个参数")?;
+                    self.expect(&Token::RParen)?;
+                    let compiled = CompiledCidr::parse(&cidr_lit)?;
+                    return Ok(BoolExpr::CidrMatch(target, compiled));
+                }
+                "time_in_range" => {
+                    self.pos += 2;
+                    let start = self.expect_string_literal("time_in_range 起始时间")?;
+                    self.expect(&Token::Comma)?;
+                    let end = self.expect_string_literal("time_in_range 结束时间")?;
+                    let tz = if matches!(self.peek(), Some(Token::Comma)) {
+                        self.next();
+                        Some(self.expect_string_literal("time_in_range 时区参数")?)
+                    } else {
+                        None
+                    };
+                    self.expect(&Token::RParen)?;
+                    let compiled = CompiledTimeRange::compile(&start, &end, tz.as_deref())?;
+                    return Ok(BoolExpr::TimeInRange(compiled));
+                }
+                _ => {}
+            }
         }
 
         let left = self.parse_value()?;
@@ -553,6 +638,13 @@ impl<'a> Parser<'a> {
             other => Err(format!(
                 "比较表达式缺少 == 或 != 运算符，实际得到 {other:?}"
             )),
+        }
+    }
+
+    fn expect_string_literal(&mut self, label: &str) -> Result<String, String> {
+        match self.next().cloned() {
+            Some(Token::Str(s)) => Ok(s),
+            other => Err(format!("{label}必须是字符串字面量，实际得到 {other:?}")),
         }
     }
 
@@ -578,10 +670,52 @@ impl<'a> Parser<'a> {
                 self.leave_depth();
                 Ok(ValueExpr::Concat(args))
             }
+            Some(Token::Ident(fn_name)) if fn_name == "hmac_sha256" => {
+                self.enter_depth()?;
+                self.expect(&Token::LParen)?;
+                let message = self.parse_value()?;
+                self.expect(&Token::Comma)?;
+                let secret = self.parse_value()?;
+                self.expect(&Token::RParen)?;
+                self.leave_depth();
+                Ok(ValueExpr::HmacSha256(Box::new(message), Box::new(secret)))
+            }
+            Some(Token::Ident(fn_name)) if fn_name == "base64_decode" => {
+                self.enter_depth()?;
+                self.expect(&Token::LParen)?;
+                let inner = self.parse_value()?;
+                self.expect(&Token::RParen)?;
+                self.leave_depth();
+                Ok(ValueExpr::Base64Decode(Box::new(inner)))
+            }
+            Some(Token::Ident(fn_name)) if fn_name == "jwt_claim" => {
+                self.enter_depth()?;
+                self.expect(&Token::LParen)?;
+                let first = self.parse_value()?;
+                let (token_expr, claim_path) = if matches!(self.peek(), Some(Token::Comma)) {
+                    self.next();
+                    let claim = self.expect_string_literal("jwt_claim 第 2 个参数(claim 名称)")?;
+                    (first, claim)
+                } else if let ValueExpr::Literal(claim) = first {
+                    // 单参数快捷写法 jwt_claim("sub") 默认提取 Authorization 请求头中的 JWT
+                    (ValueExpr::Header("authorization".to_string()), claim)
+                } else {
+                    return Err(
+                        "jwt_claim 单参数形式仅支持字符串字面量 claim 名，如 jwt_claim(\"sub\")"
+                            .to_string(),
+                    );
+                };
+                if claim_path.trim().is_empty() {
+                    return Err("jwt_claim 的 claim 名称不能为空".to_string());
+                }
+                self.expect(&Token::RParen)?;
+                self.leave_depth();
+                Ok(ValueExpr::JwtClaim(Box::new(token_expr), claim_path))
+            }
             Some(Token::Ident(root)) if root == "request" => self.parse_request_field(),
             Some(Token::Ident(root)) if root == "response" => self.parse_response_field(),
             other => Err(format!(
-                "期望字符串字面量、concat(...)、request.* 或 response.* 变量，实际得到 {other:?}"
+                "期望字符串字面量、内建函数、request.* 或 response.* 变量，实际得到 {other:?}"
             )),
         }
     }
@@ -753,5 +887,70 @@ mod tests {
                 .is_ok(),
             "请求阶段允许访问 request.client_ip"
         );
+    }
+
+    #[test]
+    fn builtin_functions_compile_evaluate_and_collect_headers() {
+        use base64::Engine as _;
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+        let jwt_header = URL_SAFE_NO_PAD.encode(r#"{"alg":"HS256"}"#);
+        let jwt_payload = URL_SAFE_NO_PAD.encode(r#"{"sub":"alice","tenant":{"code":"t-01"}}"#);
+        let bearer = format!("Bearer {jwt_header}.{jwt_payload}.sig");
+        let expected_sig = eval_hmac_sha256("POST:/v1/orders", "secret-key");
+
+        struct RichCtx {
+            bearer: String,
+            sig: String,
+            now_secs: i64,
+        }
+        impl ExprContext for RichCtx {
+            fn method(&self) -> &str {
+                "POST"
+            }
+            fn path(&self) -> &str {
+                "/v1/orders"
+            }
+            fn client_ip(&self) -> Cow<'_, str> {
+                Cow::Borrowed("10.10.1.8")
+            }
+            fn header(&self, lower_name: &str) -> Cow<'_, str> {
+                match lower_name {
+                    "authorization" => Cow::Borrowed(&self.bearer),
+                    "x-sign" => Cow::Borrowed(&self.sig),
+                    "x-encoded" => Cow::Borrowed("Z2FsYXg="),
+                    _ => Cow::Borrowed(""),
+                }
+            }
+            fn now_unix_secs(&self) -> Option<i64> {
+                Some(self.now_secs)
+            }
+        }
+
+        // 2026-06-01T02:00:00Z = Asia/Shanghai 10:00
+        let ctx = RichCtx {
+            bearer,
+            sig: expected_sig,
+            now_secs: "2026-06-01T02:00:00Z"
+                .parse::<jiff::Timestamp>()
+                .expect("时间解析失败")
+                .as_second(),
+        };
+
+        let expr = compile_bool_expr(
+            r#"regex_match(request.path, "^/v[0-9]+/orders$")
+                && cidr_match(request.client_ip, "10.10.0.0/16")
+                && time_in_range("09:00", "18:00", "Asia/Shanghai")
+                && hmac_sha256(concat(request.method, ":", request.path), "secret-key") == request.header["X-Sign"]
+                && base64_decode(request.header["X-Encoded"]) == "galax"
+                && jwt_claim("sub") == "alice"
+                && jwt_claim(request.header["Authorization"], "tenant.code") == "t-01""#,
+        )
+        .expect("组合内建函数表达式编译应成功");
+        assert!(eval_bool(&expr, &ctx));
+
+        // 验证单参数 jwt_claim("sub") 自动向路由预解析头表登记 authorization
+        let spec = ExprSpec::new(r#"jwt_claim("sub") == "alice""#).expect("路由表达式编译应成功");
+        assert_eq!(spec.referenced_request_headers(), vec!["authorization"]);
     }
 }

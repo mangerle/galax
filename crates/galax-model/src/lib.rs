@@ -6,6 +6,7 @@
 pub mod config;
 pub mod discovery;
 pub mod expr;
+pub mod expr_builtins;
 pub mod logging;
 pub mod mcp;
 pub mod nacos;

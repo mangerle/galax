@@ -151,6 +151,7 @@ pub mod compression;
 pub mod concurrency_limit;
 pub mod cors;
 pub mod debug_headers;
+pub mod ext_authz;
 pub mod fault_injection;
 pub mod grpc;
 pub mod header;
