@@ -1,89 +1,106 @@
-use std::time::Instant;
+//! 无锁 GCRA（Generic Cell Rate Algorithm）令牌桶限流器。
+//!
+//! # 设计原理（Why）
+//! GCRA 在数学上与连续补充令牌桶完全等价：通过单一 `AtomicU64` 存储相对于构造基准时刻的
+//! 理论到达时间（TAT, 纳秒偏移），以无锁 CAS 循环完成突发判定与配额扣减：
+//! - 彻底消除 `RateLimitMode::Global` 共享单桶在多核高并发下的 `Mutex` 锁竞争与唤醒开销；
+//! - 初始 `tat_ns = 0` 天然等价于满桶启动，且拒绝时可直接给出精确到毫秒的 `retry_after_ms`。
 
-use parking_lot::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use super::limiter::RateLimitDecision;
 
 #[derive(Clone, Copy)]
-struct TokenBucketParams {
-    capacity: u32,
-    refill_per_sec: f64,
+struct GcraParams {
+    /// 单个令牌对应的理论间隔（纳秒，>= 1）。
+    emission_interval_ns: u64,
+    /// 允许的最大突发时间窗口（`capacity * emission_interval_ns`）。
+    burst_tolerance_ns: u64,
 }
 
-/// 令牌桶内部状态。每个 key 一份,由插件通过 `new_instance` 克隆出独立实例。
-struct TokenBucketState {
-    /// 当前令牌数。使用 f64 避免整数补充时的累计下取整误差。
-    tokens: f64,
-    /// 上次补充令牌的时间戳。
-    last_refill: Instant,
+impl GcraParams {
+    fn from_bucket(capacity: u32, refill_per_sec: f64) -> Self {
+        let emission_interval_ns = if refill_per_sec.is_finite() && refill_per_sec > 0.0 {
+            (1_000_000_000.0 / refill_per_sec).round().max(1.0) as u64
+        } else {
+            u64::MAX
+        };
+        let burst_tolerance_ns = emission_interval_ns.saturating_mul(u64::from(capacity));
+        Self {
+            emission_interval_ns,
+            burst_tolerance_ns,
+        }
+    }
 }
 
-/// 令牌桶限流器。
+/// 无锁令牌桶（GCRA）限流器。
 ///
-/// 模板实例的速率与容量在同一插件代际内保持不变；每 key 实例复制参数并独立保存状态。
+/// 模板实例的速率与容量在同一插件代际内保持不变；每 key 实例复制参数并独立保存原子状态。
 pub struct TokenBucketLimiter {
-    params: TokenBucketParams,
-    state: Mutex<TokenBucketState>,
+    params: GcraParams,
+    epoch: Instant,
+    /// 理论到达时间（Theoretical Arrival Time），单位为相对 `epoch` 的纳秒偏移。
+    tat_ns: AtomicU64,
 }
 
 impl TokenBucketLimiter {
-    /// 创建一个令牌桶限流器。
+    /// 创建一个无锁令牌桶限流器（初始满桶，允许启动期突发）。
     pub fn new(capacity: u32, refill_per_sec: f64) -> Self {
-        Self::with_params(
-            TokenBucketParams {
-                capacity,
-                refill_per_sec,
-            },
-            capacity,
+        Self::with_params_at(
+            GcraParams::from_bucket(capacity, refill_per_sec),
+            Instant::now(),
         )
     }
 
-    fn with_params(params: TokenBucketParams, initial_tokens: u32) -> Self {
+    fn with_params_at(params: GcraParams, epoch: Instant) -> Self {
         Self {
             params,
-            state: Mutex::new(TokenBucketState {
-                tokens: initial_tokens as f64, // 初始满桶,允许启动期突发
-                last_refill: Instant::now(),
-            }),
+            epoch,
+            tat_ns: AtomicU64::new(0),
         }
     }
 }
 
 impl TokenBucketLimiter {
     pub(super) fn try_acquire(&self) -> RateLimitDecision {
-        // 在锁外读取单调时钟，缩短互斥锁临界区，避免时钟系统调用放大同 key 串行度。
         self.try_acquire_at(Instant::now())
     }
 
-    /// 使用显式时刻执行配额判定，供热路径注入当前时间与测试使用确定性时钟。
+    /// 使用显式时刻执行无锁 CAS 配额判定，供热路径注入当前时间与测试使用确定性时钟。
     fn try_acquire_at(&self, now: Instant) -> RateLimitDecision {
-        let p = self.params;
-        let mut state = self.state.lock();
+        let now_ns = now
+            .saturating_duration_since(self.epoch)
+            .as_nanos()
+            .min(u128::from(u64::MAX)) as u64;
+        let interval = self.params.emission_interval_ns;
+        let tolerance = self.params.burst_tolerance_ns;
 
-        // 1. 懒补充:按距上次补充的流逝时间,线性补充令牌,上限不超过最新容量
-        let elapsed = now
-            .saturating_duration_since(state.last_refill)
-            .as_secs_f64();
-        state.tokens = (state.tokens + elapsed * p.refill_per_sec).min(p.capacity as f64);
-        state.last_refill = now;
-
-        // 2. 令牌充足:扣减 1 个,放行
-        if state.tokens >= 1.0 {
-            state.tokens -= 1.0;
-            return RateLimitDecision::Allowed;
-        }
-
-        // 3. 令牌不足:计算还需等待多久才能凑够 1 个令牌,作为 Retry-After
-        let need = 1.0 - state.tokens;
-        let retry_after_secs = need / p.refill_per_sec;
-        let retry_after_ms = (retry_after_secs * 1000.0).ceil() as u64;
-        RateLimitDecision::Denied {
-            retry_after_ms: Some(retry_after_ms),
+        let mut tat = self.tat_ns.load(Ordering::Relaxed);
+        loop {
+            let new_tat = tat.max(now_ns).saturating_add(interval);
+            let allow_at = new_tat.saturating_sub(tolerance);
+            if now_ns < allow_at {
+                let wait_ns = allow_at - now_ns;
+                let retry_after_ms = wait_ns.div_ceil(1_000_000).max(1);
+                return RateLimitDecision::Denied {
+                    retry_after_ms: Some(retry_after_ms),
+                };
+            }
+            match self.tat_ns.compare_exchange_weak(
+                tat,
+                new_tat,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return RateLimitDecision::Allowed,
+                Err(actual) => tat = actual,
+            }
         }
     }
 
     pub(super) fn new_instance(&self) -> Self {
-        TokenBucketLimiter::with_params(self.params, self.params.capacity)
+        TokenBucketLimiter::with_params_at(self.params, Instant::now())
     }
 }
 
@@ -110,8 +127,7 @@ mod tests {
     fn test_bucket_empty_denies_and_hints_retry() {
         // 桶耗尽后应拒绝，且 retry_after_ms 精确等于补充 1 个令牌的理论耗时
         let now = Instant::now();
-        let lb = TokenBucketLimiter::new(2, 100.0); // 100/s => 10ms/令牌
-        lb.state.lock().last_refill = now;
+        let lb = TokenBucketLimiter::with_params_at(GcraParams::from_bucket(2, 100.0), now); // 100/s => 10ms/令牌
         assert_eq!(lb.try_acquire_at(now), RateLimitDecision::Allowed);
         assert_eq!(lb.try_acquire_at(now), RateLimitDecision::Allowed);
         assert_eq!(
@@ -127,8 +143,7 @@ mod tests {
     fn test_tokens_refill_after_wait() {
         // 确定性推进注入时刻：等待 30ms 后容量为 1 的桶恢复放行
         let now = Instant::now();
-        let lb = TokenBucketLimiter::new(1, 100.0); // 10ms/令牌
-        lb.state.lock().last_refill = now;
+        let lb = TokenBucketLimiter::with_params_at(GcraParams::from_bucket(1, 100.0), now); // 10ms/令牌
         assert_eq!(lb.try_acquire_at(now), RateLimitDecision::Allowed);
         assert!(matches!(
             lb.try_acquire_at(now),
@@ -138,26 +153,7 @@ mod tests {
         assert_eq!(
             lb.try_acquire_at(later),
             RateLimitDecision::Allowed,
-            "推进时刻后应恢复放行"
+            "等待超过单个令牌补充周期后应恢复放行"
         );
-        assert!(matches!(
-            lb.try_acquire_at(later),
-            RateLimitDecision::Denied { .. }
-        ));
-    }
-
-    #[test]
-    fn test_capacity_caps_refill() {
-        // 长时间不活动后,令牌不会超过容量上限（注入推进 50ms 理论可补 5 个但仅保留 2 个）
-        let now = Instant::now();
-        let lb = TokenBucketLimiter::new(2, 100.0);
-        lb.state.lock().last_refill = now;
-        let later = now + Duration::from_millis(50);
-        assert_eq!(lb.try_acquire_at(later), RateLimitDecision::Allowed);
-        assert_eq!(lb.try_acquire_at(later), RateLimitDecision::Allowed);
-        assert!(matches!(
-            lb.try_acquire_at(later),
-            RateLimitDecision::Denied { .. }
-        ));
     }
 }

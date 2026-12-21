@@ -188,12 +188,6 @@ impl GatewayPlugin for RateLimitPlugin {
                             headers.push((RETRY_AFTER, val));
                         }
                     }
-                    let reason = format!(
-                        "限流触发: key维度={}, 算法={}, 建议 {}ms 后重试",
-                        key_label,
-                        rt.template.algorithm(),
-                        retry_after_ms.unwrap_or(0)
-                    );
                     Ok(PluginAction::ShortCircuit {
                         status: rt.rejected_status,
                         body: rt.rejected_message.clone(),
@@ -202,7 +196,7 @@ impl GatewayPlugin for RateLimitPlugin {
                         } else {
                             Some(headers.into())
                         },
-                        reason: Some(Cow::Owned(reason)),
+                        reason: Some(Cow::Borrowed("触发限流拦截")),
                     })
                 }
             }
