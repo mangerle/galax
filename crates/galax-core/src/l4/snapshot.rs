@@ -1,6 +1,6 @@
 //! 无锁热更新 L4 路由快照（按监听端口索引精确/通配 SNI 与纯 TCP 路由）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -49,17 +49,23 @@ impl PortTable {
 #[derive(Debug, Default)]
 pub struct L4Snapshot {
     ports: HashMap<u16, PortTable>,
+    /// 本快照全部 `lb://` 路由引用的服务名集合，供代际提交期 LB 回收 O(1) 保活判定。
+    lb_services: HashSet<String>,
 }
 
 impl L4Snapshot {
     /// 从动态配置 `l4_routes` 编译不可变 L4 路由快照。
     pub fn compile(routes: &[L4RouteDefinition]) -> Self {
         let mut ports: HashMap<u16, PortTable> = HashMap::new();
+        let mut lb_services = HashSet::new();
         for def in routes {
             if def.listen_port == 0 || def.upstream.trim().is_empty() {
                 continue;
             }
             let upstream = parse_l4_upstream(&def.upstream);
+            if let CompiledL4Upstream::LoadBalanced(ref service) = upstream {
+                lb_services.insert(service.clone());
+            }
             let compiled = Arc::new(CompiledL4Route {
                 id: Arc::from(def.id.as_str()),
                 upstream,
@@ -100,7 +106,13 @@ impl L4Snapshot {
                 }
             }
         }
-        Self { ports }
+        Self { ports, lb_services }
+    }
+
+    /// O(1) 判定指定负载均衡服务是否仍被本代际任一 L4 路由引用（防止配置提交误回收）。
+    #[inline]
+    pub fn contains_lb_service(&self, service: &str) -> bool {
+        self.lb_services.contains(service)
     }
 
     /// 判断指定监听端口是否配置了 TLS SNI 透传路由（需要预读 ClientHello）。

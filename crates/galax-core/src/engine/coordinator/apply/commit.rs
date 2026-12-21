@@ -176,8 +176,11 @@ impl Gateway {
         );
         let discovered = self.control.discovered_services();
         let route_lb_services = new_state.route_lb_services();
+        let l4_snapshot = new_state.l4_snapshot();
         self.engine.lb_registry().gc_unused_where(|service| {
-            route_lb_services.contains(service) || discovered.contains(service)
+            route_lb_services.contains(service)
+                || l4_snapshot.contains_lb_service(service)
+                || discovered.contains(service)
         });
         if !matches!(plugin_gc, PluginCacheGcPlan::None) {
             new_state

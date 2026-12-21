@@ -7,6 +7,7 @@
 //!   主动健康检查与 RAII 在途连接守卫，保证 L4 与 L7 共享同一套服务发现与健康视图。
 
 use std::io;
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -37,6 +38,8 @@ const MAX_SNI_PEEK_BYTES: usize = 16 * 1024;
 const SNI_PEEK_TIMEOUT: Duration = Duration::from_secs(3);
 /// L4 上游 TCP 建连超时。
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// L4 收到停机信号后等待活跃双向转发自然排水的宽限期。
+const L4_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// L4 快照来源：生产路径直读单一不可变 [`GatewayGeneration`]，单测支持独立 [`L4Snapshot`]。
 enum L4SnapshotSource {
@@ -145,10 +148,20 @@ impl L4ProxyApp {
             };
 
             let inst_id = node.instance.instance_id.clone();
-            let addr = format!("{}:{}", node.instance.ip, node.instance.port);
-            let guard = track_conns.then(|| LbNode::acquire_in_flight_owned(node));
+            let guard = track_conns.then(|| LbNode::acquire_in_flight_owned(Arc::clone(&node)));
+            let connect_res = match node.instance.ip.parse::<IpAddr>() {
+                Ok(ip) => {
+                    let addr = SocketAddr::new(ip, node.instance.port);
+                    tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(addr)).await
+                }
+                Err(_) => {
+                    let host_port = format!("{}:{}", node.instance.ip, node.instance.port);
+                    tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(&host_port))
+                        .await
+                }
+            };
 
-            match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(&addr)).await {
+            match connect_res {
                 Ok(Ok(stream)) => {
                     let _ = stream.set_nodelay(true);
                     lb.record_passive_outcome(&inst_id, true);
@@ -160,16 +173,20 @@ impl L4ProxyApp {
                 Ok(Err(err)) => {
                     lb.record_passive_outcome(&inst_id, false);
                     log::warn!(
-                        "L4 路由 [{route_id}] 第 {} 次连接上游 [{addr}] 失败: {err}",
-                        attempt + 1
+                        "L4 路由 [{route_id}] 第 {} 次连接上游 [{}:{}] 失败: {err}",
+                        attempt + 1,
+                        node.instance.ip,
+                        node.instance.port
                     );
                     failed_id = Some(inst_id);
                 }
                 Err(_) => {
                     lb.record_passive_outcome(&inst_id, false);
                     log::warn!(
-                        "L4 路由 [{route_id}] 第 {} 次连接上游 [{addr}] 超时",
-                        attempt + 1
+                        "L4 路由 [{route_id}] 第 {} 次连接上游 [{}:{}] 超时",
+                        attempt + 1,
+                        node.instance.ip,
+                        node.instance.port
                     );
                     failed_id = Some(inst_id);
                 }
@@ -248,13 +265,25 @@ impl L4ProxyApp {
         };
         let copy_fut =
             tokio::io::copy_bidirectional(&mut tracked_downstream, &mut connected.stream);
-        tokio::select! {
-            biased;
-            _ = shutdown_rx.changed() => {}
-            _ = wait_for_idle_timeout(origin, &last_activity_ms, route.idle_timeout) => {
-                log::debug!("L4 路由 [{}] 连接达到读写空闲超时 ({:?})，关闭会话", route.id, route.idle_timeout);
+        tokio::pin!(copy_fut);
+        let idle_fut = wait_for_idle_timeout(origin, &last_activity_ms, route.idle_timeout);
+        tokio::pin!(idle_fut);
+        loop {
+            tokio::select! {
+                biased;
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
+                        // 收到真实停机信号后给予短暂排水窗口，避免硬切断在途短事务
+                        let _ = tokio::time::timeout(L4_SHUTDOWN_DRAIN_TIMEOUT, &mut copy_fut).await;
+                        break;
+                    }
+                }
+                _ = &mut idle_fut => {
+                    log::debug!("L4 路由 [{}] 连接达到读写空闲超时 ({:?})，关闭会话", route.id, route.idle_timeout);
+                    break;
+                }
+                _ = &mut copy_fut => break,
             }
-            _ = copy_fut => {}
         }
     }
 }
