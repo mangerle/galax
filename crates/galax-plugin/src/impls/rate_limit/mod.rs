@@ -253,7 +253,7 @@ impl GatewayPluginWithConfig for RateLimitPlugin {
     }
 }
 
-crate::register_plugin!(RateLimitPlugin, galax_plugin_schema::rate_limit::META);
+crate::register_plugin!(RateLimitPlugin, META);
 
 #[cfg(test)]
 mod tests;

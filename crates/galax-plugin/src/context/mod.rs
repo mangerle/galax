@@ -293,8 +293,8 @@ mod tests {
     fn test_plugin_state_stays_compact() {
         let size = std::mem::size_of::<PluginState>();
         assert!(
-            size <= 128,
-            "热路径插件私有状态体积应控制在 128 字节以内，当前 {size} 字节"
+            size <= 16,
+            "热路径插件私有状态体积应控制在 16 字节以内，当前 {size} 字节"
         );
     }
 
