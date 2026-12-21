@@ -1,4 +1,8 @@
-//! Kubernetes Gateway API (`gateway.networking.k8s.io/v1`) 只读声明式配置后端。
+//! Kubernetes Gateway API (`gateway.networking.k8s.io`) 声明式配置后端。
+//!
+//! 支持拉取 `GatewayClass`、`Gateway`、`HTTPRoute`、`GRPCRoute`、`TLSRoute`、`ReferenceGrant`
+//! 与 `kubernetes.io/tls` `Secret`，并配合 [`KubernetesWatchSource`] 实现 Watch 增量同步，
+//! 通过 `coordination.k8s.io/v1` `Lease` 选主仅由 Leader 副本回写 `/status`。
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -6,13 +10,20 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use galax_common::k8s::{
-    K8sClientParams, K8sHttpClient, K8sHttpError, MAX_K8S_LIST_PAGES, append_query_param,
+    K8sClientParams, K8sHttpClient, K8sHttpError, K8sWatchOutcome, MAX_K8S_LIST_PAGES,
+    append_query_param,
 };
 use galax_model::SecretString;
 use parking_lot::Mutex;
+use serde::de::DeserializeOwned;
 
-use super::compiler::{CompileOptions, compile_gateway_api_to_config};
-use super::model::{GatewayList, GatewayResource, HttpRouteList, HttpRouteResource};
+use super::compiler::{CompileOptions, GatewayApiSnapshot, compile_gateway_api_snapshot};
+use super::model::{
+    GatewayClassList, GatewayClassResource, GatewayList, GatewayResource, GrpcRouteList,
+    GrpcRouteResource, HttpRouteList, HttpRouteResource, ListMeta, ReferenceGrantList,
+    ReferenceGrantResource, SecretList, SecretResource, TlsRouteList, TlsRouteResource,
+};
+use super::status::{K8sLeaseElector, reconcile_gateway_api_status};
 use crate::store::change::RevisionedBackend;
 use crate::store::contracts::{
     ConfigBackend, ConfigModify, ConfigStoreResult, StoreError, VersionedConfig,
@@ -30,17 +41,76 @@ pub struct KubernetesGatewayParams {
     pub auto_register_discovery: bool,
 }
 
-/// 基于 Kubernetes Gateway API 的只读配置后端。
-///
-/// 实现 [`ConfigBackend`] 与 [`RevisionedBackend`]，与现有 [`PollingSource`](crate::store::PollingSource)
-/// 和 [`CachedConfigStore`](crate::store::CachedConfigStore) 无缝协同，实现单二进制 K8s Gateway API 热更新。
+trait K8sListPage: DeserializeOwned {
+    type Item;
+    fn into_parts(self) -> (ListMeta, Vec<Self::Item>);
+}
+
+impl K8sListPage for GatewayClassList {
+    type Item = GatewayClassResource;
+    fn into_parts(self) -> (ListMeta, Vec<Self::Item>) {
+        (self.metadata, self.items)
+    }
+}
+impl K8sListPage for GatewayList {
+    type Item = GatewayResource;
+    fn into_parts(self) -> (ListMeta, Vec<Self::Item>) {
+        (self.metadata, self.items)
+    }
+}
+impl K8sListPage for HttpRouteList {
+    type Item = HttpRouteResource;
+    fn into_parts(self) -> (ListMeta, Vec<Self::Item>) {
+        (self.metadata, self.items)
+    }
+}
+impl K8sListPage for GrpcRouteList {
+    type Item = GrpcRouteResource;
+    fn into_parts(self) -> (ListMeta, Vec<Self::Item>) {
+        (self.metadata, self.items)
+    }
+}
+impl K8sListPage for TlsRouteList {
+    type Item = TlsRouteResource;
+    fn into_parts(self) -> (ListMeta, Vec<Self::Item>) {
+        (self.metadata, self.items)
+    }
+}
+impl K8sListPage for ReferenceGrantList {
+    type Item = ReferenceGrantResource;
+    fn into_parts(self) -> (ListMeta, Vec<Self::Item>) {
+        (self.metadata, self.items)
+    }
+}
+impl K8sListPage for SecretList {
+    type Item = SecretResource;
+    fn into_parts(self) -> (ListMeta, Vec<Self::Item>) {
+        (self.metadata, self.items)
+    }
+}
+
+#[derive(Default)]
+struct ResourceVersionCache {
+    gateway_rv: String,
+    httproute_rv: String,
+    secret_rv: String,
+}
+
+/// 基于 Kubernetes Gateway API 的声明式配置后端。
 pub struct KubernetesGatewayStore {
     k8s: K8sHttpClient,
+    gateway_classes_url: String,
     gateways_url: String,
     httproutes_url: String,
+    grpcroutes_url: String,
+    tlsroutes_url: String,
+    reference_grants_url: String,
+    secrets_url: String,
     compile_opts: CompileOptions,
+    lease_elector: K8sLeaseElector,
     revision_seq: AtomicU64,
     last_rv_fingerprint: Mutex<Option<u64>>,
+    rv_cache: Mutex<ResourceVersionCache>,
 }
 
 impl KubernetesGatewayStore {
@@ -58,24 +128,48 @@ impl KubernetesGatewayStore {
         .await
         .map_err(map_k8s_error)?;
 
-        let ns_segment = match params
+        let ns_opt = params
             .namespace
             .as_deref()
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+            .filter(|s| !s.is_empty());
+        let ns_segment = match ns_opt {
             Some(ns) => format!("/namespaces/{ns}"),
             None => String::new(),
         };
+        let lease_ns = ns_opt.unwrap_or("default").to_string();
+        let holder_id = std::env::var("POD_NAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .unwrap_or_else(|_| format!("galax-{}", std::process::id()));
+        let lease_name = format!("galax-gateway-status-{}", params.gateway_class_name);
+
         let base = k8s.base_url();
+        let gateway_classes_url =
+            format!("{base}/apis/gateway.networking.k8s.io/v1/gatewayclasses");
         let gateways_url = format!("{base}/apis/gateway.networking.k8s.io/v1{ns_segment}/gateways");
         let httproutes_url =
             format!("{base}/apis/gateway.networking.k8s.io/v1{ns_segment}/httproutes");
+        let grpcroutes_url =
+            format!("{base}/apis/gateway.networking.k8s.io/v1{ns_segment}/grpcroutes");
+        let tlsroutes_url =
+            format!("{base}/apis/gateway.networking.k8s.io/v1alpha2{ns_segment}/tlsroutes");
+        let reference_grants_url =
+            format!("{base}/apis/gateway.networking.k8s.io/v1beta1{ns_segment}/referencegrants");
+        let secrets_url = append_query_param(
+            &format!("{base}/api/v1{ns_segment}/secrets"),
+            "fieldSelector",
+            "type=kubernetes.io/tls",
+        );
 
         Ok(Self {
             k8s,
+            gateway_classes_url,
             gateways_url,
             httproutes_url,
+            grpcroutes_url,
+            tlsroutes_url,
+            reference_grants_url,
+            secrets_url,
             compile_opts: CompileOptions {
                 gateway_class_name: params.gateway_class_name,
                 gateway_name: params.gateway_name,
@@ -86,68 +180,132 @@ impl KubernetesGatewayStore {
                 insecure_skip_tls_verify: params.insecure_skip_tls_verify,
                 auto_register_discovery: params.auto_register_discovery,
             },
+            lease_elector: K8sLeaseElector::new(lease_ns, lease_name, holder_id),
             revision_seq: AtomicU64::new(0),
             last_rv_fingerprint: Mutex::new(None),
+            rv_cache: Mutex::new(ResourceVersionCache::default()),
         })
     }
 
-    async fn fetch_all_gateways(&self) -> ConfigStoreResult<(String, Vec<GatewayResource>)> {
+    pub(super) fn latest_gateway_rv(&self) -> String {
+        self.rv_cache.lock().gateway_rv.clone()
+    }
+
+    pub(super) fn latest_httproute_rv(&self) -> String {
+        self.rv_cache.lock().httproute_rv.clone()
+    }
+
+    pub(super) fn latest_secret_rv(&self) -> String {
+        self.rv_cache.lock().secret_rv.clone()
+    }
+
+    pub(super) async fn watch_gateways(
+        &self,
+        rv: &str,
+        timeout_secs: u64,
+    ) -> Result<K8sWatchOutcome, K8sHttpError> {
+        self.k8s
+            .watch_once(&self.gateways_url, rv, timeout_secs, "Gateway")
+            .await
+    }
+
+    pub(super) async fn watch_httproutes(
+        &self,
+        rv: &str,
+        timeout_secs: u64,
+    ) -> Result<K8sWatchOutcome, K8sHttpError> {
+        self.k8s
+            .watch_once(&self.httproutes_url, rv, timeout_secs, "HTTPRoute")
+            .await
+    }
+
+    pub(super) async fn watch_secrets(
+        &self,
+        rv: &str,
+        timeout_secs: u64,
+    ) -> Result<K8sWatchOutcome, K8sHttpError> {
+        self.k8s
+            .watch_once(&self.secrets_url, rv, timeout_secs, "TLS Secret")
+            .await
+    }
+
+    async fn fetch_list_required<L: K8sListPage>(
+        &self,
+        base_url: &str,
+        label: &str,
+    ) -> ConfigStoreResult<(String, Vec<L::Item>)> {
         let mut all = Vec::new();
         let mut continue_token = String::new();
         let mut resource_version = String::new();
         for _ in 0..MAX_K8S_LIST_PAGES {
             let url = if continue_token.is_empty() {
-                self.gateways_url.clone()
+                base_url.to_string()
             } else {
-                append_query_param(&self.gateways_url, "continue", &continue_token)
+                append_query_param(base_url, "continue", &continue_token)
             };
-            let page: GatewayList = self
+            let page: L = self
                 .k8s
-                .get_json(&url, "Gateway 列表")
+                .get_json(&url, label)
                 .await
                 .map_err(map_k8s_error)?;
+            let (meta, items) = page.into_parts();
             if resource_version.is_empty() {
-                resource_version = page.metadata.resource_version;
+                resource_version = meta.resource_version;
             }
-            all.extend(page.items);
-            if page.metadata.continue_token.is_empty() {
+            all.extend(items);
+            if meta.continue_token.is_empty() {
                 break;
             }
-            continue_token = page.metadata.continue_token;
+            continue_token = meta.continue_token;
         }
         Ok((resource_version, all))
     }
 
-    async fn fetch_all_httproutes(&self) -> ConfigStoreResult<(String, Vec<HttpRouteResource>)> {
+    /// 拉取可选扩展 CRD 或受限资源：若集群未安装该 CRD（404）或 RBAC 禁止（403），安全降级为空列表。
+    async fn fetch_list_optional<L: K8sListPage>(
+        &self,
+        base_url: &str,
+        label: &str,
+    ) -> (String, Vec<L::Item>) {
         let mut all = Vec::new();
         let mut continue_token = String::new();
         let mut resource_version = String::new();
         for _ in 0..MAX_K8S_LIST_PAGES {
             let url = if continue_token.is_empty() {
-                self.httproutes_url.clone()
+                base_url.to_string()
             } else {
-                append_query_param(&self.httproutes_url, "continue", &continue_token)
+                append_query_param(base_url, "continue", &continue_token)
             };
-            let page: HttpRouteList = self
-                .k8s
-                .get_json(&url, "HTTPRoute 列表")
-                .await
-                .map_err(map_k8s_error)?;
-            if resource_version.is_empty() {
-                resource_version = page.metadata.resource_version;
+            match self.k8s.get_json::<L>(&url, label).await {
+                Ok(page) => {
+                    let (meta, items) = page.into_parts();
+                    if resource_version.is_empty() {
+                        resource_version = meta.resource_version;
+                    }
+                    all.extend(items);
+                    if meta.continue_token.is_empty() {
+                        break;
+                    }
+                    continue_token = meta.continue_token;
+                }
+                Err(err) if matches!(err.status_code(), Some(403 | 404)) => {
+                    log::debug!(
+                        "Kubernetes 可选资源 [{label}] 不可用或未授权，降级为空列表: {err}"
+                    );
+                    return (String::new(), Vec::new());
+                }
+                Err(err) => {
+                    log::warn!("拉取 Kubernetes 可选资源 [{label}] 失败，本轮降级为空列表: {err}");
+                    return (String::new(), Vec::new());
+                }
             }
-            all.extend(page.items);
-            if page.metadata.continue_token.is_empty() {
-                break;
-            }
-            continue_token = page.metadata.continue_token;
         }
-        Ok((resource_version, all))
+        (resource_version, all)
     }
 
     async fn probe_resource_versions(&self) -> ConfigStoreResult<u64> {
-        let gw_probe_url = format!("{}?limit=1", self.gateways_url);
-        let hr_probe_url = format!("{}?limit=1", self.httproutes_url);
+        let gw_probe_url = append_query_param(&self.gateways_url, "limit", "1");
+        let hr_probe_url = append_query_param(&self.httproutes_url, "limit", "1");
         let (gw_list, hr_list) = tokio::try_join!(
             async {
                 self.k8s
@@ -162,29 +320,79 @@ impl KubernetesGatewayStore {
                     .map_err(map_k8s_error)
             },
         )?;
-        Ok(hash_resource_versions(
+        Ok(hash_resource_versions(&[
             &gw_list.metadata.resource_version,
             &hr_list.metadata.resource_version,
-        ))
+        ]))
     }
 }
 
 #[async_trait]
 impl ConfigBackend for KubernetesGatewayStore {
     async fn load_config(&self) -> ConfigStoreResult<VersionedConfig> {
-        let ((gw_rv, gateways), (hr_rv, httproutes)) =
-            tokio::try_join!(self.fetch_all_gateways(), self.fetch_all_httproutes())?;
+        let ((gw_rv, gateways), (hr_rv, httproutes)) = tokio::try_join!(
+            self.fetch_list_required::<GatewayList>(&self.gateways_url, "Gateway 列表"),
+            self.fetch_list_required::<HttpRouteList>(&self.httproutes_url, "HTTPRoute 列表"),
+        )?;
 
-        let fp = hash_resource_versions(&gw_rv, &hr_rv);
-        let config = compile_gateway_api_to_config(&gateways, &httproutes, &self.compile_opts);
+        let (
+            (gc_rv, gateway_classes),
+            (grpc_rv, grpcroutes),
+            (tls_rv, tlsroutes),
+            (rg_rv, reference_grants),
+            (sec_rv, secrets),
+        ) = tokio::join!(
+            self.fetch_list_optional::<GatewayClassList>(
+                &self.gateway_classes_url,
+                "GatewayClass 列表"
+            ),
+            self.fetch_list_optional::<GrpcRouteList>(&self.grpcroutes_url, "GRPCRoute 列表"),
+            self.fetch_list_optional::<TlsRouteList>(&self.tlsroutes_url, "TLSRoute 列表"),
+            self.fetch_list_optional::<ReferenceGrantList>(
+                &self.reference_grants_url,
+                "ReferenceGrant 列表"
+            ),
+            self.fetch_list_optional::<SecretList>(&self.secrets_url, "TLS Secret 列表"),
+        );
+
+        let fp =
+            hash_resource_versions(&[&gw_rv, &hr_rv, &gc_rv, &grpc_rv, &tls_rv, &rg_rv, &sec_rv]);
+        let compiled = compile_gateway_api_snapshot(
+            &GatewayApiSnapshot {
+                gateway_classes: &gateway_classes,
+                gateways: &gateways,
+                httproutes: &httproutes,
+                grpcroutes: &grpcroutes,
+                tlsroutes: &tlsroutes,
+                reference_grants: &reference_grants,
+                secrets: &secrets,
+            },
+            &self.compile_opts,
+        );
+
+        // 仅在持有 Lease 租约的 Leader 副本上回写 Status（非 Leader 或无 Lease 权限时自动跳过）
+        if (!compiled.status_plan.gateway_classes.is_empty()
+            || !compiled.status_plan.gateways.is_empty()
+            || !compiled.status_plan.routes.is_empty())
+            && self.lease_elector.try_acquire_or_renew(&self.k8s).await
+        {
+            reconcile_gateway_api_status(&self.k8s, &compiled.status_plan).await;
+        }
+
         let revision = self.revision_seq.fetch_add(1, Ordering::AcqRel) + 1;
         *self.last_rv_fingerprint.lock() = Some(fp);
-        Ok(VersionedConfig::new(config, revision))
+        {
+            let mut cache = self.rv_cache.lock();
+            cache.gateway_rv = gw_rv;
+            cache.httproute_rv = hr_rv;
+            cache.secret_rv = sec_rv;
+        }
+        Ok(VersionedConfig::new(compiled.config, revision))
     }
 
     async fn modify_all(&self, _modify: ConfigModify) -> ConfigStoreResult<VersionedConfig> {
         Err(StoreError::Validation(
-            "Kubernetes Gateway API 配置源为只读声明式后端，请通过 kubectl 或 K8s API 修改 Gateway / HTTPRoute 资源".to_string(),
+            "Kubernetes Gateway API 配置源为只读声明式后端，请通过 kubectl 或 K8s API 修改 Gateway / Route 资源".to_string(),
         ))
     }
 }
@@ -215,14 +423,17 @@ fn map_k8s_error(err: K8sHttpError) -> StoreError {
             operation,
             timeout_ms,
         },
-        K8sHttpError::Other(msg) => StoreError::Backend(msg),
+        K8sHttpError::HttpStatus { message, .. } | K8sHttpError::Other(message) => {
+            StoreError::Backend(message)
+        }
     }
 }
 
-fn hash_resource_versions(gw_rv: &str, hr_rv: &str) -> u64 {
+fn hash_resource_versions(rvs: &[&str]) -> u64 {
     let mut hasher = DefaultHasher::new();
-    gw_rv.hash(&mut hasher);
-    0u8.hash(&mut hasher);
-    hr_rv.hash(&mut hasher);
+    for rv in rvs {
+        rv.hash(&mut hasher);
+        0u8.hash(&mut hasher);
+    }
     hasher.finish()
 }

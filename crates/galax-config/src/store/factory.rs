@@ -9,7 +9,7 @@ use super::change::{ConfigChangeSource, PollPolicy, PollingSource};
 use super::contracts::{ConfigBackend, ConfigRuntime, ConfigStoreResult, StoreError};
 use super::etcd::{EtcdConfigParams, EtcdConfigStore};
 use super::file::FileConfigStore;
-use super::kubernetes::{KubernetesGatewayParams, KubernetesGatewayStore};
+use super::kubernetes::{KubernetesGatewayParams, KubernetesGatewayStore, KubernetesWatchSource};
 use super::mysql::{self, MysqlConfigStore};
 use super::nacos::{NacosConfigParams, NacosConfigStore};
 
@@ -136,7 +136,11 @@ impl DynamicConfigSpec {
                     })
                     .await?,
                 );
-                let source = Arc::new(PollingSource::new(backend.clone(), PollPolicy::from(poll)));
+                let poll_policy = PollPolicy::from(poll);
+                let source = Arc::new(KubernetesWatchSource::new(
+                    backend.clone(),
+                    poll_policy.interval,
+                ));
                 (backend, source)
             }
         };

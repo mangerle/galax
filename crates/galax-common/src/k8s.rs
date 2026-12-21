@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
-use reqwest::StatusCode;
+use reqwest::{Method, StatusCode};
+use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 /// K8s In-Cluster 默认 ServiceAccount Token 文件路径。
@@ -39,8 +40,36 @@ pub struct K8sClientParams<'a> {
 pub enum K8sHttpError {
     /// 请求超时。
     Timeout { operation: String, timeout_ms: u64 },
-    /// 配置或凭据初始化/网络/HTTP 状态码/反序列化异常。
+    /// API Server 返回非 2xx HTTP 状态码（保留精确状态码供 404/409/410 分支处理）。
+    HttpStatus { status: u16, message: String },
+    /// 配置或凭据初始化/网络/反序列化异常。
     Other(String),
+}
+
+impl K8sHttpError {
+    /// 若错误来自非 2xx HTTP 响应，返回对应状态码。
+    #[inline]
+    pub fn status_code(&self) -> Option<u16> {
+        match self {
+            Self::HttpStatus { status, .. } => Some(*status),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn is_not_found(&self) -> bool {
+        self.status_code() == Some(404)
+    }
+
+    #[inline]
+    pub fn is_conflict(&self) -> bool {
+        self.status_code() == Some(409)
+    }
+
+    #[inline]
+    pub fn is_gone(&self) -> bool {
+        self.status_code() == Some(410)
+    }
 }
 
 impl std::fmt::Display for K8sHttpError {
@@ -50,9 +79,21 @@ impl std::fmt::Display for K8sHttpError {
                 operation,
                 timeout_ms,
             } => write!(f, "{operation} 超时（{timeout_ms}ms）"),
+            Self::HttpStatus { message, .. } => f.write_str(message),
             Self::Other(msg) => f.write_str(msg),
         }
     }
+}
+
+/// 单次 K8s Watch 流消费结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum K8sWatchOutcome {
+    /// 收到 ADDED / MODIFIED / DELETED 变更事件，附带最新 resourceVersion。
+    Changed { resource_version: Option<String> },
+    /// 仅收到 BOOKMARK 心跳或正常超时结束，无资源内容变更。
+    Idle { resource_version: Option<String> },
+    /// resourceVersion 已过期（HTTP 410 或 ERROR 410），调用方须重新 List。
+    Expired,
 }
 
 impl std::error::Error for K8sHttpError {}
@@ -159,6 +200,7 @@ impl K8sTokenProvider {
 /// 统一的 Kubernetes API 异步 HTTP 客户端（复用单连接池与自动轮换凭据）。
 pub struct K8sHttpClient {
     client: reqwest::Client,
+    watch_client: reqwest::Client,
     base_url: String,
     token_provider: K8sTokenProvider,
 }
@@ -171,10 +213,17 @@ impl K8sHttpClient {
     pub async fn new(params: K8sClientParams<'_>) -> Result<Self, K8sHttpError> {
         let base_url = resolve_api_server(params.api_server)?;
         let token_provider = K8sTokenProvider::resolve(params.bearer_token).await;
-        let client =
-            build_http_client(params.ca_cert_path, params.insecure_skip_tls_verify).await?;
+        let client = build_http_client(
+            params.ca_cert_path,
+            params.insecure_skip_tls_verify,
+            Some(K8S_REQUEST_TIMEOUT),
+        )
+        .await?;
+        let watch_client =
+            build_http_client(params.ca_cert_path, params.insecure_skip_tls_verify, None).await?;
         Ok(Self {
             client,
+            watch_client,
             base_url: base_url.trim_end_matches('/').to_string(),
             token_provider,
         })
@@ -189,17 +238,108 @@ impl K8sHttpClient {
     /// 发起 GET JSON 请求；若 In-Cluster Token 收到 401，自动失效缓存重读磁盘并重试一次。
     ///
     /// # Errors
-    /// 网络超时返回 [`K8sHttpError::Timeout`]，其他网络/非 2xx 状态码/JSON 解析失败返回 [`K8sHttpError::Other`]。
+    /// 网络超时返回 [`K8sHttpError::Timeout`]，非 2xx 返回 [`K8sHttpError::HttpStatus`]，其余返回 [`K8sHttpError::Other`]。
     pub async fn get_json<T: DeserializeOwned>(
         &self,
         url: &str,
         resource_label: &str,
     ) -> Result<T, K8sHttpError> {
+        self.request_json::<(), T>(Method::GET, url, None, None, resource_label)
+            .await
+    }
+
+    /// 发起 GET JSON 请求，404 NotFound 时返回 `Ok(None)`（适用于可选 CRD 或 Lease 探测）。
+    pub async fn get_json_opt<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        resource_label: &str,
+    ) -> Result<Option<T>, K8sHttpError> {
+        match self.get_json::<T>(url, resource_label).await {
+            Ok(v) => Ok(Some(v)),
+            Err(err) if err.is_not_found() => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// 发起 `PATCH`（`application/merge-patch+json`）请求，常用于更新 K8s 资源 `/status` 子资源。
+    pub async fn patch_merge_json<B: Serialize + Sync, T: DeserializeOwned>(
+        &self,
+        url: &str,
+        body: &B,
+        resource_label: &str,
+    ) -> Result<T, K8sHttpError> {
+        self.request_json(
+            Method::PATCH,
+            url,
+            Some("application/merge-patch+json"),
+            Some(body),
+            resource_label,
+        )
+        .await
+    }
+
+    /// 发起 `POST` JSON 请求（常用于创建 `Lease` 等资源）。
+    pub async fn post_json<B: Serialize + Sync, T: DeserializeOwned>(
+        &self,
+        url: &str,
+        body: &B,
+        resource_label: &str,
+    ) -> Result<T, K8sHttpError> {
+        self.request_json(
+            Method::POST,
+            url,
+            Some("application/json"),
+            Some(body),
+            resource_label,
+        )
+        .await
+    }
+
+    /// 发起 `PUT` JSON 请求（常用于带 `resourceVersion` 乐观锁更新 `Lease`）。
+    pub async fn put_json<B: Serialize + Sync, T: DeserializeOwned>(
+        &self,
+        url: &str,
+        body: &B,
+        resource_label: &str,
+    ) -> Result<T, K8sHttpError> {
+        self.request_json(
+            Method::PUT,
+            url,
+            Some("application/json"),
+            Some(body),
+            resource_label,
+        )
+        .await
+    }
+
+    async fn request_json<B: Serialize + Sync, T: DeserializeOwned>(
+        &self,
+        method: Method,
+        url: &str,
+        content_type: Option<&str>,
+        body: Option<&B>,
+        resource_label: &str,
+    ) -> Result<T, K8sHttpError> {
+        let payload = match body {
+            Some(b) => Some(serde_json::to_vec(b).map_err(|err| {
+                K8sHttpError::Other(format!(
+                    "序列化 Kubernetes {resource_label} JSON 失败: {err}"
+                ))
+            })?),
+            None => None,
+        };
+
         for attempt in 0..2 {
             let mut req = self
                 .client
-                .get(url)
+                .request(method.clone(), url)
                 .header(reqwest::header::ACCEPT, "application/json");
+            if let Some(ct) = content_type {
+                req = req.header(reqwest::header::CONTENT_TYPE, ct);
+            }
+            if let Some(bytes) = &payload {
+                req = req.body(bytes.clone());
+            }
             if let Some(token) = self.token_provider.current_token().await {
                 req = req.bearer_auth(token);
             }
@@ -207,12 +347,12 @@ impl K8sHttpClient {
             let resp = req.send().await.map_err(|err| {
                 if err.is_timeout() {
                     K8sHttpError::Timeout {
-                        operation: format!("拉取 Kubernetes {resource_label}"),
+                        operation: format!("{method} Kubernetes {resource_label}"),
                         timeout_ms: K8S_REQUEST_TIMEOUT.as_millis() as u64,
                     }
                 } else {
                     K8sHttpError::Other(format!(
-                        "请求 Kubernetes {resource_label} ({url}) 失败: {err}"
+                        "{method} Kubernetes {resource_label} ({url}) 失败: {err}"
                     ))
                 }
             })?;
@@ -222,18 +362,20 @@ impl K8sHttpClient {
                 && attempt == 0
                 && self.token_provider.invalidate()
             {
-                // 消费完 401 响应体后重读磁盘 Token 再试一次，保持连接池复用
                 let _ = resp.bytes().await;
                 log::info!("Kubernetes API 返回 401，已失效本地 Token 缓存并重读磁盘凭据重试");
                 continue;
             }
 
             if !status.is_success() {
-                let body = resp.text().await.unwrap_or_default();
-                let preview: String = body.chars().take(256).collect();
-                return Err(K8sHttpError::Other(format!(
-                    "拉取 Kubernetes {resource_label} 返回异常状态码 {status}，响应摘要: {preview}"
-                )));
+                let body_text = resp.text().await.unwrap_or_default();
+                let preview: String = body_text.chars().take(256).collect();
+                return Err(K8sHttpError::HttpStatus {
+                    status: status.as_u16(),
+                    message: format!(
+                        "{method} Kubernetes {resource_label} 返回异常状态码 {status}，响应摘要: {preview}"
+                    ),
+                });
             }
 
             return resp.json::<T>().await.map_err(|err| {
@@ -243,8 +385,156 @@ impl K8sHttpClient {
             });
         }
         Err(K8sHttpError::Other(format!(
-            "拉取 Kubernetes {resource_label} 鉴权重试失败"
+            "{method} Kubernetes {resource_label} 鉴权重试失败"
         )))
+    }
+
+    /// 发起一次 Kubernetes 流式 Watch 请求（`?watch=true&resourceVersion=...`），
+    /// 收到首个有效变更事件立即返回 [`K8sWatchOutcome::Changed`]，遇到 410 返回 [`K8sWatchOutcome::Expired`]。
+    pub async fn watch_once(
+        &self,
+        list_url: &str,
+        resource_version: &str,
+        timeout_secs: u64,
+        resource_label: &str,
+    ) -> Result<K8sWatchOutcome, K8sHttpError> {
+        let mut watch_url = append_query_param(list_url, "watch", "true");
+        if !resource_version.is_empty() {
+            watch_url = append_query_param(&watch_url, "resourceVersion", resource_version);
+        }
+        watch_url = append_query_param(&watch_url, "timeoutSeconds", &timeout_secs.to_string());
+        watch_url = append_query_param(&watch_url, "allowWatchBookmarks", "true");
+
+        let req_timeout = Duration::from_secs(timeout_secs.saturating_add(15));
+        for attempt in 0..2 {
+            let mut req = self
+                .watch_client
+                .get(&watch_url)
+                .timeout(req_timeout)
+                .header(reqwest::header::ACCEPT, "application/json");
+            if let Some(token) = self.token_provider.current_token().await {
+                req = req.bearer_auth(token);
+            }
+
+            let mut resp = req.send().await.map_err(|err| {
+                if err.is_timeout() {
+                    K8sHttpError::Timeout {
+                        operation: format!("Watch Kubernetes {resource_label}"),
+                        timeout_ms: req_timeout.as_millis() as u64,
+                    }
+                } else {
+                    K8sHttpError::Other(format!(
+                        "Watch Kubernetes {resource_label} ({watch_url}) 失败: {err}"
+                    ))
+                }
+            })?;
+
+            let status = resp.status();
+            if status == StatusCode::UNAUTHORIZED
+                && attempt == 0
+                && self.token_provider.invalidate()
+            {
+                let _ = resp.bytes().await;
+                continue;
+            }
+            if status == StatusCode::GONE {
+                return Ok(K8sWatchOutcome::Expired);
+            }
+            if !status.is_success() {
+                let body_text = resp.text().await.unwrap_or_default();
+                let preview: String = body_text.chars().take(256).collect();
+                return Err(K8sHttpError::HttpStatus {
+                    status: status.as_u16(),
+                    message: format!(
+                        "Watch Kubernetes {resource_label} 返回异常状态码 {status}，响应摘要: {preview}"
+                    ),
+                });
+            }
+
+            return consume_watch_stream(&mut resp, resource_label).await;
+        }
+        Err(K8sHttpError::Other(format!(
+            "Watch Kubernetes {resource_label} 鉴权重试失败"
+        )))
+    }
+}
+
+/// 单行 Watch JSON 事件最大字节上限（4 MiB，防异常大对象触发内存放大）。
+const MAX_WATCH_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+async fn consume_watch_stream(
+    resp: &mut reqwest::Response,
+    resource_label: &str,
+) -> Result<K8sWatchOutcome, K8sHttpError> {
+    let mut line_buf: Vec<u8> = Vec::with_capacity(1024);
+    let mut latest_rv: Option<String> = None;
+
+    while let Some(chunk) = resp.chunk().await.map_err(|err| {
+        K8sHttpError::Other(format!(
+            "读取 Kubernetes {resource_label} Watch 流失败: {err}"
+        ))
+    })? {
+        for &byte in &chunk {
+            if byte == b'\n' {
+                if let Some(outcome) = parse_watch_event_line(&line_buf, &mut latest_rv) {
+                    return Ok(outcome);
+                }
+                line_buf.clear();
+            } else if line_buf.len() < MAX_WATCH_LINE_BYTES {
+                line_buf.push(byte);
+            }
+        }
+    }
+
+    if !line_buf.is_empty()
+        && let Some(outcome) = parse_watch_event_line(&line_buf, &mut latest_rv)
+    {
+        return Ok(outcome);
+    }
+
+    Ok(K8sWatchOutcome::Idle {
+        resource_version: latest_rv,
+    })
+}
+
+fn parse_watch_event_line(line: &[u8], latest_rv: &mut Option<String>) -> Option<K8sWatchOutcome> {
+    let Ok(text) = std::str::from_utf8(line) else {
+        return None;
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return None;
+    };
+    let event_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    if let Some(rv) = val
+        .get("object")
+        .and_then(|o| o.get("metadata"))
+        .and_then(|m| m.get("resourceVersion"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        *latest_rv = Some(rv.to_string());
+    }
+
+    match event_type {
+        "ADDED" | "MODIFIED" | "DELETED" => Some(K8sWatchOutcome::Changed {
+            resource_version: latest_rv.clone(),
+        }),
+        "ERROR" => {
+            let code = val
+                .get("object")
+                .and_then(|o| o.get("code"))
+                .and_then(|c| c.as_u64());
+            if code == Some(410) {
+                Some(K8sWatchOutcome::Expired)
+            } else {
+                None
+            }
+        }
+        _ => None,
     }
 }
 
@@ -270,10 +560,13 @@ pub fn resolve_api_server(configured: Option<&str>) -> Result<String, K8sHttpErr
 async fn build_http_client(
     ca_cert_path: Option<&str>,
     insecure_skip_tls_verify: bool,
+    timeout: Option<Duration>,
 ) -> Result<reqwest::Client, K8sHttpError> {
-    let mut builder = reqwest::Client::builder()
-        .timeout(K8S_REQUEST_TIMEOUT)
-        .danger_accept_invalid_certs(insecure_skip_tls_verify);
+    let mut builder =
+        reqwest::Client::builder().danger_accept_invalid_certs(insecure_skip_tls_verify);
+    if let Some(t) = timeout {
+        builder = builder.timeout(t);
+    }
 
     let effective_ca = ca_cert_path
         .map(str::trim)

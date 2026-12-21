@@ -115,8 +115,8 @@ fn map_k8s_error(source_id: &str, operation: &str, err: K8sHttpError) -> Discove
         K8sHttpError::Timeout { .. } => {
             DiscoveryError::timeout(source_id.to_string(), operation, err.to_string())
         }
-        K8sHttpError::Other(msg) => {
-            DiscoveryError::unavailable(source_id.to_string(), operation, msg)
+        K8sHttpError::HttpStatus { message, .. } | K8sHttpError::Other(message) => {
+            DiscoveryError::unavailable(source_id.to_string(), operation, message)
         }
     }
 }
