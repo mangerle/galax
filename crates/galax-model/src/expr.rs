@@ -72,16 +72,6 @@ pub trait ExprContext {
     fn response_header(&self, _lower_name: &str) -> Cow<'_, str> {
         Cow::Borrowed("")
     }
-
-    /// 以回调方式零拷贝访问 `Host` 值（供回调式数据源如路由匹配器避免临时 `String` 分配）。
-    fn with_host<R>(&self, f: impl FnOnce(&str) -> R) -> R {
-        f(self.host().as_ref())
-    }
-
-    /// 以回调方式零拷贝访问指定请求头值（供回调式数据源如路由匹配器避免临时 `String` 分配）。
-    fn with_header<R>(&self, lower_name: &str, f: impl FnOnce(&str) -> R) -> R {
-        f(self.header(lower_name).as_ref())
-    }
 }
 
 /// 字符串值表达式节点。
@@ -196,30 +186,11 @@ pub fn eval_value<'a, C: ExprContext + ?Sized>(expr: &'a ValueExpr, ctx: &'a C) 
     }
 }
 
-fn eval_value_with<C, R>(expr: &ValueExpr, ctx: &C, f: impl FnOnce(&str) -> R) -> R
-where
-    C: ExprContext + ?Sized,
-{
-    match expr {
-        ValueExpr::Literal(s) => f(s.as_str()),
-        ValueExpr::Method => f(ctx.method()),
-        ValueExpr::Path => f(ctx.path()),
-        ValueExpr::Host => ctx.with_host(f),
-        ValueExpr::Header(lower_name) => ctx.with_header(lower_name, f),
-        other => f(eval_value(other, ctx).as_ref()),
-    }
-}
-
 fn eval_cmp<C>(a: &ValueExpr, b: &ValueExpr, ctx: &C, pred: impl FnOnce(&str, &str) -> bool) -> bool
 where
     C: ExprContext + ?Sized,
 {
-    match (a, b) {
-        (_, ValueExpr::Literal(rhs)) => eval_value_with(a, ctx, |lhs| pred(lhs, rhs.as_str())),
-        (ValueExpr::Literal(lhs), _) => eval_value_with(b, ctx, |rhs| pred(lhs.as_str(), rhs)),
-        // 双动态字段比较先后各自求值，避免嵌套回调触发 RefCell 重入借用
-        _ => pred(eval_value(a, ctx).as_ref(), eval_value(b, ctx).as_ref()),
-    }
+    pred(eval_value(a, ctx).as_ref(), eval_value(b, ctx).as_ref())
 }
 
 /// 在给定上下文上求值布尔表达式（泛型单态化，常见字面量比较全程零堆分配）。

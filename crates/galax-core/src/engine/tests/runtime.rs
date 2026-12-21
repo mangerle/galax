@@ -94,7 +94,7 @@ async fn test_fail_to_connect_retries_and_tracks_failed_instances() {
         pingora::Error::new(pingora::ErrorType::ConnectRefused),
     );
     assert!(err1.retry());
-    assert_eq!(ctx.upstream_retry_count, 1);
+    assert_eq!(ctx.upstream_retry_count(), 1);
     assert_eq!(ctx.failed_instances(), &["inst-1".to_string()]);
     assert_eq!(node1.active_conns(), 0);
 
@@ -107,7 +107,7 @@ async fn test_fail_to_connect_retries_and_tracks_failed_instances() {
         pingora::Error::new(pingora::ErrorType::ConnectRefused),
     );
     assert!(err2.retry());
-    assert_eq!(ctx.upstream_retry_count, 2);
+    assert_eq!(ctx.upstream_retry_count(), 2);
     assert_eq!(
         ctx.failed_instances(),
         &["inst-1".to_string(), "inst-2".to_string()]
@@ -123,7 +123,7 @@ async fn test_fail_to_connect_retries_and_tracks_failed_instances() {
         pingora::Error::new(pingora::ErrorType::ConnectRefused),
     );
     assert!(!err3.retry());
-    assert_eq!(ctx.upstream_retry_count, 2);
+    assert_eq!(ctx.upstream_retry_count(), 2);
 }
 
 #[test]
@@ -265,7 +265,7 @@ async fn test_route_retry_policy_triggers_status_retry_for_idempotent_method_onl
         .expect_err("幂等 GET 命中 503 应触发状态码重试错误");
     let err = engine.handle_error_while_proxy(&peer, &mut session, err, &mut ctx, false);
     assert!(err.retry(), "GET 503 应被标记为允许重试");
-    assert_eq!(ctx.upstream_retry_count, 1);
+    assert_eq!(ctx.upstream_retry_count(), 1);
     assert_eq!(
         ctx.retry_mut_if_init().and_then(|r| r.take_backoff()),
         Some(Duration::from_millis(20))

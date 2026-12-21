@@ -2,7 +2,24 @@ use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
 use galax_model::{Predicates, RouteDefinition};
-use galax_router::RouteRegistry;
+use galax_router::{EmptyHeaders, HeaderLookup, RouteRegistry};
+use http::header::{HOST, HeaderName};
+
+struct SingleHost<'a>(&'a str);
+
+impl HeaderLookup for SingleHost<'_> {
+    #[inline]
+    fn for_each_header(&self, name: &HeaderName, visit: &mut dyn FnMut(&str) -> bool) {
+        if name == HOST {
+            let _ = visit(self.0);
+        }
+    }
+
+    #[inline]
+    fn first_header(&self, name: &HeaderName) -> Option<&str> {
+        (name == HOST).then_some(self.0)
+    }
+}
 
 fn build_registry(route_count: usize) -> RouteRegistry {
     let routes = (0..route_count)
@@ -71,7 +88,7 @@ fn route_matching(c: &mut Criterion) {
                 black_box("/svc-750/orders/42"),
                 black_box("GET"),
                 None,
-                |_, _| {},
+                &EmptyHeaders,
             );
             black_box(matched.is_some())
         })
@@ -84,7 +101,7 @@ fn route_matching(c: &mut Criterion) {
                 black_box("/svc-64/orders/42"),
                 black_box("GET"),
                 None,
-                |_, _| {},
+                &EmptyHeaders,
             );
             black_box(matched.is_some())
         })
@@ -93,16 +110,12 @@ fn route_matching(c: &mut Criterion) {
     let host_registry = build_host_registry(256);
     c.bench_function("host_bucket_match_256_exact_hosts", |bencher| {
         bencher.iter(|| {
-            let host = black_box("svc-128.example.com");
+            let host = SingleHost(black_box("svc-128.example.com"));
             let matched = host_registry.match_route_fast_entry(
                 black_box("/api/v1/users"),
                 black_box("GET"),
                 None,
-                |name, cb| {
-                    if name == http::header::HOST {
-                        cb(host);
-                    }
-                },
+                &host,
             );
             black_box(matched.is_some())
         })
@@ -115,7 +128,7 @@ fn route_matching(c: &mut Criterion) {
                 black_box("/user/42"),
                 black_box("GET"),
                 None,
-                |_, _| {},
+                &EmptyHeaders,
             );
             black_box(matched.is_some())
         })

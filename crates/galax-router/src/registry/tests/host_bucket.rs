@@ -192,12 +192,12 @@ fn test_sharded_bucket_demotes_to_compact_after_removals() {
     );
     assert!(
         removed
-            .match_route_fast_entry("/svc-0/v1/items", "GET", None, |_, _| {})
+            .match_route_fast_entry("/svc-0/v1/items", "GET", None, &crate::EmptyHeaders)
             .is_none()
     );
     assert!(
         removed
-            .match_route_fast_entry("/svc-1/v1/items", "GET", None, |_, _| {})
+            .match_route_fast_entry("/svc-1/v1/items", "GET", None, &crate::EmptyHeaders)
             .is_some()
     );
 }

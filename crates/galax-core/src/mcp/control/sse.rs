@@ -8,7 +8,6 @@ use crate::proxy::metrics_labels::record_request_for_ctx;
 use crate::proxy::plugin_runner::run_local_response_filters;
 use bytes::Bytes;
 use galax_mcp::{SseEndpointMode, SseEvent};
-use galax_plugin::PluginCtx;
 use pingora::Result;
 use pingora::proxy::Session;
 use std::time::{Duration, Instant};
@@ -30,23 +29,10 @@ async fn write_sse_stream_handshake(
     header.insert_header("Connection", "keep-alive")?;
     header.insert_header("X-Accel-Buffering", "no")?;
     // 跨域头完全由路由挂载的 Cors 等本地响应插件决定，不再硬编码通配符 `*`
-    {
-        let ProxyCtx {
-            core,
-            plugin: plugin_state,
-            matched_entry,
-            ..
-        } = &mut *ctx;
-        if let Some(matched) = matched_entry.as_ref() {
-            let mut plugin_ctx =
-                PluginCtx::new(ProxyCtx::build_view(core, Some(matched)), plugin_state);
-            run_local_response_filters(
-                session,
-                &mut header,
-                &matched.payload.plugins,
-                &mut plugin_ctx,
-            )?;
-        }
+    if let Some(res) = ctx.with_plugin_ctx(|plugins, plugin_ctx| {
+        run_local_response_filters(session, &mut header, plugins, plugin_ctx)
+    }) {
+        res?;
     }
     session
         .write_response_header(Box::new(header), false)
@@ -95,12 +81,17 @@ impl McpControlPlane {
                 Some((rx, generation)) => (sid, rx, generation, true),
                 None => match session_registry.create(service_name.clone()) {
                     Some((sid, rx)) => (sid, rx, 0, false),
-                    None => return respond_session_limit(session, ctx).await,
+                    None => {
+                        return respond_session_limit(&gateway.resources.metrics, session, ctx)
+                            .await;
+                    }
                 },
             },
             None => match session_registry.create(service_name.clone()) {
                 Some((sid, rx)) => (sid, rx, 0, false),
-                None => return respond_session_limit(session, ctx).await,
+                None => {
+                    return respond_session_limit(&gateway.resources.metrics, session, ctx).await;
+                }
             },
         };
         // 关键修复:会话确立后立即创建 RAII Guard,若后续 write 失败 ? 退出也能
@@ -111,7 +102,7 @@ impl McpControlPlane {
             session_id.clone(),
             generation,
             reused,
-            ctx.metrics.clone(),
+            gateway.resources.metrics.clone(),
         );
 
         // 在写响应头前即进入 MCP 控制面长连接状态：SSE GET 生命周期最长 30 分钟，
@@ -134,7 +125,7 @@ impl McpControlPlane {
         // REQUESTS 计数,不补记则连接建立完全不可见——监控双重盲区)。
         // 重连复用不重复计数:同一会话断线重连不应被计为两笔新连接。
         if !reused {
-            record_request_for_ctx(ctx, "GET", 200);
+            record_request_for_ctx(&gateway.resources.metrics, ctx, "GET", 200);
         }
 
         let ping_interval = Duration::from_secs(15);
@@ -216,7 +207,15 @@ impl McpControlPlane {
                     "Bad Request",
                     "SSE POST 请求缺少 ?session_id= 参数",
                 );
-                return respond_mcp_short_circuit(session, ctx, 400, err, None).await;
+                return respond_mcp_short_circuit(
+                    &gateway.resources.metrics,
+                    session,
+                    ctx,
+                    400,
+                    err,
+                    None,
+                )
+                .await;
             }
         };
 
@@ -226,7 +225,15 @@ impl McpControlPlane {
                 "NotFound",
                 &format!("SSE 会话不存在、已断开或不属于当前 MCP 服务: {sid}"),
             );
-            return respond_mcp_short_circuit(session, ctx, 404, err, None).await;
+            return respond_mcp_short_circuit(
+                &gateway.resources.metrics,
+                session,
+                ctx,
+                404,
+                err,
+                None,
+            )
+            .await;
         }
 
         Self::dispatch_and_respond_post(super::jsonrpc::McpPostDispatch {

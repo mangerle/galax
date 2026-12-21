@@ -10,7 +10,7 @@ use tokio::sync::Notify;
 use galax_lb::ShardedCursor;
 use galax_model::UpstreamProtocol;
 
-use super::proxy_err;
+use super::ProxyErrorCode;
 use crate::engine::{CompiledDirectTarget, ProxyEngine};
 
 /// 解析直连上游字符串（`SocketAddr`、`[IPv6]:port`、`domain:port` 或裸主机名）为结构化直连目标。
@@ -28,30 +28,34 @@ pub(crate) fn parse_direct_target(host: &str, is_tls: bool) -> CompiledDirectTar
         // 带方括号的 IPv6: 如 "[::1]" 或 "[2001:db8::1]:8080"
         if let Some((inner, p)) = host.strip_prefix('[').and_then(|s| s.split_once(']')) {
             if inner.parse::<Ipv6Addr>().is_err() {
-                return CompiledDirectTarget::Invalid(proxy_err::INVALID_IPV6_LITERAL);
+                return CompiledDirectTarget::Invalid(ProxyErrorCode::InvalidIpv6Literal.as_str());
             }
             if p.is_empty() {
                 (inner, default_port)
             } else if let Some(port_str) = p.strip_prefix(':') {
                 match port_str.parse::<u16>() {
                     Ok(port) => (inner, port),
-                    Err(_) => return CompiledDirectTarget::Invalid(proxy_err::INVALID_PORT),
+                    Err(_) => {
+                        return CompiledDirectTarget::Invalid(ProxyErrorCode::InvalidPort.as_str());
+                    }
                 }
             } else {
-                return CompiledDirectTarget::Invalid(proxy_err::INVALID_PORT);
+                return CompiledDirectTarget::Invalid(ProxyErrorCode::InvalidPort.as_str());
             }
         } else {
-            return CompiledDirectTarget::Invalid(proxy_err::INVALID_IPV6_LITERAL);
+            return CompiledDirectTarget::Invalid(ProxyErrorCode::InvalidIpv6Literal.as_str());
         }
     } else if host.parse::<Ipv6Addr>().is_ok() {
         // 裸 IPv6 字面量（无方括号，如 `2001:db8::1`）：显式识别为配置错误。
-        return CompiledDirectTarget::Invalid(proxy_err::INVALID_IPV6_LITERAL);
+        return CompiledDirectTarget::Invalid(ProxyErrorCode::InvalidIpv6Literal.as_str());
     } else {
         // 显式端口非法时直接报错，避免静默回退默认端口把请求发往错误目标。
         match host.rsplit_once(':') {
             Some((d, p)) => match p.parse::<u16>() {
                 Ok(port) => (d, port),
-                Err(_) => return CompiledDirectTarget::Invalid(proxy_err::INVALID_PORT),
+                Err(_) => {
+                    return CompiledDirectTarget::Invalid(ProxyErrorCode::InvalidPort.as_str());
+                }
             },
             None => (host, default_port),
         }
@@ -160,7 +164,7 @@ impl ProxyEngine {
             && entry.expires_at > now
         {
             return pick_resolved_addr(&entry.addrs)
-                .ok_or_else(|| pingora::Error::new_str(proxy_err::DNS_RESOLVE_FAILED));
+                .ok_or_else(|| ProxyErrorCode::DnsResolveFailed.into_pingora_error());
         }
 
         // SingleFlight：过期瞬间同一域名只放行一个 Leader 执行系统 DNS 查询，其余 Follower 等待复用缓存
@@ -176,16 +180,16 @@ impl ProxyEngine {
                     && fresh.expires_at > Instant::now()
                 {
                     return pick_resolved_addr(&fresh.addrs)
-                        .ok_or_else(|| pingora::Error::new_str(proxy_err::DNS_RESOLVE_FAILED));
+                        .ok_or_else(|| ProxyErrorCode::DnsResolveFailed.into_pingora_error());
                 }
                 let _ = tokio::time::timeout(Duration::from_secs(6), notified).await;
                 if let Some(fresh) = self.dns_cache.get(&cache_key)
                     && fresh.expires_at > Instant::now()
                 {
                     return pick_resolved_addr(&fresh.addrs)
-                        .ok_or_else(|| pingora::Error::new_str(proxy_err::DNS_RESOLVE_FAILED));
+                        .ok_or_else(|| ProxyErrorCode::DnsResolveFailed.into_pingora_error());
                 }
-                return Err(pingora::Error::new_str(proxy_err::DNS_RESOLVE_TIMED_OUT));
+                return Err(ProxyErrorCode::DnsResolveTimedOut.into_pingora_error());
             }
             Entry::Vacant(entry) => {
                 let notify = Arc::new(Notify::new());
@@ -219,17 +223,17 @@ impl ProxyEngine {
         )
         .await;
 
-        let (addrs, err_code): (Arc<[SocketAddr]>, Option<&'static str>) = match lookup_res {
+        let (addrs, err_code): (Arc<[SocketAddr]>, Option<ProxyErrorCode>) = match lookup_res {
             Ok(Ok(iter)) => {
                 let collected: Arc<[SocketAddr]> = iter.collect();
                 if collected.is_empty() {
-                    (collected, Some(proxy_err::DNS_RESOLVE_FAILED))
+                    (collected, Some(ProxyErrorCode::DnsResolveFailed))
                 } else {
                     (collected, None)
                 }
             }
-            Ok(Err(_)) => (Arc::from([]), Some(proxy_err::DNS_RESOLVE_FAILED)),
-            Err(_) => (Arc::from([]), Some(proxy_err::DNS_RESOLVE_TIMED_OUT)),
+            Ok(Err(_)) => (Arc::from([]), Some(ProxyErrorCode::DnsResolveFailed)),
+            Err(_) => (Arc::from([]), Some(ProxyErrorCode::DnsResolveTimedOut)),
         };
 
         let ttl = if err_code.is_some() {
@@ -246,9 +250,9 @@ impl ProxyEngine {
         );
 
         if let Some(code) = err_code {
-            return Err(pingora::Error::new_str(code));
+            return Err(code.into_pingora_error());
         }
         pick_resolved_addr(&addrs)
-            .ok_or_else(|| pingora::Error::new_str(proxy_err::DNS_RESOLVE_FAILED))
+            .ok_or_else(|| ProxyErrorCode::DnsResolveFailed.into_pingora_error())
     }
 }

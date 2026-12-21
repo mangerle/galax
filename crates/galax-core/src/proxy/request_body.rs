@@ -17,19 +17,21 @@ use bytes::Bytes;
 use galax_plugin::{PluginCtx, PluginPhase};
 use pingora::proxy::Session;
 
+use super::ProxyErrorCode;
 use super::plugin_runner::{
     RequestPluginOutcome, RequestPluginShortCircuit, run_request_body_filters,
 };
-use super::proxy_err;
 use super::short_circuit::{
     record_plugin_short_circuit, record_short_circuit, respond_decorated_short_circuit,
 };
 use crate::ProxyCtx;
+use crate::metrics::GatewayMetrics;
 
 /// 执行 `request_body_filter` 插件链并统一处理短路/Fail-Closed 结果。
 ///
 /// 返回 `Err(ReadError)` 表示响应已完整写回或连接必须终止，调用方应直接向上传播。
 pub(crate) async fn run_request_body_stage(
+    metrics: &GatewayMetrics,
     session: &mut Session,
     body: &mut Option<Bytes>,
     end_of_stream: bool,
@@ -43,13 +45,16 @@ pub(crate) async fn run_request_body_stage(
             core,
             plugin: plugin_state,
             matched_entry,
+            cold,
             ..
         } = ctx;
         let Some(matched) = matched_entry.as_ref() else {
             return Ok(());
         };
-        let mut plugin_ctx =
-            PluginCtx::new(ProxyCtx::build_view(core, Some(matched)), plugin_state);
+        let mut plugin_ctx = PluginCtx::new(
+            ProxyCtx::build_view(core, Some(matched), cold.as_deref()),
+            plugin_state,
+        );
         run_request_body_filters(
             session,
             body,
@@ -69,17 +74,18 @@ pub(crate) async fn run_request_body_stage(
         }
         RequestPluginOutcome::ShortCircuit(short_circuit) => {
             ctx.mark_request_body_filters_applied();
-            respond_request_body_short_circuit(session, body, ctx, short_circuit).await
+            respond_request_body_short_circuit(metrics, session, body, ctx, short_circuit).await
         }
         RequestPluginOutcome::Failed { index, error } => {
             ctx.mark_request_body_filters_applied();
-            respond_request_body_failure(session, body, ctx, index, &error).await
+            respond_request_body_failure(metrics, session, body, ctx, index, &error).await
         }
     }
 }
 
 /// 写回请求体插件短路响应。
 async fn respond_request_body_short_circuit(
+    metrics: &GatewayMetrics,
     session: &mut Session,
     body: &mut Option<Bytes>,
     ctx: &mut ProxyCtx,
@@ -95,7 +101,7 @@ async fn respond_request_body_short_circuit(
                 .phase_plugin(PluginPhase::RequestBodyFilter, short_circuit.index)
         })
         .map(|plugin| plugin.name())
-        .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
+        .ok_or_else(|| ProxyErrorCode::RouteMissing.into_pingora_error())?;
     ctx.mark_short_circuit(short_circuit.status, plugin_name, short_circuit.reason);
     respond_decorated_short_circuit(
         session,
@@ -105,7 +111,7 @@ async fn respond_request_body_short_circuit(
         short_circuit.headers.as_deref(),
     )
     .await?;
-    record_plugin_short_circuit(ctx, session, plugin_name, short_circuit.status);
+    record_plugin_short_circuit(metrics, ctx, session, plugin_name, short_circuit.status);
     *body = None;
     let _ = ctx.ensure_request_id();
     let request_id = ctx.request_id_str();
@@ -122,6 +128,7 @@ async fn respond_request_body_short_circuit(
 
 /// 写回请求体插件 Fail-Closed 错误响应。
 async fn respond_request_body_failure(
+    metrics: &GatewayMetrics,
     session: &mut Session,
     body: &mut Option<Bytes>,
     ctx: &mut ProxyCtx,
@@ -138,7 +145,7 @@ async fn respond_request_body_failure(
                 .phase_plugin(PluginPhase::RequestBodyFilter, index)
         })
         .map(|plugin| plugin.name())
-        .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
+        .ok_or_else(|| ProxyErrorCode::RouteMissing.into_pingora_error())?;
     let _ = ctx.ensure_request_id();
     log::error!(
         "[{}] 插件 [name={}] 执行 request_body_filter 异常: {:?}",
@@ -161,7 +168,7 @@ async fn respond_request_body_failure(
         None,
     )
     .await?;
-    record_short_circuit(ctx, session, plugin_name, 500);
+    record_short_circuit(metrics, ctx, session, plugin_name, 500);
     *body = None;
     Err(pingora::Error::new(pingora::ErrorType::ReadError))
 }

@@ -4,12 +4,12 @@
 //! 将 Pingora `fail_to_proxy` 阶段的错误分类、上游错误指标记账、熔断器 `on_proxy_error` 回调
 //! 与协议错误响应写回从 `logging.rs` 中剥离，使错误处理与请求收尾日志职责边界清晰。
 
-use galax_plugin::{PluginCtx, PluginPhase};
+use galax_plugin::PluginPhase;
 use pingora::proxy::{FailToProxy, Session};
 
+use super::ProxyErrorCode;
 use super::ctx::{LocalStaticPhase, RequestLifecycle};
 use super::executor::ProxyErrorInfo;
-use super::proxy_err;
 use crate::ProxyCtx;
 use crate::engine::ProxyEngine;
 
@@ -64,13 +64,12 @@ impl ProxyEngine {
                 504 => "upstream_timeout",
                 _ => "internal_error",
             };
+            let metrics = &self.resources.metrics;
             let metric_cache = ctx
                 .matched_entry
                 .as_ref()
-                .map_or(&ctx.metrics.unmatched_metrics, |entry| {
-                    &entry.payload.metrics
-                });
-            metric_cache.record_upstream_error(&ctx.metrics, ctx.route_id(), error_type);
+                .map_or(&metrics.unmatched_metrics, |entry| &entry.payload.metrics);
+            metric_cache.record_upstream_error(metrics, ctx.route_id(), error_type);
             ctx.set_upstream_status(status_code);
         }
 
@@ -87,22 +86,10 @@ impl ProxyEngine {
 
         // fail_to_proxy 回调：仅在「上游从未响应且错误源非下游侧」时通知熔断器等插件计入失败统计。
         if !responded && !matches!(e.esource(), pingora::ErrorSource::Downstream) {
-            let ProxyCtx {
-                core,
-                plugin: plugin_state,
-                matched_entry,
-                ..
-            } = &mut *ctx;
-            if let Some(matched) = matched_entry.as_ref() {
-                let mut plugin_ctx =
-                    PluginCtx::new(ProxyCtx::build_view(core, Some(matched)), plugin_state);
-                for (slot, plugin) in matched
-                    .payload
-                    .plugins
-                    .phase_plugins(PluginPhase::OnProxyError)
-                {
+            ctx.with_plugin_ctx(|plugins, plugin_ctx| {
+                for (slot, plugin) in plugins.phase_plugins(PluginPhase::OnProxyError) {
                     plugin_ctx.set_active_slot(slot);
-                    if let Err(err) = plugin.on_proxy_error(&mut plugin_ctx) {
+                    if let Err(err) = plugin.on_proxy_error(plugin_ctx) {
                         log::warn!(
                             "插件 [{}] on_proxy_error 执行失败: {:?}",
                             plugin.name(),
@@ -110,25 +97,12 @@ impl ProxyEngine {
                         );
                     }
                 }
-            }
+            });
         }
 
         // peer 选择期错误全部发生在建连之前，下游连接未受影响，可安全复用；其余需断连。
-        let can_reuse_downstream = matches!(
-            e.etype(),
-            pingora::ErrorType::Custom(proxy_err::NO_AVAILABLE_INSTANCE)
-                | pingora::ErrorType::Custom(proxy_err::LOAD_BALANCER_ERROR)
-                | pingora::ErrorType::Custom(proxy_err::PLUGIN_UPSTREAM_PEER_FILTER_ERROR)
-                | pingora::ErrorType::Custom(proxy_err::ROUTE_MISSING)
-                | pingora::ErrorType::Custom(proxy_err::DNS_RESOLVE_FAILED)
-                | pingora::ErrorType::Custom(proxy_err::DNS_RESOLVE_TIMED_OUT)
-                | pingora::ErrorType::Custom(proxy_err::INVALID_PORT)
-                | pingora::ErrorType::Custom(proxy_err::INVALID_IPV6_LITERAL)
-                | pingora::ErrorType::Custom(proxy_err::MCP_UPSTREAM_MISSING)
-                | pingora::ErrorType::Custom(proxy_err::MCP_UPSTREAM_MUST_BE_LB_SERVICE)
-                | pingora::ErrorType::Custom(proxy_err::MCP_UPSTREAM_CANNOT_BE_MCP_SCHEME)
-                | pingora::ErrorType::Custom(proxy_err::MCP_ROUTE_DIRECT_PROXY_FORBIDDEN)
-        );
+        let can_reuse_downstream = ProxyErrorCode::from_error_type(e.etype())
+            .is_some_and(ProxyErrorCode::can_reuse_downstream);
         FailToProxy {
             error_code: status_code,
             can_reuse_downstream,
@@ -140,6 +114,9 @@ impl ProxyEngine {
         e: &pingora::Error,
         target_service: &str,
     ) -> (u16, &'static str, String) {
+        if let Some(code) = ProxyErrorCode::from_error_type(e.etype()) {
+            return code.classify(target_service);
+        }
         match e.esource() {
             pingora::ErrorSource::Upstream
                 if matches!(
@@ -167,51 +144,6 @@ impl ProxyEngine {
                     target_service
                 ),
             ),
-            _ if matches!(
-                e.etype(),
-                pingora::ErrorType::Custom(proxy_err::NO_AVAILABLE_INSTANCE)
-            ) =>
-            {
-                (
-                    503,
-                    "NO_AVAILABLE_INSTANCE",
-                    format!("服务 [{}] 当前没有可用的健康节点实例", target_service),
-                )
-            }
-            _ if matches!(
-                e.etype(),
-                pingora::ErrorType::Custom(proxy_err::DNS_RESOLVE_FAILED)
-                    | pingora::ErrorType::Custom(proxy_err::DNS_RESOLVE_TIMED_OUT)
-                    | pingora::ErrorType::Custom(proxy_err::INVALID_PORT)
-                    | pingora::ErrorType::Custom(proxy_err::INVALID_IPV6_LITERAL)
-            ) =>
-            {
-                (
-                    502,
-                    "UPSTREAM_RESOLVE_FAILED",
-                    format!(
-                        "解析上游服务 [{}] 地址失败,请检查服务配置与 DNS 状态",
-                        target_service
-                    ),
-                )
-            }
-            _ if matches!(
-                e.etype(),
-                pingora::ErrorType::Custom(proxy_err::MCP_UPSTREAM_MISSING)
-                    | pingora::ErrorType::Custom(proxy_err::MCP_UPSTREAM_MUST_BE_LB_SERVICE)
-                    | pingora::ErrorType::Custom(proxy_err::MCP_UPSTREAM_CANNOT_BE_MCP_SCHEME)
-                    | pingora::ErrorType::Custom(proxy_err::MCP_ROUTE_DIRECT_PROXY_FORBIDDEN)
-            ) =>
-            {
-                (
-                    503,
-                    "MCP_UPSTREAM_MISSING",
-                    format!(
-                        "MCP 服务 [{}] 的 upstream 未配置或必须为 lb:// 负载均衡服务",
-                        target_service
-                    ),
-                )
-            }
             _ => (
                 500,
                 "GATEWAY_INTERNAL_ERROR",

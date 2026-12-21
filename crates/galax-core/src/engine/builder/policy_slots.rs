@@ -6,7 +6,9 @@ use std::sync::Arc;
 use galax_lb::LoadBalancerRegistry;
 use galax_model::{ServiceConfig, ServiceName, TimeoutConfig};
 
-use super::super::{CompiledLbBinding, ProtocolPeerPolicies, ServiceRuntimePolicy};
+use super::super::{
+    CompiledLbBinding, ProtocolPeerPolicies, RouteTimeoutSlot, ServiceRuntimePolicy, ServiceSlot,
+};
 use crate::proxy::retry::CompiledRetryPolicy;
 use crate::proxy::timeout::GlobalTimeouts;
 
@@ -33,19 +35,19 @@ pub(crate) struct PolicySlotTable {
 
 #[derive(Clone, Default)]
 struct ServiceSlotTable {
-    slots_by_name: HashMap<String, u32>,
+    slots_by_name: HashMap<String, ServiceSlot>,
     names_by_slot: Vec<String>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
 struct RouteTimeoutSpec {
-    service_slot: Option<u32>,
+    service_slot: Option<ServiceSlot>,
     timeout: TimeoutConfig,
 }
 
 #[derive(Clone, Default)]
 struct RouteTimeoutTable {
-    slots_by_route_id: HashMap<Arc<str>, u32>,
+    slots_by_route_id: HashMap<Arc<str>, RouteTimeoutSlot>,
     specs: Vec<Option<RouteTimeoutSpec>>,
     /// 槽位内容版本号：仅在实际注册/更新/清空路由超时规格时递增，
     /// 供选择性重建判断是否可复用上一代预合并超时策略切片。
@@ -55,23 +57,23 @@ struct RouteTimeoutTable {
 impl PolicySlotTable {
     /// 追加一个服务槽位。
     fn push_service_slot(&mut self, name: String) {
-        let slot = self.service_slots.names_by_slot.len() as u32;
+        let slot = ServiceSlot::new(self.service_slots.names_by_slot.len() as u32);
         self.service_slots.slots_by_name.insert(name.clone(), slot);
         self.service_slots.names_by_slot.push(name);
     }
 
-    /// 为指定服务名分配或复用连续槽位下标。
-    pub(crate) fn register_service(&mut self, name: &str) -> u32 {
+    /// 为指定服务名分配或复用连续槽位句柄。
+    pub(crate) fn register_service(&mut self, name: &str) -> ServiceSlot {
         if let Some(&slot) = self.service_slots.slots_by_name.get(name) {
             return slot;
         }
-        let slot = self.service_slots.names_by_slot.len() as u32;
+        let slot = ServiceSlot::new(self.service_slots.names_by_slot.len() as u32);
         self.push_service_slot(name.to_string());
         slot
     }
 
-    /// 无锁查询已有服务名的槽位下标（控制面与 MCP 无路由槽位回退专用）。
-    pub(crate) fn service_slot(&self, name: &str) -> Option<u32> {
+    /// 无锁查询已有服务名的槽位句柄（控制面与 MCP 无路由槽位回退专用）。
+    pub(crate) fn service_slot(&self, name: &str) -> Option<ServiceSlot> {
         self.service_slots.slots_by_name.get(name).copied()
     }
 
@@ -80,13 +82,13 @@ impl PolicySlotTable {
         self.service_slots.names_by_slot.len()
     }
 
-    /// 为携带 `route.timeout` 的路由注册或更新预合并超时槽位。
+    /// 为携带 `route.timeout` 的路由注册或更新预合并超时槽位句柄。
     pub(crate) fn register_route_timeout(
         &mut self,
         route_id: &Arc<str>,
-        service_slot: Option<u32>,
+        service_slot: Option<ServiceSlot>,
         timeout: &TimeoutConfig,
-    ) -> u32 {
+    ) -> RouteTimeoutSlot {
         let spec = RouteTimeoutSpec {
             service_slot,
             timeout: timeout.clone(),
@@ -95,21 +97,21 @@ impl PolicySlotTable {
             if self
                 .route_timeout_slots
                 .specs
-                .get(slot as usize)
+                .get(slot.index())
                 .and_then(Option::as_ref)
                 == Some(&spec)
             {
                 return slot;
             }
             let table = Arc::make_mut(&mut self.route_timeout_slots);
-            if let Some(entry) = table.specs.get_mut(slot as usize) {
+            if let Some(entry) = table.specs.get_mut(slot.index()) {
                 *entry = Some(spec);
                 table.revision = table.revision.wrapping_add(1);
             }
             return slot;
         }
         let table = Arc::make_mut(&mut self.route_timeout_slots);
-        let slot = table.specs.len() as u32;
+        let slot = RouteTimeoutSlot::new(table.specs.len() as u32);
         table.specs.push(Some(spec));
         table.slots_by_route_id.insert(Arc::clone(route_id), slot);
         table.revision = table.revision.wrapping_add(1);
@@ -124,13 +126,13 @@ impl PolicySlotTable {
         if self
             .route_timeout_slots
             .specs
-            .get(slot as usize)
+            .get(slot.index())
             .is_none_or(Option::is_none)
         {
             return;
         }
         let table = Arc::make_mut(&mut self.route_timeout_slots);
-        if let Some(entry) = table.specs.get_mut(slot as usize) {
+        if let Some(entry) = table.specs.get_mut(slot.index()) {
             *entry = None;
             table.revision = table.revision.wrapping_add(1);
         }
@@ -339,7 +341,7 @@ impl PolicySlotTable {
                 Some(spec) => {
                     let svc_timeout = spec
                         .service_slot
-                        .and_then(|s| service_policies.get(s as usize))
+                        .and_then(|s| service_policies.get(s.index()))
                         .and_then(|p| p.timeout.as_ref());
                     out.push(ProtocolPeerPolicies::from_timeouts(
                         Some(&spec.timeout),

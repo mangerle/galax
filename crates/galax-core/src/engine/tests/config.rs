@@ -807,7 +807,7 @@ async fn test_lb_binding_cell_refreshes_and_seeds_from_ready_registry() {
     let refreshed = first
         .policy_slots()
         .refresh_service_policy_bindings(first.service_policies(), &gw.lb_registry());
-    let refreshed_binding = &refreshed[slot as usize].lb;
+    let refreshed_binding = &refreshed[slot.index()].lb;
     assert!(
         !Arc::ptr_eq(&first_binding.lb, &refreshed_binding.lb),
         "新代际必须创建独立绑定单元，避免继承已回收 LB 的陈旧引用"

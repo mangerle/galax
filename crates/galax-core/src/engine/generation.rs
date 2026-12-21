@@ -104,6 +104,38 @@ pub struct CompiledStaticTarget {
     pub(crate) alias_segments: Option<usize>,
 }
 
+/// 强类型服务运行时策略槽位句柄（编译期隔离于 [`RouteTimeoutSlot`]，杜绝裸 `u32` 错槽传参）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ServiceSlot(u32);
+
+impl ServiceSlot {
+    #[inline]
+    pub(crate) const fn new(index: u32) -> Self {
+        Self(index)
+    }
+
+    #[inline]
+    pub(crate) const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
+/// 强类型路由级预合并超时槽位句柄（编译期隔离于 [`ServiceSlot`]，杜绝裸 `u32` 错槽传参）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RouteTimeoutSlot(u32);
+
+impl RouteTimeoutSlot {
+    #[inline]
+    pub(crate) const fn new(index: u32) -> Self {
+        Self(index)
+    }
+
+    #[inline]
+    pub(crate) const fn index(self) -> usize {
+        self.0 as usize
+    }
+}
+
 /// 单个路由的编译期执行载荷（仅含路由自身属性，与服务级策略和 LB 实例解耦）。
 ///
 /// 通过将 `peer_policy` 与 `lb` 移出路由树、放入按服务索引的 [`ServiceRuntimePolicy`]，
@@ -114,12 +146,12 @@ pub struct CompiledRoute {
     pub executor: RouteExecutor,
     pub plugins: PluginChain,
     pub direct_target: Option<CompiledDirectTarget>,
-    /// `LoadBalance` 目标在 [`PolicySnapshot::service_policies`] 中的永久槽位，
-    /// 热路径通过 O(1) 切片索引直取，彻底消除每请求 `HashMap<String, _>` 查表。
-    pub service_slot: Option<u32>,
+    /// `LoadBalance` 目标在 [`PolicySnapshot::service_policies`] 中的强类型槽位句柄，
+    /// 热路径通过 O(1) 切片索引直取，彻底消除每请求 `HashMap<String, _>` 查表与裸 `u32` 错槽风险。
+    pub service_slot: Option<ServiceSlot>,
     /// 显式配置了 `route.timeout` 的路由在 [`PolicySnapshot::route_timeout_policies`]
-    /// 中的预合并超时槽位，避免在数据面现场重算四级超时。
-    pub timeout_slot: Option<u32>,
+    /// 中的强类型预合并超时槽位句柄，避免在数据面现场重算四级超时。
+    pub timeout_slot: Option<RouteTimeoutSlot>,
     /// 显式配置了 `route.retry` 的路由级编译重试策略；未配置时回落服务级或默认策略。
     pub(crate) retry_policy: Option<CompiledRetryPolicy>,
     /// `static://` 路由编译期目标；非静态路由为 `None`。
@@ -742,14 +774,20 @@ impl GatewayGeneration {
 
     /// 按 `CompiledRoute.service_slot` 执行 O(1) 无锁切片查找服务运行时策略。
     #[inline]
-    pub(crate) fn service_policy_by_slot(&self, slot: u32) -> Option<&ServiceRuntimePolicy> {
-        self.policies.service_policies.get(slot as usize)
+    pub(crate) fn service_policy_by_slot(
+        &self,
+        slot: ServiceSlot,
+    ) -> Option<&ServiceRuntimePolicy> {
+        self.policies.service_policies.get(slot.index())
     }
 
     /// 按 `CompiledRoute.timeout_slot` 执行 O(1) 无锁切片查找路由级预合并超时策略。
     #[inline]
-    pub(crate) fn route_timeout_policy_by_slot(&self, slot: u32) -> Option<&ProtocolPeerPolicies> {
-        self.policies.route_timeout_policies.get(slot as usize)
+    pub(crate) fn route_timeout_policy_by_slot(
+        &self,
+        slot: RouteTimeoutSlot,
+    ) -> Option<&ProtocolPeerPolicies> {
+        self.policies.route_timeout_policies.get(slot.index())
     }
 
     /// 按服务名查找当前代际服务策略（供 MCP 动态选点及控制面/测试检查复用）。

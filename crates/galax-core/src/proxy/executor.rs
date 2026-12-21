@@ -12,14 +12,13 @@ use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::proxy::Session;
 use pingora::upstreams::peer::HttpPeer;
 
+use super::ProxyErrorCode;
 use super::handler::HttpExecutor;
-use super::proxy_err;
 use crate::ProxyCtx;
 use crate::engine::{ProxyEngine, RouteExecutor};
 use crate::error::{GatewayErrorResponse, respond_short_circuit};
 use crate::mcp::McpSessionHandler;
 use crate::tracing_ctx::{TRACEPARENT_HEADER, TRACESTATE_HEADER};
-use galax_plugin::PluginCtx;
 
 /// 上游代理失败时的错误信息载体（收敛多参列表）。
 pub(crate) struct ProxyErrorInfo<'a> {
@@ -61,8 +60,8 @@ impl RouteExecutor {
             Self::Http => HttpExecutor::upstream_peer(engine, session, ctx).await,
             Self::Mcp => McpSessionHandler::on_upstream_peer(engine, session, ctx)
                 .await
-                .unwrap_or_else(|| Err(pingora::Error::new_str(proxy_err::MCP_UPSTREAM_MISSING))),
-            Self::Static => Err(pingora::Error::new_str(proxy_err::STATIC_ROUTE_NO_UPSTREAM)),
+                .unwrap_or_else(|| Err(ProxyErrorCode::McpUpstreamMissing.into_pingora_error())),
+            Self::Static => Err(ProxyErrorCode::StaticRouteNoUpstream.into_pingora_error()),
         }
     }
 
@@ -86,6 +85,7 @@ impl RouteExecutor {
     /// 下游请求体流式过滤阶段。
     pub(crate) async fn request_body_filter(
         self,
+        engine: &ProxyEngine,
         session: &mut Session,
         body: &mut Option<bytes::Bytes>,
         end_of_stream: bool,
@@ -93,13 +93,19 @@ impl RouteExecutor {
     ) -> pingora::Result<()> {
         match self {
             Self::Http => {
-                HttpExecutor::request_body_filter(session, body, end_of_stream, ctx).await
+                HttpExecutor::request_body_filter(engine, session, body, end_of_stream, ctx).await
             }
             Self::Mcp => {
                 // 控制面预读阶段已执行过插件链时此处直接跳过，避免对转换后的上游请求体重复执行；
                 // 若未执行则作为兜底在同一阶段运行，随后由协议层完成上游体替换。
-                super::request_body::run_request_body_stage(session, body, end_of_stream, ctx)
-                    .await?;
+                super::request_body::run_request_body_stage(
+                    &engine.resources.metrics,
+                    session,
+                    body,
+                    end_of_stream,
+                    ctx,
+                )
+                .await?;
                 McpSessionHandler::on_request_body_filter(ctx, body);
                 Ok(())
             }
@@ -138,30 +144,25 @@ impl RouteExecutor {
     /// 收到上游响应头后的过滤阶段（纯同步执行，避免冗余异步状态机）。
     pub(crate) fn response_filter(
         self,
+        engine: &ProxyEngine,
         session: &mut Session,
         upstream_response: &mut ResponseHeader,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
         match self {
-            Self::Http => HttpExecutor::on_response_header(ctx),
+            Self::Http => HttpExecutor::on_response_header(engine, ctx),
             Self::Mcp => McpSessionHandler::on_response_filter(ctx, upstream_response),
             Self::Static => {}
         }
-        let ProxyCtx {
-            core,
-            plugin: plugin_state,
-            matched_entry,
-            ..
-        } = ctx;
-        if let Some(matched) = matched_entry.as_ref() {
-            let mut plugin_ctx =
-                PluginCtx::new(ProxyCtx::build_view(core, Some(matched)), plugin_state);
+        if let Some(res) = ctx.with_plugin_ctx(|plugins, plugin_ctx| {
             super::plugin_runner::run_response_filters(
                 session,
                 upstream_response,
-                &matched.payload.plugins,
-                &mut plugin_ctx,
-            )?;
+                plugins,
+                plugin_ctx,
+            )
+        }) {
+            res?;
         }
         Ok(())
     }
@@ -176,7 +177,9 @@ impl RouteExecutor {
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<Option<Duration>> {
         match self {
-            Self::Http => HttpExecutor::response_body_filter(session, body, end_of_stream, ctx),
+            Self::Http => {
+                HttpExecutor::response_body_filter(engine, session, body, end_of_stream, ctx)
+            }
             Self::Mcp => {
                 McpSessionHandler::on_response_body_filter(engine, body, end_of_stream, ctx);
                 Ok(None)

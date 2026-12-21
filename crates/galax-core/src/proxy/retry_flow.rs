@@ -10,58 +10,68 @@ use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
 use pingora::upstreams::peer::HttpPeer;
 
-use super::proxy_err;
-use super::retry::RetryTrigger;
+use super::ProxyErrorCode;
+use super::retry::{RetryTrigger, StatusRetryTrigger};
 use crate::ProxyCtx;
 use crate::engine::ProxyEngine;
 
 impl ProxyEngine {
-    /// 上游响应头刚到达时的状态码重试门控（在写回下游前触发，避免污染已发响应）。
+    /// 上游响应头刚到达时的状态码重试门控（在写回下游前完成唯一一次决策，避免污染已发响应）。
     pub(crate) fn handle_upstream_response_filter(
         &self,
         session: &mut Session,
         upstream_response: &mut ResponseHeader,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
-        let policy = ctx.effective_retry_policy();
-        if !policy.has_status_retry() || session.as_ref().retry_buffer_truncated() {
-            return Ok(());
-        }
-        let status = upstream_response.status.as_u16();
         let method = session.req_header().method.as_str();
+        let current_retries = ctx.upstream_retry_count();
         let elapsed = ctx
             .request_start()
             .map(|start| start.elapsed())
             .unwrap_or_default();
-        if policy
-            .decide_retry(
+        let approved = {
+            let policy = ctx.effective_retry_policy();
+            if !policy.has_status_retry() || session.as_ref().retry_buffer_truncated() {
+                return Ok(());
+            }
+            let status = upstream_response.status.as_u16();
+            if let Some(backoff) = policy.decide_retry(
                 RetryTrigger::Status(status),
                 method,
-                ctx.upstream_retry_count,
+                current_retries,
                 elapsed,
-            )
-            .is_some()
-        {
-            ctx.retry_mut().mark_http_status_retry(status);
-            return Err(pingora::Error::new_str(proxy_err::RETRY_ON_STATUS));
-        }
-        // gRPC Trailers-Only 响应头携带 grpc-status（HTTP 200 但业务失败）时按 gRPC 重试策略触发
-        if let Some(grpc_code) = upstream_response
-            .headers
-            .get("grpc-status")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.trim().parse::<u8>().ok())
-            && policy
-                .decide_retry(
+            ) {
+                Some((
+                    StatusRetryTrigger::Http(status),
+                    backoff,
+                    policy.max_retries(),
+                ))
+            } else if let Some(grpc_code) = upstream_response
+                .headers
+                .get("grpc-status")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u8>().ok())
+                && let Some(backoff) = policy.decide_retry(
                     RetryTrigger::GrpcStatus(grpc_code),
                     method,
-                    ctx.upstream_retry_count,
+                    current_retries,
                     elapsed,
                 )
-                .is_some()
-        {
-            ctx.retry_mut().mark_grpc_status_retry(grpc_code);
-            return Err(pingora::Error::new_str(proxy_err::RETRY_ON_STATUS));
+            {
+                // gRPC Trailers-Only 响应头携带 grpc-status（HTTP 200 但业务失败）时按 gRPC 重试策略触发
+                Some((
+                    StatusRetryTrigger::Grpc(grpc_code),
+                    backoff,
+                    policy.max_retries(),
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some((trigger, backoff, max_retries)) = approved {
+            ctx.retry_mut()
+                .approve_status_retry(trigger, backoff, max_retries);
+            return Err(ProxyErrorCode::RetryOnStatus.into_pingora_error());
         }
         Ok(())
     }
@@ -84,8 +94,7 @@ impl ProxyEngine {
             ctx.release_target_instance();
             None
         };
-        ctx.upstream_retry_count = ctx.upstream_retry_count.saturating_add(1);
-        ctx.retry_mut().record_attempt(inst_id.clone(), backoff);
+        let retry_count = ctx.retry_mut().record_attempt(inst_id.clone(), backoff);
         let req_id = ctx.ensure_request_id().to_string();
         log::warn!(
             "[{}] 上游节点 {} (instance_id={}) {}，触发第 {}/{} 次重试 (backoff={}ms)",
@@ -93,7 +102,7 @@ impl ProxyEngine {
             peer._address,
             inst_id.as_deref().unwrap_or("-"),
             reason,
-            ctx.upstream_retry_count,
+            retry_count,
             max_retries,
             backoff.as_millis()
         );
@@ -108,6 +117,7 @@ impl ProxyEngine {
         mut e: pingora::BError,
     ) -> pingora::BError {
         let method = session.req_header().method.as_str();
+        let current_retries = ctx.upstream_retry_count();
         let elapsed = ctx
             .request_start()
             .map(|start| start.elapsed())
@@ -115,12 +125,7 @@ impl ProxyEngine {
         let decision = {
             let policy = ctx.effective_retry_policy();
             policy
-                .decide_retry(
-                    RetryTrigger::Connect,
-                    method,
-                    ctx.upstream_retry_count,
-                    elapsed,
-                )
+                .decide_retry(RetryTrigger::Connect, method, current_retries, elapsed)
                 .map(|backoff| (backoff, policy.max_retries()))
         };
 
@@ -148,56 +153,51 @@ impl ProxyEngine {
             e.set_retry(false);
             return e;
         }
-        let method = session.req_header().method.as_str();
-        let elapsed = ctx
-            .request_start()
-            .map(|start| start.elapsed())
-            .unwrap_or_default();
-
-        let (trigger, reason) = if matches!(
-            e.etype(),
-            pingora::ErrorType::Custom(proxy_err::RETRY_ON_STATUS)
-        ) {
-            match ctx
+        // 状态码重试已在 upstream_response_filter 完成唯一一次预算与策略决策，此处直接消费
+        if ProxyErrorCode::from_error_type(e.etype()) == Some(ProxyErrorCode::RetryOnStatus) {
+            if let Some((trigger, backoff, max_retries)) = ctx
                 .retry_mut_if_init()
-                .and_then(|r| r.take_status_trigger())
+                .and_then(|r| r.take_approved_status_retry())
             {
-                Some(trigger @ RetryTrigger::GrpcStatus(grpc_code)) => {
-                    (trigger, format!("返回可重试 gRPC 状态码 {grpc_code}"))
-                }
-                Some(trigger @ RetryTrigger::Status(status)) => {
-                    (trigger, format!("返回可重试状态码 {status}"))
-                }
-                _ => {
-                    e.set_retry(false);
-                    return e;
-                }
+                let reason = match trigger {
+                    StatusRetryTrigger::Http(status) => format!("返回可重试状态码 {status}"),
+                    StatusRetryTrigger::Grpc(code) => format!("返回可重试 gRPC 状态码 {code}"),
+                };
+                Self::commit_retry_attempt(ctx, peer, backoff, max_retries, &reason);
+                e.set_retry(true);
+            } else {
+                e.set_retry(false);
             }
-        } else if matches!(e.esource(), pingora::ErrorSource::Upstream)
+            return e;
+        }
+
+        let (trigger, reason) = if matches!(e.esource(), pingora::ErrorSource::Upstream)
             && matches!(
                 e.etype(),
                 pingora::ErrorType::ReadTimedout | pingora::ErrorType::WriteTimedout
-            )
-        {
-            (RetryTrigger::Timeout, "代理读写超时".to_string())
+            ) {
+            (RetryTrigger::Timeout, "代理读写超时")
         } else if client_reused && matches!(e.retry, pingora::RetryType::ReusedOnly) {
-            (
-                RetryTrigger::ReusedConnection,
-                "复用上游连接失效".to_string(),
-            )
+            (RetryTrigger::ReusedConnection, "复用上游连接失效")
         } else {
             e.set_retry(false);
             return e;
         };
 
+        let method = session.req_header().method.as_str();
+        let current_retries = ctx.upstream_retry_count();
+        let elapsed = ctx
+            .request_start()
+            .map(|start| start.elapsed())
+            .unwrap_or_default();
         let decision = {
             let policy = ctx.effective_retry_policy();
             policy
-                .decide_retry(trigger, method, ctx.upstream_retry_count, elapsed)
+                .decide_retry(trigger, method, current_retries, elapsed)
                 .map(|backoff| (backoff, policy.max_retries()))
         };
         if let Some((backoff, max_retries)) = decision {
-            Self::commit_retry_attempt(ctx, peer, backoff, max_retries, &reason);
+            Self::commit_retry_attempt(ctx, peer, backoff, max_retries, reason);
             e.set_retry(true);
         } else {
             e.set_retry(false);

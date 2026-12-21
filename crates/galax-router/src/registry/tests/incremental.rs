@@ -77,7 +77,7 @@ fn test_incremental_duplicate_route_id_keeps_first() {
         .expect("重复 id 不应使增量构建失败");
 
     let hit = updated
-        .match_route_fast_entry("/", "GET", None, |_, _| {})
+        .match_route_fast_entry("/", "GET", None, &crate::EmptyHeaders)
         .expect("应命中首个定义");
     assert_eq!(
         hit.route.uri.as_ref(),

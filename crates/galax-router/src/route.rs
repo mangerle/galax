@@ -3,6 +3,8 @@ use galax_model::{
     UpstreamTarget,
 };
 use http::header::{HOST, HeaderName};
+
+use crate::registry::HeaderLookup;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::net::Ipv6Addr;
@@ -326,16 +328,16 @@ impl Route {
     ///
     /// `skip_host_check` 依赖路由注册中心“已命中 Host 专属桶即代表 Host 断言成立”的内部不变式，
     /// 仅允许注册中心内部匹配器调用，禁止外泄为公共接口以免绕过 Host 安全边界。
-    pub(crate) fn matches_predicates_borrowed_ext<FH, FQ>(
+    pub(crate) fn matches_predicates_borrowed_ext<H, FQ>(
         &self,
         method_bit: Option<u16>,
         method: &str,
-        mut get_headers: FH,
+        headers: &H,
         mut match_query_param: FQ,
         skip_host_check: bool,
     ) -> bool
     where
-        FH: FnMut(&HeaderName, &mut dyn FnMut(&str) -> bool),
+        H: HeaderLookup + ?Sized,
         FQ: FnMut(&str, &mut dyn FnMut(&str) -> bool) -> bool,
     {
         // 1. Method 断言校验 (使用入口预解析的位掩码执行 O(1) 判定)
@@ -349,7 +351,7 @@ impl Route {
         // 2. Header 断言校验 (多键值对 AND，单键多值 OR；使用编译期已解析 HeaderName)
         for (name, matcher) in &self.compiled_headers {
             let mut matched = false;
-            get_headers(name, &mut |val| {
+            headers.for_each_header(name, &mut |val| {
                 if matcher.matches(val) {
                     matched = true;
                     return false;
@@ -364,7 +366,7 @@ impl Route {
         // 3. Host 断言校验 (多条 OR，已由 Host 专属桶命中的路由可跳过冗余校验)
         if !skip_host_check && !self.compiled_hosts.is_empty() {
             let mut matched = false;
-            get_headers(&HOST, &mut |raw_host| {
+            headers.for_each_header(&HOST, &mut |raw_host| {
                 let normalized = normalize_host(raw_host);
                 if self
                     .compiled_hosts

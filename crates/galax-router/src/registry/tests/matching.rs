@@ -481,12 +481,13 @@ fn test_generic_route_registry_with_payload() {
     let registry: RouteRegistry<usize> =
         RouteRegistry::with_payload(vec![def], |route| Ok(route.id.len())).unwrap();
 
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        http::header::HOST,
+        http::HeaderValue::from_static("api.example.com:8443"),
+    );
     let hit = registry
-        .match_route_fast_entry("/orders/123", "GET", None, |h, cb| {
-            if h == http::header::HOST {
-                cb("api.example.com:8443");
-            }
-        })
+        .match_route_fast_entry("/orders/123", "GET", None, &headers)
         .expect("大小写混合+端口的精确 Host 桶应通过栈缓冲零分配命中");
     assert_eq!(hit.route.id.as_ref(), "compiled-r1");
     assert_eq!(hit.payload, "compiled-r1".len());

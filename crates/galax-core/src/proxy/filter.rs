@@ -13,7 +13,7 @@ use pingora::proxy::Session;
 use galax_model::url_util::{contains_encoded_path_traversal, is_clean_path, normalize_path};
 use galax_plugin::PluginCtx;
 use galax_plugin::headers::{X_FORWARDED_FOR, X_REQUEST_ID, X_TRACE_ID};
-use galax_router::{Route, RouteEntry};
+use galax_router::{HeaderLookup, Route, RouteEntry};
 use http::header::{HOST, HeaderName};
 use std::borrow::Cow;
 
@@ -24,33 +24,46 @@ use crate::engine::{CompiledRoute, LifecycleState, ProxyEngine, RouteExecutor};
 use crate::error::{GatewayErrorResponse, respond_short_circuit};
 use crate::tracing_ctx::{TRACEPARENT_HEADER, TRACESTATE_HEADER, TraceContext};
 
-/// 读取请求头供路由谓词匹配，并对 HTTP/2 缺失 `Host` 头时回退读取 `:authority` 伪头主机名。
-fn lookup_route_header<'a>(
-    req_header: &'a RequestHeader,
-    name: &HeaderName,
-    cb: &mut dyn FnMut(&str) -> bool,
-) {
-    if name == HOST {
-        let mut found = false;
-        for val in req_header.headers.get_all(HOST) {
-            if let Ok(s) = val.to_str() {
-                found = true;
-                if !cb(s) {
+/// 基于 Pingora [`RequestHeader`] 的只读路由头查询视图，
+/// 对 HTTP/2 缺失 `Host` 头时自动回退读取 `:authority` 伪头主机名（零堆分配）。
+struct RouteHeaderLookup<'a>(&'a RequestHeader);
+
+impl HeaderLookup for RouteHeaderLookup<'_> {
+    #[inline]
+    fn for_each_header(&self, name: &HeaderName, visit: &mut dyn FnMut(&str) -> bool) {
+        if name == HOST {
+            let mut found = false;
+            for val in self.0.headers.get_all(HOST) {
+                if let Ok(s) = val.to_str() {
+                    found = true;
+                    if !visit(s) {
+                        return;
+                    }
+                }
+            }
+            if !found && let Some(h) = self.0.uri.host() {
+                let _ = visit(h);
+            }
+        } else {
+            for val in self.0.headers.get_all(name) {
+                if let Ok(s) = val.to_str()
+                    && !visit(s)
+                {
                     return;
                 }
             }
         }
-        if !found && let Some(h) = req_header.uri.host() {
-            cb(h);
+    }
+
+    #[inline]
+    fn first_header(&self, name: &HeaderName) -> Option<&str> {
+        if let Some(val) = self.0.headers.get(name).and_then(|v| v.to_str().ok()) {
+            return Some(val);
         }
-    } else {
-        for val in req_header.headers.get_all(name) {
-            if let Ok(s) = val.to_str()
-                && !cb(s)
-            {
-                return;
-            }
+        if name == HOST {
+            return self.0.uri.host();
         }
+        None
     }
 }
 
@@ -62,7 +75,7 @@ impl ProxyEngine {
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
         ctx.mark_request_start(Instant::now());
-        ctx.metrics.active_requests.inc();
+        self.resources.metrics.active_requests.inc();
 
         // 1. 仅当请求头已携带跟踪 ID 时记录，否则延后至实际消费（日志/错误追踪）时惰性生成
         if let Some(req_id) = session
@@ -190,7 +203,13 @@ impl ProxyEngine {
         );
         let body = GatewayErrorResponse::new_json(None, "Bad Request", "请求包含多个 Host 请求头");
         respond_short_circuit(session, 400, body, None).await?;
-        super::short_circuit::record_short_circuit(ctx, session, "Router", 400);
+        super::short_circuit::record_short_circuit(
+            &self.resources.metrics,
+            ctx,
+            session,
+            "Router",
+            400,
+        );
         Ok(true)
     }
 
@@ -265,11 +284,11 @@ impl ProxyEngine {
         let path = req_header.uri.path();
         let method = req_header.method.as_str();
 
+        let headers = RouteHeaderLookup(req_header);
         let (entry, mcp_dispatch) = if let Some(entry) = state
             .route_registry()
-            .match_route_fast_entry(path, method, req_header.uri.query(), |name, cb| {
-                lookup_route_header(req_header, name, cb)
-            }) {
+            .match_route_fast_entry(path, method, req_header.uri.query(), &headers)
+        {
             let mcp_hint = if matches!(entry.payload.executor, crate::engine::RouteExecutor::Mcp) {
                 Some((state.mcp().clone(), state.mcp().match_endpoint(path)))
             } else {
@@ -334,13 +353,16 @@ impl ProxyEngine {
                 core,
                 plugin: plugin_state,
                 matched_entry,
+                cold,
                 ..
             } = ctx;
             let Some(matched) = matched_entry.as_ref() else {
                 return Ok(false);
             };
-            let mut plugin_ctx =
-                PluginCtx::new(ProxyCtx::build_view(core, Some(matched)), plugin_state);
+            let mut plugin_ctx = PluginCtx::new(
+                ProxyCtx::build_view(core, Some(matched), cold.as_deref()),
+                plugin_state,
+            );
             run_request_filters(session, &matched.payload.plugins, &mut plugin_ctx).await
         };
 
@@ -365,7 +387,7 @@ impl ProxyEngine {
     ) -> pingora::Result<()> {
         ctx.set_upstream_status(upstream_response.status.as_u16());
         ctx.route_executor()
-            .response_filter(session, upstream_response, ctx)
+            .response_filter(self, session, upstream_response, ctx)
     }
 
     pub(crate) async fn handle_request_body_filter(
@@ -376,7 +398,7 @@ impl ProxyEngine {
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
         ctx.route_executor()
-            .request_body_filter(session, body, end_of_stream, ctx)
+            .request_body_filter(self, session, body, end_of_stream, ctx)
             .await?;
         if end_of_stream {
             ctx.mark_upstream_start(Instant::now());

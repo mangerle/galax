@@ -11,8 +11,8 @@ pub mod session;
 
 use crate::ProxyCtx;
 use crate::engine::{CompiledRoute, GatewayGeneration, MCP_ROUTE_ID};
+use crate::proxy::ProxyErrorCode;
 use crate::proxy::peer::PeerBuildSpec;
-use crate::proxy::proxy_err;
 use crate::proxy::short_circuit::respond_decorated_short_circuit;
 #[cfg(test)]
 use crate::proxy::timeout::PrecomputedPeerPolicy;
@@ -141,9 +141,7 @@ impl McpSessionHandler {
             (state.upstream_service.clone(), state.mcp_snapshot.clone())
         };
         let Some(raw_service_name) = raw_service_name else {
-            return Some(Err(pingora::Error::new_str(
-                proxy_err::MCP_UPSTREAM_MISSING,
-            )));
+            return Some(Err(ProxyErrorCode::McpUpstreamMissing.into_pingora_error()));
         };
 
         let (service_name, prefix_tls, prefix_protocol) =
@@ -154,14 +152,14 @@ impl McpSessionHandler {
                     protocol,
                 } => (service_name, tls, protocol),
                 McpUpstreamTarget::InvalidDirect => {
-                    return Some(Err(pingora::Error::new_str(
-                        proxy_err::MCP_UPSTREAM_MUST_BE_LB_SERVICE,
-                    )));
+                    return Some(Err(
+                        ProxyErrorCode::McpUpstreamMustBeLbService.into_pingora_error()
+                    ));
                 }
                 McpUpstreamTarget::InvalidMcpScheme => {
-                    return Some(Err(pingora::Error::new_str(
-                        proxy_err::MCP_UPSTREAM_CANNOT_BE_MCP_SCHEME,
-                    )));
+                    return Some(Err(
+                        ProxyErrorCode::McpUpstreamCannotBeMcpScheme.into_pingora_error()
+                    ));
                 }
             };
 

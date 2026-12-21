@@ -6,5 +6,5 @@ mod registry;
 mod route;
 
 pub use error::RouteRegistryError;
-pub use registry::{RouteEntry, RouteMatch, RouteRegistry};
+pub use registry::{EmptyHeaders, HeaderLookup, RouteEntry, RouteMatch, RouteRegistry};
 pub use route::Route;

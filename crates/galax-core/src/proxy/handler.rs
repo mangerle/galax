@@ -10,14 +10,14 @@ use std::time::Duration;
 use pingora::proxy::Session;
 use pingora::upstreams::peer::HttpPeer;
 
+use super::ProxyErrorCode;
 use super::peer::PeerBuildSpec;
-use super::proxy_err;
 use super::request_body::run_request_body_stage;
 use super::short_circuit::record_plugin_short_circuit;
 use crate::ProxyCtx;
 use crate::engine::ProxyEngine;
 use galax_model::{UpstreamProtocol, UpstreamTarget};
-use galax_plugin::{PluginCtx, PluginPhase};
+use galax_plugin::PluginPhase;
 
 /// HTTP/WebSocket 路由协议执行器。
 pub(super) struct HttpExecutor;
@@ -44,7 +44,7 @@ impl HttpExecutor {
             let matched = ctx
                 .matched_entry
                 .as_ref()
-                .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
+                .ok_or_else(|| ProxyErrorCode::RouteMissing.into_pingora_error())?;
             let route = &matched.route;
             let kind = match &route.target {
                 UpstreamTarget::LoadBalance {
@@ -60,12 +60,10 @@ impl HttpExecutor {
                     protocol: *protocol,
                 },
                 UpstreamTarget::Mcp => {
-                    return Err(pingora::Error::new_str(
-                        proxy_err::MCP_ROUTE_DIRECT_PROXY_FORBIDDEN,
-                    ));
+                    return Err(ProxyErrorCode::McpRouteDirectProxyForbidden.into_pingora_error());
                 }
                 UpstreamTarget::Static { .. } => {
-                    return Err(pingora::Error::new_str(proxy_err::STATIC_ROUTE_NO_UPSTREAM));
+                    return Err(ProxyErrorCode::StaticRouteNoUpstream.into_pingora_error());
                 }
             };
             (
@@ -93,7 +91,7 @@ impl HttpExecutor {
                 let matched = ctx
                     .matched_entry
                     .as_ref()
-                    .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
+                    .ok_or_else(|| ProxyErrorCode::RouteMissing.into_pingora_error())?;
                 if let Some(ref precompiled) = matched.payload.direct_target {
                     engine
                         .resolve_direct_peer_compiled(precompiled, dir_tls, dir_proto)
@@ -101,7 +99,7 @@ impl HttpExecutor {
                 } else if let UpstreamTarget::Direct { host, .. } = &matched.route.target {
                     engine.resolve_direct_peer(host, dir_tls, dir_proto).await?
                 } else {
-                    return Err(pingora::Error::new_str(proxy_err::ROUTE_MISSING));
+                    return Err(ProxyErrorCode::RouteMissing.into_pingora_error());
                 }
             }
         };
@@ -122,50 +120,43 @@ impl HttpExecutor {
     }
 
     /// 响应头阶段 HTTP 专属副作用：WebSocket 101 升级时计入活跃连接指标。
-    pub(super) fn on_response_header(ctx: &mut ProxyCtx) {
+    pub(super) fn on_response_header(engine: &ProxyEngine, ctx: &mut ProxyCtx) {
         if ctx.is_websocket() && ctx.upstream_status() == Some(101) && !ctx.ws_active_counted() {
-            ctx.metrics.ws_active_connections.inc();
+            engine.resources.metrics.ws_active_connections.inc();
             ctx.mark_ws_active_counted();
         }
     }
 
     /// 下游请求体流式过滤阶段。
     pub(super) async fn request_body_filter(
+        engine: &ProxyEngine,
         session: &mut Session,
         body: &mut Option<bytes::Bytes>,
         end_of_stream: bool,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
-        run_request_body_stage(session, body, end_of_stream, ctx).await
+        run_request_body_stage(&engine.resources.metrics, session, body, end_of_stream, ctx).await
     }
 
     /// 上游响应体流式过滤阶段。
     pub(super) fn response_body_filter(
+        engine: &ProxyEngine,
         session: &mut Session,
         body: &mut Option<bytes::Bytes>,
         end_of_stream: bool,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<Option<Duration>> {
-        let failure = {
-            let ProxyCtx {
-                core,
-                plugin: plugin_state,
-                matched_entry,
-                ..
-            } = &mut *ctx;
-            let Some(matched) = matched_entry.as_ref() else {
-                return Ok(None);
-            };
-            let mut plugin_ctx =
-                PluginCtx::new(ProxyCtx::build_view(core, Some(matched)), plugin_state);
-            super::plugin_runner::run_response_body_filters(
-                session,
-                body,
-                end_of_stream,
-                &matched.payload.plugins,
-                &mut plugin_ctx,
-            )
-        };
+        let failure = ctx
+            .with_plugin_ctx(|plugins, plugin_ctx| {
+                super::plugin_runner::run_response_body_filters(
+                    session,
+                    body,
+                    end_of_stream,
+                    plugins,
+                    plugin_ctx,
+                )
+            })
+            .flatten();
 
         let Some(failure) = failure else {
             return Ok(None);
@@ -180,11 +171,11 @@ impl HttpExecutor {
                     .phase_plugin(PluginPhase::ResponseBodyFilter, failure.plugin_index)
             })
             .map(|plugin| plugin.name())
-            .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
+            .ok_or_else(|| ProxyErrorCode::RouteMissing.into_pingora_error())?;
         *body = None;
         let status = ctx.upstream_status().unwrap_or(502);
         ctx.mark_response_body_truncated(status, plugin_name, Some(failure.reason));
-        record_plugin_short_circuit(ctx, session, plugin_name, status);
+        record_plugin_short_circuit(&engine.resources.metrics, ctx, session, plugin_name, status);
         let _ = ctx.ensure_request_id();
         let request_id = ctx.request_id_str();
         let reason = ctx.short_circuit_reason().unwrap_or("未提供详情");

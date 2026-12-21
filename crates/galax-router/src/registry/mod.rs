@@ -165,38 +165,135 @@ impl<T> RouteRegistry<T> {
             global_bucket: built.global_bucket,
         })
     }
+}
 
+/// 路由匹配阶段的只读请求头查询契约。
+///
+/// # 设计原理（Why）
+/// 相比旧版 `FnMut(&HeaderName, &mut dyn FnMut(&str) -> bool)` 可变二阶回调：
+/// - 真实请求头数据源（`http::HeaderMap` / Pingora `RequestHeader`）天然支持共享只读借用；
+/// - `first_header` 直接返回零拷贝借用切片 `Option<&str>`，使路由表达式求值完全摆脱
+///   `RefCell`、重入限制与 `ExprContext` 上重复的回调镜像接口；
+/// - `for_each_header` 保留多值 Header / Host 断言的零分配遍历能力。
+pub trait HeaderLookup {
+    /// 遍历指定头名的全部合法 UTF-8 值；回调返回 `false` 时提前终止遍历。
+    fn for_each_header(&self, name: &HeaderName, visit: &mut dyn FnMut(&str) -> bool);
+
+    /// 返回指定头名的首个合法 UTF-8 值（零拷贝借用）。
+    fn first_header(&self, name: &HeaderName) -> Option<&str>;
+}
+
+/// 空请求头视图（用于无头断言的基准测试与单测）。
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EmptyHeaders;
+
+impl HeaderLookup for EmptyHeaders {
+    #[inline]
+    fn for_each_header(&self, _name: &HeaderName, _visit: &mut dyn FnMut(&str) -> bool) {}
+
+    #[inline]
+    fn first_header(&self, _name: &HeaderName) -> Option<&str> {
+        None
+    }
+}
+
+impl HeaderLookup for http::HeaderMap {
+    #[inline]
+    fn for_each_header(&self, name: &HeaderName, visit: &mut dyn FnMut(&str) -> bool) {
+        for val in self.get_all(name) {
+            if let Ok(s) = val.to_str()
+                && !visit(s)
+            {
+                return;
+            }
+        }
+    }
+
+    #[inline]
+    fn first_header(&self, name: &HeaderName) -> Option<&str> {
+        self.get(name).and_then(|v| v.to_str().ok())
+    }
+}
+
+impl<H: HeaderLookup + ?Sized> HeaderLookup for &H {
+    #[inline]
+    fn for_each_header(&self, name: &HeaderName, visit: &mut dyn FnMut(&str) -> bool) {
+        (**self).for_each_header(name, visit);
+    }
+
+    #[inline]
+    fn first_header(&self, name: &HeaderName) -> Option<&str> {
+        (**self).first_header(name)
+    }
+}
+
+struct SingleHeaderFn<'a, F>(F, std::marker::PhantomData<&'a ()>);
+
+impl<'a, F> HeaderLookup for SingleHeaderFn<'a, F>
+where
+    F: Fn(&str) -> Option<&'a str>,
+{
+    #[inline]
+    fn for_each_header(&self, name: &HeaderName, visit: &mut dyn FnMut(&str) -> bool) {
+        if let Some(val) = (self.0)(name.as_str()) {
+            let _ = visit(val);
+        }
+    }
+
+    #[inline]
+    fn first_header(&self, name: &HeaderName) -> Option<&str> {
+        (self.0)(name.as_str())
+    }
+}
+
+#[cfg(test)]
+struct MultiHeaderFn<F>(F);
+
+#[cfg(test)]
+impl<F> HeaderLookup for MultiHeaderFn<F>
+where
+    F: Fn(&HeaderName, &mut dyn FnMut(&str) -> bool),
+{
+    #[inline]
+    fn for_each_header(&self, name: &HeaderName, visit: &mut dyn FnMut(&str) -> bool) {
+        (self.0)(name, visit);
+    }
+
+    #[inline]
+    fn first_header(&self, _name: &HeaderName) -> Option<&str> {
+        None
+    }
+}
+
+impl<T> RouteRegistry<T> {
     /// 匹配请求（单值 Header 查找便捷方法）。
     pub fn match_route<'a, F>(
         &self,
         path: &str,
         method: &str,
         query_str: Option<&str>,
-        mut get_header: F,
+        get_header: F,
     ) -> Option<RouteMatch<'_>>
     where
-        F: FnMut(&str) -> Option<&'a str>,
+        F: Fn(&str) -> Option<&'a str>,
     {
-        self.match_route_multi(path, method, query_str, |name, cb| {
-            if let Some(val) = get_header(name.as_str()) {
-                cb(val);
-            }
-        })
+        let headers = SingleHeaderFn(get_header, std::marker::PhantomData);
+        match_across_buckets(self, path, method, query_str, &headers, true)
+            .map(|(entry, params)| (&entry.route, params))
     }
 
     /// 高性能零分配路由匹配，直接返回编译期节点 `&Arc<RouteEntry<T>>`（不提取 `path_params`）。
-    pub fn match_route_fast_entry<F>(
+    pub fn match_route_fast_entry<H>(
         &self,
         path: &str,
         method: &str,
         query_str: Option<&str>,
-        get_headers: F,
+        headers: &H,
     ) -> Option<&Arc<RouteEntry<T>>>
     where
-        F: FnMut(&HeaderName, &mut dyn FnMut(&str) -> bool),
+        H: HeaderLookup + ?Sized,
     {
-        match_across_buckets(self, path, method, query_str, get_headers, false)
-            .map(|(entry, _)| entry)
+        match_across_buckets(self, path, method, query_str, headers, false).map(|(entry, _)| entry)
     }
 
     /// 高性能零分配路由匹配（不提取 `path_params`，仅测试便捷入口）。
@@ -209,13 +306,15 @@ impl<T> RouteRegistry<T> {
         get_headers: F,
     ) -> Option<&Arc<Route>>
     where
-        F: FnMut(&HeaderName, &mut dyn FnMut(&str) -> bool),
+        F: Fn(&HeaderName, &mut dyn FnMut(&str) -> bool),
     {
-        self.match_route_fast_entry(path, method, query_str, get_headers)
+        let headers = MultiHeaderFn(get_headers);
+        self.match_route_fast_entry(path, method, query_str, &headers)
             .map(|entry| &entry.route)
     }
 
-    /// 匹配请求（支持多值 Header 遍历）。
+    /// 匹配请求（支持多值 Header 遍历，仅测试便捷入口）。
+    #[cfg(test)]
     pub(crate) fn match_route_multi<F>(
         &self,
         path: &str,
@@ -224,12 +323,15 @@ impl<T> RouteRegistry<T> {
         get_headers: F,
     ) -> Option<RouteMatch<'_>>
     where
-        F: FnMut(&HeaderName, &mut dyn FnMut(&str) -> bool),
+        F: Fn(&HeaderName, &mut dyn FnMut(&str) -> bool),
     {
-        match_across_buckets(self, path, method, query_str, get_headers, true)
+        let headers = MultiHeaderFn(get_headers);
+        match_across_buckets(self, path, method, query_str, &headers, true)
             .map(|(entry, params)| (&entry.route, params))
     }
+}
 
+impl<T> RouteRegistry<T> {
     /// 按路由 ID 获取编译节点。
     pub fn get_entry(&self, route_id: &str) -> Option<&Arc<RouteEntry<T>>> {
         self.entries.get(route_id)

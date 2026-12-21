@@ -8,16 +8,17 @@ use std::borrow::Cow;
 use log::{debug, error};
 use pingora::proxy::Session;
 
-use galax_plugin::{PluginCtx, PluginPhase, ShortCircuitHeader};
+use galax_plugin::{PluginPhase, ShortCircuitHeader};
 
+use super::ProxyErrorCode;
 use super::plugin_runner::{RequestPluginShortCircuit, run_local_response_filters};
-use super::proxy_err;
 use crate::ProxyCtx;
 use crate::engine::ProxyEngine;
 use crate::error::{
     GatewayErrorResponse, build_short_circuit_response_header, respond_short_circuit,
     write_short_circuit_response_with_header,
 };
+use crate::metrics::GatewayMetrics;
 
 /// 预构建固定 404 响应体：避免扫描/攻击流量下每请求格式化路径并重复 JSON 序列化。
 const ROUTE_NOT_FOUND_BODY: &str = r#"{"error":"Not Found","message":"请求匹配失败"}"#;
@@ -49,23 +50,10 @@ pub(crate) async fn respond_decorated_short_circuit(
                 error,
             )
         })?;
-    {
-        let ProxyCtx {
-            core,
-            plugin: plugin_state,
-            matched_entry,
-            ..
-        } = &mut *ctx;
-        if let Some(matched) = matched_entry.as_ref() {
-            let mut plugin_ctx =
-                PluginCtx::new(ProxyCtx::build_view(core, Some(matched)), plugin_state);
-            run_local_response_filters(
-                session,
-                &mut header,
-                &matched.payload.plugins,
-                &mut plugin_ctx,
-            )?;
-        }
+    if let Some(res) = ctx.with_plugin_ctx(|plugins, plugin_ctx| {
+        run_local_response_filters(session, &mut header, plugins, plugin_ctx)
+    }) {
+        res?;
     }
     write_short_circuit_response_with_header(session, header, body)
         .await
@@ -83,6 +71,7 @@ pub(crate) async fn respond_decorated_short_circuit(
 /// 指标必须由所有短路入口共用，避免插件、路由、生命周期等路径各自决定是否记账，
 /// 导致部分请求在监控中完全不可见。
 pub(crate) fn record_short_circuit(
+    metrics: &GatewayMetrics,
     ctx: &ProxyCtx,
     session: &Session,
     source: &'static str,
@@ -93,21 +82,20 @@ pub(crate) fn record_short_circuit(
     let metric_cache = ctx
         .matched_entry
         .as_ref()
-        .map_or(&ctx.metrics.unmatched_metrics, |entry| {
-            &entry.payload.metrics
-        });
-    metric_cache.record_short_circuit(&ctx.metrics, route_id, source, status);
-    metric_cache.record_request(&ctx.metrics, route_id, method, status);
+        .map_or(&metrics.unmatched_metrics, |entry| &entry.payload.metrics);
+    metric_cache.record_short_circuit(metrics, route_id, source, status);
+    metric_cache.record_request(metrics, route_id, method, status);
 }
 
 /// 记录插件触发的短路响应（仅接收插件静态名称，避免为记录指标克隆插件 Arc 句柄）。
 pub(crate) fn record_plugin_short_circuit(
+    metrics: &GatewayMetrics,
     ctx: &ProxyCtx,
     session: &Session,
     plugin_name: &'static str,
     status: u16,
 ) {
-    record_short_circuit(ctx, session, plugin_name, status);
+    record_short_circuit(metrics, ctx, session, plugin_name, status);
 }
 
 impl ProxyEngine {
@@ -122,7 +110,7 @@ impl ProxyEngine {
         let body = GatewayErrorResponse::new_json(None, "Service Unavailable", message);
         ctx.mark_short_circuit(503, "ControlPlane", Some(Cow::Owned(reason.to_string())));
         respond_short_circuit(session, 503, body, None).await?;
-        record_short_circuit(ctx, session, "ControlPlane", 503);
+        record_short_circuit(&self.resources.metrics, ctx, session, "ControlPlane", 503);
         Ok(true)
     }
 
@@ -134,7 +122,7 @@ impl ProxyEngine {
     ) -> pingora::Result<bool> {
         let path = session.req_header().uri.path();
         debug!("请求匹配失败 path: {}", path);
-        ctx.metrics.route_match_failures.inc();
+        self.resources.metrics.route_match_failures.inc();
         ctx.mark_short_circuit(404, "Router", Some(Cow::Borrowed("未匹配到任何路由规则")));
         respond_short_circuit(
             session,
@@ -143,7 +131,7 @@ impl ProxyEngine {
             None,
         )
         .await?;
-        record_short_circuit(ctx, session, "Router", 404);
+        record_short_circuit(&self.resources.metrics, ctx, session, "Router", 404);
         Ok(true)
     }
 
@@ -165,7 +153,7 @@ impl ProxyEngine {
             None,
         )
         .await?;
-        record_short_circuit(ctx, session, "Router", 400);
+        record_short_circuit(&self.resources.metrics, ctx, session, "Router", 400);
         Ok(true)
     }
 
@@ -186,7 +174,7 @@ impl ProxyEngine {
                     .phase_plugin(PluginPhase::RequestFilter, short_circuit.index)
             })
             .map(|plugin| plugin.name())
-            .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
+            .ok_or_else(|| ProxyErrorCode::RouteMissing.into_pingora_error())?;
         if log::log_enabled!(log::Level::Debug) {
             let _ = ctx.ensure_request_id();
             let client_ip = ctx.client_ip_display();
@@ -220,7 +208,13 @@ impl ProxyEngine {
             short_circuit.headers.as_deref(),
         )
         .await?;
-        record_plugin_short_circuit(ctx, session, plugin_name, short_circuit.status);
+        record_plugin_short_circuit(
+            &self.resources.metrics,
+            ctx,
+            session,
+            plugin_name,
+            short_circuit.status,
+        );
         Ok(true)
     }
 
@@ -242,7 +236,7 @@ impl ProxyEngine {
                     .phase_plugin(PluginPhase::RequestFilter, index)
             })
             .map(|plugin| plugin.name())
-            .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
+            .ok_or_else(|| ProxyErrorCode::RouteMissing.into_pingora_error())?;
         let _ = ctx.ensure_request_id();
         error!(
             "[{}] 前置插件 [{}] 执行异常: {:?}",
@@ -263,7 +257,7 @@ impl ProxyEngine {
             None,
         )
         .await?;
-        record_short_circuit(ctx, session, plugin_name, 500);
+        record_short_circuit(&self.resources.metrics, ctx, session, plugin_name, 500);
         Ok(true)
     }
 }

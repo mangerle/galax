@@ -1,6 +1,7 @@
 mod access_log;
 pub(crate) mod ctx;
 pub(crate) mod dns;
+mod error_code;
 mod error_handler;
 mod executor;
 pub(crate) mod filter;
@@ -20,25 +21,7 @@ pub(crate) mod timeout;
 
 pub use access_log::set_access_log_query_policy;
 pub use ctx::ProxyCtx;
-
-/// 数据面代理阶段统一错误码常量，供 `peer` 构造与 `logging` 分类共用，
-/// 彻底消除两处手写魔法字符串不一致或遗漏分支的风险。
-pub(crate) mod proxy_err {
-    pub(crate) const NO_AVAILABLE_INSTANCE: &str = "NoAvailableInstance";
-    pub(crate) const LOAD_BALANCER_ERROR: &str = "LoadBalancerError";
-    pub(crate) const ROUTE_MISSING: &str = "RouteMissing";
-    pub(crate) const DNS_RESOLVE_FAILED: &str = "DNSResolveFailed";
-    pub(crate) const DNS_RESOLVE_TIMED_OUT: &str = "DNSResolveTimedOut";
-    pub(crate) const INVALID_PORT: &str = "InvalidPort";
-    pub(crate) const INVALID_IPV6_LITERAL: &str = "InvalidIpv6Literal";
-    pub(crate) const MCP_UPSTREAM_MISSING: &str = "McpUpstreamMissing";
-    pub(crate) const MCP_UPSTREAM_MUST_BE_LB_SERVICE: &str = "McpUpstreamMustBeLbService";
-    pub(crate) const MCP_UPSTREAM_CANNOT_BE_MCP_SCHEME: &str = "McpUpstreamCannotBeMcpScheme";
-    pub(crate) const MCP_ROUTE_DIRECT_PROXY_FORBIDDEN: &str = "McpRouteDirectProxyForbidden";
-    pub(crate) const PLUGIN_UPSTREAM_PEER_FILTER_ERROR: &str = "PluginUpstreamPeerFilterError";
-    pub(crate) const STATIC_ROUTE_NO_UPSTREAM: &str = "StaticRouteNoUpstream";
-    pub(crate) const RETRY_ON_STATUS: &str = "RetryOnStatus";
-}
+pub(crate) use error_code::ProxyErrorCode;
 
 use std::time::Duration;
 
@@ -54,7 +37,7 @@ impl ProxyHttp for ProxyEngine {
     type CTX = ProxyCtx;
 
     fn new_ctx(&self) -> Self::CTX {
-        ProxyCtx::new(self.resources.metrics.clone())
+        ProxyCtx::new()
     }
 
     /// 2. 目标主机 IP 挑选与 HttpPeer 构建阶段
@@ -96,7 +79,10 @@ impl ProxyHttp for ProxyEngine {
         ctx: &mut Self::CTX,
     ) -> pingora::Result<()> {
         ctx.upstream_reused = Some(reused);
-        ctx.metrics.upstream_connections_counter(reused).inc();
+        self.resources
+            .metrics
+            .upstream_connections_counter(reused)
+            .inc();
         log::debug!(
             "[{}] 上游连接就绪: peer={}, reused={}",
             ctx.request_id_str(),
@@ -185,7 +171,7 @@ impl ProxyHttp for ProxyEngine {
         context: pingora::proxy::ProxyWarnLogContext,
     ) -> bool {
         matches!(context, pingora::proxy::ProxyWarnLogContext::UpstreamRetry)
-            && ctx.upstream_retry_count > 0
+            && ctx.upstream_retry_count() > 0
     }
 
     /// 6. 上游建连失败自动重试阶段

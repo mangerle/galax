@@ -11,13 +11,14 @@ use std::time::Instant;
 use galax_lb::{InFlightGuard, LbNode, ServiceLoadBalancer};
 use galax_mcp::{EndpointMatch, McpGatewaySnapshot};
 use galax_model::{ServiceInstance, UpstreamTarget};
-use galax_plugin::{ClientIpDisplay, CompiledPluginPipeline, PluginState, RequestCoreView};
+use galax_plugin::{
+    ClientIpDisplay, CompiledPluginPipeline, PluginCtx, PluginState, RequestCoreView,
+};
 use galax_router::{Route, RouteEntry};
 
 use super::retry::{CompiledRetryPolicy, RetryState};
-use crate::engine::{CompiledRoute, GatewayGeneration, RouteExecutor};
+use crate::engine::{CompiledRoute, GatewayGeneration, RouteExecutor, ServiceRuntimePolicy};
 use crate::mcp::McpCtx;
-use crate::metrics::GatewayMetrics;
 use crate::tracing_ctx::TraceContext;
 
 pub(crate) use core_request::CoreRequest;
@@ -33,10 +34,15 @@ enum RequestBodyStage {
     Applied,
 }
 
-/// 网关代理冷路径扩展状态（仅在连接重试或 MCP 协议请求时按需堆分配，减小热路径 `ProxyCtx` 体积）。
+/// 网关代理单一冷路径扩展状态（仅在连接重试、MCP 协议、路径改写或非标准 XFF IP 时按需堆分配，
+/// 彻底消除 `ProxyCtx` 与 `CoreRequest` 双重冷盒堆分配）。
 #[derive(Default)]
 pub struct ColdCtx {
-    /// 内聚的重试状态机（排除实例列表 + 互斥跨钩子重试阶段）
+    /// 非标准 IP 格式的 `X-Forwarded-For` 回落原始文本
+    pub client_ip_raw: Option<String>,
+    /// 路由内置 URI 改写前的原始路径
+    pub original_path: Option<String>,
+    /// 内聚的重试状态机（重试计数 + 排除实例列表 + 互斥跨钩子重试阶段）
     pub retry: RetryState,
     /// MCP 控制面/数据面请求状态
     pub mcp_ctx: Option<McpCtx>,
@@ -47,11 +53,10 @@ pub struct ColdCtx {
 /// 网关核心数据面代理上下文（实现 Pingora `ProxyHttp::CTX`）。
 ///
 /// 通过单字段 `matched_entry: Option<Arc<RouteEntry<CompiledRoute>>>` 统一持有路由定义、
-/// 编译期插件流水线、Peer 策略与 LB 句柄，将每次请求的 5 次 `Arc::clone` 合并为 1 次，
-/// 并支持通过字段拆分借用彻底消除各生命周期阶段的 `plugins.clone()`。
+/// 编译期插件流水线、Peer 策略与 LB 句柄，将每次请求的 5 次 `Arc::clone` 合并为 1 次；
+/// 不持有 `Arc<GatewayMetrics>`（各钩子直接访问 `ProxyEngine::resources.metrics`），
+/// 彻底消除每请求创建/销毁时多核争抢同一指标 `Arc` 引用计数缓存行的伪共享开销。
 pub struct ProxyCtx {
-    /// 当前网关实例的指标集合；由 `ProxyEngine::new_ctx` 注入。
-    pub(crate) metrics: Arc<GatewayMetrics>,
     /// 核心引擎拥有的请求元数据
     pub(crate) core: CoreRequest,
     /// 插件请求级私有运行状态
@@ -62,8 +67,6 @@ pub struct ProxyCtx {
     pub(crate) generation: Option<Arc<GatewayGeneration>>,
     /// 强类型在途连接数 RAII 守卫：随重试替换或上下文析构自动归还 `active_conns`
     in_flight_guard: Option<InFlightGuard>,
-    /// 上游建连阶段自动重试次数
-    pub upstream_retry_count: u8,
     /// 上游连接是否来自连接池复用
     pub upstream_reused: Option<bool>,
     /// 请求生命周期显式状态机
@@ -74,25 +77,26 @@ pub struct ProxyCtx {
     resolved_lb: Option<Arc<ServiceLoadBalancer>>,
     /// W3C `traceparent` 分布式链路追踪上下文（直接内联避免开启追踪时击穿 `ColdCtx` 零堆分配设计）
     trace_ctx: Option<TraceContext>,
-    /// 冷路径/MCP 按需扩展上下文
-    cold: Option<Box<ColdCtx>>,
+    /// 单一冷路径扩展上下文
+    pub(crate) cold: Option<Box<ColdCtx>>,
+}
+
+impl Default for ProxyCtx {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ProxyCtx {
-    /// 使用所属网关实例的指标集合创建请求上下文。
-    ///
-    /// # 设计原理（Why）
-    /// Prometheus 指标集合必须在网关实例初始化时一次性构造并长期复用。请求级只克隆
-    /// `Arc` 句柄，既不重复注册指标，也不在热路径产生 Registry 与标签对象分配。
-    pub(crate) fn new(metrics: Arc<GatewayMetrics>) -> Self {
+    /// 创建零堆分配的初始请求上下文。
+    #[inline]
+    pub(crate) fn new() -> Self {
         Self {
-            metrics,
             core: CoreRequest::default(),
             plugin: PluginState::default(),
             matched_entry: None,
             generation: None,
             in_flight_guard: None,
-            upstream_retry_count: 0,
             upstream_reused: None,
             lifecycle: RequestLifecycle::Routing,
             request_body_stage: RequestBodyStage::Pending,
@@ -100,15 +104,6 @@ impl ProxyCtx {
             trace_ctx: None,
             cold: None,
         }
-    }
-}
-
-#[cfg(test)]
-impl Default for ProxyCtx {
-    fn default() -> Self {
-        Self::new(Arc::new(
-            GatewayMetrics::new().expect("测试用 Prometheus 指标定义必须合法"),
-        ))
     }
 }
 
@@ -240,13 +235,34 @@ impl ProxyCtx {
         self.lifecycle.suppress_proxy_error_log()
     }
 
-    /// 构造当前请求的插件只读视图（基于核心元数据与已锚定路由）。
+    /// 构造当前请求的插件只读视图（基于核心元数据、冷路径扩展与已锚定路由）。
     #[inline]
     pub(crate) fn build_view<'a>(
         core: &'a CoreRequest,
         matched_entry: Option<&'a Arc<RouteEntry<CompiledRoute>>>,
+        cold: Option<&'a ColdCtx>,
     ) -> RequestCoreView<'a> {
-        core.build_view(matched_entry)
+        core.build_view(matched_entry, cold)
+    }
+
+    /// 在已匹配路由时以拆分借用构造 [`PluginCtx`] 并执行同步回调，
+    /// 统一收敛各生命周期阶段的字段拆解样板。
+    #[inline]
+    pub(crate) fn with_plugin_ctx<R>(
+        &mut self,
+        f: impl FnOnce(&CompiledPluginPipeline, &mut PluginCtx<'_>) -> R,
+    ) -> Option<R> {
+        let Self {
+            core,
+            plugin,
+            matched_entry,
+            cold,
+            ..
+        } = self;
+        let matched = matched_entry.as_ref()?;
+        let mut plugin_ctx =
+            PluginCtx::new(core.build_view(Some(matched), cold.as_deref()), plugin);
+        Some(f(&matched.payload.plugins, &mut plugin_ctx))
     }
 
     #[inline]
@@ -323,21 +339,21 @@ impl ProxyCtx {
 
     #[inline]
     pub(crate) fn set_client_ip_raw(&mut self, raw: String) {
-        self.core.set_client_ip_raw(raw);
+        self.cold.get_or_insert_with(Default::default).client_ip_raw = Some(raw);
     }
 
     #[inline]
     pub(crate) fn client_ip_display(&self) -> ClientIpDisplay<'_> {
-        self.core.client_ip_display()
+        self.core.client_ip_display(self.cold.as_deref())
     }
 
     pub(crate) fn client_ip_hash_bytes<'a>(&'a self, buf: &'a mut [u8; 16]) -> Option<&'a [u8]> {
-        self.core.client_ip_hash_bytes(buf)
+        self.core.client_ip_hash_bytes(self.cold.as_deref(), buf)
     }
 
     #[inline]
     pub(crate) fn set_original_path(&mut self, original_path: String) {
-        self.core.set_original_path(original_path);
+        self.cold.get_or_insert_with(Default::default).original_path = Some(original_path);
     }
 
     #[inline]
@@ -374,11 +390,18 @@ impl ProxyCtx {
         self.resolved_lb = Some(lb);
     }
 
+    /// 在已锚定的同一代际快照下按强类型 [`crate::engine::ServiceSlot`] 解析当前路由的服务策略。
+    #[inline]
+    pub(crate) fn matched_service_policy(&self) -> Option<&ServiceRuntimePolicy> {
+        let slot = self.matched_entry.as_ref()?.payload.service_slot?;
+        self.generation.as_deref()?.service_policy_by_slot(slot)
+    }
+
     /// 获取当前请求生效的负载均衡器只读引用。
     ///
     /// # 设计原理（Why）
     /// 常规热路径下，请求已在路由阶段锚定 `generation` 与 `matched_entry.payload.service_slot`，
-    /// 直接通过槽位索引借用 `&ServiceLoadBalancer` 可彻底消除每请求 `Arc::clone/drop`
+    /// 直接通过同代际访问器借用 `&ServiceLoadBalancer` 可彻底消除每请求 `Arc::clone/drop`
     /// 引发的多核原子引用计数缓存行乒乓；仅在懒加载回退、watch 已关闭或无槽位（如 MCP）
     /// 时才回落读取 `resolved_lb`。
     #[inline]
@@ -386,15 +409,13 @@ impl ProxyCtx {
         if let Some(lb) = self.resolved_lb.as_deref() {
             return Some(lb);
         }
-        let slot = self.matched_entry.as_ref()?.payload.service_slot?;
-        let cell = &self
-            .generation
-            .as_deref()?
-            .service_policy_by_slot(slot)?
-            .lb
-            .lb;
-        let lb = cell.get()?;
+        let lb = self.matched_service_policy()?.lb.lb.get()?;
         Some(lb.as_ref())
+    }
+
+    #[inline]
+    pub fn upstream_retry_count(&self) -> u8 {
+        self.cold.as_deref().map_or(0, |c| c.retry.retry_count())
     }
 
     #[inline]
@@ -437,12 +458,9 @@ impl ProxyCtx {
             if let Some(ref policy) = entry.payload.retry_policy {
                 return policy;
             }
-            if let Some(slot) = entry.payload.service_slot
-                && let Some(policy) = self
-                    .generation
-                    .as_deref()
-                    .and_then(|g| g.service_policy_by_slot(slot))
-                    .and_then(|svc| svc.retry_policy.as_ref())
+            if let Some(policy) = self
+                .matched_service_policy()
+                .and_then(|svc| svc.retry_policy.as_ref())
             {
                 return policy;
             }
@@ -570,7 +588,7 @@ mod tests {
     fn route_id_derives_from_core_matched_entry() {
         let ctx = ProxyCtx::default();
         assert_eq!(ctx.route_id(), "unmatched");
-        let view = ProxyCtx::build_view(&ctx.core, ctx.matched_entry.as_ref());
+        let view = ProxyCtx::build_view(&ctx.core, ctx.matched_entry.as_ref(), ctx.cold.as_deref());
         assert_eq!(view.route_id, "unmatched");
     }
 

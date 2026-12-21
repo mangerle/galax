@@ -7,12 +7,12 @@ use pingora::upstreams::peer::HttpPeer;
 
 use galax_lb::{CompiledBackendSet, LbNode, LbPolicy, ServiceLoadBalancer};
 use galax_model::{UpstreamProtocol, UpstreamTarget};
-use galax_plugin::{PeerCandidateSelection, PeerCandidates, PluginCtx, PluginPhase};
+use galax_plugin::{PeerCandidateSelection, PeerCandidates, PluginPhase};
 
 use super::ProxyCtx;
 
-use super::proxy_err;
-use crate::engine::{GatewayGeneration, ProxyEngine};
+use super::ProxyErrorCode;
+use crate::engine::{GatewayGeneration, ProxyEngine, RouteTimeoutSlot, ServiceSlot};
 
 /// 上游 [`HttpPeer`] 统一装配规格（供 HTTP/WebSocket 与 MCP 数据面共享）。
 ///
@@ -26,9 +26,9 @@ pub(crate) struct PeerBuildSpec<'a> {
     pub(crate) is_ws: bool,
     pub(crate) protocol: UpstreamProtocol,
     /// 可选路由级自定义超时槽位（仅普通 HTTP 路由携带）。
-    pub(crate) timeout_slot: Option<u32>,
+    pub(crate) timeout_slot: Option<RouteTimeoutSlot>,
     /// 可选服务策略槽位（热路径 O(1) 切片索引）。
-    pub(crate) service_slot: Option<u32>,
+    pub(crate) service_slot: Option<ServiceSlot>,
     /// 无槽位时的服务名回退键（如 MCP 动态目标服务名）。
     pub(crate) service_name: Option<&'a str>,
 }
@@ -44,7 +44,7 @@ enum ActivePickResult {
 /// 将已选节点解析为可直接用于 Pingora 的 SocketAddr。
 fn peer_socket_addr(node: &LbNode, is_tls: bool) -> pingora::Result<SocketAddr> {
     node.try_socket_addr(is_tls)
-        .map_err(|_| pingora::Error::new_str(proxy_err::DNS_RESOLVE_FAILED))
+        .map_err(|_| ProxyErrorCode::DnsResolveFailed.into_pingora_error())
 }
 
 /// TLS 上游优先使用节点 SNI，未配置时回落服务名。
@@ -152,7 +152,7 @@ impl ProxyEngine {
                     UpstreamTarget::LoadBalance { service_name, .. } => Some(service_name.as_str()),
                     _ => None,
                 })
-                .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
+                .ok_or_else(|| ProxyErrorCode::RouteMissing.into_pingora_error())?;
             let socket_addr = peer_socket_addr(&node, is_tls)?;
             debug!(
                 "成功挑选微服务 [{}] 后端实例: {}",
@@ -208,7 +208,7 @@ impl ProxyEngine {
                 UpstreamTarget::LoadBalance { service_name, .. } => Some(service_name.clone()),
                 _ => None,
             })
-            .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
+            .ok_or_else(|| ProxyErrorCode::RouteMissing.into_pingora_error())?;
         self.pick_lb_node_slow(
             session,
             ctx,
@@ -249,10 +249,7 @@ impl ProxyEngine {
             _ => return Ok(None),
         };
         let policy = ctx
-            .matched_entry
-            .as_ref()
-            .and_then(|entry| entry.payload.service_slot)
-            .and_then(|slot| ctx.generation()?.service_policy_by_slot(slot))
+            .matched_service_policy()
             .map(|entry| entry.lb.policy)
             .unwrap_or_else(|| lb.policy());
 
@@ -278,14 +275,14 @@ impl ProxyEngine {
             let compiled = {
                 let lb = ctx
                     .resolved_lb()
-                    .ok_or_else(|| pingora::Error::new_str(proxy_err::LOAD_BALANCER_ERROR))?;
+                    .ok_or_else(|| ProxyErrorCode::LoadBalancerError.into_pingora_error())?;
                 lb.healthy_nodes_for_policy(policy)
             };
             self.select_filtered_peer_from_compiled(session, ctx, &compiled)
         } else {
             let lb = ctx
                 .resolved_lb()
-                .ok_or_else(|| pingora::Error::new_str(proxy_err::LOAD_BALANCER_ERROR))?;
+                .ok_or_else(|| ProxyErrorCode::LoadBalancerError.into_pingora_error())?;
             self.select_primary_peer(ctx, lb, policy)
         }
     }
@@ -357,7 +354,7 @@ impl ProxyEngine {
                 .lb_registry()
                 .get_or_create_load_balancer(service_name)
                 .await
-                .map_err(|_| pingora::Error::new_str(proxy_err::LOAD_BALANCER_ERROR))?;
+                .map_err(|_| ProxyErrorCode::LoadBalancerError.into_pingora_error())?;
             // 懒加载成功后将 LB 写回当前代际的绑定单元，使同代际后续请求直接命中零原子写快路径
             {
                 let fallback_guard;
@@ -393,7 +390,7 @@ impl ProxyEngine {
         let mut ip_buf = [0u8; 16];
         let hash_key = ctx.client_ip_hash_bytes(&mut ip_buf);
         lb.select_primary_with_policy(policy, hash_key)
-            .ok_or_else(|| pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE))
+            .ok_or_else(|| ProxyErrorCode::NoAvailableInstance.into_pingora_error())
     }
 
     /// 在插件候选过滤或失败节点排除存在时，基于已编译后端快照执行候选过滤与选点。
@@ -405,7 +402,7 @@ impl ProxyEngine {
     ) -> pingora::Result<(Arc<LbNode>, bool)> {
         let candidates = self.build_peer_candidates(session, ctx, compiled)?;
         if candidates.is_empty() {
-            return Err(pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE));
+            return Err(ProxyErrorCode::NoAvailableInstance.into_pingora_error());
         }
 
         let mut ip_buf = [0u8; 16];
@@ -416,7 +413,7 @@ impl ProxyEngine {
                 compiled.choose_by_indices(&indices, hash_key)
             }
         }
-        .ok_or_else(|| pingora::Error::new_str(proxy_err::NO_AVAILABLE_INSTANCE))?;
+        .ok_or_else(|| ProxyErrorCode::NoAvailableInstance.into_pingora_error())?;
         Ok((picked, compiled.track_conns))
     }
 
@@ -439,23 +436,11 @@ impl ProxyEngine {
                 .map(|(index, node)| (index, node.instance.as_ref())),
         );
 
-        let ProxyCtx {
-            core,
-            plugin: plugin_state,
-            matched_entry,
-            ..
-        } = ctx;
-        if let Some(matched) = matched_entry.as_ref() {
-            let mut plugin_ctx =
-                PluginCtx::new(ProxyCtx::build_view(core, Some(matched)), plugin_state);
-            for (slot, plugin) in matched
-                .payload
-                .plugins
-                .phase_plugins(PluginPhase::UpstreamPeerFilter)
-            {
+        if let Some(res) = ctx.with_plugin_ctx(|plugins, plugin_ctx| {
+            for (slot, plugin) in plugins.phase_plugins(PluginPhase::UpstreamPeerFilter) {
                 plugin_ctx.set_active_slot(slot);
                 if let Err(plugin_error) =
-                    plugin.upstream_peer_filter(session, &mut candidates, &mut plugin_ctx)
+                    plugin.upstream_peer_filter(session, &mut candidates, plugin_ctx)
                 {
                     if plugin
                         .error_policy(PluginPhase::UpstreamPeerFilter)
@@ -466,9 +451,9 @@ impl ProxyEngine {
                             plugin.name(),
                             plugin_error
                         );
-                        return Err(pingora::Error::new_str(
-                            proxy_err::PLUGIN_UPSTREAM_PEER_FILTER_ERROR,
-                        ));
+                        return Err(
+                            ProxyErrorCode::PluginUpstreamPeerFilterError.into_pingora_error(),
+                        );
                     }
                     log::warn!(
                         "插件 [{}] 执行 upstream_peer_filter 失败，按 Fail-Open 策略跳过: {:?}",
@@ -477,6 +462,9 @@ impl ProxyEngine {
                     );
                 }
             }
+            Ok(())
+        }) {
+            res?;
         }
         Ok(candidates)
     }

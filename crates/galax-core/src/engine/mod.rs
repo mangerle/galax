@@ -41,6 +41,7 @@ pub(crate) use builder::{
 };
 pub use generation::{
     CompiledDirectTarget, CompiledLbBinding, CompiledRoute, CompiledStaticTarget, RouteExecutor,
+    RouteTimeoutSlot, ServiceSlot,
 };
 pub(crate) use generation::{
     ControlConfigSnapshot, DefaultPeerPolicies, GatewayGeneration, GatewayGenerationRuntime,

@@ -65,6 +65,7 @@ pub(super) fn session_id_from_query(session: &Session) -> Option<String> {
 /// 否则 MCP 控制面流量(404/406/413/405/503/控制面响应)在 REQUESTS 中完全不可见
 /// ——监控盲区(SSE GET 长连接在其自身路径手动计数且跳过本入口,不重复)。
 pub(super) async fn respond_mcp_short_circuit(
+    metrics: &crate::metrics::GatewayMetrics,
     session: &mut Session,
     ctx: &mut ProxyCtx,
     status: u16,
@@ -74,7 +75,7 @@ pub(super) async fn respond_mcp_short_circuit(
     ctx.mark_mcp_control(status, false);
     // 控制面请求在 request_filter 阶段短路,此时 method 未改写,直接取原始值
     let method = session.req_header().method.as_str();
-    record_request_for_ctx(ctx, method, status);
+    record_request_for_ctx(metrics, ctx, method, status);
     respond_decorated_short_circuit(session, ctx, status, body, headers.as_deref()).await?;
     Ok(true)
 }
@@ -83,6 +84,7 @@ pub(super) async fn respond_mcp_short_circuit(
 ///
 /// 上限常量由 galax-mcp 导出,文案不得另写死一份(改上限会漏改)。
 pub(super) async fn respond_session_limit(
+    metrics: &crate::metrics::GatewayMetrics,
     session: &mut Session,
     ctx: &mut ProxyCtx,
 ) -> Result<bool> {
@@ -95,7 +97,7 @@ pub(super) async fn respond_session_limit(
         galax_mcp::MAX_SSE_SESSIONS
     );
     let err = crate::GatewayErrorResponse::new_json(None, "Service Unavailable", &msg);
-    respond_mcp_short_circuit(session, ctx, 503, err, None).await
+    respond_mcp_short_circuit(metrics, session, ctx, 503, err, None).await
 }
 
 pub struct McpControlPlane;
@@ -127,7 +129,15 @@ impl McpControlPlane {
             galax_mcp::EndpointMatch::NoMatch => {
                 let err =
                     crate::GatewayErrorResponse::new_json(None, "Not Found", "MCP 端点不匹配");
-                return respond_mcp_short_circuit(session, ctx, 404, err, None).await;
+                return respond_mcp_short_circuit(
+                    &gateway.resources.metrics,
+                    session,
+                    ctx,
+                    404,
+                    err,
+                    None,
+                )
+                .await;
             }
         };
 
@@ -143,7 +153,15 @@ impl McpControlPlane {
                 "Not Found",
                 &format!("MCP 服务不存在或已禁用: {name}"),
             );
-            return respond_mcp_short_circuit(session, ctx, 404, err, None).await;
+            return respond_mcp_short_circuit(
+                &gateway.resources.metrics,
+                session,
+                ctx,
+                404,
+                err,
+                None,
+            )
+            .await;
         }
 
         let method = session.req_header().method.clone();
@@ -172,8 +190,15 @@ impl McpControlPlane {
                 let headers = OPTIONS_HEADERS
                     .get_or_init(|| vec![(ALLOW, HeaderValue::from_static("POST, OPTIONS"))].into())
                     .clone();
-                respond_mcp_short_circuit(session, ctx, 200, bytes::Bytes::new(), Some(headers))
-                    .await
+                respond_mcp_short_circuit(
+                    &gateway.resources.metrics,
+                    session,
+                    ctx,
+                    200,
+                    bytes::Bytes::new(),
+                    Some(headers),
+                )
+                .await
             }
             (http::Method::GET, galax_mcp::EndpointMatch::StreamableHttp { .. }) => {
                 // 按设计文档 §3.13: Streamable HTTP GET 端点返回 405 Method Not Allowed
@@ -188,7 +213,15 @@ impl McpControlPlane {
                     .clone();
                 // 与其他短路分支一致:标记 short_circuited,使 handle_logging 不再按
                 // 上游状态记录该请求(否则指标中该 405 请求状态记为 0)。
-                respond_mcp_short_circuit(session, ctx, 405, err, Some(headers)).await
+                respond_mcp_short_circuit(
+                    &gateway.resources.metrics,
+                    session,
+                    ctx,
+                    405,
+                    err,
+                    Some(headers),
+                )
+                .await
             }
             _ => {
                 let err = crate::GatewayErrorResponse::new_json(
@@ -196,7 +229,8 @@ impl McpControlPlane {
                     "Method Not Allowed",
                     "该 MCP 端点不支持此 HTTP 方法",
                 );
-                respond_mcp_short_circuit(session, ctx, 405, err, None).await
+                respond_mcp_short_circuit(&gateway.resources.metrics, session, ctx, 405, err, None)
+                    .await
             }
         }
     }

@@ -1,7 +1,8 @@
 use std::sync::Arc;
 
-use http::header::{HOST, HeaderName};
+use http::header::HOST;
 
+use crate::registry::HeaderLookup;
 use crate::route::{MethodMask, Route, normalize_host};
 
 use super::bucket::{HostBucket, LeafBucket, request_lookup_shards};
@@ -25,14 +26,14 @@ struct MatchRequest<'a> {
 }
 
 /// 在单个 `HostBucket<T>` 中匹配最优路由（小规模走免分片紧凑快路径，大规模走前缀分片 + `min_order` 剪枝）。
-fn match_in_bucket<'a, T, F>(
+fn match_in_bucket<'a, T, H>(
     bucket: &'a HostBucket<T>,
     req: MatchRequest<'_>,
-    get_headers: &mut F,
-    query: &mut ParsedQuery<'_>,
+    headers: &H,
+    query: &ParsedQuery<'_>,
 ) -> Option<BucketMatch<'a, T>>
 where
-    F: FnMut(&HeaderName, &mut dyn FnMut(&str) -> bool),
+    H: HeaderLookup + ?Sized,
 {
     let mut best: Option<BucketMatch<'a, T>> = None;
     let mut best_order = req.best_order;
@@ -45,7 +46,7 @@ where
                     continue;
                 }
                 if let Some(hit) =
-                    match_in_leaf(leaf, MatchRequest { best_order, ..req }, get_headers, query)
+                    match_in_leaf(leaf, MatchRequest { best_order, ..req }, headers, query)
                 {
                     best_order = hit.0.route.order;
                     best = Some(hit);
@@ -64,7 +65,7 @@ where
                     continue;
                 }
                 if let Some(hit) =
-                    match_in_leaf(leaf, MatchRequest { best_order, ..req }, get_headers, query)
+                    match_in_leaf(leaf, MatchRequest { best_order, ..req }, headers, query)
                 {
                     best_order = hit.0.route.order;
                     best = Some(hit);
@@ -77,41 +78,41 @@ where
 }
 
 /// 在单个分片叶子桶 [`LeafBucket<T>`] 内依次执行树内检索与回退链评估。
-fn match_in_leaf<'a, T, F>(
+fn match_in_leaf<'a, T, H>(
     leaf: &'a LeafBucket<T>,
     mut req: MatchRequest<'_>,
-    get_headers: &mut F,
-    query: &mut ParsedQuery<'_>,
+    headers: &H,
+    query: &ParsedQuery<'_>,
 ) -> Option<BucketMatch<'a, T>>
 where
-    F: FnMut(&HeaderName, &mut dyn FnMut(&str) -> bool),
+    H: HeaderLookup + ?Sized,
 {
-    let tree_hit = match_in_tree(leaf, req, get_headers, query);
+    let tree_hit = match_in_tree(leaf, req, headers, query);
     if leaf.fallbacks.is_empty() {
         return tree_hit;
     }
     if let Some(hit) = &tree_hit {
         req.best_order = hit.0.route.order;
     }
-    match_in_fallbacks(leaf, req, get_headers, query).or(tree_hit)
+    match_in_fallbacks(leaf, req, headers, query).or(tree_hit)
 }
 
 /// 在 `matchit` 树中检索首个通过断言且 order 最优的候选路由。
-fn match_in_tree<'a, T, F>(
+fn match_in_tree<'a, T, H>(
     leaf: &'a LeafBucket<T>,
     req: MatchRequest<'_>,
-    get_headers: &mut F,
-    query: &mut ParsedQuery<'_>,
+    headers: &H,
+    query: &ParsedQuery<'_>,
 ) -> Option<BucketMatch<'a, T>>
 where
-    F: FnMut(&HeaderName, &mut dyn FnMut(&str) -> bool),
+    H: HeaderLookup + ?Sized,
 {
     let matched = leaf.router.at(req.path).ok()?;
     for entry in matched.value.routes.iter() {
         if entry.route.order >= req.best_order {
             break;
         }
-        if route_matches(&entry.route, &req, get_headers, query) {
+        if route_matches(&entry.route, &req, headers, query) {
             let params = collect_params(matched.params.iter(), req.need_params);
             return Some((entry, params));
         }
@@ -120,14 +121,14 @@ where
 }
 
 /// 评估树外冲突路由回退链，仅在首段前缀匹配且 `min_order` 更优时进入路径约束匹配。
-fn match_in_fallbacks<'a, T, F>(
+fn match_in_fallbacks<'a, T, H>(
     leaf: &'a LeafBucket<T>,
     req: MatchRequest<'_>,
-    get_headers: &mut F,
-    query: &mut ParsedQuery<'_>,
+    headers: &H,
+    query: &ParsedQuery<'_>,
 ) -> Option<BucketMatch<'a, T>>
 where
-    F: FnMut(&HeaderName, &mut dyn FnMut(&str) -> bool),
+    H: HeaderLookup + ?Sized,
 {
     let mut local_best: Option<BucketMatch<'a, T>> = None;
     let mut local_best_order = req.best_order;
@@ -160,7 +161,7 @@ where
             if route_entry.route.order >= local_best_order {
                 break;
             }
-            if route_matches(&route_entry.route, &req, get_headers, query) {
+            if route_matches(&route_entry.route, &req, headers, query) {
                 local_best_order = route_entry.route.order;
                 local_best = Some((route_entry, params));
                 break;
@@ -171,20 +172,20 @@ where
     local_best
 }
 
-/// 评估单条路由的断言谓词，复用同一份解析后的 Query 上下文。
-fn route_matches<F>(
+/// 评估单条路由的断言谓词，复用同一份只读头视图与惰性 Query 解析器。
+fn route_matches<H>(
     route: &Route,
     req: &MatchRequest<'_>,
-    get_headers: &mut F,
-    query: &mut ParsedQuery<'_>,
+    headers: &H,
+    query: &ParsedQuery<'_>,
 ) -> bool
 where
-    F: FnMut(&HeaderName, &mut dyn FnMut(&str) -> bool),
+    H: HeaderLookup + ?Sized,
 {
     if !route.matches_predicates_borrowed_ext(
         req.method_bit,
         req.method,
-        &mut *get_headers,
+        headers,
         |q_name, check| query.matches(q_name, check),
         req.skip_host_check,
     ) {
@@ -197,8 +198,8 @@ where
             method: req.method,
             path: req.path,
             route,
-            get_headers: std::cell::RefCell::new(get_headers),
-            query: std::cell::RefCell::new(query),
+            headers,
+            query,
         };
         if !expr.matches(&expr_ctx) {
             return false;
@@ -208,44 +209,21 @@ where
     true
 }
 
-/// 路由匹配阶段的轻量 [`galax_model::ExprContext`] 视图。
+/// 路由匹配阶段的只读 [`galax_model::ExprContext`] 视图。
 ///
-/// 复用编译期预解析的 `HeaderName` 表，并通过 `with_host` / `with_header` 在请求头回调内
-/// 就地执行字面量比较，常见路由表达式全程零堆分配、零 `HeaderName::from_bytes`。
-struct RouterExprCtx<'a, 'q, F> {
+/// 复用编译期预解析的 `HeaderName` 表与只读 [`HeaderLookup`]，所有单值查询与双动态头比较
+/// 均直接零拷贝借用，彻底摆脱 `RefCell` 与回调重入约束。
+struct RouterExprCtx<'a, 'q, H: ?Sized> {
     method: &'a str,
     path: &'a str,
     route: &'a Route,
-    get_headers: std::cell::RefCell<&'a mut F>,
-    query: std::cell::RefCell<&'a mut ParsedQuery<'q>>,
+    headers: &'a H,
+    query: &'a ParsedQuery<'q>,
 }
 
-impl<F> RouterExprCtx<'_, '_, F>
+impl<H> galax_model::ExprContext for RouterExprCtx<'_, '_, H>
 where
-    F: FnMut(&HeaderName, &mut dyn FnMut(&str) -> bool),
-{
-    fn visit_header_by_name<R>(&self, name: &HeaderName, f: impl FnOnce(&str) -> R) -> R {
-        let mut cb_slot = Some(f);
-        let mut out = None;
-        (self.get_headers.borrow_mut())(name, &mut |raw| {
-            if let Some(cb) = cb_slot.take() {
-                out = Some(cb(raw));
-            }
-            false
-        });
-        if let Some(res) = out {
-            res
-        } else if let Some(cb) = cb_slot.take() {
-            cb("")
-        } else {
-            unreachable!("回调未被消费时 cb_slot 必为 Some")
-        }
-    }
-}
-
-impl<F> galax_model::ExprContext for RouterExprCtx<'_, '_, F>
-where
-    F: FnMut(&HeaderName, &mut dyn FnMut(&str) -> bool),
+    H: HeaderLookup + ?Sized,
 {
     fn method(&self) -> &str {
         self.method
@@ -256,44 +234,22 @@ where
     }
 
     fn host(&self) -> std::borrow::Cow<'_, str> {
-        let mut found = None;
-        (self.get_headers.borrow_mut())(&http::header::HOST, &mut |raw| {
-            found = Some(raw.to_string());
-            false
-        });
-        found
-            .map(std::borrow::Cow::Owned)
+        self.headers
+            .first_header(&HOST)
+            .map(std::borrow::Cow::Borrowed)
             .unwrap_or(std::borrow::Cow::Borrowed(""))
     }
 
     fn header(&self, lower_name: &str) -> std::borrow::Cow<'_, str> {
-        let Some(name) = self.route.expr_header_name(lower_name) else {
-            return std::borrow::Cow::Borrowed("");
-        };
-        let mut found = None;
-        (self.get_headers.borrow_mut())(name, &mut |raw| {
-            found = Some(raw.to_string());
-            false
-        });
-        found
-            .map(std::borrow::Cow::Owned)
+        self.route
+            .expr_header_name(lower_name)
+            .and_then(|name| self.headers.first_header(name))
+            .map(std::borrow::Cow::Borrowed)
             .unwrap_or(std::borrow::Cow::Borrowed(""))
-    }
-
-    fn with_host<R>(&self, f: impl FnOnce(&str) -> R) -> R {
-        self.visit_header_by_name(&http::header::HOST, f)
-    }
-
-    fn with_header<R>(&self, lower_name: &str, f: impl FnOnce(&str) -> R) -> R {
-        match self.route.expr_header_name(lower_name) {
-            Some(name) => self.visit_header_by_name(name, f),
-            None => f(""),
-        }
     }
 
     fn query(&self, name: &str) -> std::borrow::Cow<'_, str> {
         self.query
-            .borrow_mut()
             .first_value(name)
             .unwrap_or(std::borrow::Cow::Borrowed(""))
     }
@@ -426,16 +382,13 @@ impl RequestHosts {
         }
     }
 
-    fn collect<F>(get_headers: &mut F) -> Self
-    where
-        F: FnMut(&HeaderName, &mut dyn FnMut(&str) -> bool),
-    {
+    fn collect<H: HeaderLookup + ?Sized>(headers: &H) -> Self {
         let mut hosts = Self {
             stack_buf: [0u8; 255],
             stack_len: None,
             overflow: Vec::new(),
         };
-        get_headers(&HOST, &mut |raw_host| {
+        headers.for_each_header(&HOST, &mut |raw_host| {
             hosts.push(raw_host);
             true
         });
@@ -463,30 +416,30 @@ struct RequestMeta<'a> {
     need_params: bool,
 }
 
-/// 跨 Host 桶匹配的可变上下文，聚合已解析 Query、Header 读取闭包与当前全局最优结果。
-struct RequestMatcher<'r, 'p, 'q, T, F> {
+/// 跨 Host 桶匹配上下文，聚合惰性 Query 解析器、只读头查询视图与当前全局最优结果。
+struct RequestMatcher<'r, 'p, 'q, 'h, T, H: ?Sized> {
     registry: &'r RouteRegistry<T>,
     request: RequestMeta<'p>,
-    get_headers: F,
+    headers: &'h H,
     query: ParsedQuery<'q>,
     best: Option<BucketMatch<'r, T>>,
     best_order: i32,
 }
 
-impl<'r, 'p, 'q, T, F> RequestMatcher<'r, 'p, 'q, T, F>
+impl<'r, 'p, 'q, 'h, T, H> RequestMatcher<'r, 'p, 'q, 'h, T, H>
 where
-    F: FnMut(&HeaderName, &mut dyn FnMut(&str) -> bool),
+    H: HeaderLookup + ?Sized,
 {
     fn new(
         registry: &'r RouteRegistry<T>,
         request: RequestMeta<'p>,
         query_str: Option<&'q str>,
-        get_headers: F,
+        headers: &'h H,
     ) -> Self {
         Self {
             registry,
             request,
-            get_headers,
+            headers,
             query: ParsedQuery::new(query_str),
             best: None,
             best_order: i32::MAX,
@@ -502,7 +455,7 @@ where
             skip_host_check,
             best_order: self.best_order,
         };
-        if let Some(hit) = match_in_bucket(bucket, req, &mut self.get_headers, &mut self.query) {
+        if let Some(hit) = match_in_bucket(bucket, req, self.headers, &self.query) {
             self.best_order = hit.0.route.order;
             self.best = Some(hit);
         }
@@ -525,7 +478,7 @@ where
     }
 
     fn search_hosts(&mut self) {
-        let hosts = RequestHosts::collect(&mut self.get_headers);
+        let hosts = RequestHosts::collect(self.headers);
         hosts.for_each(|host_key| self.match_host_key(host_key));
     }
 
@@ -542,16 +495,16 @@ where
 ///
 /// 常规单 Host 请求使用栈上 255 字节缓冲区完成小写化与规范化，实现全路径零堆分配；
 /// 仅在超长 Host 或多 `Host` 头时按需退化为临时堆向量。
-pub(super) fn match_across_buckets<'a, T, F>(
+pub(super) fn match_across_buckets<'a, T, H>(
     registry: &'a RouteRegistry<T>,
     path: &str,
     method: &str,
     query_str: Option<&str>,
-    get_headers: F,
+    headers: &H,
     need_params: bool,
 ) -> Option<BucketMatch<'a, T>>
 where
-    F: FnMut(&HeaderName, &mut dyn FnMut(&str) -> bool),
+    H: HeaderLookup + ?Sized,
 {
     let method_bit = MethodMask::method_bit(method);
     let mut matcher = RequestMatcher::new(
@@ -563,7 +516,7 @@ where
             need_params,
         },
         query_str,
-        get_headers,
+        headers,
     );
 
     if !registry.exact_buckets.is_empty() || !registry.wildcard_buckets.is_empty() {

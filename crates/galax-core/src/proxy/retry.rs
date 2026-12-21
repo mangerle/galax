@@ -44,56 +44,84 @@ pub(crate) enum RetryTrigger {
     ReusedConnection,
 }
 
+/// 上游响应阶段批准的状态码重试触发源（HTTP 状态码或 gRPC 状态码）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StatusRetryTrigger {
+    /// 命中白名单的 HTTP 状态码（如 502/503/504）。
+    Http(u16),
+    /// 命中白名单的 gRPC 状态码（如 `14` UNAVAILABLE）。
+    Grpc(u8),
+}
+
 /// 跨 `upstream_response_filter` -> `error_while_proxy` -> `upstream_peer` 回调流转的显式重试阶段。
 ///
 /// # 设计原理（Why）
 /// 将原先平铺在 `ColdCtx` 中的退避时长、HTTP 状态码与 gRPC 状态码三个松散 `Option` 字段收敛为
-/// 互斥状态机枚举，在编译期排除非法状态组合，并消除 `ProxyCtx` 上成批零散的跨钩子信箱方法。
+/// 互斥状态机枚举，并让 `upstream_response_filter` 在首次判定通过时直接把算好的 `backoff` 与
+/// `max_retries` 封入 `ApprovedStatusRetry`，供 `error_while_proxy` 直接消费，彻底消除两次
+/// `decide_retry` 在时间预算边界上引发的 500 竞态。
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum RetryPhase {
     /// 空闲态：当前无待消费的重试触发信号或退避等待。
     #[default]
     Idle,
-    /// `upstream_response_filter` 检测到可重试 HTTP 状态码，等待 `error_while_proxy` 消费。
-    AwaitingHttpStatusRetry(u16),
-    /// `upstream_response_filter` 检测到可重试 gRPC 状态码，等待 `error_while_proxy` 消费。
-    AwaitingGrpcStatusRetry(u8),
+    /// `upstream_response_filter` 已完成唯一一次状态码重试决策，等待 `error_while_proxy` 直接消费。
+    ApprovedStatusRetry {
+        trigger: StatusRetryTrigger,
+        backoff: Duration,
+        max_retries: u8,
+    },
     /// 已获批执行下一次重试，等待 `upstream_peer` 消费并执行退避睡眠。
     AwaitingBackoff(Duration),
 }
 
-/// 单次请求的冷路径重试状态载体（按需随 `ColdCtx` 堆分配）。
+/// 单次请求的冷路径重试状态载体（按需随 `ColdCtx` 堆分配，单源管理重试计数、失败实例与跨钩子阶段）。
 #[derive(Debug, Default)]
 pub struct RetryState {
+    retry_count: u8,
     failed_instances: Vec<String>,
     phase: RetryPhase,
 }
 
 impl RetryState {
+    /// 返回当前请求已执行的上游重试次数。
+    #[inline]
+    pub(crate) fn retry_count(&self) -> u8 {
+        self.retry_count
+    }
+
     /// 返回本请求已排除的失败实例 ID 切片。
     #[inline]
     pub(crate) fn failed_instances(&self) -> &[String] {
         self.failed_instances.as_slice()
     }
 
-    /// 标记本次上游响应命中可重试 HTTP 状态码。
+    /// 在 `upstream_response_filter` 批准一次状态码重试并锁定退避时长与上限。
     #[inline]
-    pub(crate) fn mark_http_status_retry(&mut self, status: u16) {
-        self.phase = RetryPhase::AwaitingHttpStatusRetry(status);
+    pub(crate) fn approve_status_retry(
+        &mut self,
+        trigger: StatusRetryTrigger,
+        backoff: Duration,
+        max_retries: u8,
+    ) {
+        self.phase = RetryPhase::ApprovedStatusRetry {
+            trigger,
+            backoff,
+            max_retries,
+        };
     }
 
-    /// 标记本次上游响应命中可重试 gRPC 状态码。
+    /// 取出 `upstream_response_filter` 已批准的状态码重试决策，并将阶段复位为 `Idle`。
     #[inline]
-    pub(crate) fn mark_grpc_status_retry(&mut self, code: u8) {
-        self.phase = RetryPhase::AwaitingGrpcStatusRetry(code);
-    }
-
-    /// 取出 `upstream_response_filter` 写入的状态码重试触发原因，并将阶段复位为 `Idle`。
-    #[inline]
-    pub(crate) fn take_status_trigger(&mut self) -> Option<RetryTrigger> {
+    pub(crate) fn take_approved_status_retry(
+        &mut self,
+    ) -> Option<(StatusRetryTrigger, Duration, u8)> {
         match std::mem::take(&mut self.phase) {
-            RetryPhase::AwaitingHttpStatusRetry(code) => Some(RetryTrigger::Status(code)),
-            RetryPhase::AwaitingGrpcStatusRetry(code) => Some(RetryTrigger::GrpcStatus(code)),
+            RetryPhase::ApprovedStatusRetry {
+                trigger,
+                backoff,
+                max_retries,
+            } => Some((trigger, backoff, max_retries)),
             other => {
                 self.phase = other;
                 None
@@ -101,8 +129,13 @@ impl RetryState {
         }
     }
 
-    /// 提交一次获批的重试：记录失败实例（若有）并写入下次选点前的退避时长。
-    pub(crate) fn record_attempt(&mut self, failed_instance: Option<String>, backoff: Duration) {
+    /// 提交一次获批的重试：递增重试次数、记录失败实例（若有）并写入下次选点前的退避时长。
+    pub(crate) fn record_attempt(
+        &mut self,
+        failed_instance: Option<String>,
+        backoff: Duration,
+    ) -> u8 {
+        self.retry_count = self.retry_count.saturating_add(1);
         if let Some(id) = failed_instance {
             self.failed_instances.push(id);
         }
@@ -111,6 +144,7 @@ impl RetryState {
         } else {
             RetryPhase::AwaitingBackoff(backoff)
         };
+        self.retry_count
     }
 
     /// 取出下次选点前需等待的退避时长，并将阶段复位为 `Idle`。

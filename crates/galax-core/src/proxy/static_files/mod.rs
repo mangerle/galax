@@ -21,8 +21,8 @@ use http::header::HeaderValue;
 use log::warn;
 use pingora::proxy::Session;
 
+use super::ProxyErrorCode;
 use super::path::rewrite_static_resolve_path;
-use super::proxy_err;
 use super::static_http::{self, FileValidators, NegotiationHints, RangeDecision};
 use crate::ProxyCtx;
 use crate::static_site::StaticSiteRuntime;
@@ -112,11 +112,11 @@ fn resolve_matched_site(ctx: &ProxyCtx) -> pingora::Result<Arc<StaticSiteRuntime
         .as_ref()
         .and_then(|entry| entry.payload.static_target.as_ref())
         .map(|target| target.site_id.as_ref())
-        .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))?;
+        .ok_or_else(|| ProxyErrorCode::RouteMissing.into_pingora_error())?;
     ctx.generation()
         .and_then(|generation| generation.static_sites().get(site_id))
         .cloned()
-        .ok_or_else(|| pingora::Error::new_str(proxy_err::ROUTE_MISSING))
+        .ok_or_else(|| ProxyErrorCode::RouteMissing.into_pingora_error())
 }
 
 /// 当请求路径在解析阶段即被拒绝时，按需在阻塞池打开自定义 404 页面或写出标准 JSON 404。
