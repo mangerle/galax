@@ -257,6 +257,14 @@ pub(super) fn rand_usize(limit: usize) -> usize {
     rng::fast_random(limit as u64) as usize
 }
 
+/// SplitMix64 终混函数：弥补 FNV-1a 对连续整数尾字节输入雪崩性较弱的问题，消除一致性哈希虚拟节点聚集。
+#[inline]
+fn splitmix64_finalize(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
 fn build_consistent_hash_ring(nodes: &[Arc<LbNode>]) -> Vec<(u64, usize)> {
     let active_count = nodes.iter().filter(|n| n.instance.weight > 0).count();
     if active_count == 0 {
@@ -280,7 +288,7 @@ fn build_consistent_hash_ring(nodes: &[Arc<LbNode>]) -> Vec<(u64, usize)> {
         let id = node.instance.instance_id.as_bytes();
         for v in 0..vnodes {
             let v_bytes = v.to_le_bytes();
-            let hash = fnv1a_hash_parts(&[id, &v_bytes]);
+            let hash = splitmix64_finalize(fnv1a_hash_parts(&[id, &v_bytes]));
             ring.push((hash, idx));
         }
     }

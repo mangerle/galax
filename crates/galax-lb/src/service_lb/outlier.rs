@@ -315,22 +315,14 @@ impl PassiveOutlierTracker {
             if !self.has_outliers.load(Ordering::Acquire) {
                 return false;
             }
-            let next_expiry = self.next_expiry_ms.load(Ordering::Acquire);
-            // 仅在存在到期摘除任务时才读取单调时钟，保持无异常/无到期快速路径的零时钟查询。
-            let now_ms = (next_expiry != 0).then(monotonic_now_ms);
-            let expiry_due = now_ms.is_some_and(|now| now >= next_expiry);
-            if !expiry_due && !self.states.contains_key(instance_id) {
-                return false;
-            }
-            let mut need_rebuild = false;
-            if expiry_due && let Some(now_ms) = now_ms {
-                need_rebuild |= self.expire_due(now_ms);
-            }
+            // 到期摘除恢复已由后台周期刷新驱动（`has_pending_passive_refresh`），
+            // 此处不再在健康实例成功热路径上调用 `Instant::now()` 或执行 `contains_key + get` 双次查表。
             let Some(slot) = self.states.get(instance_id) else {
-                return need_rebuild;
+                return false;
             };
             let outcome = slot.record_success();
             drop(slot);
+            let mut need_rebuild = false;
             if outcome.changed {
                 self.refresh_gate();
                 self.remove_zero_state(instance_id);

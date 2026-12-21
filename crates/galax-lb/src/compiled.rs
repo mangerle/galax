@@ -113,12 +113,38 @@ impl CompiledBackendSet {
             }
             CompiledSelector::Random => choose_random_by_filter(&self.nodes, filter),
             CompiledSelector::WeightedRoundRobin { schedule, cursor } => {
-                if !schedule.is_empty() {
-                    let start = cursor.next() % schedule.len();
-                    for &node_idx in schedule[start..].iter().chain(schedule[..start].iter()) {
-                        if filter.contains(node_idx) {
-                            return self.nodes.get(node_idx).cloned();
+                if matches!(filter, IndexFilter::All(_)) && !schedule.is_empty() {
+                    let node_idx = schedule[cursor.next() % schedule.len()];
+                    return self.nodes.get(node_idx).cloned();
+                }
+                // 过滤子集路径直接按剩余候选真实权重轮询，消除最多 4096 槽位线性扫描
+                // 以及“跳过区间被后续首个合法节点吸收”引发的权重失真。
+                let mut total_weight = 0u64;
+                filter.for_each(|idx| {
+                    if let Some(node) = self.nodes.get(idx) {
+                        total_weight = total_weight.saturating_add(u64::from(node.instance.weight));
+                    }
+                });
+                if total_weight > 0 {
+                    let mut target = (cursor.next() as u64) % total_weight;
+                    let mut chosen = None;
+                    filter.for_each(|idx| {
+                        if chosen.is_some() {
+                            return;
                         }
+                        if let Some(node) = self.nodes.get(idx) {
+                            let w = u64::from(node.instance.weight);
+                            if w > 0 {
+                                if target < w {
+                                    chosen = Some(idx);
+                                } else {
+                                    target -= w;
+                                }
+                            }
+                        }
+                    });
+                    if let Some(idx) = chosen {
+                        return self.nodes.get(idx).cloned();
                     }
                 }
                 let pick = cursor.next() % candidate_count;
