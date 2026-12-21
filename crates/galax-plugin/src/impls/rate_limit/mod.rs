@@ -1,12 +1,11 @@
 use std::borrow::Cow;
-use std::hash::{BuildHasher, Hash, RandomState};
+use std::hash::Hash;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use galax_common::bounded_cache::ShardedBoundedCache;
 use http::header::{HeaderName, RETRY_AFTER};
-use mini_moka::sync::Cache;
-use parking_lot::Mutex;
 use pingora::proxy::Session;
 
 use crate::context::PluginCtx;
@@ -28,99 +27,18 @@ use limiter::{Limiter, RateLimitDecision, extract_header_key};
 use sliding_window::SlidingWindowLimiter;
 use token_bucket::TokenBucketLimiter;
 
-/// 单机限流允许的最大并发 key 数（由 `mini_moka` O(1) 均摊 W-TinyLFU 自动驱逐）。
+/// 单机限流允许的最大并发 key 数（由 `ShardedBoundedCache` 底层 W-TinyLFU 自动驱逐）。
 const MAX_ENTRIES: u64 = 100_000;
-/// 空闲 key 的存活时长。超过该时长未活动的 key 由 `mini_moka` 自动过期回收。
+/// 空闲 key 的存活时长。超过该时长未活动的 key 由底层缓存自动过期回收。
 const IDLE_TTL: Duration = Duration::from_secs(300);
-
-/// 有界并发限流器缓存：热路径无锁直查 `mini_moka`，冷启动未命中时按 64 分片锁原子初始化。
-///
-/// # 设计原理（Why）
-/// - `mini_moka::sync::Cache` 提供 O(1) 均摊 W-TinyLFU 容量驱逐与空闲过期，避免全表扫描阻塞 Worker；
-/// - `mini_moka` 不提供原子 `get_with`，通过 64 分片轻量互斥锁仅保护冷启动未命中路径，
-///   既避免同 key 并发首建时相互覆盖丢失计数，又保证热路径命中完全无锁。
-struct BoundedLimiterCache<K> {
-    cache: Cache<K, Arc<Limiter>>,
-    init_locks: Box<[Mutex<()>; 64]>,
-    hasher: RandomState,
-}
-
-impl<K> BoundedLimiterCache<K>
-where
-    K: Eq + Hash + Send + Sync + 'static,
-{
-    fn new(max_capacity: u64) -> Self {
-        Self {
-            cache: Cache::builder()
-                .max_capacity(max_capacity)
-                .time_to_idle(IDLE_TTL)
-                .build(),
-            init_locks: Box::new(std::array::from_fn(|_| Mutex::new(()))),
-            hasher: RandomState::new(),
-        }
-    }
-
-    #[inline]
-    fn get_or_init(&self, key: K, init: impl FnOnce() -> Limiter) -> Arc<Limiter> {
-        if let Some(limiter) = self.cache.get(&key) {
-            return limiter;
-        }
-        let shard = (self.hasher.hash_one(&key) as usize) & 63;
-        let _guard = self.init_locks[shard].lock();
-        if let Some(limiter) = self.cache.get(&key) {
-            return limiter;
-        }
-        let limiter = Arc::new(init());
-        self.cache.insert(key, limiter.clone());
-        limiter
-    }
-}
-
-impl BoundedLimiterCache<String> {
-    /// 以请求头键值查询缓存，仅冷启动未命中时分配拥有型 `String`。
-    ///
-    /// `mini_moka` 0.10 的 `get` 要求 `Arc<K>: Borrow<Q>`，无法直接以 `&str` 查询
-    /// `String` 键；这里复用线程本地临时缓冲把键写入后按 `&String` 查询，命中路径零分配。
-    #[inline]
-    fn get_or_init_header_key(
-        &self,
-        key: Cow<'_, str>,
-        init: impl FnOnce() -> Limiter,
-    ) -> Arc<Limiter> {
-        thread_local! {
-            static HEADER_KEY_BUFFER: std::cell::RefCell<String> =
-                const { std::cell::RefCell::new(String::new()) };
-        }
-        HEADER_KEY_BUFFER.with(|buffer| {
-            let mut lookup = buffer.borrow_mut();
-            lookup.clear();
-            lookup.push_str(key.as_ref());
-            if let Some(limiter) = self.cache.get(&*lookup) {
-                return limiter;
-            }
-            let shard = (self.hasher.hash_one(lookup.as_str()) as usize) & 63;
-            let _guard = self.init_locks[shard].lock();
-            if let Some(limiter) = self.cache.get(&*lookup) {
-                return limiter;
-            }
-            let limiter = Arc::new(init());
-            let owned_key = match key {
-                Cow::Owned(owned) => owned,
-                Cow::Borrowed(_) => lookup.clone(),
-            };
-            self.cache.insert(owned_key, limiter.clone());
-            limiter
-        })
-    }
-}
 
 /// 限流模式与专属状态存储：由枚举在编译期保证不同维度互斥，且零无关容器预分配。
 ///
 /// # 设计原理（Why）
 /// - `Global` 模式直接内联单桶 `Limiter`，不分配任何并发缓存表；
 /// - `KeyedIp` 仅维护栈值 `IpAddr` 缓存表与无 IP 兜底单桶，消除 `ip.to_string()` 堆分配与空字符串表；
-/// - `KeyedHeader` 仅维护 `String` 缓存表；
-/// - 缓存表统一采用 [`BoundedLimiterCache`]（`mini_moka` O(1) 驱逐），杜绝随机 Key 攻击阻塞 Tokio Worker。
+/// - `KeyedHeader` 与 `KeyedExpr` 仅维护 `String` 缓存表；
+/// - 缓存表统一复用 [`ShardedBoundedCache`]（W-TinyLFU 自动驱逐 + 64 分片冷启动锁），杜绝随机 Key 攻击阻塞 Tokio Worker。
 enum RateLimitMode {
     /// `key: None`（总量限流）：所有请求共用一个内联桶，零缓存表开销。
     Global(Limiter),
@@ -128,19 +46,19 @@ enum RateLimitMode {
     KeyedIp {
         trust_x_forwarded_for: bool,
         trusted_proxies: Vec<IpPattern>,
-        entries: BoundedLimiterCache<IpAddr>,
+        entries: ShardedBoundedCache<IpAddr, Limiter>,
         /// 客户端 IP 无法解析时共用的兜底单桶，无需维护第二张字符串映射表。
         unknown_limiter: Limiter,
     },
     /// 按指定请求头维度分桶。
     KeyedHeader {
         name: HeaderName,
-        entries: BoundedLimiterCache<String>,
+        entries: ShardedBoundedCache<String, Limiter>,
     },
     /// 按预编译 CEL 风格值表达式动态提取限流 Key 分桶。
     KeyedExpr {
         expr: galax_model::ValueExpr,
-        entries: BoundedLimiterCache<String>,
+        entries: ShardedBoundedCache<String, Limiter>,
     },
 }
 
@@ -187,11 +105,11 @@ impl RateLimitPlugin {
     }
 
     /// 构建受 `MAX_ENTRIES` 与 `IDLE_TTL` 约束的有界并发限流缓存。
-    fn build_bounded_cache<K>() -> BoundedLimiterCache<K>
+    fn build_bounded_cache<K>() -> ShardedBoundedCache<K, Limiter>
     where
         K: Eq + Hash + Send + Sync + 'static,
     {
-        BoundedLimiterCache::new(MAX_ENTRIES)
+        ShardedBoundedCache::new(MAX_ENTRIES, IDLE_TTL)
     }
 }
 
@@ -231,8 +149,7 @@ impl GatewayPlugin for RateLimitPlugin {
                 }
                 RateLimitMode::KeyedHeader { name, entries } => {
                     let key = extract_header_key(name, session);
-                    let limiter =
-                        entries.get_or_init_header_key(key, || rt.template.new_instance());
+                    let limiter = entries.get_or_init_str(key, || rt.template.new_instance());
                     (name.as_str(), limiter.try_acquire())
                 }
                 RateLimitMode::KeyedExpr { expr, entries } => {
@@ -245,8 +162,8 @@ impl GatewayPlugin for RateLimitPlugin {
                     } else {
                         trimmed
                     };
-                    let limiter = entries
-                        .get_or_init_header_key(Cow::Borrowed(key), || rt.template.new_instance());
+                    let limiter =
+                        entries.get_or_init_str(Cow::Borrowed(key), || rt.template.new_instance());
                     ("expr", limiter.try_acquire())
                 }
             };

@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+galax-common = { path = "../galax-common", features = ["bounded-cache"] }
 galax-model = { path = "../galax-model" }
 galax-plugin-schema = { path = "../galax-plugin-schema" }
 pingora = { workspace = true }

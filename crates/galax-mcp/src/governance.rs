@@ -9,12 +9,10 @@
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
-use std::hash::{BuildHasher, RandomState};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use galax_common::bounded_cache::ShardedBoundedCache;
 use galax_model::{McpToolGovernanceConfig, McpToolRateLimitRule, McpToolRbacRule};
-use mini_moka::sync::Cache;
 use parking_lot::Mutex;
 
 /// 单个 MCP 服务限流桶最大条目数，防高基数伪造调用方 Key 触发 OOM。
@@ -150,92 +148,7 @@ struct TokenBucket {
     last_refill: Instant,
 }
 
-/// 基于 `mini_moka` W-TinyLFU 自动驱逐与 64 分片冷启动锁的有界令牌桶表。
-///
-/// # 设计原理（Why）
-/// - 相比无淘汰上限的 `DashMap`（打满后永久拒绝所有新调用方形成自毁 DoS），`mini_moka` 在达到
-///   `MAX_TOOL_BUCKETS` 时自动 O(1) 驱逐冷桶并支持空闲 TTL 回收；
-/// - 64 分片互斥锁仅保护冷启动未命中创建路径，消除并发首建 TOCTOU 竞态；
-/// - 复用线程本地 `String` 缓冲区构造查询键，热路径命中零堆分配。
-struct BoundedToolBuckets {
-    cache: Cache<String, Arc<Mutex<TokenBucket>>>,
-    init_locks: Box<[Mutex<()>; 64]>,
-    hasher: RandomState,
-}
-
-impl std::fmt::Debug for BoundedToolBuckets {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BoundedToolBuckets")
-            .field("entry_count", &self.cache.entry_count())
-            .finish()
-    }
-}
-
-impl BoundedToolBuckets {
-    fn new(max_capacity: u64) -> Self {
-        Self {
-            cache: Cache::builder()
-                .max_capacity(max_capacity)
-                .time_to_idle(TOOL_BUCKET_IDLE_TTL)
-                .build(),
-            init_locks: Box::new(std::array::from_fn(|_| Mutex::new(()))),
-            hasher: RandomState::new(),
-        }
-    }
-
-    fn try_acquire(
-        &self,
-        rule_idx: usize,
-        tool_name: &str,
-        caller_id: Option<&str>,
-        capacity: f64,
-        refill_per_sec: f64,
-    ) -> bool {
-        thread_local! {
-            static BUCKET_KEY_BUF: std::cell::RefCell<String> =
-                const { std::cell::RefCell::new(String::new()) };
-        }
-        let now = Instant::now();
-        let bucket = BUCKET_KEY_BUF.with(|buf| {
-            let mut key = buf.borrow_mut();
-            key.clear();
-            let _ = write!(key, "{rule_idx}:{tool_name}");
-            if let Some(caller) = caller_id {
-                key.push(':');
-                key.push_str(caller);
-            }
-            if let Some(existing) = self.cache.get(&*key) {
-                return existing;
-            }
-            let shard = (self.hasher.hash_one(key.as_str()) as usize) & 63;
-            let _guard = self.init_locks[shard].lock();
-            if let Some(existing) = self.cache.get(&*key) {
-                return existing;
-            }
-            let created = Arc::new(Mutex::new(TokenBucket {
-                tokens: capacity,
-                last_refill: now,
-            }));
-            self.cache.insert(key.clone(), Arc::clone(&created));
-            created
-        });
-
-        let mut entry = bucket.lock();
-        let elapsed = now
-            .saturating_duration_since(entry.last_refill)
-            .as_secs_f64();
-        entry.tokens = (entry.tokens + elapsed * refill_per_sec).min(capacity);
-        entry.last_refill = now;
-        if entry.tokens >= 1.0 {
-            entry.tokens -= 1.0;
-            true
-        } else {
-            false
-        }
-    }
-}
-
-/// 单个 MCP 服务的工具级治理引擎。
+/// 单个 MCP 服务的工具级治理引擎（限流桶统一复用 `galax_common::bounded_cache::ShardedBoundedCache`）。
 #[derive(Debug)]
 pub struct McpToolGovernor {
     source_config: McpToolGovernanceConfig,
@@ -243,7 +156,7 @@ pub struct McpToolGovernor {
     caller_header: String,
     rbac_rules: Vec<CompiledRbacRule>,
     rate_limit_rules: Vec<CompiledRateLimitRule>,
-    buckets: BoundedToolBuckets,
+    buckets: ShardedBoundedCache<String, Mutex<TokenBucket>>,
     audit_enabled: bool,
 }
 
@@ -280,8 +193,46 @@ impl McpToolGovernor {
             caller_header: cfg.caller_header.trim().to_string(),
             rbac_rules,
             rate_limit_rules,
-            buckets: BoundedToolBuckets::new(max_buckets),
+            buckets: ShardedBoundedCache::new(max_buckets, TOOL_BUCKET_IDLE_TTL),
             audit_enabled: cfg.audit_enabled,
+        }
+    }
+
+    fn try_acquire_bucket(
+        &self,
+        rule_idx: usize,
+        tool_name: &str,
+        caller_id: Option<&str>,
+        capacity: f64,
+        refill_per_sec: f64,
+    ) -> bool {
+        let now = Instant::now();
+        let bucket = self.buckets.get_or_init_with_buf(
+            |key| {
+                let _ = write!(key, "{rule_idx}:{tool_name}");
+                if let Some(caller) = caller_id {
+                    key.push(':');
+                    key.push_str(caller);
+                }
+            },
+            || {
+                Mutex::new(TokenBucket {
+                    tokens: capacity,
+                    last_refill: now,
+                })
+            },
+        );
+        let mut entry = bucket.lock();
+        let elapsed = now
+            .saturating_duration_since(entry.last_refill)
+            .as_secs_f64();
+        entry.tokens = (entry.tokens + elapsed * refill_per_sec).min(capacity);
+        entry.last_refill = now;
+        if entry.tokens >= 1.0 {
+            entry.tokens -= 1.0;
+            true
+        } else {
+            false
         }
     }
 
@@ -361,7 +312,7 @@ impl McpToolGovernor {
                 continue;
             }
             let per_caller_id = rule.per_caller.then_some(caller_id);
-            if !self.buckets.try_acquire(
+            if !self.try_acquire_bucket(
                 rule_idx,
                 tool_name,
                 per_caller_id,

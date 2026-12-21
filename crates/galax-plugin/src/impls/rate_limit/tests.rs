@@ -106,18 +106,16 @@ fn test_build_template_rejects_zero_window() {
 /// 防止随机 Key 攻击导致内存无限膨胀或全表扫描阻塞 Tokio Worker。
 #[test]
 fn test_bounded_cache_enforces_capacity_limit() {
-    use mini_moka::sync::ConcurrentCacheExt;
-
     let template = Limiter::TokenBucket(TokenBucketLimiter::new(10, 1.0));
-    let bounded: BoundedLimiterCache<String> = BoundedLimiterCache::new(16);
+    let bounded: ShardedBoundedCache<String, Limiter> = ShardedBoundedCache::new(16, IDLE_TTL);
     for i in 0..128 {
         bounded.get_or_init(format!("k-{i}"), || template.new_instance());
     }
-    bounded.cache.sync();
+    bounded.sync_pending_tasks();
     assert!(
-        bounded.cache.entry_count() <= 16,
+        bounded.entry_count() <= 16,
         "受限缓存条目数 ({}) 不得超过容量上限 16",
-        bounded.cache.entry_count()
+        bounded.entry_count()
     );
 }
 

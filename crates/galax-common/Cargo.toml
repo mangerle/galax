@@ -10,6 +10,7 @@ description = "Galax 跨网关与管理端共享的无 Pingora 基础层：日�
 [features]
 default = []
 k8s-client = ["dep:reqwest", "dep:parking_lot"]
+bounded-cache = ["dep:mini-moka", "dep:parking_lot"]
 
 [dependencies]
 galax-model = { path = "../galax-model" }
@@ -27,3 +28,4 @@ tracing-appender = { workspace = true }
 sha2 = { workspace = true }
 reqwest = { workspace = true, optional = true }
 parking_lot = { workspace = true, optional = true }
+mini-moka = { workspace = true, optional = true }
