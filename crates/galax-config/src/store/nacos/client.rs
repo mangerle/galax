@@ -88,7 +88,7 @@ struct NacosPushListenerAdapter {
 }
 
 impl ConfigChangeListener for NacosPushListenerAdapter {
-    fn notify(&self, config_resp: ConfigResponse) {
+    fn notify(&self, config_resp: Arc<ConfigResponse>) {
         log::info!(
             "收到 Nacos 配置变更推送 [data_id={}, group={}, md5={}]",
             self.data_id,
@@ -109,11 +109,7 @@ impl NacosConfigClient for NacosSdkClient {
         data_id: &str,
         group: &str,
     ) -> std::result::Result<Option<NacosStoredConfig>, String> {
-        match self
-            .config_service
-            .get_config(data_id.to_string(), group.to_string())
-            .await
-        {
+        match self.config_service.get_config(data_id, group).await {
             Ok(resp) => Ok(Some(NacosStoredConfig {
                 content: resp.content().to_string(),
                 md5: resp.md5().to_string(),
@@ -131,13 +127,7 @@ impl NacosConfigClient for NacosSdkClient {
         cas_md5: String,
     ) -> std::result::Result<bool, String> {
         self.config_service
-            .publish_config_cas(
-                data_id.to_string(),
-                group.to_string(),
-                content,
-                Some("yaml".to_string()),
-                cas_md5,
-            )
+            .publish_config_cas(data_id, group, content, Some("yaml".to_string()), cas_md5)
             .await
             .map_err(|error| format!("{error:?}"))
     }
@@ -154,7 +144,7 @@ impl NacosConfigClient for NacosSdkClient {
             inner: listener,
         });
         self.config_service
-            .add_listener(data_id.to_string(), group.to_string(), adapter.clone())
+            .add_listener(data_id, group, adapter.clone())
             .await
             .map_err(|error| format!("{error:?}"))?;
         let listener_id = self.next_listener_id.fetch_add(1, Ordering::Relaxed);
@@ -174,7 +164,7 @@ impl NacosConfigClient for NacosSdkClient {
             return Ok(());
         };
         self.config_service
-            .remove_listener(data_id.to_string(), group.to_string(), adapter)
+            .remove_listener(data_id, group, adapter)
             .await
             .map_err(|error| format!("{error:?}"))?;
         self.listeners.lock().remove(&listener_id);

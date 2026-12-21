@@ -34,13 +34,13 @@ fn build_nacos_client_props(spec: &galax_model::NacosClientSpec<'_>) -> (ClientP
         .server_addr(spec.cleaned_server_addr())
         .cache_kind(CacheKind::None);
     if let Some(ns) = spec.namespace {
-        props = props.namespace(ns.to_string());
+        props = props.namespace(ns);
     }
     if let Some(user) = spec.username {
-        props = props.auth_username(user.to_string());
+        props = props.auth_username(user);
     }
     if let Some(pass) = spec.password {
-        props = props.auth_password(pass.to_string());
+        props = props.auth_password(pass);
     }
     (props, spec.has_auth())
 }
@@ -113,9 +113,8 @@ impl NacosConfigStore {
             // 启用 Nacos HTTP 认证插件(官方 SDK 要求显式开启,否则用户名密码不生效)
             builder = builder.enable_auth_plugin_http();
         }
-        // Nacos 服务端不可达时,SDK 内部连接重试(指数退避、无超时上限)会使 build()
-        // 长时间挂起,阻塞启动流程 fail-fast。此处加 5s 超时,超时即视为不可达返回 Err,
-        // 与 galax-discovery 侧 Naming 客户端防护一致。
+        // SDK 0.9+ 的普通 build() 最多尝试 3 次并带有默认 10s 预算，此处仍保留 5s 外层超时，
+        // 作为启动流程更紧的 fail-fast 上界，与 galax-discovery 侧 Naming 客户端口径一致。
         let config_service = tokio::time::timeout(NACOS_OP_TIMEOUT, builder.build())
             .await
             .map_err(|_| {

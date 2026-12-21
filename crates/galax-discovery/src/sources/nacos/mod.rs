@@ -46,20 +46,19 @@ pub fn build_nacos_client_props(
         .naming_push_empty_protection(false)
         .cache_kind(CacheKind::None);
     if let Some(ns) = spec.namespace {
-        props = props.namespace(ns.to_string());
+        props = props.namespace(ns);
     }
     if let Some(user) = spec.username {
-        props = props.auth_username(user.to_string());
+        props = props.auth_username(user);
     }
     if let Some(pass) = spec.password {
-        props = props.auth_password(pass.to_string());
+        props = props.auth_password(pass);
     }
     (props, spec.has_auth())
 }
 
-/// 网络操作超时：SDK 内部 gRPC 连接重试（指数退避、无超时上限）同样作用于
-/// subscribe/unsubscribe/get_service_list 等操作——服务端不可达时这些调用会
-/// 无限挂起，阻塞数据面懒加载与控制面事件循环。
+/// 网络操作超时上界：SDK 0.9+ 内部 gRPC 默认响应头超时与就绪前预算为 10s，
+/// 此处收紧至 5s，避免慢响应长时间阻塞数据面懒加载与控制面事件循环。
 const NACOS_OP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// `NacosDiscoveryClient` 构造参数。

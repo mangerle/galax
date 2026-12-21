@@ -1004,9 +1004,9 @@ dependencies = [
 
 [[package]]
 name = "darling"
-version = "0.23.0"
+version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "25ae13da2f202d56bd7f91c25fba009e7717a1e4a1cc98a76d844b65ae912e9d"
+checksum = "ed17f5901b6630b993ca003def43f2f8ef4014fc13b047b57aad617ff32bc2ec"
 dependencies = [
  "darling_core",
  "darling_macro",
@@ -1014,26 +1014,26 @@ dependencies = [
 
 [[package]]
 name = "darling_core"
-version = "0.23.0"
+version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9865a50f7c335f53564bb694ef660825eb8610e0a53d3e11bf1b0d3df31e03b0"
+checksum = "6837e2cf7485aaae18f86181d2f0e9a7ed297a025e220aeabf63fdebd3a2ddff"
 dependencies = [
  "ident_case",
  "proc-macro2",
  "quote",
  "strsim",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
 name = "darling_macro"
-version = "0.23.0"
+version = "0.24.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac3984ec7bd6cfa798e62b4a642426a5be0e68f9401cfc2a01e3fa9ea2fcdb8d"
+checksum = "2ac7135c3ef02b2f7833bbeb1be5ba7f966dcde8a87c6b87f65a778d71a02785"
 dependencies = [
  "darling_core",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -1580,7 +1580,7 @@ dependencies = [
  "parking_lot 0.12.5",
  "pingora",
  "prometheus",
- "reqwest 0.13.5",
+ "reqwest",
  "serde",
  "serde_json",
  "sysinfo",
@@ -1600,7 +1600,7 @@ dependencies = [
  "log",
  "mini-moka",
  "parking_lot 0.12.5",
- "reqwest 0.13.5",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
@@ -1632,7 +1632,7 @@ dependencies = [
  "notify-debouncer-mini",
  "parking_lot 0.12.5",
  "prometheus",
- "reqwest 0.13.5",
+ "reqwest",
  "serde",
  "serde_json",
  "sqlx",
@@ -1666,7 +1666,7 @@ dependencies = [
  "openssl",
  "parking_lot 0.12.5",
  "prometheus",
- "reqwest 0.13.5",
+ "reqwest",
  "rust-embed",
  "serde",
  "serde_json",
@@ -1711,7 +1711,7 @@ dependencies = [
  "pingora-load-balancing",
  "prometheus",
  "rand 0.10.4",
- "reqwest 0.13.5",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",
@@ -1736,7 +1736,7 @@ dependencies = [
  "nacos-sdk",
  "parking_lot 0.12.5",
  "prometheus",
- "reqwest 0.13.5",
+ "reqwest",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -1776,7 +1776,7 @@ dependencies = [
  "http",
  "log",
  "parking_lot 0.12.5",
- "reqwest 0.13.5",
+ "reqwest",
  "rmcp",
  "serde",
  "serde_json",
@@ -1831,7 +1831,7 @@ dependencies = [
  "proptest",
  "rand 0.10.4",
  "regex",
- "reqwest 0.13.5",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
@@ -2851,21 +2851,21 @@ checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 
 [[package]]
 name = "nacos-macro"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1dedeaf95cc4f76938313f11b1ea41b18bf42a55062a09bf887d4fb6d57b0a7f"
+checksum = "06242927485987cbf13057328ee5357331c4471820312a60aa18677cb8b855e4"
 dependencies = [
  "darling",
  "proc-macro2",
  "quote",
- "syn 2.0.119",
+ "syn 3.0.10",
 ]
 
 [[package]]
 name = "nacos-sdk"
-version = "0.8.4"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "247656273bc5667fefa6d8c99b51d758e0ba288983ddb316c59b368e58687ac1"
+checksum = "6c3848a16d0a5b9aa7d824a814e78dc68e268c85da01d0b1d422ea532f13ad19"
 dependencies = [
  "arc-swap",
  "async-stream",
@@ -2873,23 +2873,20 @@ dependencies = [
  "dashmap 6.2.1",
  "dotenvy",
  "futures",
- "futures-util",
  "local_ipaddress",
  "nacos-macro",
  "prost",
  "prost-types",
  "rand 0.10.4",
- "reqwest 0.12.28",
+ "reqwest",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tonic",
  "tonic-prost",
- "tower",
  "tracing",
  "url",
- "want",
 ]
 
 [[package]]
@@ -4165,38 +4162,6 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "reqwest"
-version = "0.12.28"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eddd3ca559203180a307f12d114c268abf583f59b03cb906fd0b3ff8646c1147"
-dependencies = [
- "base64 0.22.1",
- "bytes",
- "futures-core",
- "http",
- "http-body",
- "http-body-util",
- "hyper",
- "hyper-util",
- "js-sys",
- "log",
- "percent-encoding",
- "pin-project-lite",
- "serde",
- "serde_json",
- "serde_urlencoded",
- "sync_wrapper",
- "tokio",
- "tower",
- "tower-http 0.6.11",
- "tower-service",
- "url",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
-]
-
-[[package]]
-name = "reqwest"
 version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
@@ -4221,6 +4186,7 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
+ "serde_urlencoded",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",

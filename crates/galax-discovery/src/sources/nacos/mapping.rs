@@ -33,9 +33,7 @@ impl NamingEventListener for NacosListener {
             nacos_insts
                 .iter()
                 .filter(|inst| inst.enabled && inst.healthy)
-                .filter_map(|inst| {
-                    map_nacos_instance_ref(inst, &self.service_name, &self.group_name)
-                })
+                .filter_map(|inst| map_nacos_instance(inst, &self.service_name, &self.group_name))
                 .collect(),
         );
 
@@ -48,52 +46,22 @@ impl NamingEventListener for NacosListener {
     }
 }
 
-// 辅助函数：将 Nacos SDK 的 ServiceInstance 结构体映射为网关定义的 ServiceInstance，规避代码重复。
-//
-// 返回 Option:port 非法(超出 u16 范围或为 0)时返回 None,由调用方 filter_map 跳过。
-// nacos-sdk 的 port 类型为 i32,负值(如 -1 是 Nacos "未设置"惯例)或超 65535 的值
-// 经 `as u16` 截断会产生错误端口号,导致连接到错误服务或不可达地址。
-pub(super) fn map_nacos_instance(
-    inst: nacos_sdk::api::naming::ServiceInstance,
-    service_name: &str,
-    group_name: &str,
-) -> Option<ServiceInstance> {
-    let port = u16::try_from(inst.port).ok().filter(|&p| p != 0)?;
-    let weight = normalize_nacos_weight(inst.weight);
-    let nacos_sdk::api::naming::ServiceInstance {
-        instance_id,
-        ip,
-        metadata,
-        ..
-    } = inst;
-    let instance_id = resolve_instance_id(instance_id, group_name, &ip, port, service_name);
-    Some(ServiceInstance {
-        instance_id,
-        service_name: service_name.to_string(),
-        ip,
-        port,
-        metadata,
-        weight,
-        sni_host: None,
-    })
-}
-
-/// 借用映射 Nacos 推送事件中的实例，避免推送热路径先把整个事件实例表深拷贝一份再过滤。
+/// 借用映射 Nacos SDK 的 `ServiceInstance` 为网关 [`ServiceInstance`]。
 ///
-/// 仅对通过 `enabled && healthy` 过滤的实例克隆字段；被过滤实例不产生任何分配。
-pub(super) fn map_nacos_instance_ref(
+/// SDK 0.9+ 拉取与推送路径均返回 `Arc<Vec<ServiceInstance>>` 共享快照，统一通过借用映射
+/// 避免整表克隆，仅对通过 `enabled && healthy` 过滤且端口合法的实例分配目标字段。
+///
+/// 返回 `None`：端口非法（超出 `u16` 范围或为 `0`）时跳过。`nacos-sdk` 的 `port` 类型为
+/// `i32`，负值（如 `-1` 是 Nacos "未设置"惯例）或超过 `65535` 的值若经 `as u16` 截断
+/// 会产生错误端口号，导致连接到错误服务或不可达地址。
+pub(super) fn map_nacos_instance(
     inst: &nacos_sdk::api::naming::ServiceInstance,
     service_name: &str,
     group_name: &str,
 ) -> Option<ServiceInstance> {
     let port = u16::try_from(inst.port).ok().filter(|&p| p != 0)?;
-    let instance_id = resolve_instance_id(
-        inst.instance_id.clone(),
-        group_name,
-        &inst.ip,
-        port,
-        service_name,
-    );
+    let instance_id =
+        resolve_instance_id(inst.instance_id(), group_name, &inst.ip, port, service_name);
     Some(ServiceInstance {
         instance_id,
         service_name: service_name.to_string(),
@@ -111,13 +79,15 @@ pub(super) fn map_nacos_instance_ref(
 /// `ip#port#service` 折叠会被 composite 合并当成同一实例互相覆盖，导致
 /// 健康状态、权重状态与活跃连接计数串扰。
 fn resolve_instance_id(
-    instance_id: Option<String>,
+    instance_id: Option<&str>,
     group_name: &str,
     ip: &str,
     port: u16,
     service_name: &str,
 ) -> String {
-    instance_id.unwrap_or_else(|| format!("{}#{}#{}#{}", group_name, ip, port, service_name))
+    instance_id
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{}#{}#{}#{}", group_name, ip, port, service_name))
 }
 
 /// 归一化 Nacos 权重（f64 0..100，默认 1.0）为网关 u32 权重（默认对齐为 100）。
@@ -156,34 +126,34 @@ mod tests {
 
     #[test]
     fn map_nacos_instance_rejects_invalid_ports() {
-        assert!(map_nacos_instance(nacos_instance(0, 1.0), "svc", "g").is_none());
-        assert!(map_nacos_instance(nacos_instance(-1, 1.0), "svc", "g").is_none());
-        assert!(map_nacos_instance(nacos_instance(65536, 1.0), "svc", "g").is_none());
-        assert!(map_nacos_instance(nacos_instance(8080, 1.0), "svc", "g").is_some());
+        assert!(map_nacos_instance(&nacos_instance(0, 1.0), "svc", "g").is_none());
+        assert!(map_nacos_instance(&nacos_instance(-1, 1.0), "svc", "g").is_none());
+        assert!(map_nacos_instance(&nacos_instance(65536, 1.0), "svc", "g").is_none());
+        assert!(map_nacos_instance(&nacos_instance(8080, 1.0), "svc", "g").is_some());
     }
 
     #[test]
     fn map_nacos_instance_normalizes_weight() {
         assert_eq!(
-            map_nacos_instance(nacos_instance(8080, 1.5), "svc", "g")
+            map_nacos_instance(&nacos_instance(8080, 1.5), "svc", "g")
                 .expect("合法实例应映射成功")
                 .weight,
             150
         );
         assert_eq!(
-            map_nacos_instance(nacos_instance(8080, 0.0), "svc", "g")
+            map_nacos_instance(&nacos_instance(8080, 0.0), "svc", "g")
                 .expect("合法实例应映射成功")
                 .weight,
             0
         );
         assert_eq!(
-            map_nacos_instance(nacos_instance(8080, f64::NAN), "svc", "g")
+            map_nacos_instance(&nacos_instance(8080, f64::NAN), "svc", "g")
                 .expect("合法实例应映射成功")
                 .weight,
             100
         );
         assert_eq!(
-            map_nacos_instance(nacos_instance(8080, -1.0), "svc", "g")
+            map_nacos_instance(&nacos_instance(8080, -1.0), "svc", "g")
                 .expect("合法实例应映射成功")
                 .weight,
             100
@@ -192,7 +162,7 @@ mod tests {
 
     #[test]
     fn map_nacos_instance_falls_back_to_group_prefixed_id() {
-        let instance = map_nacos_instance(nacos_instance(8080, 1.0), "svc", "gray")
+        let instance = map_nacos_instance(&nacos_instance(8080, 1.0), "svc", "gray")
             .expect("合法实例应映射成功");
         assert_eq!(instance.instance_id, "gray#10.0.0.1#8080#svc");
     }
@@ -202,7 +172,7 @@ mod tests {
             service_name: "svc".to_string(),
             group_name: "g".to_string(),
             clusters: String::new(),
-            instances: Some(instances),
+            instances: Some(Arc::new(instances)),
         }
     }
 
@@ -249,7 +219,7 @@ mod tests {
     fn snapshot_of(instances: Vec<NacosInstance>) -> InstanceSnapshot {
         to_snapshot(
             instances
-                .into_iter()
+                .iter()
                 .filter_map(|inst| map_nacos_instance(inst, "svc", "g"))
                 .collect(),
         )

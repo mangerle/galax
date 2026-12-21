@@ -75,8 +75,8 @@ impl NacosBackend {
                     // 启用 Nacos HTTP 认证插件（官方 SDK 要求显式开启，否则用户名密码不生效）。
                     builder = builder.enable_auth_plugin_http();
                 }
-                // Nacos 服务端不可达时，SDK 内部 gRPC 连接重试会使 build() 长时间挂起，
-                // 阻塞控制面事件循环；5 秒超时后视为不可达并允许下次重试。
+                // SDK 0.9+ 的普通 build() 最多尝试 3 次，此处仍保留 5s 外层超时，
+                // 避免控制面事件循环等待过久，超时后视为不可达并允许下次重试。
                 tokio::time::timeout(NACOS_OP_TIMEOUT, builder.build())
                     .await
                     .map_err(|_| {
@@ -107,7 +107,7 @@ impl SubscribeBackend for NacosBackend {
         let instances = tokio::time::timeout(
             NACOS_OP_TIMEOUT,
             naming.select_instances(
-                service_name.to_string(),
+                service_name,
                 Some(self.group_name.clone()),
                 Vec::new(),
                 true,
@@ -129,7 +129,7 @@ impl SubscribeBackend for NacosBackend {
         // 与推送回调（NacosListener::event）同一过滤口径：enabled + healthy。
         // 两条路径口径不一致时，同一个服务会在拉取与推送之间来回翻转实例集合。
         Ok(instances
-            .into_iter()
+            .iter()
             .filter(|instance| instance.enabled && instance.healthy)
             .filter_map(|instance| map_nacos_instance(instance, service_name, &self.group_name))
             .collect())
@@ -198,7 +198,7 @@ impl SubscribeBackend for NacosBackend {
         let subscription = tokio::time::timeout(
             NACOS_OP_TIMEOUT,
             naming.subscribe(
-                service_name.to_string(),
+                service_name,
                 Some(self.group_name.clone()),
                 Vec::new(),
                 listener.clone(),
@@ -229,7 +229,7 @@ impl SubscribeBackend for NacosBackend {
         tokio::time::timeout(
             NACOS_OP_TIMEOUT,
             naming.unsubscribe(
-                service_name.to_string(),
+                service_name,
                 Some(self.group_name.clone()),
                 Vec::new(),
                 entry.listener.clone(),
