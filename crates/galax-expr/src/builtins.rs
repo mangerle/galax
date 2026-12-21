@@ -18,7 +18,7 @@ use regex::{Regex, RegexBuilder};
 use serde_json::Value;
 use sha2::Sha256;
 
-use crate::predicates::REGEX_SIZE_LIMIT;
+use crate::REGEX_SIZE_LIMIT;
 
 /// `base64_decode` 与 `jwt_claim` 单个输入片段的最大字节数限制（防超大请求头 DoS）。
 const MAX_DECODE_INPUT_BYTES: usize = 64 * 1024;

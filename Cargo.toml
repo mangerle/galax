@@ -10,6 +10,7 @@ members = [
     "crates/galax-plugin",
     "crates/galax-config",
     "crates/galax-model",
+    "crates/galax-expr",
     "crates/galax-lb",
     "crates/galax-mcp",
     "crates/galax-common",

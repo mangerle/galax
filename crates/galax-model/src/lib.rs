@@ -5,8 +5,6 @@
 
 pub mod config;
 pub mod discovery;
-pub mod expr;
-pub mod expr_builtins;
 pub mod grpc_transcode;
 pub mod l4;
 pub mod logging;
@@ -50,7 +48,9 @@ pub use config::{
     validate_service_entity, validate_services, validate_static_site_entity, validate_static_sites,
 };
 pub use discovery::{DiscoveryConfig, IpVersion, ServiceInstance};
-pub use expr::{
+pub use galax_expr as expr;
+pub use galax_expr::builtins as expr_builtins;
+pub use galax_expr::{
     BoolExpr, ExprContext, ExprPhase, ExprSpec, MAX_EXPR_DEPTH, MAX_EXPR_LEN, ValueExpr,
     compile_bool_expr, compile_bool_expr_for_phase, compile_value_expr,
     compile_value_expr_for_phase, eval_bool, eval_value,

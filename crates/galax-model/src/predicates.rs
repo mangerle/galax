@@ -24,8 +24,8 @@ impl PartialEq for RegexSpec {
 
 /// 单个正则表达式模式字符串的最大长度限制(防超长字符消耗内存/CPU)
 pub const MAX_REGEX_PATTERN_LEN: usize = 1024;
-/// 正则表达式编译状态机内存上限 1MB (防超大自动机构造 DoS)
-pub const REGEX_SIZE_LIMIT: usize = 1 << 20;
+/// 正则表达式编译状态机内存上限 1MB，复用 `galax_expr::REGEX_SIZE_LIMIT` 单一真理源。
+pub use galax_expr::REGEX_SIZE_LIMIT;
 
 impl RegexSpec {
     /// 用正则字符串构造,非法或超出安全限制时返回错误。供测试与编程式构造使用。

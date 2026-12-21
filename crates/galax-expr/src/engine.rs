@@ -12,7 +12,7 @@ use std::borrow::Cow;
 
 use serde::{Deserialize, Serialize};
 
-use crate::expr_builtins::{
+use crate::builtins::{
     CompiledCidr, CompiledExprRegex, CompiledTimeRange, eval_base64_decode, eval_hmac_sha256,
     eval_jwt_claim,
 };
