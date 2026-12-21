@@ -267,7 +267,7 @@ async fn test_route_retry_policy_triggers_status_retry_for_idempotent_method_onl
     assert!(err.retry(), "GET 503 应被标记为允许重试");
     assert_eq!(ctx.upstream_retry_count, 1);
     assert_eq!(
-        ctx.take_pending_retry_backoff(),
+        ctx.retry_mut_if_init().and_then(|r| r.take_backoff()),
         Some(Duration::from_millis(20))
     );
 

@@ -6,7 +6,7 @@ mod lifecycle;
 use std::borrow::Cow;
 use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use galax_lb::{InFlightGuard, LbNode, ServiceLoadBalancer};
 use galax_mcp::{EndpointMatch, McpGatewaySnapshot};
@@ -14,7 +14,7 @@ use galax_model::{ServiceInstance, UpstreamTarget};
 use galax_plugin::{ClientIpDisplay, CompiledPluginPipeline, PluginState, RequestCoreView};
 use galax_router::{Route, RouteEntry};
 
-use super::retry::CompiledRetryPolicy;
+use super::retry::{CompiledRetryPolicy, RetryState};
 use crate::engine::{CompiledRoute, GatewayGeneration, RouteExecutor};
 use crate::mcp::McpCtx;
 use crate::metrics::GatewayMetrics;
@@ -36,14 +36,8 @@ enum RequestBodyStage {
 /// 网关代理冷路径扩展状态（仅在连接重试或 MCP 协议请求时按需堆分配，减小热路径 `ProxyCtx` 体积）。
 #[derive(Default)]
 pub struct ColdCtx {
-    /// 本请求内连接失败并已记录避让的实例 ID 列表
-    pub failed_instances: Vec<String>,
-    /// 下一次重试前需等待的退避时长（由 `fail_to_connect`/`error_while_proxy` 写入，`upstream_peer` 消费）
-    pub pending_retry_backoff: Option<Duration>,
-    /// 触发状态码重试的上游状态码（由 `upstream_response_filter` 写入，`error_while_proxy` 消费）
-    pub retry_status_code: Option<u16>,
-    /// 触发 gRPC 状态码重试的上游 `grpc-status` 码
-    pub retry_grpc_status_code: Option<u8>,
+    /// 内聚的重试状态机（排除实例列表 + 互斥跨钩子重试阶段）
+    pub retry: RetryState,
     /// MCP 控制面/数据面请求状态
     pub mcp_ctx: Option<McpCtx>,
     /// 路由阶段同代际快照预匹配的 MCP 端点与快照句柄，避免进入控制面后二次加载/重匹配。
@@ -407,59 +401,20 @@ impl ProxyCtx {
     pub fn failed_instances(&self) -> &[String] {
         self.cold
             .as_deref()
-            .map(|c| c.failed_instances.as_slice())
+            .map(|c| c.retry.failed_instances())
             .unwrap_or(&[])
     }
 
-    pub fn push_failed_instance(&mut self, id: String) {
-        self.cold
-            .get_or_insert_with(Default::default)
-            .failed_instances
-            .push(id);
+    /// 按需获取可变重试状态机（首次访问时惰性分配 `ColdCtx`）。
+    #[inline]
+    pub(crate) fn retry_mut(&mut self) -> &mut RetryState {
+        &mut self.cold.get_or_insert_with(Default::default).retry
     }
 
-    /// 设置下一次重试前需要等待的退避时长。
-    pub(crate) fn set_pending_retry_backoff(&mut self, backoff: Duration) {
-        if !backoff.is_zero() {
-            self.cold
-                .get_or_insert_with(Default::default)
-                .pending_retry_backoff = Some(backoff);
-        }
-    }
-
-    /// 取出并清空待执行的重试退避时长。
-    pub(crate) fn take_pending_retry_backoff(&mut self) -> Option<Duration> {
-        self.cold
-            .as_deref_mut()
-            .and_then(|c| c.pending_retry_backoff.take())
-    }
-
-    /// 记录触发状态码重试的上游状态码。
-    pub(crate) fn set_retry_status_code(&mut self, status: u16) {
-        self.cold
-            .get_or_insert_with(Default::default)
-            .retry_status_code = Some(status);
-    }
-
-    /// 取出并清空触发状态码重试的上游状态码。
-    pub(crate) fn take_retry_status_code(&mut self) -> Option<u16> {
-        self.cold
-            .as_deref_mut()
-            .and_then(|c| c.retry_status_code.take())
-    }
-
-    /// 记录触发 gRPC 状态码重试的上游 `grpc-status` 码。
-    pub(crate) fn set_retry_grpc_status_code(&mut self, code: u8) {
-        self.cold
-            .get_or_insert_with(Default::default)
-            .retry_grpc_status_code = Some(code);
-    }
-
-    /// 取出并清空触发 gRPC 状态码重试的上游 `grpc-status` 码。
-    pub(crate) fn take_retry_grpc_status_code(&mut self) -> Option<u8> {
-        self.cold
-            .as_deref_mut()
-            .and_then(|c| c.retry_grpc_status_code.take())
+    /// 仅在 `ColdCtx` 已分配时返回可变重试状态机（热路径零堆分配）。
+    #[inline]
+    pub(crate) fn retry_mut_if_init(&mut self) -> Option<&mut RetryState> {
+        self.cold.as_deref_mut().map(|c| &mut c.retry)
     }
 
     /// 写入当前请求的 W3C 分布式链路追踪上下文。

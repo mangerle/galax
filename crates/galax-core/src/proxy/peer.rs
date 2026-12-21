@@ -72,7 +72,7 @@ impl ProxyEngine {
 
     /// 若上一次重试写入了退避时长，则在重新选点建连前异步等待退避窗口。
     pub(crate) async fn wait_pending_retry_backoff(ctx: &mut ProxyCtx) {
-        if let Some(backoff) = ctx.take_pending_retry_backoff()
+        if let Some(backoff) = ctx.retry_mut_if_init().and_then(|r| r.take_backoff())
             && !backoff.is_zero()
         {
             tokio::time::sleep(backoff).await;

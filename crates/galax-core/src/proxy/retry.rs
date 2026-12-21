@@ -44,6 +44,88 @@ pub(crate) enum RetryTrigger {
     ReusedConnection,
 }
 
+/// 跨 `upstream_response_filter` -> `error_while_proxy` -> `upstream_peer` 回调流转的显式重试阶段。
+///
+/// # 设计原理（Why）
+/// 将原先平铺在 `ColdCtx` 中的退避时长、HTTP 状态码与 gRPC 状态码三个松散 `Option` 字段收敛为
+/// 互斥状态机枚举，在编译期排除非法状态组合，并消除 `ProxyCtx` 上成批零散的跨钩子信箱方法。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum RetryPhase {
+    /// 空闲态：当前无待消费的重试触发信号或退避等待。
+    #[default]
+    Idle,
+    /// `upstream_response_filter` 检测到可重试 HTTP 状态码，等待 `error_while_proxy` 消费。
+    AwaitingHttpStatusRetry(u16),
+    /// `upstream_response_filter` 检测到可重试 gRPC 状态码，等待 `error_while_proxy` 消费。
+    AwaitingGrpcStatusRetry(u8),
+    /// 已获批执行下一次重试，等待 `upstream_peer` 消费并执行退避睡眠。
+    AwaitingBackoff(Duration),
+}
+
+/// 单次请求的冷路径重试状态载体（按需随 `ColdCtx` 堆分配）。
+#[derive(Debug, Default)]
+pub struct RetryState {
+    failed_instances: Vec<String>,
+    phase: RetryPhase,
+}
+
+impl RetryState {
+    /// 返回本请求已排除的失败实例 ID 切片。
+    #[inline]
+    pub(crate) fn failed_instances(&self) -> &[String] {
+        self.failed_instances.as_slice()
+    }
+
+    /// 标记本次上游响应命中可重试 HTTP 状态码。
+    #[inline]
+    pub(crate) fn mark_http_status_retry(&mut self, status: u16) {
+        self.phase = RetryPhase::AwaitingHttpStatusRetry(status);
+    }
+
+    /// 标记本次上游响应命中可重试 gRPC 状态码。
+    #[inline]
+    pub(crate) fn mark_grpc_status_retry(&mut self, code: u8) {
+        self.phase = RetryPhase::AwaitingGrpcStatusRetry(code);
+    }
+
+    /// 取出 `upstream_response_filter` 写入的状态码重试触发原因，并将阶段复位为 `Idle`。
+    #[inline]
+    pub(crate) fn take_status_trigger(&mut self) -> Option<RetryTrigger> {
+        match std::mem::take(&mut self.phase) {
+            RetryPhase::AwaitingHttpStatusRetry(code) => Some(RetryTrigger::Status(code)),
+            RetryPhase::AwaitingGrpcStatusRetry(code) => Some(RetryTrigger::GrpcStatus(code)),
+            other => {
+                self.phase = other;
+                None
+            }
+        }
+    }
+
+    /// 提交一次获批的重试：记录失败实例（若有）并写入下次选点前的退避时长。
+    pub(crate) fn record_attempt(&mut self, failed_instance: Option<String>, backoff: Duration) {
+        if let Some(id) = failed_instance {
+            self.failed_instances.push(id);
+        }
+        self.phase = if backoff.is_zero() {
+            RetryPhase::Idle
+        } else {
+            RetryPhase::AwaitingBackoff(backoff)
+        };
+    }
+
+    /// 取出下次选点前需等待的退避时长，并将阶段复位为 `Idle`。
+    #[inline]
+    pub(crate) fn take_backoff(&mut self) -> Option<Duration> {
+        match std::mem::take(&mut self.phase) {
+            RetryPhase::AwaitingBackoff(d) => Some(d),
+            other => {
+                self.phase = other;
+                None
+            }
+        }
+    }
+}
+
 /// 编译期固化的上游重试策略。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CompiledRetryPolicy {

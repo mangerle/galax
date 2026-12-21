@@ -42,7 +42,7 @@ impl ProxyEngine {
             )
             .is_some()
         {
-            ctx.set_retry_status_code(status);
+            ctx.retry_mut().mark_http_status_retry(status);
             return Err(pingora::Error::new_str(proxy_err::RETRY_ON_STATUS));
         }
         // gRPC Trailers-Only 响应头携带 grpc-status（HTTP 200 但业务失败）时按 gRPC 重试策略触发
@@ -60,7 +60,7 @@ impl ProxyEngine {
                 )
                 .is_some()
         {
-            ctx.set_retry_grpc_status_code(grpc_code);
+            ctx.retry_mut().mark_grpc_status_retry(grpc_code);
             return Err(pingora::Error::new_str(proxy_err::RETRY_ON_STATUS));
         }
         Ok(())
@@ -79,15 +79,13 @@ impl ProxyEngine {
                 lb.record_passive_outcome(&inst.instance_id, false);
             }
             ctx.release_target_instance();
-            let id = inst.instance_id.clone();
-            ctx.push_failed_instance(id.clone());
-            Some(id)
+            Some(inst.instance_id.clone())
         } else {
             ctx.release_target_instance();
             None
         };
         ctx.upstream_retry_count = ctx.upstream_retry_count.saturating_add(1);
-        ctx.set_pending_retry_backoff(backoff);
+        ctx.retry_mut().record_attempt(inst_id.clone(), backoff);
         let req_id = ctx.ensure_request_id().to_string();
         log::warn!(
             "[{}] 上游节点 {} (instance_id={}) {}，触发第 {}/{} 次重试 (backoff={}ms)",
@@ -160,19 +158,20 @@ impl ProxyEngine {
             e.etype(),
             pingora::ErrorType::Custom(proxy_err::RETRY_ON_STATUS)
         ) {
-            if let Some(grpc_code) = ctx.take_retry_grpc_status_code() {
-                (
-                    RetryTrigger::GrpcStatus(grpc_code),
-                    format!("返回可重试 gRPC 状态码 {grpc_code}"),
-                )
-            } else if let Some(status) = ctx.take_retry_status_code() {
-                (
-                    RetryTrigger::Status(status),
-                    format!("返回可重试状态码 {status}"),
-                )
-            } else {
-                e.set_retry(false);
-                return e;
+            match ctx
+                .retry_mut_if_init()
+                .and_then(|r| r.take_status_trigger())
+            {
+                Some(trigger @ RetryTrigger::GrpcStatus(grpc_code)) => {
+                    (trigger, format!("返回可重试 gRPC 状态码 {grpc_code}"))
+                }
+                Some(trigger @ RetryTrigger::Status(status)) => {
+                    (trigger, format!("返回可重试状态码 {status}"))
+                }
+                _ => {
+                    e.set_retry(false);
+                    return e;
+                }
             }
         } else if matches!(e.esource(), pingora::ErrorSource::Upstream)
             && matches!(
