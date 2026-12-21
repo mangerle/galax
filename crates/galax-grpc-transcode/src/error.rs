@@ -15,6 +15,8 @@ pub enum TranscodeError {
     ResponseDecode { method: String, reason: String },
     #[error("gRPC 响应帧体积超过安全上限 ({actual} > {limit} 字节)")]
     FrameTooLarge { actual: usize, limit: usize },
+    #[error("gRPC 响应帧解码器已进入终态，拒绝继续输入数据")]
+    DecoderAborted,
     #[error("当前不支持压缩的 gRPC 响应帧 (compressed flag={flag})")]
     UnsupportedCompression { flag: u8 },
 }

@@ -14,7 +14,9 @@ pub use descriptor::{
     inspect_descriptor,
 };
 pub use error::{TranscodeError, TranscodeResult};
-pub use matcher::{GrpcTranscodeRegistry, TranscodeMatch, to_router_pattern};
+pub use matcher::{
+    CompiledTranscodeBinding, GrpcTranscodeRegistry, TranscodeMatch, to_router_pattern,
+};
 
 #[cfg(test)]
 mod tests {

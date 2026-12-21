@@ -31,9 +31,24 @@ enum TemplateSegment {
     },
 }
 
-struct CompiledBindingEntry {
-    binding: Arc<ResolvedHttpBinding>,
-    segments: Vec<TemplateSegment>,
+/// 预编译的单个 HTTP → gRPC 转码绑定（托管于 `CompiledRoute`，实现单次路由匹配直取）。
+#[derive(Clone)]
+pub struct CompiledTranscodeBinding {
+    pub binding: Arc<ResolvedHttpBinding>,
+    segments: Arc<[TemplateSegment]>,
+}
+
+impl CompiledTranscodeBinding {
+    /// 直接针对已命中的绑定提取路径参数，避免回退扫描整张注册表。
+    pub fn extract_path_params(&self, path: &str) -> Option<Vec<(String, String)>> {
+        let req_segs: Vec<&str> = path
+            .trim_start_matches('/')
+            .trim_end_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        match_segments(&self.segments, &req_segs)
+    }
 }
 
 /// 命中一条 HTTP → gRPC 转码绑定后的匹配结果。
@@ -46,7 +61,7 @@ pub struct TranscodeMatch {
 /// 不可变 gRPC 自动转码注册表（托管于 `ArcSwap`，热路径零锁匹配）。
 #[derive(Default)]
 pub struct GrpcTranscodeRegistry {
-    entries: Vec<CompiledBindingEntry>,
+    entries: Vec<CompiledTranscodeBinding>,
 }
 
 impl GrpcTranscodeRegistry {
@@ -59,8 +74,8 @@ impl GrpcTranscodeRegistry {
             }
             let bindings = load_service_bindings(cfg)?;
             for b in bindings {
-                let segments = parse_path_template(&b.path_template);
-                entries.push(CompiledBindingEntry {
+                let segments: Arc<[TemplateSegment]> = parse_path_template(&b.path_template).into();
+                entries.push(CompiledTranscodeBinding {
                     binding: Arc::new(b),
                     segments,
                 });
@@ -79,6 +94,11 @@ impl GrpcTranscodeRegistry {
     #[inline]
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    /// 遍历全部已编译的 HTTP → gRPC 预编译绑定（供网关控制面直接嵌入主路由树 `CompiledRoute`）。
+    pub fn iter_compiled(&self) -> impl Iterator<Item = &CompiledTranscodeBinding> {
+        self.entries.iter()
     }
 
     /// 遍历全部已编译的 HTTP → gRPC 绑定（供网关控制面展开为主路由树的一等条目）。
@@ -257,7 +277,9 @@ fn match_segments(
                         }
                         WildcardPart::Single => {
                             let actual = *req_segs.get(req_idx)?;
-                            captured.push(galax_model::url_util::percent_decode(actual));
+                            captured.push(galax_model::url_util::percent_decode_preserving_plus(
+                                actual,
+                            ));
                             req_idx += 1;
                         }
                         WildcardPart::CatchAll => {
@@ -270,7 +292,9 @@ fn match_segments(
                                 return None;
                             }
                             for actual in &req_segs[req_idx..] {
-                                captured.push(galax_model::url_util::percent_decode(actual));
+                                captured.push(
+                                    galax_model::url_util::percent_decode_preserving_plus(actual),
+                                );
                             }
                             req_idx = req_segs.len();
                         }
@@ -319,6 +343,15 @@ mod tests {
         assert_eq!(
             params2,
             vec![("name".to_string(), "items/a/b/c".to_string())]
+        );
+
+        let plus_tmpl = parse_path_template("/v1/users/{email}");
+        let plus_params =
+            match_segments(&plus_tmpl, &["v1", "users", "a+b%2Bc"]).expect("含加号路径参数应匹配");
+        assert_eq!(
+            plus_params,
+            vec![("email".to_string(), "a+b+c".to_string())],
+            "URL 路径参数中的 '+' 不得被误解码为空格"
         );
     }
 }

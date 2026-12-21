@@ -6,7 +6,9 @@
 //! - 同时支持 `additional_bindings` 多路径绑定、自动识别 `is_server_streaming()`，
 //!   以及通过 `custom_bindings` 为旧 proto 补充 REST 路由映射。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::Read;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
@@ -20,6 +22,10 @@ use crate::error::{TranscodeError, TranscodeResult};
 
 /// Google API 标准 `google.api.http` MethodOptions 扩展字段编号。
 const GOOGLE_API_HTTP_EXT_NUMBER: u32 = 72_295_728;
+/// Protobuf 描述符文件与 Base64 解码后的硬性体积上限（16 MiB，防大文件或特殊设备 OOM）。
+pub const MAX_DESCRIPTOR_BYTES: usize = 16 * 1024 * 1024;
+/// `additional_bindings` 最大递归展开深度（防恶意嵌套描述符触发栈溢出）。
+const MAX_HTTP_RULE_DEPTH: usize = 8;
 
 /// `google.api.HttpRule` Wire 契约（按官方 `google/api/http.proto` 字段编号精确定义）。
 #[derive(Clone, PartialEq, prost::Message)]
@@ -93,12 +99,7 @@ pub fn inspect_descriptor(
             reason: format!("解码 FileDescriptorSet 失败: {err}"),
         }
     })?;
-    let raw_fds = prost_reflect::prost_types::FileDescriptorSet::decode(raw_bytes.as_slice())
-        .map_err(|err| TranscodeError::DescriptorLoad {
-            source_desc: "inspect".to_string(),
-            reason: format!("解析原始 FileDescriptorSet 失败: {err}"),
-        })?;
-    let http_rule_map = extract_http_rules_from_raw_fds(&raw_fds, &raw_bytes);
+    let http_rule_map = extract_http_rules_from_raw_fds(&raw_bytes);
 
     let allow_set: HashSet<&str> = allow_services.iter().map(String::as_str).collect();
     let mut services = Vec::new();
@@ -114,7 +115,7 @@ pub fn inspect_descriptor(
             let full_method = format!("{svc_name}/{}", method.name());
             let mut bindings = Vec::new();
             if let Some(rule) = http_rule_map.get(&full_method) {
-                collect_inspected_rule_bindings(rule, &mut bindings);
+                collect_inspected_rule_bindings(rule, &mut bindings, 0);
             }
             for ov in custom_bindings
                 .iter()
@@ -144,7 +145,14 @@ pub fn inspect_descriptor(
     Ok(DescriptorInspection { services, methods })
 }
 
-fn collect_inspected_rule_bindings(rule: &GoogleApiHttpRule, out: &mut Vec<InspectedHttpBinding>) {
+fn collect_inspected_rule_bindings(
+    rule: &GoogleApiHttpRule,
+    out: &mut Vec<InspectedHttpBinding>,
+    depth: usize,
+) {
+    if depth > MAX_HTTP_RULE_DEPTH {
+        return;
+    }
     if let Some((http_method, path_template)) = extract_method_and_path(rule) {
         out.push(InspectedHttpBinding {
             http_method: http_method.to_string(),
@@ -156,7 +164,7 @@ fn collect_inspected_rule_bindings(rule: &GoogleApiHttpRule, out: &mut Vec<Inspe
         });
     }
     for extra in &rule.additional_bindings {
-        collect_inspected_rule_bindings(extra, out);
+        collect_inspected_rule_bindings(extra, out, depth + 1);
     }
 }
 
@@ -190,13 +198,8 @@ pub(crate) fn load_service_bindings(
         }
     })?;
 
-    // 解码原始 proto3 MethodOptions 字节，以提取未知扩展字段 72295728（google.api.http）
-    let raw_fds = prost_reflect::prost_types::FileDescriptorSet::decode(raw_bytes.as_slice())
-        .map_err(|err| TranscodeError::DescriptorLoad {
-            source_desc: cfg.id.clone(),
-            reason: format!("解析原始 FileDescriptorSet 失败: {err}"),
-        })?;
-    let http_rule_map = extract_http_rules_from_raw_fds(&raw_fds, &raw_bytes);
+    // 直接基于原始字节遍历提取未知扩展字段 72295728（google.api.http），避免二次解码 FileDescriptorSet。
+    let http_rule_map = extract_http_rules_from_raw_fds(&raw_bytes);
 
     let allow_services: HashSet<&str> = cfg.services.iter().map(String::as_str).collect();
     let mut bindings = Vec::new();
@@ -209,7 +212,7 @@ pub(crate) fn load_service_bindings(
         for method in service.methods() {
             let full_method = format!("{svc_name}/{}", method.name());
             if let Some(rule) = http_rule_map.get(&full_method) {
-                collect_rule_bindings(cfg, &method, &full_method, rule, &mut bindings);
+                collect_rule_bindings(cfg, &method, &full_method, rule, &mut bindings, 0)?;
             }
         }
     }
@@ -229,18 +232,55 @@ fn load_descriptor_bytes(
 ) -> TranscodeResult<Vec<u8>> {
     match source {
         ProtoDescriptorSource::File { path } => {
-            std::fs::read(path).map_err(|err| TranscodeError::DescriptorLoad {
-                source_desc: format!("{service_id} ({path})"),
+            let source_desc = format!("{service_id} ({path})");
+            let file = File::open(path).map_err(|err| TranscodeError::DescriptorLoad {
+                source_desc: source_desc.clone(),
                 reason: err.to_string(),
-            })
+            })?;
+            let mut buf = Vec::new();
+            file.take((MAX_DESCRIPTOR_BYTES as u64).saturating_add(1))
+                .read_to_end(&mut buf)
+                .map_err(|err| TranscodeError::DescriptorLoad {
+                    source_desc: source_desc.clone(),
+                    reason: err.to_string(),
+                })?;
+            if buf.len() > MAX_DESCRIPTOR_BYTES {
+                return Err(TranscodeError::DescriptorLoad {
+                    source_desc,
+                    reason: format!("描述符文件大小超过安全上限 ({MAX_DESCRIPTOR_BYTES} 字节)"),
+                });
+            }
+            Ok(buf)
         }
         ProtoDescriptorSource::InlineBase64 { content } => {
-            STANDARD
-                .decode(content.trim())
-                .map_err(|err| TranscodeError::DescriptorLoad {
+            let trimmed = content.trim();
+            // Base64 编码后长度约为原文 4/3，解码前先拦截超大输入防 OOM。
+            let max_encoded = (MAX_DESCRIPTOR_BYTES / 3)
+                .saturating_mul(4)
+                .saturating_add(8);
+            if trimmed.len() > max_encoded {
+                return Err(TranscodeError::DescriptorLoad {
                     source_desc: format!("{service_id} (inline_base64)"),
-                    reason: format!("Base64 解码失败: {err}"),
-                })
+                    reason: format!("内联描述符大小超过安全上限 ({MAX_DESCRIPTOR_BYTES} 字节)"),
+                });
+            }
+            let decoded =
+                STANDARD
+                    .decode(trimmed)
+                    .map_err(|err| TranscodeError::DescriptorLoad {
+                        source_desc: format!("{service_id} (inline_base64)"),
+                        reason: format!("Base64 解码失败: {err}"),
+                    })?;
+            if decoded.len() > MAX_DESCRIPTOR_BYTES {
+                return Err(TranscodeError::DescriptorLoad {
+                    source_desc: format!("{service_id} (inline_base64)"),
+                    reason: format!(
+                        "解码后描述符大小超过安全上限 ({} > {MAX_DESCRIPTOR_BYTES} 字节)",
+                        decoded.len()
+                    ),
+                });
+            }
+            Ok(decoded)
         }
     }
 }
@@ -296,7 +336,16 @@ fn collect_rule_bindings(
     full_method: &str,
     rule: &GoogleApiHttpRule,
     out: &mut Vec<ResolvedHttpBinding>,
-) {
+    depth: usize,
+) -> TranscodeResult<()> {
+    if depth > MAX_HTTP_RULE_DEPTH {
+        return Err(TranscodeError::InvalidBinding {
+            service_id: cfg.id.clone(),
+            reason: format!(
+                "方法 [{full_method}] 的 additional_bindings 嵌套深度超过上限 ({MAX_HTTP_RULE_DEPTH})"
+            ),
+        });
+    }
     if let Some((http_method, path_template)) = extract_method_and_path(rule) {
         out.push(ResolvedHttpBinding {
             service_id: cfg.id.clone(),
@@ -316,8 +365,9 @@ fn collect_rule_bindings(
         });
     }
     for extra in &rule.additional_bindings {
-        collect_rule_bindings(cfg, method, full_method, extra, out);
+        collect_rule_bindings(cfg, method, full_method, extra, out, depth + 1)?;
     }
+    Ok(())
 }
 
 fn extract_method_and_path(rule: &GoogleApiHttpRule) -> Option<(&'static str, &str)> {
@@ -339,59 +389,56 @@ fn extract_method_and_path(rule: &GoogleApiHttpRule) -> Option<(&'static str, &s
 /// 从原始 `FileDescriptorSet` 二进制流中提取每个 MethodOptions 的 `google.api.http` (72295728) 扩展。
 ///
 /// `prost_types::MethodOptions` 在解码时会丢弃未知扩展字段，因此此处直接基于 Protobuf Wire Format
-/// 做轻量零拷贝遍历，精准提取 `FileDescriptorSet.file[1] -> service[6] -> method[2] -> options[4] -> ext[72295728]`。
-fn extract_http_rules_from_raw_fds(
-    _parsed: &prost_reflect::prost_types::FileDescriptorSet,
-    raw_fds_bytes: &[u8],
-) -> std::collections::HashMap<String, GoogleApiHttpRule> {
-    let mut map = std::collections::HashMap::new();
-    for (tag, field) in iter_length_delimited_fields(raw_fds_bytes) {
+/// 做零分配迭代遍历，精准提取 `FileDescriptorSet.file[1] -> service[6] -> method[2] -> options[4] -> ext[72295728]`。
+fn extract_http_rules_from_raw_fds(raw_fds_bytes: &[u8]) -> HashMap<String, GoogleApiHttpRule> {
+    let mut map = HashMap::new();
+    for (tag, field) in LengthDelimitedIter::new(raw_fds_bytes) {
         if tag != 1 {
             continue;
         }
         // FileDescriptorProto: package = 2 (string), service = 6 (message)
-        let mut package = String::new();
-        for (ftag, fbytes) in iter_length_delimited_fields(field) {
-            if ftag == 2
-                && let Ok(s) = std::str::from_utf8(fbytes)
-            {
-                package = s.to_string();
+        let mut package = "";
+        let mut services = Vec::new();
+        for (ftag, fbytes) in LengthDelimitedIter::new(field) {
+            if ftag == 2 {
+                if let Ok(s) = std::str::from_utf8(fbytes) {
+                    package = s;
+                }
+            } else if ftag == 6 {
+                services.push(fbytes);
             }
         }
-        for (ftag, svc_bytes) in iter_length_delimited_fields(field) {
-            if ftag != 6 {
-                continue;
-            }
-            let mut svc_name = String::new();
-            for (stag, sbytes) in iter_length_delimited_fields(svc_bytes) {
-                if stag == 1
-                    && let Ok(s) = std::str::from_utf8(sbytes)
-                {
-                    svc_name = s.to_string();
+        for svc_bytes in services {
+            let mut svc_name = "";
+            let mut methods = Vec::new();
+            for (stag, sbytes) in LengthDelimitedIter::new(svc_bytes) {
+                if stag == 1 {
+                    if let Ok(s) = std::str::from_utf8(sbytes) {
+                        svc_name = s;
+                    }
+                } else if stag == 2 {
+                    methods.push(sbytes);
                 }
             }
             let full_svc = if package.is_empty() {
-                svc_name
+                svc_name.to_string()
             } else {
                 format!("{package}.{svc_name}")
             };
-            for (stag, m_bytes) in iter_length_delimited_fields(svc_bytes) {
-                if stag != 2 {
-                    continue;
-                }
-                let mut method_name = String::new();
+            for m_bytes in methods {
+                let mut method_name = "";
                 let mut opts_slice: Option<&[u8]> = None;
-                for (mtag, mb) in iter_length_delimited_fields(m_bytes) {
-                    if mtag == 1
-                        && let Ok(s) = std::str::from_utf8(mb)
-                    {
-                        method_name = s.to_string();
+                for (mtag, mb) in LengthDelimitedIter::new(m_bytes) {
+                    if mtag == 1 {
+                        if let Ok(s) = std::str::from_utf8(mb) {
+                            method_name = s;
+                        }
                     } else if mtag == 4 {
                         opts_slice = Some(mb);
                     }
                 }
                 if let Some(opts) = opts_slice {
-                    for (otag, ob) in iter_length_delimited_fields(opts) {
+                    for (otag, ob) in LengthDelimitedIter::new(opts) {
                         if otag == GOOGLE_API_HTTP_EXT_NUMBER
                             && let Ok(rule) = GoogleApiHttpRule::decode(ob)
                         {
@@ -405,57 +452,72 @@ fn extract_http_rules_from_raw_fds(
     map
 }
 
-/// 遍历 Protobuf 消息字节中的全部 Length-Delimited (wire type = 2) 字段，安全跳过其他类型字段。
-fn iter_length_delimited_fields(mut buf: &[u8]) -> Vec<(u32, &[u8])> {
-    let mut out = Vec::new();
-    while !buf.is_empty() {
-        let Some((key, rest)) = read_varint(buf) else {
-            break;
-        };
-        buf = rest;
-        let field_num = (key >> 3) as u32;
-        let wire_type = (key & 0x7) as u8;
-        match wire_type {
-            0 => {
-                let Some((_, r)) = read_varint(buf) else {
-                    break;
-                };
-                buf = r;
-            }
-            1 => {
-                if buf.len() < 8 {
-                    break;
-                }
-                buf = &buf[8..];
-            }
-            2 => {
-                let Some((len, r)) = read_varint(buf) else {
-                    break;
-                };
-                let len = len as usize;
-                if r.len() < len {
-                    break;
-                }
-                out.push((field_num, &r[..len]));
-                buf = &r[len..];
-            }
-            5 => {
-                if buf.len() < 4 {
-                    break;
-                }
-                buf = &buf[4..];
-            }
-            _ => break,
-        }
+/// 零分配遍历 Protobuf 消息字节中的 Length-Delimited (wire type = 2) 字段，安全跳过其他类型字段。
+struct LengthDelimitedIter<'a> {
+    buf: &'a [u8],
+}
+
+impl<'a> LengthDelimitedIter<'a> {
+    #[inline]
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf }
     }
-    out
+}
+
+impl<'a> Iterator for LengthDelimitedIter<'a> {
+    type Item = (u32, &'a [u8]);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        while !self.buf.is_empty() {
+            let (key, rest) = read_varint(self.buf)?;
+            self.buf = rest;
+            let field_num = (key >> 3) as u32;
+            let wire_type = (key & 0x7) as u8;
+            match wire_type {
+                0 => {
+                    let (_, r) = read_varint(self.buf)?;
+                    self.buf = r;
+                }
+                1 => {
+                    if self.buf.len() < 8 {
+                        self.buf = &[];
+                        return None;
+                    }
+                    self.buf = &self.buf[8..];
+                }
+                2 => {
+                    let (len, r) = read_varint(self.buf)?;
+                    let len = usize::try_from(len).ok()?;
+                    if r.len() < len {
+                        self.buf = &[];
+                        return None;
+                    }
+                    self.buf = &r[len..];
+                    return Some((field_num, &r[..len]));
+                }
+                5 => {
+                    if self.buf.len() < 4 {
+                        self.buf = &[];
+                        return None;
+                    }
+                    self.buf = &self.buf[4..];
+                }
+                _ => {
+                    self.buf = &[];
+                    return None;
+                }
+            }
+        }
+        None
+    }
 }
 
 fn read_varint(buf: &[u8]) -> Option<(u64, &[u8])> {
     let mut val = 0u64;
     let mut shift = 0u32;
     for (idx, &byte) in buf.iter().enumerate() {
-        if shift >= 64 {
+        // 第 10 字节（shift == 63）仅允许携带最低 1 bit，否则溢出 u64。
+        if shift > 63 || (shift == 63 && byte > 1) {
             return None;
         }
         val |= u64::from(byte & 0x7f) << shift;
