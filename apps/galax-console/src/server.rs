@@ -3,8 +3,9 @@ use std::sync::Arc;
 use crate::admin::AdminStore;
 use crate::application::{
     AuditApplication, AuthApplication, CertificateApplication, DiscoveryApplication,
-    DomainApplication, McpApplication, NodeApplication, PluginApplication, RouteApplication,
-    ServiceApplication, StaticSiteApplication, UserApplication,
+    DomainApplication, GrpcTranscodeApplication, McpApplication, NodeApplication,
+    PluginApplication, RouteApplication, ServiceApplication, StaticSiteApplication,
+    UserApplication,
 };
 use crate::runtime::NodeRuntimeClient;
 use galax_common::SystemInfo;
@@ -43,6 +44,7 @@ pub struct AppState {
     service_app: ServiceApplication,
     discovery_app: DiscoveryApplication,
     mcp_app: McpApplication,
+    grpc_transcode_app: GrpcTranscodeApplication,
     certificate_app: CertificateApplication,
     route_app: RouteApplication,
     static_site_app: StaticSiteApplication,
@@ -76,6 +78,7 @@ impl AppState {
         let discovery_app =
             DiscoveryApplication::new(init.runtime_client.clone(), init.config_store.clone());
         let mcp_app = McpApplication::new(init.runtime_client.clone(), init.config_store.clone());
+        let grpc_transcode_app = GrpcTranscodeApplication::new(init.config_store.clone());
         let certificate_app = CertificateApplication::new(init.config_store.clone());
         let route_app = RouteApplication::new(init.config_store.clone());
         let static_site_app = StaticSiteApplication::new(init.config_store.clone());
@@ -99,6 +102,7 @@ impl AppState {
             service_app,
             discovery_app,
             mcp_app,
+            grpc_transcode_app,
             certificate_app,
             route_app,
             static_site_app,
@@ -133,6 +137,11 @@ impl AppState {
     /// 借用 MCP 服务配置应用层实例。
     pub(crate) fn mcp_app(&self) -> &McpApplication {
         &self.mcp_app
+    }
+
+    /// 借用 gRPC 自动转码配置应用层实例。
+    pub(crate) fn grpc_transcode_app(&self) -> &GrpcTranscodeApplication {
+        &self.grpc_transcode_app
     }
 
     /// 借用证书配置应用层实例。

@@ -141,6 +141,23 @@ pub fn build_app_router(state: Arc<AppState>) -> Router {
             put(update_mcp_service).delete(delete_mcp_service),
         )
         .route("/mcp/services/{id}/tools", get(get_mcp_service_tools))
+        .route(
+            "/grpc-transcode",
+            get(get_grpc_transcode_services).post(create_grpc_transcode_service),
+        )
+        .route(
+            "/grpc-transcode/{id}",
+            put(update_grpc_transcode_service).delete(delete_grpc_transcode_service),
+        )
+        .route(
+            "/grpc-transcode/inspect",
+            post(inspect_grpc_transcode_descriptor),
+        )
+        .route(
+            "/grpc-transcode/reflect",
+            post(reflect_grpc_transcode_upstream),
+        )
+        .route("/traffic/tap", get(stream_traffic_tap))
         .merge(admin_router)
         .layer(from_fn_with_state(state.clone(), auth_middleware));
 

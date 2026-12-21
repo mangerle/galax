@@ -50,6 +50,8 @@ struct RemoteCache {
 pub(crate) struct NodeRuntimeClient {
     admin_store: Arc<dyn NodeRegistryStore>,
     client: reqwest::Client,
+    /// 长连接流式客户端（仅设建连超时，不设整请求超时，专用于 `/internal/tap` SSE 代理）。
+    stream_client: reqwest::Client,
     node_token: SecretString,
     cache: Arc<Mutex<RemoteCache>>,
     /// 节点列表刷新 Singleflight 锁，防止 TTL 过期瞬间多请求同时穿透查询数据库。
@@ -93,9 +95,15 @@ impl NodeRuntimeClient {
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|error| anyhow::anyhow!("构建节点运行态查询 HTTP 客户端失败: {error}"))?;
+        let stream_client = reqwest::Client::builder()
+            .connect_timeout(REMOTE_QUERY_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|error| anyhow::anyhow!("构建节点流式透视 HTTP 客户端失败: {error}"))?;
         Ok(Self {
             admin_store,
             client,
+            stream_client,
             node_token,
             cache: Arc::new(Mutex::new(RemoteCache::default())),
             nodes_refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -195,6 +203,65 @@ impl NodeRuntimeClient {
         if guard.metrics.len() < MAX_METRICS_CACHE_ENTRIES {
             guard.metrics.insert(selector, (Instant::now(), metrics));
         }
+    }
+
+    /// 向目标在线节点发起 `/internal/tap` SSE 长连接请求，返回原始流式响应供控制面透传。
+    pub(crate) async fn open_tap_stream(
+        &self,
+        node_id: Option<&str>,
+        filters: &[(&str, String)],
+    ) -> anyhow::Result<reqwest::Response> {
+        let selector = match node_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(id) => NodeSelector::Node(id.to_string()),
+            None => NodeSelector::default(),
+        };
+        let nodes = self.resolve_nodes(&selector).await?;
+        let node = &nodes[0];
+        let base = node.api_url.trim_end_matches('/');
+        let mut url = reqwest::Url::parse(&format!("{base}{}", paths::TAP)).map_err(|error| {
+            anyhow::anyhow!(
+                "节点 [{}] 的 api_url 非法({}): {error}",
+                node.node_id,
+                node.api_url
+            )
+        })?;
+        if !filters.is_empty() {
+            let mut pairs = url.query_pairs_mut();
+            for (k, v) in filters {
+                pairs.append_pair(k, v);
+            }
+        }
+        let mut builder = self
+            .stream_client
+            .get(url)
+            .header(reqwest::header::ACCEPT, "text/event-stream");
+        if !self.node_token.is_empty() {
+            builder = builder.header(paths::NODE_TOKEN_HEADER, self.node_token.expose_secret());
+        }
+        let response = tokio::time::timeout(REMOTE_QUERY_TIMEOUT, builder.send())
+            .await
+            .map_err(|_| anyhow::anyhow!("连接节点 [{}] 流量透视流超时", node.node_id))?
+            .map_err(|error| {
+                anyhow::anyhow!(
+                    "连接节点 [{}] 流量透视流失败({}{}): {error}",
+                    node.node_id,
+                    node.api_url,
+                    paths::TAP
+                )
+            })?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let preview_bytes =
+                read_bounded_response_bytes(response, MAX_REMOTE_ERROR_PREVIEW_BYTES, false)
+                    .await
+                    .unwrap_or_default();
+            let preview = String::from_utf8_lossy(&preview_bytes);
+            anyhow::bail!(
+                "节点 [{}] 流量透视接口返回错误(status={status}): {preview}",
+                node.node_id
+            );
+        }
+        Ok(response)
     }
 
     pub(crate) async fn fetch_metrics(

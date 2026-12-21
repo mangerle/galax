@@ -161,3 +161,76 @@ export const systemApi = {
 export const nodeApi = {
   listOptions: () => http.get<NodeOptionsResponse>('/nodes/options'),
 };
+
+/** HTTP/JSON ↔ gRPC 自动转码类型与 API */
+export type ProtoDescriptorSourceDto =
+  | { type: 'file'; path: string }
+  | { type: 'inline_base64'; content: string };
+
+export interface GrpcHttpBindingOverrideDto {
+  full_method: string;
+  http_method: string;
+  path: string;
+  body?: string | null;
+  response_body?: string | null;
+}
+
+export interface GrpcTranscodeServiceDto {
+  id: string;
+  enabled: boolean;
+  upstream: string;
+  descriptor: ProtoDescriptorSourceDto;
+  services: string[];
+  custom_bindings: GrpcHttpBindingOverrideDto[];
+  max_request_body_bytes?: number;
+  max_response_frame_bytes?: number;
+}
+
+export interface InspectedHttpBindingDto {
+  http_method: string;
+  path: string;
+  body?: string | null;
+  response_body?: string | null;
+  source: 'annotation' | 'custom' | string;
+}
+
+export interface InspectedRpcMethodDto {
+  service_name: string;
+  method_name: string;
+  full_method: string;
+  input_type: string;
+  output_type: string;
+  is_server_streaming: boolean;
+  is_client_streaming: boolean;
+  bindings: InspectedHttpBindingDto[];
+}
+
+export interface DescriptorInspectionDto {
+  services: string[];
+  methods: InspectedRpcMethodDto[];
+}
+
+export interface GrpcReflectResultDto {
+  descriptor_base64: string;
+  file_count: number;
+  reflection_version: string;
+  inspection: DescriptorInspectionDto;
+}
+
+export const grpcTranscodeApi = {
+  list: () => http.get<GrpcTranscodeServiceDto[]>('/grpc-transcode'),
+  create: (payload: GrpcTranscodeServiceDto) => http.post('/grpc-transcode', payload),
+  update: (id: string, payload: GrpcTranscodeServiceDto) =>
+    http.put(`/grpc-transcode/${encodeURIComponent(id)}`, payload),
+  remove: (id: string) => http.delete(`/grpc-transcode/${encodeURIComponent(id)}`),
+  inspect: (payload: {
+    descriptor: ProtoDescriptorSourceDto;
+    services?: string[];
+    custom_bindings?: GrpcHttpBindingOverrideDto[];
+  }) => http.post<DescriptorInspectionDto>('/grpc-transcode/inspect', payload),
+  reflect: (payload: {
+    upstream: string;
+    services?: string[];
+    custom_bindings?: GrpcHttpBindingOverrideDto[];
+  }) => http.post<GrpcReflectResultDto>('/grpc-transcode/reflect', payload),
+};
