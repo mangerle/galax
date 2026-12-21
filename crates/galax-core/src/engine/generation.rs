@@ -8,7 +8,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 
 use galax_discovery::CompositeDiscoveryClient;
-use galax_grpc_transcode::GrpcTranscodeRegistry;
+use galax_grpc_transcode::{CompiledTranscodeBinding, GrpcTranscodeRegistry};
 use galax_lb::{LoadBalancerRegistry, ServiceLoadBalancer};
 use galax_mcp::{McpGatewaySnapshot, SessionRegistry};
 use galax_model::{
@@ -160,6 +160,8 @@ pub struct CompiledRoute {
     pub(crate) retry_policy: Option<CompiledRetryPolicy>,
     /// `static://` 路由编译期目标；非静态路由为 `None`。
     pub(crate) static_target: Option<CompiledStaticTarget>,
+    /// gRPC 自动转码预编译绑定载荷（编译期直接嵌入主路由节点，数据面单次匹配直取）。
+    pub(crate) grpc_binding: Option<CompiledTranscodeBinding>,
     pub metrics: RouteMetricCache,
     /// 路由定义规范化指纹（含 uri/order/predicates/plugins/strip/static_mount/timeout），
     /// 供增量重建 O(1) 判定路由是否变化，避免逐字段深比较 HashMap 与 JSON 参数。
@@ -348,9 +350,9 @@ pub enum RouteExecutor {
 }
 
 impl RouteExecutor {
-    /// 根据路由 ID 与目标固化协议执行器。
-    pub(crate) fn for_route(id: &str, target: &UpstreamTarget) -> Self {
-        if id.starts_with(GRPC_ROUTE_ID_PREFIX) {
+    /// 根据路由目标与显式 gRPC 转码绑定载荷固化协议执行器（不再依赖字符串前缀隐式判定）。
+    pub(crate) fn for_route(target: &UpstreamTarget, has_grpc_binding: bool) -> Self {
+        if has_grpc_binding {
             return Self::GrpcTranscode;
         }
         Self::for_target(target)

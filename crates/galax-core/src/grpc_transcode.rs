@@ -11,9 +11,11 @@
 //! - 同时在响应头与 HTTP/2 Trailers 写入 `ctx.plugin.set_protocol_status`，保证访问日志
 //!   `grpc_status` / `grpc_message` 准确落值，且不在 Trailer 阶段覆写已发出的 HTTP 状态码。
 
+use std::sync::Arc;
+
 use bytes::Bytes;
 use galax_grpc_transcode::{
-    GrpcFrameDecoder, GrpcTranscodeRegistry, TranscodeMatch, decode_protobuf_payload_to_json,
+    CompiledTranscodeBinding, GrpcFrameDecoder, TranscodeMatch, decode_protobuf_payload_to_json,
     encode_http_request_to_grpc_frame, grpc_status_to_http_status,
 };
 use galax_model::{UpstreamProtocol, UpstreamTarget};
@@ -88,13 +90,13 @@ impl GrpcTranscodeCtx {
 pub(crate) struct GrpcTranscodeHandler;
 
 impl GrpcTranscodeHandler {
-    /// 当主路由树命中 `RouteExecutor::GrpcTranscode` 条目时，提取精确的转码绑定与路径参数。
-    pub(crate) fn match_binding(
-        registry: &GrpcTranscodeRegistry,
+    /// 直接从主路由节点嵌入的预编译绑定构造转码上下文（单次匹配，消除二次线性扫描）。
+    pub(crate) fn from_compiled_binding(
+        compiled: &CompiledTranscodeBinding,
         req: &RequestHeader,
         body_budget: BodyMemoryBudget,
     ) -> Option<GrpcTranscodeCtx> {
-        let matched = registry.match_request(req.method.as_str(), req.uri.path())?;
+        let path_params = compiled.extract_path_params(req.uri.path())?;
         let mut query_params = Vec::new();
         if let Some(q) = req.uri.query() {
             for pair in q.split('&') {
@@ -106,7 +108,14 @@ impl GrpcTranscodeHandler {
                 }
             }
         }
-        Some(GrpcTranscodeCtx::new(matched, query_params, body_budget))
+        Some(GrpcTranscodeCtx::new(
+            TranscodeMatch {
+                binding: Arc::clone(&compiled.binding),
+                path_params,
+            },
+            query_params,
+            body_budget,
+        ))
     }
 
     /// 复用主路由 `ServiceSlot` / `timeout_slot` / `select_matched_lb_peer` 装配强制 HTTP/2 的 [`HttpPeer`]。

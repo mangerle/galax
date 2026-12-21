@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 
-use galax_grpc_transcode::{GrpcTranscodeRegistry, to_router_pattern};
+use galax_grpc_transcode::{CompiledTranscodeBinding, GrpcTranscodeRegistry, to_router_pattern};
 use galax_model::{
     HeaderMatch, PluginDefinition, Predicates, RetryConfig, RouteDefinition, RuntimeConfig,
     ServiceConfig, ServiceName, StaticMountMode, TimeoutConfig, UpstreamTarget,
@@ -74,18 +74,30 @@ fn preparse_direct_target(route: &Route) -> Option<CompiledDirectTarget> {
     Some(parse_direct_target(host, *is_tls))
 }
 
-/// 将已编译的 gRPC 转码绑定展开为标准 `RouteDefinition`，进入主路由树、插件链与策略槽位体系。
-fn build_grpc_transcode_routes(registry: Option<&GrpcTranscodeRegistry>) -> Vec<RouteDefinition> {
+/// 将已编译的 gRPC 转码绑定展开为标准 `RouteDefinition` 与预编译绑定映射，
+/// 使用稳定语义键（服务名 + HTTP 方法 + 路径模板）作为合成路由 ID，避免增删中间条目导致全体 ID 漂移。
+fn build_grpc_transcode_routes(
+    registry: Option<&GrpcTranscodeRegistry>,
+) -> (
+    Vec<RouteDefinition>,
+    HashMap<String, CompiledTranscodeBinding>,
+) {
     let Some(reg) = registry else {
-        return Vec::new();
+        return (Vec::new(), HashMap::new());
     };
     if reg.is_empty() {
-        return Vec::new();
+        return (Vec::new(), HashMap::new());
     }
-    reg.iter_bindings()
-        .enumerate()
-        .map(|(idx, b)| RouteDefinition {
-            id: format!("{GRPC_ROUTE_ID_PREFIX}{}:{idx}", b.service_id),
+    let mut defs = Vec::with_capacity(reg.len());
+    let mut bindings = HashMap::with_capacity(reg.len());
+    for compiled in reg.iter_compiled() {
+        let b = compiled.binding.as_ref();
+        let id = format!(
+            "{GRPC_ROUTE_ID_PREFIX}{}:{}:{}",
+            b.service_id, b.http_method, b.path_template
+        );
+        defs.push(RouteDefinition {
+            id: id.clone(),
             uri: b.upstream.clone(),
             order: 0,
             predicates: Predicates {
@@ -99,8 +111,10 @@ fn build_grpc_transcode_routes(registry: Option<&GrpcTranscodeRegistry>) -> Vec<
             timeout: None,
             retry: None,
             static_mount: None,
-        })
-        .collect()
+        });
+        bindings.insert(id, compiled.clone());
+    }
+    (defs, bindings)
 }
 
 /// 构造唯一的一条 MCP catch-all 路由定义（仅当启用了至少一个 `mcp_services` 时）。
@@ -163,6 +177,8 @@ struct RouteCompileState<'a> {
     shared_global_chain_opt: Option<PluginChain>,
     /// 当前代际编译的静态站点运行视图映射，供 `static://` 路由绑定。
     static_sites: &'a HashMap<String, Arc<StaticSiteRuntime>>,
+    /// 合成 gRPC 转码路由 ID 到预编译绑定载荷的映射，编译期直接嵌入 `CompiledRoute`。
+    grpc_bindings: &'a HashMap<String, CompiledTranscodeBinding>,
     /// 插件流水线布局 interning 表：指纹 -> (规范化插件定义, 共享布局)。
     ///
     /// 相同插件定义组合的路由共享阶段布局骨架与插件名摘要，仅保留各自独立的插件实例；
@@ -446,14 +462,17 @@ impl RouteCompileState<'_> {
             }
             _ => None,
         };
+        let grpc_binding = self.grpc_bindings.get(route.id.as_ref()).cloned();
+        let executor = RouteExecutor::for_route(&route.target, grpc_binding.is_some());
         Ok(CompiledRoute {
-            executor: RouteExecutor::for_route(route.id.as_ref(), &route.target),
+            executor,
             plugins,
             direct_target: preparse_direct_target(route),
             service_slot,
             timeout_slot,
             retry_policy: route.retry.as_ref().map(CompiledRetryPolicy::from_config),
             static_target,
+            grpc_binding,
             metrics,
             definition_fingerprint,
         })
@@ -551,6 +570,7 @@ fn collect_incremental_route_diff(
     base: &RuntimeConfig,
     mcp_route: Option<&RouteDefinition>,
     grpc_routes: &[RouteDefinition],
+    grpc_bindings: &HashMap<String, CompiledTranscodeBinding>,
     prev_reg: &RouteRegistry<CompiledRoute>,
     static_sites: &HashMap<String, Arc<StaticSiteRuntime>>,
 ) -> (Vec<RouteDefinition>, Vec<String>) {
@@ -571,7 +591,18 @@ fn collect_incremental_route_diff(
                 .static_target
                 .as_ref()
                 .is_none_or(|target| static_sites.contains_key(target.site_id.as_ref()));
-            static_ref_valid && old.payload.definition_fingerprint == fingerprint
+            // 若该路由对应新编译的 gRPC 绑定，比较 Arc 指针确保描述符/限制参数热更新必然重绑定。
+            let grpc_binding_same = match (
+                old.payload.grpc_binding.as_ref(),
+                grpc_bindings.get(def.id.as_str()),
+            ) {
+                (Some(prev_b), Some(next_b)) => Arc::ptr_eq(&prev_b.binding, &next_b.binding),
+                (None, None) => true,
+                _ => false,
+            };
+            static_ref_valid
+                && grpc_binding_same
+                && old.payload.definition_fingerprint == fingerprint
         });
         if !unchanged {
             upserts.push(def.clone());
@@ -603,13 +634,14 @@ pub(crate) fn build_compiled_route_registry(
     global_plugins_unchanged: bool,
 ) -> Result<CompiledRouteRegistry> {
     let mcp_route = build_mcp_catchall_route(base);
-    let grpc_routes = build_grpc_transcode_routes(build_ctx.grpc_transcode);
+    let (grpc_routes, grpc_bindings) = build_grpc_transcode_routes(build_ctx.grpc_transcode);
 
     if global_plugins_unchanged && let Some(prev_reg) = prev {
         let (upserts, removals) = collect_incremental_route_diff(
             base,
             mcp_route.as_ref(),
             &grpc_routes,
+            &grpc_bindings,
             prev_reg,
             build_ctx.static_sites,
         );
@@ -635,6 +667,7 @@ pub(crate) fn build_compiled_route_registry(
             global_list_opt: None,
             shared_global_chain_opt: None,
             static_sites: build_ctx.static_sites,
+            grpc_bindings: &grpc_bindings,
             pipeline_layouts: HashMap::new(),
         };
         return prev_reg
@@ -656,6 +689,7 @@ pub(crate) fn build_compiled_route_registry(
         global_list_opt: None,
         shared_global_chain_opt: None,
         static_sites: build_ctx.static_sites,
+        grpc_bindings: &grpc_bindings,
         pipeline_layouts: HashMap::new(),
     };
     RouteRegistry::with_payload_refs(
@@ -754,6 +788,7 @@ pub(crate) fn build_dynamic_routes(
                     timeout_slot: None,
                     retry_policy: None,
                     static_target: None,
+                    grpc_binding: None,
                     metrics,
                     definition_fingerprint: route_fingerprint_from_route(&route),
                 },

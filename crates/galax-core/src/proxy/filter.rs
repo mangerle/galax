@@ -360,11 +360,13 @@ impl ProxyEngine {
                 None
             };
             let grpc_hint = if matches!(entry.payload.executor, RouteExecutor::GrpcTranscode) {
-                crate::grpc_transcode::GrpcTranscodeHandler::match_binding(
-                    state.grpc_transcode(),
+                let compiled = entry.payload.grpc_binding.as_ref()?;
+                crate::grpc_transcode::GrpcTranscodeHandler::from_compiled_binding(
+                    compiled,
                     req_header,
                     self.resources.body_budget.clone(),
-                )
+                )?
+                .into()
             } else {
                 None
             };

@@ -69,13 +69,11 @@ pub(crate) fn try_build_state(
     let mut policy_slots = PolicySlotTable::default();
     let mut staged_plugins = PluginCacheStaged::default();
     let static_sites = Arc::new(compile_static_sites(base).map_err(BuildError::from_static_sites)?);
-    let grpc_transcode = match GrpcTranscodeRegistry::compile(&base.grpc_transcode_services) {
-        Ok(reg) => Arc::new(reg),
-        Err(err) => {
-            log::warn!("初始化编译 gRPC 自动转码注册表失败，已降级为空表: {err}");
-            Arc::new(GrpcTranscodeRegistry::default())
-        }
-    };
+    let grpc_transcode = Arc::new(
+        GrpcTranscodeRegistry::compile(&base.grpc_transcode_services).map_err(|err| {
+            BuildError::generic(anyhow::anyhow!("编译 gRPC 自动转码注册表失败: {err}"))
+        })?,
+    );
     let mut build_ctx = RouteBuildContext {
         instance_cache,
         staged_plugins: &mut staged_plugins,
@@ -223,13 +221,11 @@ pub(crate) fn try_rebuild_state_selective(
     };
     let mut staged_plugins = PluginCacheStaged::default();
     let grpc_transcode = if need_grpc_transcode {
-        match GrpcTranscodeRegistry::compile(&base.grpc_transcode_services) {
-            Ok(reg) => Arc::new(reg),
-            Err(err) => {
-                log::warn!("锁外编译 gRPC 自动转码注册表失败，保留上一代快照: {err}");
-                Arc::clone(prev.grpc_transcode())
-            }
-        }
+        Arc::new(
+            GrpcTranscodeRegistry::compile(&base.grpc_transcode_services).map_err(|err| {
+                BuildError::generic(anyhow::anyhow!("编译 gRPC 自动转码注册表失败: {err}"))
+            })?,
+        )
     } else {
         Arc::clone(prev.grpc_transcode())
     };
