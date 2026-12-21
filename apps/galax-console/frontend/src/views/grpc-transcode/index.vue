@@ -126,6 +126,12 @@
             重新解析预览
           </a-button>
         </div>
+        <div v-else-if="form.descriptorFilePath" class="descriptor-ready">
+          <a-tag color="geekblue">保留本地描述符文件：{{ form.descriptorFilePath }}</a-tag>
+          <a-button size="small" :loading="inspecting" @click="handleInspect">
+            重新解析预览
+          </a-button>
+        </div>
 
         <a-divider orientation="left">步骤 2：实时接口预览（Unary / Server Streaming SSE）</a-divider>
 
@@ -218,9 +224,13 @@ import {
   type GrpcHttpBindingOverrideDto,
   type GrpcTranscodeServiceDto,
   type InspectedRpcMethodDto,
+  type ProtoDescriptorSourceDto,
 } from '../../api/console';
 
 const httpMethods = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH'];
+// 与后端描述符字节上限对齐（16 MiB），防止超大文件在浏览器端卡顿或触发 OOM。
+const MAX_DESCRIPTOR_FILE_BYTES = 16 * 1024 * 1024;
+const BASE64_CHUNK_BYTES = 0x8000;
 
 const loading = ref(false);
 const saving = ref(false);
@@ -238,16 +248,41 @@ const form = reactive<{
   enabled: boolean;
   upstream: string;
   descriptorBase64: string;
+  descriptorFilePath: string;
   services: string[];
   customBindings: GrpcHttpBindingOverrideDto[];
+  maxRequestBodyBytes?: number;
+  maxResponseFrameBytes?: number;
 }>({
   id: '',
   enabled: true,
   upstream: '',
   descriptorBase64: '',
+  descriptorFilePath: '',
   services: [],
   customBindings: [],
+  maxRequestBodyBytes: undefined,
+  maxResponseFrameBytes: undefined,
 });
+
+function currentDescriptor(): ProtoDescriptorSourceDto | null {
+  if (form.descriptorBase64.trim()) {
+    return { type: 'inline_base64', content: form.descriptorBase64.trim() };
+  }
+  if (form.descriptorFilePath.trim()) {
+    return { type: 'file', path: form.descriptorFilePath.trim() };
+  }
+  return null;
+}
+
+function encodeBytesToBase64(bytes: Uint8Array): string {
+  const chunks: string[] = [];
+  for (let offset = 0; offset < bytes.length; offset += BASE64_CHUNK_BYTES) {
+    const slice = bytes.subarray(offset, offset + BASE64_CHUNK_BYTES);
+    chunks.push(String.fromCharCode(...slice));
+  }
+  return btoa(chunks.join(''));
+}
 
 const columns = [
   { title: '服务 ID', dataIndex: 'id', key: 'id' },
@@ -283,8 +318,11 @@ function openCreate(): void {
   form.enabled = true;
   form.upstream = '';
   form.descriptorBase64 = '';
+  form.descriptorFilePath = '';
   form.services = [];
   form.customBindings = [];
+  form.maxRequestBodyBytes = undefined;
+  form.maxResponseFrameBytes = undefined;
   reflectTarget.value = '';
   inspection.value = null;
   drawerVisible.value = true;
@@ -295,31 +333,39 @@ async function openEdit(record: GrpcTranscodeServiceDto): Promise<void> {
   form.id = record.id;
   form.enabled = record.enabled;
   form.upstream = record.upstream;
-  form.descriptorBase64 =
-    record.descriptor.type === 'inline_base64' ? record.descriptor.content : '';
+  if (record.descriptor.type === 'inline_base64') {
+    form.descriptorBase64 = record.descriptor.content;
+    form.descriptorFilePath = '';
+  } else {
+    form.descriptorBase64 = '';
+    form.descriptorFilePath = record.descriptor.path;
+  }
   form.services = [...(record.services || [])];
   form.customBindings = (record.custom_bindings || []).map((b) => ({ ...b }));
+  form.maxRequestBodyBytes = record.max_request_body_bytes;
+  form.maxResponseFrameBytes = record.max_response_frame_bytes;
   reflectTarget.value =
     record.upstream.startsWith('http://') || record.upstream.startsWith('https://')
       ? record.upstream
       : '';
   inspection.value = null;
   drawerVisible.value = true;
-  if (form.descriptorBase64) {
+  if (currentDescriptor()) {
     await handleInspect();
   }
 }
 
 function handleBeforeUpload(file: File): boolean {
+  if (file.size > MAX_DESCRIPTOR_FILE_BYTES) {
+    message.error('描述符文件超过 16 MiB 上限，请精简依赖后重试');
+    return false;
+  }
   const reader = new FileReader();
   reader.onload = async () => {
     const buf = reader.result as ArrayBuffer;
     const bytes = new Uint8Array(buf);
-    let binary = '';
-    for (let i = 0; i < bytes.length; i += 1) {
-      binary += String.fromCharCode(bytes[i]);
-    }
-    form.descriptorBase64 = btoa(binary);
+    form.descriptorBase64 = encodeBytesToBase64(bytes);
+    form.descriptorFilePath = '';
     message.success(`已读取描述符文件 ${file.name}`);
     await handleInspect();
   };
@@ -344,6 +390,7 @@ async function handleReflect(): Promise<void> {
       custom_bindings: form.customBindings,
     });
     form.descriptorBase64 = res.descriptor_base64;
+    form.descriptorFilePath = '';
     if (!form.upstream.trim()) {
       form.upstream = target;
     }
@@ -359,14 +406,15 @@ async function handleReflect(): Promise<void> {
 }
 
 async function handleInspect(): Promise<void> {
-  if (!form.descriptorBase64.trim()) {
+  const descriptor = currentDescriptor();
+  if (!descriptor) {
     message.warning('请先上传 .pb 文件或通过 Reflection 拉取描述符');
     return;
   }
   inspecting.value = true;
   try {
     inspection.value = await grpcTranscodeApi.inspect({
-      descriptor: { type: 'inline_base64', content: form.descriptorBase64.trim() },
+      descriptor,
       services: form.services,
       custom_bindings: form.customBindings,
     });
@@ -403,7 +451,8 @@ function removeBinding(idx: number): void {
 }
 
 async function handleSave(): Promise<void> {
-  if (!form.id.trim() || !form.upstream.trim() || !form.descriptorBase64.trim()) {
+  const descriptor = currentDescriptor();
+  if (!form.id.trim() || !form.upstream.trim() || !descriptor) {
     message.warning('请完整填写服务 ID、上游地址并上传或同步 Protobuf 描述符');
     return;
   }
@@ -412,7 +461,7 @@ async function handleSave(): Promise<void> {
     id: form.id.trim(),
     enabled: form.enabled,
     upstream: form.upstream.trim(),
-    descriptor: { type: 'inline_base64', content: form.descriptorBase64.trim() },
+    descriptor,
     services: form.services,
     custom_bindings: form.customBindings
       .filter((b) => b.full_method.trim() && b.path.trim())
@@ -423,6 +472,8 @@ async function handleSave(): Promise<void> {
         body: b.body && b.body.trim() ? b.body.trim() : null,
         response_body: b.response_body && b.response_body.trim() ? b.response_body.trim() : null,
       })),
+    max_request_body_bytes: form.maxRequestBodyBytes,
+    max_response_frame_bytes: form.maxResponseFrameBytes,
   };
   try {
     if (isEdit.value) {
