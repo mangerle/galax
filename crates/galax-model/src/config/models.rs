@@ -86,6 +86,12 @@ pub struct RuntimeConfig {
     /// ACME HTTP-01 临时挑战令牌映射（`token -> key_authorization`），由控制面签发/续签期间下发。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub acme_http_challenges: BTreeMap<String, String>,
+    /// 原生 L4 TCP / TLS SNI 透传路由列表。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub l4_routes: Vec<crate::L4RouteDefinition>,
+    /// HTTP/JSON ↔ gRPC 自动转码服务列表（支持 Unary 与 Server Streaming 转 SSE）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grpc_transcode_services: Vec<crate::GrpcTranscodeServiceConfig>,
 }
 
 /// 动态配置文档聚合。

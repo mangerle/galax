@@ -10,8 +10,8 @@
 use std::collections::{HashMap, HashSet};
 
 use galax_model::{
-    DiscoveryConfig, DynamicConfig, HeaderMatch, PluginDefinition, Predicates, RegexSpec,
-    RouteDefinition, RuntimeConfig, SecretString,
+    DiscoveryConfig, DynamicConfig, HeaderMatch, L4Protocol, L4RouteDefinition, PluginDefinition,
+    Predicates, RegexSpec, RouteDefinition, RuntimeConfig, SecretString,
 };
 use serde_json::json;
 
@@ -117,6 +117,7 @@ pub(super) fn compile_gateway_api_snapshot(
     let listener_tls_diags = compiled_tls.diagnostics;
 
     let mut routes = Vec::new();
+    let mut l4_routes = Vec::new();
     let mut route_statuses = Vec::new();
     let mut attached_counts: HashMap<(String, String, String), i32> = HashMap::new();
     let mut order_seq = 0i32;
@@ -352,7 +353,7 @@ pub(super) fn compile_gateway_api_snapshot(
         ));
     }
 
-    // 4. 编译 TLSRoute（基于 SNI Host 匹配）
+    // 4. 编译 TLSRoute（升级为原生 L4 不终结 TLS SNI 透传路由）
     let mut sorted_tls: Vec<&TlsRouteResource> = snap.tlsroutes.iter().collect();
     sorted_tls.sort_by(|a, b| {
         a.metadata
@@ -368,8 +369,8 @@ pub(super) fn compile_gateway_api_snapshot(
             continue;
         };
         let effective_hosts = match resolve_effective_hosts(&tr.spec.hostnames, &gateway_hosts) {
-            EffectiveHosts::Wildcard => None,
-            EffectiveHosts::Restricted(hosts) => Some(hosts),
+            EffectiveHosts::Wildcard => Vec::new(),
+            EffectiveHosts::Restricted(hosts) => hosts,
             EffectiveHosts::EmptyIntersection => continue,
         };
 
@@ -384,7 +385,7 @@ pub(super) fn compile_gateway_api_snapshot(
                 rule_idx,
                 &rule.backend_refs,
                 &grants,
-                "lbs",
+                "lb",
             ) {
                 BackendSelectOutcome::Selected(u) => u,
                 BackendSelectOutcome::RefNotPermitted(msg) => {
@@ -394,27 +395,15 @@ pub(super) fn compile_gateway_api_snapshot(
                 }
                 BackendSelectOutcome::NoneValid => continue,
             };
-            routes.push(RouteDefinition {
+            l4_routes.push(L4RouteDefinition {
                 id: format!("k8s-tls-{tr_ns}-{}-r{rule_idx}", tr.metadata.name),
-                uri,
-                order: order_seq,
-                predicates: Predicates {
-                    path: Some(vec!["/**".to_string()]),
-                    method: None,
-                    header: None,
-                    query: None,
-                    host: effective_hosts.clone(),
-                    expr: None,
-                },
-                plugins: Vec::new(),
-                strip_prefix: None,
-                strip_index: None,
-                static_mount: None,
-                timeout: None,
-                retry: None,
+                listen_port: 8443,
+                protocol: L4Protocol::TlsPassthrough,
+                sni_hosts: effective_hosts.clone(),
+                upstream: uri,
+                idle_timeout_secs: None,
             });
             produced_any = true;
-            order_seq = order_seq.saturating_add(1);
         }
         if produced_any {
             increment_attached_counts(&match_res.matched_listeners, &mut attached_counts);
@@ -513,6 +502,7 @@ pub(super) fn compile_gateway_api_snapshot(
     CompiledGatewayApi {
         config: DynamicConfig::from_runtime(RuntimeConfig {
             routes,
+            l4_routes,
             domains,
             certificates,
             discovery_sources,

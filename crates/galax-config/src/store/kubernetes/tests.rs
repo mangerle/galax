@@ -602,8 +602,8 @@ fn gateway_api_snapshot_enforces_reference_grant_compiles_tls_grpc_and_status_pl
     assert_eq!(compiled.config.domains.len(), 1);
     assert_eq!(compiled.config.domains[0].host, "api.example.com");
 
-    // 2. 未授权跨命名空间 HTTPRoute 被拒绝挂载，GRPCRoute + TLSRoute 共编译出 2 条路由
-    assert_eq!(compiled.config.routes.len(), 2);
+    // 2. 未授权跨命名空间 HTTPRoute 被拒绝挂载，GRPCRoute 编译为 1 条 L7 路由，TLSRoute 编译为 1 条原生 L4 透传路由
+    assert_eq!(compiled.config.routes.len(), 1);
     assert_eq!(
         compiled.config.routes[0].id,
         "k8s-grpc-edge-orders-grpc-r0-m0"
@@ -612,8 +612,19 @@ fn gateway_api_snapshot_enforces_reference_grant_compiles_tls_grpc_and_status_pl
         compiled.config.routes[0].predicates.path.as_deref(),
         Some(&["/orders.v1.OrderService/CreateOrder".to_string()][..])
     );
-    assert_eq!(compiled.config.routes[1].id, "k8s-tls-edge-passthru-tls-r0");
-    assert_eq!(compiled.config.routes[1].uri, "lbs://edge/tls-backend:8443");
+    assert_eq!(compiled.config.l4_routes.len(), 1);
+    assert_eq!(
+        compiled.config.l4_routes[0].id,
+        "k8s-tls-edge-passthru-tls-r0"
+    );
+    assert_eq!(
+        compiled.config.l4_routes[0].protocol,
+        galax_model::L4Protocol::TlsPassthrough
+    );
+    assert_eq!(
+        compiled.config.l4_routes[0].upstream,
+        "lb://edge/tls-backend:8443"
+    );
 
     // 3. StatusPlan 正确记录 GatewayClass/Gateway attachedRoutes=2 以及 HTTPRoute RefNotPermitted
     assert_eq!(compiled.status_plan.gateway_classes.len(), 1);

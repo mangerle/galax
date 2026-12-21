@@ -91,3 +91,14 @@ impl Default for TlsConfig {
         }
     }
 }
+
+/// 原生 L4 TCP / TLS SNI 透传静态监听端口配置。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct L4ListenerConfig {
+    /// 监听主机地址；默认 `0.0.0.0`。
+    #[serde(default = "HttpConfig::default_host")]
+    pub host: IpAddr,
+    /// 监听端口号（端口内路由与后端由动态配置 `l4_routes` 热更新驱动）。
+    pub port: u16,
+}

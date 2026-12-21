@@ -11,6 +11,7 @@ fn cfg_with_port(port: u16) -> GatewayConfig {
             port,
         },
         tls: TlsConfig::default(),
+        l4_listeners: vec![],
         discovery: vec![],
         dynamic_route: false,
         dynamic_route_poll_interval_secs: 1,

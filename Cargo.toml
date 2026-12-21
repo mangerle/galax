@@ -6,6 +6,7 @@ members = [
     "crates/galax-core",
     "crates/galax-router",
     "crates/galax-discovery",
+    "crates/galax-grpc-transcode",
     "crates/galax-plugin",
     "crates/galax-config",
     "crates/galax-model",
@@ -48,6 +49,8 @@ nacos-sdk = { version = "0.9.1" }
 # etcd v3 配置仓库后端。TLS 复用工作区 rustls + aws-lc-rs + 系统根证书栈，
 # 支持 https:// 端点按系统信任根校验服务端证书。
 etcd-client = { version = "0.21", features = ["tls-aws-lc", "tls-native-roots"] }
+prost = "0.14"
+prost-reflect = { version = "0.16", features = ["serde"] }
 # MySQL 配置仓库后端(设计文档 §7)。启用 rustls + aws-lc-rs + 系统根证书复用工作区现有 TLS 栈,
 # 支持加密连接与 TLS SNI 服务器名覆盖。runtime 须与 workspace 的 tokio 一致。
 sqlx = { version = "0.9", features = ["mysql", "runtime-tokio", "tls-rustls-aws-lc-rs-native-roots"] }
@@ -80,7 +83,7 @@ rand = "0.10"
 rmcp = { version = "3.13", default-features = false }
 sysinfo = "0.40"
 url = "2.5"
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream", "http2"] }
 jsonschema = { version = "0.66", default-features = false, features = ["idna"] }
 # 时间与时区处理：统一采用 jiff 1.0；开启 tzdb-bundle-always 确保无系统 tzdata 的精简容器仍可解析 IANA 时区。
 jiff = { version = "1", features = ["tzdb-bundle-always"] }

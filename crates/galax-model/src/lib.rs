@@ -7,6 +7,8 @@ pub mod config;
 pub mod discovery;
 pub mod expr;
 pub mod expr_builtins;
+pub mod grpc_transcode;
+pub mod l4;
 pub mod logging;
 pub mod mcp;
 pub mod nacos;
@@ -53,6 +55,10 @@ pub use expr::{
     compile_bool_expr, compile_bool_expr_for_phase, compile_value_expr,
     compile_value_expr_for_phase, eval_bool, eval_value,
 };
+pub use grpc_transcode::{
+    GrpcHttpBindingOverride, GrpcTranscodeServiceConfig, ProtoDescriptorSource,
+};
+pub use l4::{L4Protocol, L4RouteDefinition};
 pub use mcp::{
     DEFAULT_PATH_PREFIX, McpUpstreamTarget, RESERVED_SERVICE_NAMES, SseEndpointMode,
     parse_mcp_upstream, strip_upstream_prefix,

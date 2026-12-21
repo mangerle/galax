@@ -16,7 +16,7 @@ pub use galax_model::logging::{
     AccessLogConfig, AccessLogFormat, AccessLogQueryPolicy, AnsiMode, ConsoleConfig, ConsoleTarget,
     FileLogConfig, LogConfig, LogFormat, LogRotation, TimestampConfig,
 };
-pub use network::{HttpConfig, TlsConfig};
+pub use network::{HttpConfig, L4ListenerConfig, TlsConfig};
 pub use observability::ObservabilityConfig;
 
 /// 网关启动配置。
@@ -27,6 +27,9 @@ pub struct GatewayConfig {
     pub http: HttpConfig,
     #[serde(default)]
     pub tls: TlsConfig,
+    /// 原生 L4 TCP / TLS SNI 透传监听端口列表（端口内 SNI 路由与后端通过动态配置热更新）。
+    #[serde(default)]
+    pub l4_listeners: Vec<L4ListenerConfig>,
     /// 已废弃的启动期服务发现兼容字段。
     ///
     /// 新配置应使用动态配置中的 `discovery_sources`。该字段仅在动态配置尚无发现源时

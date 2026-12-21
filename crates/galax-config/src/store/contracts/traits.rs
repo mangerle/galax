@@ -30,6 +30,10 @@ impl ChangeMask {
     pub const DISCOVERY: Self = Self(1 << 5);
     /// 静态资源站点定义变更；静态站点运行时直接挂载在编译期路由载荷上，需要触发路由重建。
     pub const STATIC_SITES: Self = Self(1 << 7);
+    /// 原生 L4 TCP / TLS SNI 透传路由变更（独立于 L7 路由树与 Protobuf 转码）。
+    pub const L4: Self = Self(1 << 8);
+    /// HTTP/JSON ↔ gRPC 自动转码服务定义变更（仅触发描述符重编与转码路由增量合入）。
+    pub const GRPC_TRANSCODE: Self = Self(1 << 9);
     pub const FULL_RELOAD: Self = Self(1 << 6);
 
     /// 是否无任何变更。
@@ -91,6 +95,12 @@ impl ChangeMask {
         }
         if self.contains(Self::STATIC_SITES) {
             dims.push("StaticSites");
+        }
+        if self.contains(Self::L4) {
+            dims.push("L4");
+        }
+        if self.contains(Self::GRPC_TRANSCODE) {
+            dims.push("GrpcTranscode");
         }
         dims.join(", ")
     }

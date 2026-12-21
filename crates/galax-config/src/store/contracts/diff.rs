@@ -21,6 +21,12 @@ pub fn diff_configs(prev: &DynamicConfig, new: &DynamicConfig) -> (ChangeMask, D
     if prev.routes != new.routes {
         mask |= ChangeMask::ROUTES;
     }
+    if prev.l4_routes != new.l4_routes {
+        mask |= ChangeMask::L4;
+    }
+    if prev.grpc_transcode_services != new.grpc_transcode_services {
+        mask |= ChangeMask::GRPC_TRANSCODE;
+    }
     if prev.global_plugins != new.global_plugins {
         mask |= ChangeMask::GLOBAL_PLUGINS;
     }
