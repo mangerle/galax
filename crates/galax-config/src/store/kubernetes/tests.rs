@@ -436,6 +436,7 @@ fn gateway_api_snapshot_enforces_reference_grant_compiles_tls_grpc_and_status_pl
             listeners: vec![GatewayListener {
                 name: "https".to_string(),
                 hostname: Some("api.example.com".to_string()),
+                port: 8443,
                 tls: Some(GatewayTlsConfig {
                     certificate_refs: vec![SecretObjectReference {
                         group: None,

@@ -92,6 +92,8 @@ pub(super) struct GatewayListener {
     #[serde(default)]
     pub hostname: Option<String>,
     #[serde(default)]
+    pub port: u16,
+    #[serde(default)]
     pub tls: Option<GatewayTlsConfig>,
 }
 

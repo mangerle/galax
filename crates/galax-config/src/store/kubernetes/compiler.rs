@@ -43,6 +43,8 @@ pub(super) struct CompileOptions {
 struct MatchedGateway {
     /// listener 级别域名列表（若某 listener 未限定 hostname 则为 None，表示通配）。
     listener_hosts: HashMap<String, Option<String>>,
+    /// listener 名称到实际监听端口的映射（供 `TLSRoute` 绑定真实端口，杜绝硬编码 8443）。
+    listener_ports: HashMap<String, u16>,
     all_hosts: Vec<String>,
     has_wildcard_listener: bool,
 }
@@ -173,19 +175,32 @@ pub(super) fn compile_gateway_api_snapshot(
                 &grants,
                 "lb",
             );
-            let Some(uri) = (match backend_outcome {
-                BackendSelectOutcome::Selected(u) => Some(u),
+            let (uri, partial_denied) = match backend_outcome {
+                BackendSelectOutcome::Selected { uri, denied_msg } => (uri, denied_msg),
                 BackendSelectOutcome::RefNotPermitted(msg) => {
                     any_ref_not_permitted = true;
                     ref_error_msg = msg;
-                    None
+                    continue;
                 }
-                BackendSelectOutcome::NoneValid => None,
-            }) else {
-                continue;
+                BackendSelectOutcome::NoneValid => continue,
             };
+            if let Some(msg) = partial_denied {
+                any_ref_not_permitted = true;
+                ref_error_msg = msg;
+            }
 
-            let plugins = compile_filters_to_plugins(hr_ns, &rule.filters);
+            let filter_outcome = compile_filters_to_plugins(
+                hr_ns,
+                &hr.metadata.name,
+                rule_idx,
+                &rule.filters,
+                &grants,
+            );
+            if let Some(msg) = filter_outcome.ref_not_permitted_msg {
+                any_ref_not_permitted = true;
+                ref_error_msg = msg;
+            }
+            let plugins = filter_outcome.plugins;
             let strip_prefix_override = detect_replace_prefix_root(&rule.filters);
             let default_matches = [HttpRouteMatch::default()];
             let matches: &[HttpRouteMatch] = if rule.matches.is_empty() {
@@ -264,14 +279,28 @@ pub(super) fn compile_gateway_api_snapshot(
         let effective_hosts = match resolve_effective_hosts(&gr.spec.hostnames, &gateway_hosts) {
             EffectiveHosts::Wildcard => None,
             EffectiveHosts::Restricted(hosts) => Some(hosts),
-            EffectiveHosts::EmptyIntersection => continue,
+            EffectiveHosts::EmptyIntersection => {
+                route_statuses.push(build_route_status(
+                    RouteResourceKind::Grpc,
+                    gr_ns,
+                    &gr.metadata,
+                    &match_res.matched_parents,
+                    false,
+                    "NoMatchingListenerHostname",
+                    "GRPCRoute 与父 Gateway Listener 域名交集为空",
+                    true,
+                    "ResolvedRefs",
+                    "未进入后端解析",
+                ));
+                continue;
+            }
         };
 
         let mut any_ref_not_permitted = false;
         let mut ref_error_msg = String::new();
         let mut produced_any = false;
         for (rule_idx, rule) in gr.spec.rules.iter().enumerate() {
-            let uri = match select_primary_backend_uri_checked(
+            let (uri, partial_denied) = match select_primary_backend_uri_checked(
                 "GRPCRoute",
                 gr_ns,
                 &gr.metadata.name,
@@ -280,7 +309,7 @@ pub(super) fn compile_gateway_api_snapshot(
                 &grants,
                 "lb",
             ) {
-                BackendSelectOutcome::Selected(u) => u,
+                BackendSelectOutcome::Selected { uri, denied_msg } => (uri, denied_msg),
                 BackendSelectOutcome::RefNotPermitted(msg) => {
                     any_ref_not_permitted = true;
                     ref_error_msg = msg;
@@ -288,6 +317,10 @@ pub(super) fn compile_gateway_api_snapshot(
                 }
                 BackendSelectOutcome::NoneValid => continue,
             };
+            if let Some(msg) = partial_denied {
+                any_ref_not_permitted = true;
+                ref_error_msg = msg;
+            }
 
             let default_matches = [super::model::GrpcRouteMatch::default()];
             let matches = if rule.matches.is_empty() {
@@ -371,14 +404,53 @@ pub(super) fn compile_gateway_api_snapshot(
         let effective_hosts = match resolve_effective_hosts(&tr.spec.hostnames, &gateway_hosts) {
             EffectiveHosts::Wildcard => Vec::new(),
             EffectiveHosts::Restricted(hosts) => hosts,
-            EffectiveHosts::EmptyIntersection => continue,
+            EffectiveHosts::EmptyIntersection => {
+                route_statuses.push(build_route_status(
+                    RouteResourceKind::Tls,
+                    tr_ns,
+                    &tr.metadata,
+                    &match_res.matched_parents,
+                    false,
+                    "NoMatchingListenerHostname",
+                    "TLSRoute 与父 Gateway Listener 域名交集为空",
+                    true,
+                    "ResolvedRefs",
+                    "未进入后端解析",
+                ));
+                continue;
+            }
         };
+
+        // 从匹配的父 Gateway Listener 提取真实监听端口（去重），消除硬编码 8443。
+        let mut listen_ports: Vec<u16> = match_res
+            .matched_listener_ports
+            .iter()
+            .copied()
+            .filter(|&p| p > 0)
+            .collect();
+        listen_ports.sort_unstable();
+        listen_ports.dedup();
+        if listen_ports.is_empty() {
+            route_statuses.push(build_route_status(
+                RouteResourceKind::Tls,
+                tr_ns,
+                &tr.metadata,
+                &match_res.matched_parents,
+                false,
+                "NoMatchingParent",
+                "TLSRoute 匹配的父 Gateway Listener 未声明有效监听端口",
+                true,
+                "ResolvedRefs",
+                "未进入后端解析",
+            ));
+            continue;
+        }
 
         let mut any_ref_not_permitted = false;
         let mut ref_error_msg = String::new();
         let mut produced_any = false;
         for (rule_idx, rule) in tr.spec.rules.iter().enumerate() {
-            let uri = match select_primary_backend_uri_checked(
+            let (uri, partial_denied) = match select_primary_backend_uri_checked(
                 "TLSRoute",
                 tr_ns,
                 &tr.metadata.name,
@@ -387,7 +459,7 @@ pub(super) fn compile_gateway_api_snapshot(
                 &grants,
                 "lb",
             ) {
-                BackendSelectOutcome::Selected(u) => u,
+                BackendSelectOutcome::Selected { uri, denied_msg } => (uri, denied_msg),
                 BackendSelectOutcome::RefNotPermitted(msg) => {
                     any_ref_not_permitted = true;
                     ref_error_msg = msg;
@@ -395,14 +467,28 @@ pub(super) fn compile_gateway_api_snapshot(
                 }
                 BackendSelectOutcome::NoneValid => continue,
             };
-            l4_routes.push(L4RouteDefinition {
-                id: format!("k8s-tls-{tr_ns}-{}-r{rule_idx}", tr.metadata.name),
-                listen_port: 8443,
-                protocol: L4Protocol::TlsPassthrough,
-                sni_hosts: effective_hosts.clone(),
-                upstream: uri,
-                idle_timeout_secs: None,
-            });
+            if let Some(msg) = partial_denied {
+                any_ref_not_permitted = true;
+                ref_error_msg = msg;
+            }
+            for &listen_port in &listen_ports {
+                let id = if listen_ports.len() == 1 {
+                    format!("k8s-tls-{tr_ns}-{}-r{rule_idx}", tr.metadata.name)
+                } else {
+                    format!(
+                        "k8s-tls-{tr_ns}-{}-r{rule_idx}-p{listen_port}",
+                        tr.metadata.name
+                    )
+                };
+                l4_routes.push(L4RouteDefinition {
+                    id,
+                    listen_port,
+                    protocol: L4Protocol::TlsPassthrough,
+                    sni_hosts: effective_hosts.clone(),
+                    upstream: uri.clone(),
+                    idle_timeout_secs: None,
+                });
+            }
             produced_any = true;
         }
         if produced_any {
@@ -520,6 +606,7 @@ struct ParentMatchOutcome {
     gateway_hosts: Option<Option<Vec<String>>>,
     matched_parents: Vec<(String, String, Option<String>)>,
     matched_listeners: Vec<(String, String, String)>,
+    matched_listener_ports: Vec<u16>,
 }
 
 fn match_parent_gateways_detailed(
@@ -532,6 +619,7 @@ fn match_parent_gateways_detailed(
     let mut collected = Vec::new();
     let mut matched_parents = Vec::new();
     let mut matched_listeners = Vec::new();
+    let mut matched_listener_ports = Vec::new();
 
     for parent in parent_refs {
         let parent_ns = parent
@@ -559,6 +647,9 @@ fn match_parent_gateways_detailed(
                         parent.name.clone(),
                         section.to_string(),
                     ));
+                    if let Some(&port) = gw.listener_ports.get(section) {
+                        matched_listener_ports.push(port);
+                    }
                 }
                 Some(None) => {
                     matched_any = true;
@@ -573,6 +664,9 @@ fn match_parent_gateways_detailed(
                         parent.name.clone(),
                         section.to_string(),
                     ));
+                    if let Some(&port) = gw.listener_ports.get(section) {
+                        matched_listener_ports.push(port);
+                    }
                 }
                 None => continue,
             }
@@ -585,6 +679,9 @@ fn match_parent_gateways_detailed(
                     parent.name.clone(),
                     listener_name.clone(),
                 ));
+                if let Some(&port) = gw.listener_ports.get(listener_name) {
+                    matched_listener_ports.push(port);
+                }
             }
             if gw.has_wildcard_listener {
                 wildcard = true;
@@ -610,6 +707,7 @@ fn match_parent_gateways_detailed(
         gateway_hosts,
         matched_parents,
         matched_listeners,
+        matched_listener_ports,
     }
 }
 
@@ -662,7 +760,11 @@ fn build_route_status(
 }
 
 enum BackendSelectOutcome {
-    Selected(String),
+    Selected {
+        uri: String,
+        /// 同规则下存在其他被 `ReferenceGrant` 拒绝的后端时保留诊断文案，如实回写 `ResolvedRefs=False`。
+        denied_msg: Option<String>,
+    },
     RefNotPermitted(String),
     NoneValid,
 }
@@ -732,7 +834,7 @@ fn select_primary_backend_uri_checked(
         Some(p) if p > 0 => format!("{scheme}://{ns}/{}:{p}", chosen.name.trim()),
         _ => format!("{scheme}://{ns}/{}", chosen.name.trim()),
     };
-    BackendSelectOutcome::Selected(uri)
+    BackendSelectOutcome::Selected { uri, denied_msg }
 }
 
 fn compile_grpc_path(method: Option<&super::model::GrpcMethodMatch>) -> String {
@@ -776,6 +878,7 @@ fn index_target_gateways(
         }
         let ns = effective_namespace(&gw.metadata.namespace).to_string();
         let mut listener_hosts = HashMap::new();
+        let mut listener_ports = HashMap::new();
         let mut all_hosts = Vec::new();
         let mut has_wildcard_listener = gw.spec.listeners.is_empty();
 
@@ -795,6 +898,9 @@ fn index_target_gateways(
             }
             if !listener.name.is_empty() {
                 listener_hosts.insert(listener.name.clone(), host);
+                if listener.port > 0 {
+                    listener_ports.insert(listener.name.clone(), listener.port);
+                }
             }
         }
 
@@ -802,6 +908,7 @@ fn index_target_gateways(
             (ns, gw.metadata.name.clone()),
             MatchedGateway {
                 listener_hosts,
+                listener_ports,
                 all_hosts,
                 has_wildcard_listener,
             },
@@ -957,12 +1064,21 @@ fn build_value_matcher(name: &str, match_type: Option<&str>, value: &str) -> Hea
 }
 
 /// 将 `RequestHeaderModifier` / `ResponseHeaderModifier` / `RequestMirror` 翻译为 Galax 原生插件。
+struct CompiledFiltersOutcome {
+    plugins: Vec<PluginDefinition>,
+    ref_not_permitted_msg: Option<String>,
+}
+
 fn compile_filters_to_plugins(
     route_ns: &str,
+    route_name: &str,
+    rule_idx: usize,
     filters: &[HttpRouteFilter],
-) -> Vec<PluginDefinition> {
+    grants: &ReferenceGrantIndex<'_>,
+) -> CompiledFiltersOutcome {
     let mut plugins = Vec::new();
     let mut header_rules = Vec::new();
+    let mut ref_not_permitted_msg = None;
     for filter in filters {
         if filter
             .filter_type
@@ -986,6 +1102,26 @@ fn compile_filters_to_plugins(
                 .as_deref()
                 .map(effective_namespace)
                 .unwrap_or(route_ns);
+            let to_group = backend.group.as_deref().unwrap_or("");
+            let to_kind = backend.kind.as_deref().unwrap_or("Service");
+            // 强制与主后端一致的跨命名空间 ReferenceGrant 校验，杜绝越权流量镜像。
+            if !grants.is_permitted(&CrossNamespaceRef {
+                from_group: "gateway.networking.k8s.io",
+                from_kind: "HTTPRoute",
+                from_namespace: route_ns,
+                to_group,
+                to_kind,
+                to_namespace: target_ns,
+                to_name: backend.name.trim(),
+            }) {
+                let msg = format!(
+                    "HTTPRoute [{route_ns}/{route_name}] 第 {rule_idx} 条规则的 RequestMirror 跨命名空间引用 {to_kind} [{target_ns}/{}] 缺少合法 ReferenceGrant ({REASON_REF_NOT_PERMITTED})",
+                    backend.name.trim()
+                );
+                log::warn!("{msg}");
+                ref_not_permitted_msg = Some(msg);
+                continue;
+            }
             let target = format_lb_backend_uri(target_ns, backend.name.trim(), backend.port);
             let sample_rate = if let Some(frac) = &mirror.fraction {
                 let denom = frac.denominator.unwrap_or(100).max(1);
@@ -1012,7 +1148,10 @@ fn compile_filters_to_plugins(
             order: 0,
         });
     }
-    plugins
+    CompiledFiltersOutcome {
+        plugins,
+        ref_not_permitted_msg,
+    }
 }
 
 fn push_header_rules(out: &mut Vec<serde_json::Value>, target: &str, modifier: &HttpHeaderFilter) {
