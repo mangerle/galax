@@ -396,23 +396,14 @@ impl Drop for NacosCleanupGuard {
         let Some(cleanup) = self.cleanup.lock().take() else {
             return;
         };
-        // 仅在异常提前析构（未经过 finish()）时记录告警并尝试后台补删一次，杜绝 finish 失败后重复派发。
-        log::debug!(
-            "NacosCleanupGuard 析构检测到未注销监听器，尝试后台清理 [data_id={}, group={}]",
+        // 正常停机路径已在消费循环末尾显式 await `finish()`；若任务被外部强行取消/abort，
+        // 不再在 Drop 中裸派发脱缰孤儿任务，仅记录告警确保生命周期严格受控。
+        log::warn!(
+            "NacosCleanupGuard 提前析构，消费任务未走完正常注销流程 [data_id={}, group={}, listener_id={}]",
             cleanup.data_id,
-            cleanup.group
+            cleanup.group,
+            cleanup.listener_id
         );
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            handle.spawn(async move {
-                if let Err(error) = cleanup.remove_once().await {
-                    log::warn!(
-                        "后台补删 Nacos 配置监听器失败 [data_id={}, group={}]: {error}",
-                        cleanup.data_id,
-                        cleanup.group
-                    );
-                }
-            });
-        }
     }
 }
 
@@ -428,7 +419,10 @@ fn spawn_nacos_consumer(
     tokio::spawn(async move {
         let cleanup_guard = NacosCleanupGuard::new(cleanup);
         loop {
+            // 先 pin 并 enable() 完成 waiter 注册，再读取 pending 邮箱，根治 Notify 丢唤醒竞态。
             let notified = wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             let pending_push = pending.lock().take();
             let pending_push = match pending_push {
                 Some(pending_push) => pending_push,
