@@ -27,6 +27,7 @@ export const ANTD_COMPONENT_KEYS = [
   'Input',
   'InputNumber',
   'InputPassword',
+  'InputSearch',
   'Layout',
   'LayoutContent',
   'LayoutHeader',
@@ -50,9 +51,11 @@ export const ANTD_COMPONENT_KEYS = [
   'Table',
   'TabPane',
   'Tabs',
+  'Tag',
   'Textarea',
   'Tooltip',
   'TypographyText',
+  'UploadDragger',
 ] as const;
 
 /** Ant Design Vue 注册组件键联合类型。 */

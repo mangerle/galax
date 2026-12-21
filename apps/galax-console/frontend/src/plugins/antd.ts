@@ -30,8 +30,10 @@ import {
   Switch,
   Table,
   Tabs,
+  Tag,
   Tooltip,
   Typography,
+  Upload,
 } from 'ant-design-vue';
 import { ANTD_COMPONENT_KEYS, type AntdComponentKey } from './antdRegistry';
 
@@ -63,6 +65,7 @@ export const antdComponents: Record<AntdComponentKey, Component> = {
   Input,
   InputNumber,
   InputPassword: Input.Password,
+  InputSearch: Input.Search,
   Layout,
   LayoutContent: Layout.Content,
   LayoutHeader: Layout.Header,
@@ -86,9 +89,11 @@ export const antdComponents: Record<AntdComponentKey, Component> = {
   Table,
   TabPane: Tabs.TabPane,
   Tabs,
+  Tag,
   Textarea: Input.TextArea,
   Tooltip,
   TypographyText: Typography.Text,
+  UploadDragger: Upload.Dragger,
 };
 
 /**
