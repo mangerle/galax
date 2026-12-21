@@ -2,6 +2,8 @@
 
 本文档说明 Galax 网关的运维可观测性体系:健康检查端点、Prometheus 指标暴露,以及核心引擎的埋点采集机制。配置对应 `configs/gateway.yaml` 的 `observability` 段,类型定义见 `galax-config::startup::ObservabilityConfig`。
 
+> 相关专题文档：W3C Trace Context 透传与轻量 OTLP/HTTP 分布式追踪导出请参阅 [OTLP 分布式追踪设计文档](./otlp_tracing_design.md)；基于 `/internal/tap` 的实时流量透视与微秒级耗时瀑布图请参阅 [实时流量透视（Tap）设计文档](./traffic_tap_design.md)。
+
 ---
 
 ## 1. 架构概述
@@ -33,6 +35,7 @@ Galax 复用 Pingora 内置的 `prometheus` 依赖与 `ServeHttp` 应用框架,�
 | `/ready` | GET | 网关就绪(已成功应用配置) | `200 ready` / `503 not ready` |
 | `/health` | GET | 综合健康快照 | `200` JSON |
 | `/metrics` | GET | Prometheus 指标 | `200` Prometheus 文本格式 |
+| `/internal/tap` | GET | 实时流量透视 SSE 流（需 `x-galax-node-token` 鉴权） | `200` `text/event-stream` |
 
 ### 2.1 `/health` JSON 结构
 

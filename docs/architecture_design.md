@@ -47,18 +47,21 @@ graph TD
 
 | 模块名称 | 职责定位 | 核心技术 / 依赖 |
 | :--- | :--- | :--- |
-| **`galax`** | 数据面网关进程入口。负责加载启动配置、初始化日志、组装 Pingora Server、observability 端口与节点心跳，不携带管理端服务端与嵌入控制台。 | `pingora::server`, `galax-common` |
-| **`galax-core`** | 数据面运行时实现、快照状态机与控制面运行时（`src/control/`）。实现 Pingora `ProxyHttp`，编译并发布路由、插件、负载均衡、TLS 与 MCP 运行快照，同时承载配置仓库事件、服务发现同步、健康检查与动态路由刷新循环。 | `pingora::proxy`, `ArcSwap`, `JoinSet`, `CancellationToken` |
-| **`galax-router`** | 路由匹配引擎。提供 Host 分桶、Radix Tree、谓词匹配、路径改写与增量重建。 | `matchit`, `regex` |
-| **`galax-discovery`** | 服务发现抽象与多源实现，通过 `watch` 通道聚合 Static、DNS、Nacos、Eureka 实例快照。 | `watch`, `reqwest`, `nacos-sdk` |
-| **`galax-plugin-schema`** | 无 Pingora 的插件契约层：内置插件配置结构体、展示元数据与纯配置校验，通过 `inventory` 自注册，供插件运行时与管理端共享。 | `serde`, `jsonschema`, `jiff`, `inventory` |
-| **`galax-plugin`** | 插件体系与内置插件运行时实现，包含插件 trait、上下文、安全、流量治理、转换、缓存、压缩、镜像等插件；配置类型与纯校验来自 `galax-plugin-schema`。 | `inventory`, `reqwest`, `jsonwebtoken`, `pingora` |
-| **`galax-config`** | 配置语义层与配置仓库实现，统一文件、MySQL、Nacos、etcd 的读写、编解码校验、超时退避辅助与原始变更事件契约；`CachedConfigStore` 实现权威快照、本地修订号、指标与细粒度通知视图。 | `serde`, `sqlx`, `nacos-sdk`, `etcd-client` |
-| **`galax-model`** | 领域模型与配置契约。集中定义路由、服务、插件定义、服务发现、MCP、超时和校验规则，不依赖运行时与网络实现。 | `serde`, `regex`, `thiserror` |
-| **`galax-common`** | 无 Pingora 共享基础层：日志初始化、访问日志脱敏策略、`SystemInfo` 构造、节点心跳与内部运行态协议 DTO、通用网络辅助。 | `tracing`, `serde`, `galax-model` |
-| **`galax-lb`** | 服务级后端快照、选点与主被动健康状态，提供轮询、随机、加权、最少连接、P2C、一致性哈希等策略。 | `ArcSwap`, `pingora-load-balancing` |
-| **`galax-mcp`** | MCP 协议层，包含 JSON-RPC、OpenAPI 工具生成、请求/响应转换、会话与传输模型。 | `rmcp`, `serde_json` |
-| **`galax-console`**（`apps/galax-console`） | 独立管理端二进制与管理核心库：Axum 管理 API、认证与审计、配置 CRUD、管理端独立 MySQL、节点注册、节点运行态 HTTP 聚合与前端静态资源托管；不依赖 `galax`、`galax-core`、`galax-lb`、`galax-discovery`、`galax-plugin` 或 Pingora。 | `axum`, `jsonwebtoken`, `sqlx`, `reqwest`, `galax-plugin-schema` |
+| **`galax`**（`apps/galax`） | 数据面网关进程入口。负责加载启动配置、初始化日志、组装 Pingora L7/L4 Server、可观测性端口（含 `/internal/tap`）与节点心跳，不携带管理端服务端与嵌入控制台。 | `pingora::server`, `galax-common` |
+| **`galax-console`**（`apps/galax-console`） | 独立管理端二进制与管理核心库：Axum 管理 API、认证与审计、配置 CRUD、ACME 证书签发引擎、gRPC Reflection 探测、实时流量透视 SSE 转发、管理端独立 MySQL、节点注册与前端静态资源托管；不依赖 Pingora。 | `axum`, `jsonwebtoken`, `sqlx`, `reqwest`, `galax-plugin-schema` |
+| **`galax-core`** | 数据面运行时实现、快照状态机与控制面运行时（`src/control/`）。实现 Pingora `ProxyHttp`（三态开放协议内核）与原生 L4 `ServerApp`（TCP/TLS SNI 透传），承载 HTTP-to-gRPC 转码、静态站点、实时 Tap 广播、W3C/OTLP 追踪导出、配置同步、健康检查与动态路由刷新循环。 | `pingora::proxy`, `ArcSwap`, `JoinSet`, `CancellationToken` |
+| **`galax-router`** | 路由匹配引擎。提供 Host 分桶、Radix Tree、多维断言匹配（含 `galax-expr` 规则表达式）、路径规范化与改写。 | `matchit`, `regex`, `galax-expr` |
+| **`galax-expr`** | 统一安全规则表达式引擎（词法/语法分析、AST 预编译与三阶段求值），供路由 `Predicates.expr`、`RuleExpr` 插件与限流动态 Key 提取共享。 | `regex`, `jiff`, `hmac`, `sha2` |
+| **`galax-grpc-transcode`** | 纯 Rust HTTP/JSON 到 gRPC 转码核心库：零分配 `google.api.http` 扩展提取、路径模板匹配、Protobuf 动态反射编解码与增量帧解包。 | `prost`, `prost-reflect`, `serde_json` |
+| **`galax-k8s-client`** | 轻量 Kubernetes API 客户端：支持 In-Cluster 自动发现、Bound ServiceAccount Token 60s 缓存与 401 热轮换、多根证书 CA Bundle 加载、Watch 流与 `continue` 分页。 | `reqwest`, `rustls`, `serde_json` |
+| **`galax-discovery`** | 服务发现抽象与多源实现，通过 `watch` 通道聚合 Static、DNS、Nacos、Eureka、Kubernetes (`EndpointSlice`) 与 Composite 实例快照。 | `watch`, `reqwest`, `nacos-sdk`, `galax-k8s-client` |
+| **`galax-plugin-schema`** | 无 Pingora 的插件契约层：31 个内置插件的配置结构体、展示元数据与纯配置校验，通过 `inventory` 自注册，供插件运行时与管理端共享。 | `serde`, `jsonschema`, `jiff`, `inventory`, `galax-expr` |
+| **`galax-plugin`** | 插件体系与 31 个内置插件运行时实现，覆盖鉴权（含 `ExtAuthz`）、安全（含 `RuleExpr`）、流量治理、转换、缓存、压缩与镜像；共享全局 `BodyMemoryBudget`。 | `inventory`, `reqwest`, `jsonwebtoken`, `pingora` |
+| **`galax-config`** | 配置语义层与配置仓库实现，统一 File、MySQL、Nacos、etcd v3 与 Kubernetes Gateway API（含 Lease 选主与条件级 Diff Status 回写）；`CachedConfigStore` 实现权威快照、本地修订号与细粒度 `ChangeMask` 通知。 | `serde`, `sqlx`, `nacos-sdk`, `etcd-client`, `galax-k8s-client` |
+| **`galax-model`** | 领域模型与配置契约。集中定义 L7/L4 路由、gRPC 转码、静态站点、服务、插件、发现、MCP、TLS、追踪、超时与校验规则，不依赖运行时与网络实现。 | `serde`, `regex`, `thiserror` |
+| **`galax-common`** | 无 Pingora 共享基础层：日志初始化、访问日志脱敏、`TapEvent` 协议、统一出站 URL 安全校验（SSRF / DNS Rebinding 防护）、节点心跳与内部运行态 DTO。 | `tracing`, `serde`, `galax-model` |
+| **`galax-lb`** | 服务级后端快照、选点与主被动健康状态，提供轮询、随机、加权、最少连接、P2C、一致性哈希等 7 种策略。 | `ArcSwap`, `pingora-load-balancing` |
+| **`galax-mcp`** | MCP 协议层，包含 JSON-RPC、OpenAPI 工具生成、MCP 治理限流、请求/响应转换、会话与传输模型。 | `rmcp`, `serde_json` |
 
 
 ---

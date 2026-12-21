@@ -28,18 +28,24 @@
 ## 设计取向
 
 - **热路径零锁与原子切换**：全量路由树、编译后插件链与负载均衡视图托管于 `ArcSwap<GatewayGeneration>`，请求期只读零锁竞争；配置变更在后台编译校验通过后原子替换，失败保留旧代际（Fail-Closed）。
-- **静态启动与动态业务分层**：监听端口、TLS 基线与配置源规格置于 `gateway.yaml`；路由、插件、域名、证书、服务策略、发现源与 MCP 服务托管于动态配置仓库（支持 File / MySQL 单表版本快照 / Nacos / etcd v3），修改后毫秒级热生效，无需重启网关。
+- **静态启动与动态业务分层**：监听端口（HTTP/HTTPS/L4）、TLS 基线、追踪导出与配置源规格置于 `gateway.yaml`；L7/L4 路由、插件、域名、证书、服务策略、发现源、静态站点、gRPC 转码与 MCP 服务托管于动态配置仓库（支持 File / MySQL 单表版本快照 / Nacos / etcd v3 / Kubernetes Gateway API），修改后毫秒级热生效，无需重启网关。
 - **配置中心与管理端解耦**：动态配置中心只承载网关运行时配置；管理端以独立二进制 `galax-console` 部署，用户、审计日志、共享登录限流与节点注册使用独立的管理端数据库；数据面节点通过心跳注册到管理端，顶部节点选择器可在最近在线节点、指定节点与集群聚合视图之间切换。
 - **数据面与管理端独立部署**：网关二进制 `galax` 不携带任何管理端依赖；独立管理端二进制 `galax-console` 内置 Vue 3 + Ant Design Vue 前端（默认经 `rust-embed` 编译期嵌入，同时支持运行期磁盘托管特性 `runtime-assets`），不依赖 Pingora 数据面。
-- **默认安全与工程可观测**：控制台实施 JWT 撤销语义、RBAC 角色隔离、Argon2id 密码哈希与双维度登录限流；数据面与管理面端口物理隔离，内置健康探针与实例级 Prometheus 指标体系。
+- **默认安全与工程可观测**：控制台实施 JWT 撤销语义、RBAC 角色隔离、Argon2id 密码哈希与双维度登录限流；数据面与管理面端口物理隔离，内置健康探针、实例级 Prometheus 指标、轻量 OTLP 分布式追踪导出与实时流量透视（Tap 瀑布图）。
 
 ## 核心能力
 
 ### 路由与协议代理
-- **基数树 + 候选链断言路由**：基于 `matchit` Radix Tree 索引路径前缀，按 `order` 优先级（数值越小越优先）评估 `Path`、`Method`、多值 `Header`、`Query` 与 `Host`（含 IPv6 规范化）多维组合断言。
+- **基数树 + 候选链断言 + 安全表达式**：基于 `matchit` Radix Tree 索引路径前缀，按 `order` 优先级（数值越小越优先）评估 `Path`、`Method`、多值 `Header`、`Query`、`Host`（含 IPv6 规范化）以及基于 `galax-expr` 的预编译安全规则表达式。
 - **路径安全与改写**：遵循 RFC 3986 §5.2.4 规范化消除 `../` 路径穿越；内置 `strip_prefix` 与 `strip_index` 路径裁剪。
-- **全协议上游支持**：覆盖 HTTP/1.1、HTTP/2（`h2` / `h2c`）、gRPC、WebSocket（`ws` / `wss` / `lb:ws` / `lb:wss`）与下游 SNI 动态 TLS 终止（支持证书热加载与 HTTP/2）。
+- **全协议上游与原生 L4 透传**：L7 覆盖 HTTP/1.1、HTTP/2（`h2` / `h2c`）、gRPC、WebSocket（`ws` / `wss` / `lb:ws` / `lb:wss`）与下游 SNI 动态 TLS 终止；L4 提供独立无锁 `ArcSwap<L4Snapshot>` 引擎，支持纯 TCP 透传与零依赖 ClientHello SNI 窥探的 TLS Passthrough（支持精确/通配 SNI、LB 重试、原子空闲超时与优雅排水）。
+- **HTTP-to-gRPC 原生转码**：基于 `prost-reflect` 纯 Rust 动态反射加载 `FileDescriptorSet`（`file` / `inline_base64` 及控制台 gRPC Server Reflection 探测），零分配解析 `google.api.http` 扩展并作为一等路由注入主路由树，共享全局插件链与内存预算，同时支持 Unary JSON 与 Server Streaming SSE 响应。
 - **四级细粒度超时**：路由级 `routes[].timeout` > 服务级 `services.<name>.timeout` > 全局热更新基线 > 内置默认，支持独立 `connect` / `read` / `write` / `idle` 与上游 `tcp_keepalive`。
+
+### 云原生与自动化运维
+- **Kubernetes Gateway API 控制器**：原生支持 `dynamic_config.type: Kubernetes`，独立 7 路 Watch 监听 `GatewayClass`、`Gateway`、`HTTPRoute`、`GRPCRoute`、`TLSRoute`、`ReferenceGrant` 与 TLS `Secret`；内置 `Lease` 多副本选主、条件级 Diff Status 回写、Bound ServiceAccount Token 热轮换与自动注册 `EndpointSlice` 服务发现。
+- **ACME 自动证书签发与续签**：控制面集中执行 RFC 8555（如 Let's Encrypt）签发与到期窗口评估，支持 HTTP-01（数据面零开销 `ArcSwap` 响应 + 15 分钟 TTL 清扫）与 DNS-01 Webhook 挑战，支持坏 Nonce 自动重试、并发互斥与数据面 OpenSSL 增量热加载。
+- **OTLP 追踪与实时流量透视（Tap）**：原生 W3C `traceparent` / `tracestate` 零堆分配透传与有界异步 OTLP/HTTP JSON 批量导出；提供无订阅者零开销的实时流量透视 SSE 流，在控制台直观展示单请求路由匹配、逐插件执行、上游建连与 TTFB 的微秒级瀑布图。
 
 ### 静态资源托管
 - **独立 `static_sites` 资源与显式挂载语义**：站点以独立配置段声明（`root` / `index` / `spa_fallback` / `precompressed` / `cache_control` / `headers` / `not_found`），路由通过 `static://<site-id>` 引用并显式选择 `static_mount: root | alias`（分别对齐 Nginx `root` / `alias` 语义，`alias` 自动裁剪挂载前缀并在目录重定向中保留客户端路径）。
@@ -47,17 +53,17 @@
 - **安全、流式与生效可观测**：隐藏路径拒绝、全局 URI 穿越拦截、root canonical 沙箱防符号链接逃逸；文件按 64KiB 分块流式写回。站点配置热更新编译失败保留旧代际，节点通过 `ConfigApplyStatus` / `/health` 与控制台全局状态横幅暴露当前生效代际、最近成功修订与 `root` 不存在等实体级失败原因。
 
 ### 服务发现与负载均衡
-- **多源流式发现**：统一 `tokio::sync::watch` 快照推送模型，原生支持 `Static`、`Nacos`、`Eureka`、`Dns` 与 `Composite` 多源聚合。
+- **多源流式发现**：统一 `tokio::sync::watch` 快照推送模型，原生支持 `Static`、`Nacos`、`Eureka`、`Dns`、`Kubernetes`（`EndpointSlice`）与 `Composite` 多源聚合。
 - **7 种内置均衡算法**：轮询（`round_robin`）、平滑加权轮询（`weighted_round_robin`）、随机（`random`）、加权随机（`weighted_random`）、最少连接（`least_connections`）、二选一均衡（`power_of_two_choices`）与一致性哈希（`consistent_hash`）。
 - **无锁健康状态机**：基于 `CompiledBackendSet` 预编译选择器与 `AtomicU64` 位打包主动健康检查，兼顾低延迟与故障隔离。
 
-### 29 个内置插件体系
+### 31 个内置插件体系
 全部内置插件经 Rust `inventory` 在编译期自动汇聚，支持 7 阶段洋葱模型执行与短路拦截：
 
 | 分类 | 内置插件 |
 | :--- | :--- |
-| **身份认证与验签** | `Jwt`、`ApiKey`、`BasicAuth`、`ApiSignature` |
-| **安全防护与访问控制** | `WafLite`、`IPRestriction`、`BodySizeLimit`、`TimeBasedAccess`、`Cors`、`RequestValidator`、`RequestId`、`DebugHeaders` |
+| **身份认证与验签** | `Jwt`、`ApiKey`、`BasicAuth`、`ApiSignature`、`ExtAuthz` |
+| **安全防护与访问控制** | `WafLite`、`IPRestriction`、`BodySizeLimit`、`TimeBasedAccess`、`Cors`、`RequestValidator`、`RequestId`、`DebugHeaders`、`RuleExpr` |
 | **流量治理与路由** | `RateLimit`、`ConcurrencyLimit`、`AdaptiveConcurrency`、`CircuitBreaker`、`CanarySplit`、`TrafficRouting`（全链路灰度/染色/泳道）、`TrafficMirror`、`FaultInjection`、`GrpcGovernance` |
 | **协议与报文转换** | `Header`、`Redirect`、`Mock`、`ResponseCache`、`Compression`、`RequestDecompression`、`RequestTransform`、`ResponseTransform` |
 
@@ -66,7 +72,7 @@
 - 支持 `include` / `exclude` 接口白黑名单裁剪与自定义挂载路径，冷路径上下文按需激活，不增加普通 HTTP 代理内存开销。
 
 ### 独立可视化控制台（Galax Console）
-- 覆盖监控面板（串行轮询 + 退避 + 实时曲线）、服务发现源、服务列表与实例健康、路由与路由级插件、静态站点、MCP 集成与工具明细、域名、TLS 证书、全局插件、系统信息与用户管理。
+- 覆盖监控面板（串行轮询 + 退避 + 实时曲线）、实时流量透视（Tap 瀑布图）、服务发现源、服务列表与实例健康、路由与路由级插件、gRPC 转码与 Reflection 管理、静态站点、MCP 集成与工具明细、域名、TLS 证书与 ACME 签发续签、全局插件、系统信息与用户管理。
 - 管理端以独立二进制 `galax-console` 运行，不依赖 Pingora 数据面；内置 Vue 3 + Ant Design Vue 前端（默认经 `rust-embed` 编译期嵌入），后端采用统一应用服务层与严格 REST 契约（创建返回 `201 Created` / 冲突 `409`，更新 `PUT` / 不存在 `404`），内置跨资源引用完整性校验（证书/域名防误删）、ISO-8601 UTC 证书有效期解析与静态资源 `ETag`/`304` 协商缓存。
 
 ## 快速开始
@@ -246,41 +252,51 @@ mcp_services:
 
 | 文档 | 核心内容 |
 | :--- | :--- |
-| [整体架构设计](docs/architecture_design.md) | 12 个 Workspace Crate 职责边界、运行快照与请求生命周期 |
+| [整体架构设计](docs/architecture_design.md) | 15 个 Workspace Crate 职责边界、运行快照与请求生命周期 |
 | [路由与断言设计](docs/router_design.md) | 基数树前缀索引、候选链评估、多值 Header 断言与路径规范化 |
+| [L4 透传代理设计](docs/l4_proxy_design.md) | 原生 TCP 与 TLS SNI 透传、零依赖 ClientHello 窥探、LB 重试与独立热更新 |
+| [HTTP-to-gRPC 转码设计](docs/grpc_transcode_design.md) | `google.api.http` 零分配解析、主路由树挂载、内存预算、Unary/SSE 与 Reflection |
 | [静态资源托管设计](docs/static_site_design.md) | `static_sites` 配置模型、`RouteExecutor::Static`、HTTP 语义、安全沙箱与控制台管理 |
 | [静态资源语义矩阵](docs/static_site_semantics_matrix.md) | Root/Alias 映射决策表、真实 Nginx 差分一致性与显式差异登记 |
 | [负载均衡设计](docs/lb_design.md) | `CompiledBackendSet`、`AtomicU64` 主动健康检查与 7 种均衡算法 |
-| [服务发现设计](docs/discovery_design.md) | `Static` / `Nacos` / `Eureka` / `Dns` 与 `watch` 快照流机制 |
+| [服务发现设计](docs/discovery_design.md) | `Static` / `Nacos` / `Eureka` / `Dns` / `Kubernetes` 与 `watch` 快照流机制 |
+| [Kubernetes Gateway API 设计](docs/kubernetes_gateway_api_design.md) | 7 路独立 Watch、路由与 TLS 编译、Lease 多副本选主、条件级 Diff Status 回写与 EndpointSlice |
 | [插件架构设计](docs/plugin_design.md) | `inventory` 编译期汇聚、7 阶段洋葱模型与 WebSocket 兼容矩阵 |
-| [内置插件使用手册](docs/plugin_usage.md) | 全部 29 个内置插件的参数契约与 YAML 配置示例 |
+| [内置插件使用手册](docs/plugin_usage.md) | 全部 31 个内置插件（含 `ExtAuthz`、`RuleExpr`）的参数契约与 YAML 配置示例 |
 | [MCP 网关设计](docs/mcp_design.md) | Swagger/OpenAPI 自动转 MCP Tools、远程刷新与安全边界 |
-| [配置中心与持久化](docs/config_store_design.md) | File / MySQL 单表版本快照 / Nacos / etcd 后端与 `CachedConfigStore` |
+| [配置中心与持久化](docs/config_store_design.md) | File / MySQL 单表版本快照 / Nacos / etcd / Kubernetes 后端与 `CachedConfigStore` |
 | [控制台认证与管理端](docs/console_auth_design.md) | JWT 撤销、RBAC 权限表、严格 REST 语义与统一应用服务层 |
 | [连接超时设计](docs/timeout_design.md) | 四级 `TimeoutConfig` 覆盖链与 HTTP/WebSocket 协议感知映射 |
 | [可观测性设计](docs/observability_design.md) | 实例级 Prometheus Registry、管理端指标采集与健康探针 |
+| [OTLP 分布式追踪设计](docs/otlp_tracing_design.md) | W3C `traceparent`/`tracestate` 零堆分配透传、Span 属性与有界异步 OTLP/HTTP 导出 |
+| [实时流量透视（Tap）设计](docs/traffic_tap_design.md) | 无订阅者零开销采样、微秒级瀑布图、敏感头脱敏与 SSE 流式透传 |
 | [TLS 与证书管理](docs/tls_design.md) | 下游动态 SNI 证书热加载、上游 TLS 与控制台证书管理契约 |
+| [ACME 自动证书设计](docs/acme_design.md) | RFC 8555 控制面集中签发、HTTP-01 / DNS-01 Webhook 挑战与增量热加载 |
 | [日志子系统说明](docs/logging.md) | 结构化日志、访问日志脱敏、轮转策略与 `log.level` 热更新 |
+| [性能基准报告](docs/benchmark.md) | 网关转发与核心路径压测说明与指标记录 |
 
 ## 仓库结构
 
 ```text
 galax/
-├── apps/                      # 可部署应用（独立二进制 crate）
-│   ├── galax/                 # 主程序入口、日志初始化、可观测性端口与 Pingora 组装
-│   └── galax-console/         # 可视化管理控制台（独立管理端二进制与管理核心库，不依赖 Pingora）
+├── apps/                      # 可部署应用（2 个独立二进制 crate）
+│   ├── galax/                 # 主程序入口、日志初始化、可观测性端口（含 /internal/tap）与 Pingora L7/L4 组装
+│   └── galax-console/         # 可视化管理控制台（独立管理端二进制与管理核心库，含 ACME/Reflection/Tap，不依赖 Pingora）
 │       └── frontend/          # Vue 3 + TypeScript + Ant Design Vue 前端源码与单测
-├── crates/                    # 可复用库 crate
-│   ├── galax-core/            # 数据面代理引擎、代际快照编译与控制面后台任务
+├── crates/                    # 可复用库 crate（13 个库 crate）
+│   ├── galax-core/            # 数据面代理引擎（L7/L4/gRPC转码/Tap/OTLP）、代际快照编译与控制面后台任务
 │   ├── galax-router/          # 基数树路由引擎、多维断言与路径改写
-│   ├── galax-discovery/       # 多源服务发现抽象与 Static / Nacos / Eureka / DNS 实现
+│   ├── galax-expr/            # 统一安全规则表达式引擎（词法/语法/AST 预编译与三阶段求值）
+│   ├── galax-grpc-transcode/  # 纯 Rust HTTP/JSON 到 gRPC 转码库与 google.api.http 解析
+│   ├── galax-k8s-client/      # 轻量 K8s API 客户端（In-Cluster/Token 轮换/CA Bundle/Watch/分页）
+│   ├── galax-discovery/       # 多源服务发现抽象与 Static / Nacos / Eureka / DNS / Kubernetes 实现
 │   ├── galax-lb/              # 7 种负载均衡选择器、主动健康检查与无锁实例视图
-│   ├── galax-plugin-schema/   # 插件配置结构、元数据与纯校验契约层（不依赖 Pingora）
-│   ├── galax-plugin/          # 内置插件内部契约、编译期注册表与 29 个内置插件运行时
-│   ├── galax-mcp/             # OpenAPI 解析器、MCP 协议分发与会话调度
-│   ├── galax-config/          # 启动配置校验、File / MySQL / Nacos / etcd 存储与权威缓存
+│   ├── galax-plugin-schema/   # 31 个内置插件配置结构、元数据与纯校验契约层（不依赖 Pingora）
+│   ├── galax-plugin/          # 内置插件内部契约、编译期注册表与 31 个内置插件运行时
+│   ├── galax-mcp/             # OpenAPI 解析器、MCP 协议分发、治理限流与会话调度
+│   ├── galax-config/          # 启动配置校验、File / MySQL / Nacos / etcd / Kubernetes 存储与权威缓存
 │   ├── galax-model/           # 共享领域模型、序列化契约与实体校验器
-│   └── galax-common/          # 无 Pingora 共享基础层：日志、系统信息、节点与运行态协议 DTO
+│   └── galax-common/          # 无 Pingora 共享基础层：日志、脱敏、Tap 协议、SSRF 校验与节点运行态 DTO
 ├── configs/                   # 开发示例配置与本地开发证书
 │   ├── gateway.yaml
 │   ├── gateway-dynamic.yaml
@@ -288,7 +304,7 @@ galax/
 │   └── certs/                 # 本地开发自签名 TLS 证书（仅测试用）
 ├── sql/                       # 数据库初始化与迁移脚本
 ├── site/                      # GitHub Pages 项目静态主页（含 logo/ 品牌资源）
-├── docs/                      # 13 份中文架构与专题设计文档
+├── docs/                      # 22 份全中文架构与专题设计文档
 ├── tools/                     # 测试与压测工具
 │   ├── bench/                 # 转发与 MCP 压测脚本及性能报告
 │   └── e2e/                   # 端到端测试工具与辅助脚本

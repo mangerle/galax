@@ -59,6 +59,8 @@
 | `Jwt` | request_filter | JWT 鉴权(签名/声明校验 + claims 注入) |
 | `ApiKey` | request_filter | API Key 鉴权(支持多 Header/Query 提取与 Client ID 注入) |
 | `BasicAuth` | request_filter | Basic Auth 账密鉴权(支持 WWW-Authenticate 401 提示与用户名注入) |
+| `ExtAuthz` | request_filter | 外部 HTTP 鉴权回调(支持 Fail-Closed/Fail-Open、白名单头注入与 TTL 缓存) |
+| `RuleExpr` | request_filter / response_filter | 基于 `galax-expr` 预编译安全表达式的动态拦截与请求/响应头改写 |
 | `RequestValidator` | request_filter / request_body_filter | 请求体 JSON Schema 规范校验 |
 | `RequestTransform` | request_filter / request_body_filter | 请求体 JSON 结构化转换(增删改字段) |
 | `ResponseTransform` | response_filter / response_body_filter | 响应体 JSON 结构化转换(增删改字段) |
@@ -968,6 +970,63 @@ plugins:
 ### 12.3 DebugHeaders(诊断响应头)
 
 **作用**: 在携带指定调试头（如 `X-Debug`）时，向响应头注入路由 ID、生效插件、上游后端地址及网关耗时。
+
+### 12.4 ExtAuthz(外部 HTTP 鉴权)
+
+**执行阶段**: `request_filter`
+
+**作用**: 将当前请求的元数据与指定请求头同步回调至外部鉴权服务（`endpoint`）；外部返回 `2xx` 时按白名单将指定响应头注入上游请求并放行，否则短路拒绝并按白名单透传客户端响应头。支持短时内存缓存与超时降级。
+
+**核心配置参数**:
+- `endpoint`: 必填，外部鉴权服务 `http://` 或 `https://` URL。
+- `timeout_ms`: 单次回调超时毫秒数（默认 `200`，范围 `1..=30000`）。
+- `failure_mode_allow`: 外部服务超时/不可达/5xx 时是否放行（默认 `false`，即 Fail-Closed）。
+- `status_on_error`: 失败拒绝时返回的 HTTP 状态码（默认 `403`，范围 `400..=599`）。
+- `include_request_headers`: 透传给外部鉴权服务的请求头白名单（默认空表示透传全部非逐跳头）。
+- `allowed_upstream_headers`: 放行时允许注入上游请求的响应头白名单（默认空，防头覆盖）。
+- `allowed_client_headers_on_deny`: 拒绝时允许透传给客户端的响应头白名单（如 `WWW-Authenticate`）。
+- `cache_ttl_secs` / `cache_key_headers` / `cache_include_method_path` / `cache_max_entries`: 鉴权结果缓存控制（默认关闭，`cache_ttl_secs: 0`）。
+- `max_response_body_bytes`: 读取外部鉴权拒绝响应体的字节上限（默认 `16384`，上限 `1 MiB`）。
+
+```yaml
+- name: "ExtAuthz"
+  order: -50
+  args:
+    endpoint: "http://auth-service.internal:8080/verify"
+    timeout_ms: 200
+    failure_mode_allow: false
+    allowed_upstream_headers: ["X-User-Id", "X-Tenant-Id"]
+    cache_ttl_secs: 30
+    cache_key_headers: ["authorization"]
+```
+
+### 12.5 RuleExpr(安全规则表达式引擎)
+
+**执行阶段**: `request_filter` / `response_filter`
+
+**作用**: 基于 `galax-expr` 统一安全规则表达式（预编译 AST、正则、CIDR 与时区，支持 `request.*`、`response.*`、`starts_with`/`contains`/`regex_match`/`cidr_match`/`time_in_range`/`jwt_claim`/`hmac_sha256`/`base64_decode`/`concat` 等函数），按顺序评估规则并执行短路拦截（`deny`）或请求/响应头改写（`set_header` / `set_response_header`）。
+
+**核心配置参数**:
+- `rules`: 必填，非空规则列表；每条规则包含 `when`（布尔表达式）与 `action`（`type: deny | set_header | set_response_header`）。
+- `deny` 支持 `status`（默认 `403`，范围 `400..=599`）与 `message`；`set_header` / `set_response_header` 支持 `name` 与 `value`。
+- 编译期强制阶段约束：`deny` 与 `set_header` 禁止引用 `response.*`。
+
+```yaml
+- name: "RuleExpr"
+  order: -20
+  args:
+    rules:
+      - when: 'request.path == "/admin/export" && !cidr_match(request.client_ip, "10.0.0.0/8")'
+        action:
+          type: "deny"
+          status: 403
+          message: "仅允许内网访问导出接口"
+      - when: 'response.status == 200'
+        action:
+          type: "set_response_header"
+          name: "X-Rule-Checked"
+          value: "true"
+```
 
 ---
 

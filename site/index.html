@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Galax - 基于 Rust 与 Pingora 的高性能微服务与 MCP 网关</title>
-<meta name="description" content="Galax 是基于 Rust 与 Cloudflare Pingora 构建的高性能异步微服务 API 网关与原生 MCP 网关，内置 29 个插件、7 种负载均衡算法与独立可视化管理端。">
+<meta name="description" content="Galax 是基于 Rust 与 Cloudflare Pingora 构建的高性能异步微服务 API 网关与原生 MCP 网关，内置 31 个插件、L4 透传、HTTP-to-gRPC 转码、K8s Gateway API、ACME、OTLP 追踪、实时流量透视与独立可视化管理端。">
 <meta name="theme-color" content="#060B18">
 <meta name="robots" content="index,follow">
 <link rel="canonical" href="https://mangerle.github.io/galax/">
@@ -12,7 +12,7 @@
 <meta property="og:type" content="website">
 <meta property="og:locale" content="zh_CN">
 <meta property="og:title" content="Galax - 高性能 Rust / Pingora 微服务与 MCP 网关">
-<meta property="og:description" content="零锁 ArcSwap 热更新、29 个内置插件、7 种负载均衡、多源服务发现、原生 OpenAPI 转 MCP 与独立管理端。">
+<meta property="og:description" content="零锁 ArcSwap 热更新、31 个内置插件、L4/gRPC 转码、K8s Gateway API、ACME 自动证书、OTLP 追踪、Tap 实时透视、原生 OpenAPI 转 MCP 与独立管理端。">
 <meta property="og:url" content="https://mangerle.github.io/galax/">
 <style>
 :root{
@@ -269,7 +269,7 @@ body.menu-open .mobile-menu{opacity:1;visibility:visible}
             </h1>
             <p>
               Galax 基于 Rust 与 Cloudflare Pingora 异步引擎打造，采用 ArcSwap 零锁原子热更新。
-              数据面网关与独立管理端清晰分层：基数树路由、7 种负载均衡、29 个内置插件、OpenAPI 自动转 MCP Tools 与独立 Vue 3 管理端。
+              全面覆盖 L7/L4 透传、HTTP-to-gRPC 转码、31 个内置插件、K8s Gateway API、ACME 自动证书、OTLP 追踪、Tap 实时透视、OpenAPI 转 MCP 与独立 Vue 3 管理端。
             </p>
             <div class="hero-actions">
               <a class="btn btn-primary" href="https://github.com/mangerle/galax/releases/latest" target="_blank" rel="noopener">下载 Linux amd64 / arm64</a>
@@ -278,8 +278,8 @@ body.menu-open .mobile-menu{opacity:1;visibility:visible}
             </div>
             <div class="proof-line">
               <span>零锁 ArcSwap 热切换</span>
-              <span>单二进制内嵌控制台</span>
-              <span>File / MySQL / Nacos 配置源</span>
+              <span>L4 透传 · gRPC 转码 · Tap 透视</span>
+              <span>File / MySQL / Nacos / etcd / K8s</span>
             </div>
           </div>
 
@@ -302,7 +302,7 @@ body.menu-open .mobile-menu{opacity:1;visibility:visible}
                   </div>
                   <div class="mini-kpi">
                     <span>内置插件</span>
-                    <strong>29 <em>compiled</em></strong>
+                    <strong>31 <em>compiled</em></strong>
                   </div>
                 </div>
                 <div class="pipeline-viz">
@@ -345,9 +345,9 @@ body.menu-open .mobile-menu{opacity:1;visibility:visible}
           </div>
 
           <div class="stat-strip">
-            <div class="stat"><strong>29 个内置插件</strong><span>安全、限流、灰度泳道与报文转换</span></div>
-            <div class="stat"><strong>7 种负载均衡</strong><span>WRR / P2C / LeastConn / 一致性哈希</span></div>
-            <div class="stat"><strong>4 级细粒度超时</strong><span>路由 &gt; 服务 &gt; 全局热更新 &gt; 默认</span></div>
+            <div class="stat"><strong>31 个内置插件</strong><span>ExtAuthz、RuleExpr、灰度泳道与报文转换</span></div>
+            <div class="stat"><strong>L7 + L4 + gRPC 转码</strong><span>SNI 透传、Protobuf 反射转码与 SSE</span></div>
+            <div class="stat"><strong>云原生与可观测</strong><span>K8s Gateway API、ACME、OTLP 与 Tap</span></div>
             <div class="stat"><strong>amd64 + arm64</strong><span>原生双架构发布与 SHA256 校验</span></div>
           </div>
         </div>
@@ -366,20 +366,20 @@ body.menu-open .mobile-menu{opacity:1;visibility:visible}
         <div class="cap-grid">
           <div class="cap-tabs" role="tablist" aria-label="核心能力切换">
             <button class="cap-tab is-selected" type="button" role="tab" aria-selected="true" data-cap="routing">
-              <strong>基数树路由与多维断言</strong>
-              <span>Path / Method / 多值 Header / Query / Host 组合匹配与 RFC 3986 规范化</span>
+              <strong>全协议路由、L4 透传与 gRPC 转码</strong>
+              <span>Radix Tree、galax-expr 表达式、TLS SNI 透传与 HTTP/JSON 转 gRPC</span>
             </button>
             <button class="cap-tab" type="button" role="tab" aria-selected="false" data-cap="lb">
-              <strong>多源发现与 7 种负载均衡</strong>
-              <span>Static / Nacos / Eureka / DNS watch 流式发现与 AtomicU64 健康状态机</span>
+              <strong>K8s Gateway API、多源发现与 7 种 LB</strong>
+              <span>Gateway API 7 路 Watch / Lease 选主，Static / Nacos / Eureka / DNS / K8s</span>
             </button>
             <button class="cap-tab" type="button" role="tab" aria-selected="false" data-cap="plugins">
-              <strong>29 个编译期自动汇聚插件</strong>
-              <span>全链路 TrafficRouting 泳道染色、WafLite、ResponseCache 与 GrpcGovernance</span>
+              <strong>31 个编译期自动汇聚插件</strong>
+              <span>新增 ExtAuthz 与 RuleExpr，覆盖全链路泳道、WafLite、缓存与治理</span>
             </button>
             <button class="cap-tab" type="button" role="tab" aria-selected="false" data-cap="mcp">
-              <strong>原生 MCP 网关与独立管理端</strong>
-              <span>Swagger / OpenAPI 自动暴露为 MCP Tools，内置 Vue 3 可视化管理端</span>
+              <strong>MCP 网关、ACME、OTLP 与 Tap 透视</strong>
+              <span>OpenAPI 转 MCP Tools、自动证书签发、W3C 追踪与微秒级流量瀑布图</span>
             </button>
           </div>
 
@@ -417,10 +417,10 @@ body.menu-open .mobile-menu{opacity:1;visibility:visible}
 
             <div class="cap-panel" data-cap-panel="plugins">
               <h3>7 阶段洋葱模型与编译期插件注册表</h3>
-              <p>所有 29 个内置插件通过 inventory 自动注册，支持全局与路由级组合挂载。保存前经 validate_plugin 预检阻断非法配置，热更新自动派生新代际隔离在途请求。</p>
+              <p>所有 31 个内置插件通过 inventory 自动注册，支持全局与路由级组合挂载。保存前经 validate_plugin 预检阻断非法配置，热更新自动派生新代际隔离在途请求。</p>
               <div class="tag-cloud">
-                <span class="pill">Jwt</span><span class="pill">ApiKey</span><span class="pill">BasicAuth</span><span class="pill">ApiSignature</span>
-                <span class="pill pill-purple">TrafficRouting</span><span class="pill pill-purple">CanarySplit</span><span class="pill pill-purple">TrafficMirror</span>
+                <span class="pill">Jwt</span><span class="pill">ApiKey</span><span class="pill">BasicAuth</span><span class="pill">ApiSignature</span><span class="pill">ExtAuthz</span>
+                <span class="pill pill-purple">RuleExpr</span><span class="pill pill-purple">TrafficRouting</span><span class="pill pill-purple">CanarySplit</span><span class="pill pill-purple">TrafficMirror</span>
                 <span class="pill pill-green">RateLimit</span><span class="pill pill-green">ConcurrencyLimit</span><span class="pill pill-green">AdaptiveConcurrency</span>
                 <span class="pill">CircuitBreaker</span><span class="pill">WafLite</span><span class="pill">ResponseCache</span><span class="pill">GrpcGovernance</span>
                 <span class="pill pill-purple">Header</span><span class="pill pill-purple">RequestTransform</span><span class="pill pill-purple">ResponseTransform</span>
@@ -453,7 +453,7 @@ body.menu-open .mobile-menu{opacity:1;visibility:visible}
         <div class="section-top">
           <span class="kicker">ARCHITECTURE</span>
           <h2>数据面极致无锁，控制面强一致演进</h2>
-          <p>12 个职责清晰的 Rust Workspace Crate 协同工作，全部状态变更经编译校验后通过 ArcSwap 原子切换。</p>
+          <p>15 个职责清晰的 Rust Workspace Crate 协同工作，全部状态变更经编译校验后通过 ArcSwap 原子切换。</p>
         </div>
 
         <div class="arch-split">
@@ -461,39 +461,42 @@ body.menu-open .mobile-menu{opacity:1;visibility:visible}
             <h3>分层运行视图</h3>
             <div class="layer-stack">
               <div class="layer">
-                <b>1. 入口与传输层（HTTP / HTTPS SNI / H2 / WS）</b>
-                <small>Pingora 监听双栈流量，TlsAcceptCallbacks 按域名动态热加载证书，管理端口与数据面物理隔离。</small>
+                <b>1. 入口与传输层（HTTP / HTTPS SNI / H2 / WS / L4 TCP）</b>
+                <small>Pingora 承载 L7 与 L4 双引擎，支持动态 SNI 证书热载、零依赖 TLS Passthrough 与物理隔离的可观测端口。</small>
               </div>
               <div class="layer">
-                <b>2. 不可变代际快照（ArcSwap&lt;GatewayGeneration&gt;）</b>
-                <small>路由树、已编译插件链与服务策略绑定在同一代际，读路径零互斥锁，热重载失败自动保留旧快照。</small>
+                <b>2. 不可变代际快照（ArcSwap&lt;GatewayGeneration&gt; / L4Snapshot）</b>
+                <small>路由树、gRPC 转码、插件链、L4 端口表与 ACME 挑战解耦托管，读路径零互斥锁，编译失败保留旧代际。</small>
               </div>
               <div class="layer">
-                <b>3. 控制面后台协同（ControlPlaneService）</b>
-                <small>统一驱动 CachedConfigStore（File / MySQL 单表快照 / Nacos）、动态兜底路由、健康检查与 MCP 刷新。</small>
+                <b>3. 控制面与云原生协同（ControlPlaneService）</b>
+                <small>统一驱动 File / MySQL / Nacos / etcd / K8s Gateway API（Lease 选主与 Status Diff）、EndpointSlice 发现与 OTLP 追踪导出。</small>
               </div>
               <div class="layer">
                 <b>4. 独立管理端（galax-console + Vue 3）</b>
-                <small>统一 8 个应用服务层、JWT 撤销与 RBAC 隔离、跨资源引用校验、异步指标采集与 ETag/304 静态托管。</small>
+                <small>统一应用服务层、JWT 撤销与 RBAC、ACME 集中签发、gRPC Reflection 探测、Tap 实时瀑布流与多节点集群聚合。</small>
               </div>
             </div>
           </div>
 
           <div class="arch-card">
-            <h3>Workspace 模块矩阵（12 Crates）</h3>
+            <h3>Workspace 模块矩阵（15 Crates）</h3>
             <div class="crate-grid">
-              <div class="crate"><code>galax</code><span>启动引导、日志与可观测端口</span></div>
-              <div class="crate"><code>galax-core</code><span>代理引擎、快照编译与控制面</span></div>
+              <div class="crate"><code>galax</code><span>数据面入口、L7/L4 组装与可观测端口</span></div>
+              <div class="crate"><code>galax-console</code><span>独立管理端（ACME/Reflection/Tap）</span></div>
+              <div class="crate"><code>galax-core</code><span>代理引擎、L4/Tap/OTLP 与控制面</span></div>
               <div class="crate"><code>galax-router</code><span>基数树索引与多维断言匹配</span></div>
+              <div class="crate"><code>galax-expr</code><span>预编译安全规则表达式引擎</span></div>
+              <div class="crate"><code>galax-grpc-transcode</code><span>HTTP/JSON 到 gRPC 反射转码</span></div>
+              <div class="crate"><code>galax-k8s-client</code><span>轻量 K8s Watch/Token/CA 客户端</span></div>
+              <div class="crate"><code>galax-discovery</code><span>Static / Nacos / Eureka / DNS / K8s</span></div>
               <div class="crate"><code>galax-lb</code><span>7 种均衡器与原子健康检查</span></div>
-              <div class="crate"><code>galax-discovery</code><span>Static / Nacos / Eureka / DNS</span></div>
-              <div class="crate"><code>galax-plugin-schema</code><span>插件配置结构与纯校验契约</span></div>
-              <div class="crate"><code>galax-plugin</code><span>插件 SPI 与 29 个内置过滤器</span></div>
-              <div class="crate"><code>galax-mcp</code><span>OpenAPI 解析与 MCP 会话</span></div>
-              <div class="crate"><code>galax-config</code><span>File / MySQL / Nacos 权威缓存</span></div>
+              <div class="crate"><code>galax-plugin-schema</code><span>31 个插件配置结构与纯校验契约</span></div>
+              <div class="crate"><code>galax-plugin</code><span>插件流水线与 31 个内置过滤器</span></div>
+              <div class="crate"><code>galax-mcp</code><span>OpenAPI 解析、MCP 会话与治理</span></div>
+              <div class="crate"><code>galax-config</code><span>File/MySQL/Nacos/etcd/K8s 存储</span></div>
               <div class="crate"><code>galax-model</code><span>共享领域模型与配置校验</span></div>
-              <div class="crate"><code>galax-common</code><span>共享日志、系统信息与运行态协议</span></div>
-              <div class="crate"><code>galax-console</code><span>Axum 管理 API 与独立管理端二进制</span></div>
+              <div class="crate"><code>galax-common</code><span>日志、Tap 协议、SSRF 校验与 DTO</span></div>
             </div>
           </div>
         </div>
@@ -545,10 +548,9 @@ observability:
   enabled: true
   port: 9000
 
-console:
+tracing:
   enabled: true
-  port: 9001
-  jwt_secret: "&lt;openssl rand -base64 32&gt;"
+  otlp_endpoint: "http://127.0.0.1:4318/v1/traces"
 
 dynamic_config:
   type: "File"
@@ -563,37 +565,37 @@ dynamic_config:
       <div class="slide-inner">
         <div class="section-top">
           <span class="kicker">DOCUMENTATION</span>
-          <h2>13 份全中文深度设计文档，与代码持续同步</h2>
-          <p>覆盖网关核心链路、插件手册、配置中心、控制台安全与运维可观测性。</p>
+          <h2>22 份全中文深度设计文档，与代码持续同步</h2>
+          <p>覆盖 L7/L4 代理、gRPC 转码、K8s Gateway API、ACME、OTLP、Tap 透视、插件手册与控制台安全。</p>
         </div>
 
         <div class="docs-grid">
           <a class="doc-item" href="https://github.com/mangerle/galax/blob/main/docs/architecture_design.md" target="_blank" rel="noopener">
-            <strong>整体架构设计</strong><span>12 Crate 职责、代际快照与请求生命周期</span>
+            <strong>整体架构设计</strong><span>15 Crate 职责、代际快照与请求生命周期</span>
           </a>
-          <a class="doc-item" href="https://github.com/mangerle/galax/blob/main/docs/router_design.md" target="_blank" rel="noopener">
-            <strong>路由与断言引擎</strong><span>Radix Tree、候选链、多值 Header 与规范化</span>
+          <a class="doc-item" href="https://github.com/mangerle/galax/blob/main/docs/l4_proxy_design.md" target="_blank" rel="noopener">
+            <strong>L4 透传代理设计</strong><span>原生 TCP、零依赖 TLS SNI 窥探与 LB 重试</span>
           </a>
-          <a class="doc-item" href="https://github.com/mangerle/galax/blob/main/docs/lb_design.md" target="_blank" rel="noopener">
-            <strong>负载均衡与健康检查</strong><span>CompiledBackendSet、AtomicU64 与 7 种策略</span>
+          <a class="doc-item" href="https://github.com/mangerle/galax/blob/main/docs/grpc_transcode_design.md" target="_blank" rel="noopener">
+            <strong>HTTP-to-gRPC 转码</strong><span>google.api.http 解析、Unary/SSE 与 Reflection</span>
           </a>
-          <a class="doc-item" href="https://github.com/mangerle/galax/blob/main/docs/discovery_design.md" target="_blank" rel="noopener">
-            <strong>多源服务发现</strong><span>Static / Nacos / Eureka / DNS 与 watch 流</span>
+          <a class="doc-item" href="https://github.com/mangerle/galax/blob/main/docs/kubernetes_gateway_api_design.md" target="_blank" rel="noopener">
+            <strong>K8s Gateway API 设计</strong><span>7 路 Watch、Lease 选主、Status Diff 与发现</span>
+          </a>
+          <a class="doc-item" href="https://github.com/mangerle/galax/blob/main/docs/acme_design.md" target="_blank" rel="noopener">
+            <strong>ACME 自动证书设计</strong><span>RFC 8555 集中签发、HTTP-01/DNS-01 与热载</span>
+          </a>
+          <a class="doc-item" href="https://github.com/mangerle/galax/blob/main/docs/otlp_tracing_design.md" target="_blank" rel="noopener">
+            <strong>OTLP 分布式追踪</strong><span>W3C 上下文零分配透传与有界异步批量导出</span>
+          </a>
+          <a class="doc-item" href="https://github.com/mangerle/galax/blob/main/docs/traffic_tap_design.md" target="_blank" rel="noopener">
+            <strong>实时流量透视（Tap）</strong><span>无订阅零开销采样、微秒瀑布图与 SSE 转发</span>
           </a>
           <a class="doc-item" href="https://github.com/mangerle/galax/blob/main/docs/plugin_usage.md" target="_blank" rel="noopener">
-            <strong>29 个内置插件手册</strong><span>参数契约、执行阶段与完整 YAML 示例</span>
+            <strong>31 个内置插件手册</strong><span>含 ExtAuthz、RuleExpr 参数契约与示例</span>
           </a>
           <a class="doc-item" href="https://github.com/mangerle/galax/blob/main/docs/mcp_design.md" target="_blank" rel="noopener">
-            <strong>MCP 网关设计</strong><span>OpenAPI 自动转 Tools、远程刷新与安全边界</span>
-          </a>
-          <a class="doc-item" href="https://github.com/mangerle/galax/blob/main/docs/config_store_design.md" target="_blank" rel="noopener">
-            <strong>配置中心与持久化</strong><span>File / MySQL 单表快照 / Nacos 与原子通知</span>
-          </a>
-          <a class="doc-item" href="https://github.com/mangerle/galax/blob/main/docs/console_auth_design.md" target="_blank" rel="noopener">
-            <strong>控制台认证与管理端</strong><span>JWT 撤销、RBAC 权限表与严格 REST 语义</span>
-          </a>
-          <a class="doc-item" href="https://github.com/mangerle/galax/blob/main/docs/observability_design.md" target="_blank" rel="noopener">
-            <strong>可观测性、超时与 TLS</strong><span>Prometheus 指标、四级超时与动态 SNI 证书</span>
+            <strong>MCP 网关与配置中心</strong><span>OpenAPI 转 Tools、静态站点与完整文档导航</span>
           </a>
         </div>
       </div>
