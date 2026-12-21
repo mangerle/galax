@@ -11,6 +11,7 @@ use pingora::proxy::Session;
 use galax_plugin::{PluginPhase, ShortCircuitHeader};
 
 use super::ProxyErrorCode;
+use super::RequestState;
 use super::plugin_runner::{RequestPluginShortCircuit, run_local_response_filters};
 use crate::ProxyCtx;
 use crate::engine::ProxyEngine;
@@ -36,7 +37,7 @@ const PLUGIN_FAILURE_BODY: &str =
 /// 使短路响应与普通/静态响应共享同一套 CORS 决策，不再硬编码通配符 `*`。
 pub(crate) async fn respond_decorated_short_circuit(
     session: &mut Session,
-    ctx: &mut ProxyCtx,
+    ctx: &mut RequestState,
     status: u16,
     body: impl Into<bytes::Bytes>,
     headers: Option<&[ShortCircuitHeader]>,
@@ -72,7 +73,7 @@ pub(crate) async fn respond_decorated_short_circuit(
 /// 导致部分请求在监控中完全不可见。
 pub(crate) fn record_short_circuit(
     metrics: &GatewayMetrics,
-    ctx: &ProxyCtx,
+    ctx: &RequestState,
     session: &Session,
     source: &'static str,
     status: u16,
@@ -185,7 +186,7 @@ impl ProxyEngine {
                 .path_and_query()
                 .map_or("", |path_and_query| path_and_query.as_str());
             let reason = short_circuit.reason.as_deref().unwrap_or("已触发短路拦截");
-            let request_id = ctx.request_id_str();
+            let request_id = ctx.request_id_display();
             let route_id = ctx.route_id();
             log::debug!(
                 "[{}] 前置插件 [{}] 拦截请求 [{} {}] | 命中路由:[{}] | 客户端IP:{} | 状态码:{} | 拦截原因: {}",
@@ -240,7 +241,7 @@ impl ProxyEngine {
         let _ = ctx.ensure_request_id();
         error!(
             "[{}] 前置插件 [{}] 执行异常: {:?}",
-            ctx.request_id_str(),
+            ctx.request_id_display(),
             plugin_name,
             error
         );

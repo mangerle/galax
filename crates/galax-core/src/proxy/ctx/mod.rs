@@ -6,6 +6,7 @@ mod protocol;
 
 use std::borrow::Cow;
 use std::net::IpAddr;
+use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -16,14 +17,14 @@ use galax_plugin::{
 };
 use galax_router::{Route, RouteEntry};
 
+use super::protocol::StreamCodecSession;
 use super::retry::{CompiledRetryPolicy, RetryState};
-use crate::engine::{CompiledRoute, GatewayGeneration, RouteExecutor, ServiceRuntimePolicy};
+use crate::engine::{CompiledRoute, GatewayGeneration, ServiceRuntimePolicy};
 use crate::tap::TapProfiler;
 use crate::tracing_ctx::TraceContext;
 
-pub(crate) use core_request::CoreRequest;
-pub(crate) use lifecycle::{LocalStaticPhase, RequestLifecycle};
-pub(crate) use protocol::ProtocolState;
+pub(crate) use core_request::{CoreRequest, RequestIdDisplay};
+pub(crate) use lifecycle::{LocalStreamPhase, RequestLifecycle};
 
 /// 请求体插件链执行进度，防止 MCP 控制面预读与转发阶段重复执行同一链路。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -45,19 +46,17 @@ pub struct ColdCtx {
     pub original_path: Option<String>,
     /// 内聚的重试状态机（重试计数 + 排除实例列表 + 互斥跨钩子重试阶段）
     pub retry: RetryState,
-    /// 互斥的扩展协议状态（MCP / gRPC 自动转码）
-    pub(crate) protocol: ProtocolState,
     /// 仅在有活跃 `galaxctl tap` 订阅时激活的微秒级耗时瀑布采集器。
     pub(crate) tap_profiler: Option<TapProfiler>,
 }
 
-/// 网关核心数据面代理上下文（实现 Pingora `ProxyHttp::CTX`）。
+/// 网关代理请求纯状态体（不含协议编解码会话），支持与 [`ProxyCtx::stream_codec`] 分片并行借用。
 ///
-/// 通过单字段 `matched_entry: Option<Arc<RouteEntry<CompiledRoute>>>` 统一持有路由定义、
-/// 编译期插件流水线、Peer 策略与 LB 句柄，将每次请求的 5 次 `Arc::clone` 合并为 1 次；
-/// 不持有 `Arc<GatewayMetrics>`（各钩子直接访问 `ProxyEngine::resources.metrics`），
-/// 彻底消除每请求创建/销毁时多核争抢同一指标 `Arc` 引用计数缓存行的伪共享开销。
-pub struct ProxyCtx {
+/// # 设计原理（Why）
+/// 将请求元数据、插件状态、生命周期与重试状态收纳为独立的 `RequestState`，与 `ProxyCtx`
+/// 顶层的 `stream_codec` 并列放置，使 Rust 借用检查器天然允许同时传递 `&mut codec` 与
+/// `&mut state`，彻底消灭 `take -> call -> restore` 在异步取消路径丢失协议会话的隐患。
+pub struct RequestState {
     /// 核心引擎拥有的请求元数据
     pub(crate) core: CoreRequest,
     /// 插件请求级私有运行状态
@@ -70,9 +69,9 @@ pub struct ProxyCtx {
     in_flight_guard: Option<InFlightGuard>,
     /// 上游连接是否来自连接池复用
     pub upstream_reused: Option<bool>,
-    /// 请求生命周期显式状态机
-    lifecycle: RequestLifecycle,
-    /// 请求体插件链执行进度（MCP 转发防重入）
+    /// 请求生命周期显式状态机（支持调用方直接读取状态机方法，减少纯机械转发包装）
+    pub(crate) lifecycle: RequestLifecycle,
+    /// 请求体插件链执行进度（混合协议转发防重入）
     request_body_stage: RequestBodyStage,
     /// 本请求已解析的负载均衡器句柄（供重试、被动健康检查与日志阶段复用）
     resolved_lb: Option<Arc<ServiceLoadBalancer>>,
@@ -82,14 +81,14 @@ pub struct ProxyCtx {
     pub(crate) cold: Option<Box<ColdCtx>>,
 }
 
-impl Default for ProxyCtx {
+impl Default for RequestState {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl ProxyCtx {
-    /// 创建零堆分配的初始请求上下文。
+impl RequestState {
+    /// 创建零堆分配的初始请求状态体。
     #[inline]
     pub(crate) fn new() -> Self {
         Self {
@@ -108,7 +107,66 @@ impl ProxyCtx {
     }
 }
 
+/// 网关核心数据面代理上下文（实现 Pingora `ProxyHttp::CTX`）。
+///
+/// 通过单字段 `matched_entry: Option<Arc<RouteEntry<CompiledRoute>>>` 统一持有路由定义、
+/// 编译期插件流水线、Peer 策略与 LB 句柄，将每次请求的 5 次 `Arc::clone` 合并为 1 次；
+/// 不持有 `Arc<GatewayMetrics>`（各钩子直接访问 `ProxyEngine::resources.metrics`），
+/// 彻底消除每请求创建/销毁时多核争抢同一指标 `Arc` 引用计数缓存行的伪共享开销。
+pub struct ProxyCtx {
+    /// 请求纯状态体（通过 `Deref`/`DerefMut` 透明暴露给各代理阶段）
+    pub(crate) state: RequestState,
+    /// 可选流式协议编解码会话（普通 HTTP/WS 为 `None`；与 `state` 分片独立借用，取消安全）
+    pub(crate) stream_codec: Option<Box<dyn StreamCodecSession>>,
+}
+
+impl Default for ProxyCtx {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl ProxyCtx {
+    /// 创建零堆分配的初始请求上下文。
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self {
+            state: RequestState::new(),
+            stream_codec: None,
+        }
+    }
+
+    /// 提取当前请求的目标服务名（零分配借用），供错误响应、Span 与访问日志共享。
+    #[inline]
+    pub(crate) fn target_service(&self) -> &str {
+        if let Some(svc) = self
+            .stream_codec
+            .as_deref()
+            .and_then(StreamCodecSession::target_service_override)
+        {
+            return svc;
+        }
+        self.state.route_target_service()
+    }
+}
+
+impl Deref for ProxyCtx {
+    type Target = RequestState;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
+impl DerefMut for ProxyCtx {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.state
+    }
+}
+
+impl RequestState {
     #[inline]
     pub fn route(&self) -> Option<&Arc<Route>> {
         self.matched_entry.as_ref().map(|e| &e.route)
@@ -130,8 +188,13 @@ impl ProxyCtx {
     }
 
     #[inline]
-    pub(crate) fn begin_executor(&mut self, executor: RouteExecutor) {
-        self.lifecycle = RequestLifecycle::for_executor(executor);
+    pub(crate) fn begin_proxying(&mut self) {
+        self.lifecycle = RequestLifecycle::proxying();
+    }
+
+    #[inline]
+    pub(crate) fn begin_local_streaming(&mut self) {
+        self.lifecycle = RequestLifecycle::local_streaming();
     }
 
     pub(crate) fn mark_short_circuit(
@@ -153,47 +216,20 @@ impl ProxyCtx {
     }
 
     #[inline]
-    pub(crate) fn mark_mcp_control(&mut self, status: u16, long_connection: bool) {
-        self.lifecycle = RequestLifecycle::McpControl {
+    pub(crate) fn mark_local_responded(
+        &mut self,
+        source: &'static str,
+        status: u16,
+        long_connection: bool,
+    ) {
+        self.lifecycle = RequestLifecycle::LocalResponded {
+            source,
             status,
             long_connection,
         };
     }
 
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn is_short_circuited(&self) -> bool {
-        self.lifecycle.is_short_circuited()
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn short_circuit_status(&self) -> Option<u16> {
-        self.lifecycle.short_circuit_status()
-    }
-
-    #[cfg(test)]
-    #[inline]
-    pub(crate) fn is_local_response_committed(&self) -> bool {
-        self.lifecycle.is_local_response_committed()
-    }
-
-    #[inline]
-    pub(crate) fn is_gateway_local_response(&self) -> bool {
-        self.lifecycle.is_gateway_local_response()
-    }
-
-    #[inline]
-    pub(crate) fn short_circuit_plugin(&self) -> Option<&'static str> {
-        self.lifecycle.short_circuit_plugin()
-    }
-
-    #[inline]
-    pub(crate) fn short_circuit_reason(&self) -> Option<&str> {
-        self.lifecycle.short_circuit_reason()
-    }
-
-    /// 返回最终响应状态码：短路/MCP 控制面读取状态机，其余回退上游状态码。
+    /// 返回最终响应状态码：短路/本地托管响应读取状态机，其余回退上游状态码。
     #[inline]
     pub(crate) fn final_status(&self) -> u16 {
         self.lifecycle
@@ -202,43 +238,8 @@ impl ProxyCtx {
     }
 
     #[inline]
-    pub(crate) fn mark_local_static_committed(&mut self) {
-        self.lifecycle.mark_local_static_committed();
-    }
-
-    #[inline]
     pub(crate) fn mark_local_response_stream_failed(&mut self) {
         self.lifecycle = RequestLifecycle::StreamAborted;
-    }
-
-    #[inline]
-    pub(crate) fn is_stream_aborted(&self) -> bool {
-        self.lifecycle.is_stream_aborted()
-    }
-
-    #[inline]
-    pub(crate) fn ws_active_counted(&self) -> bool {
-        self.lifecycle.ws_active_counted()
-    }
-
-    #[inline]
-    pub(crate) fn mark_ws_active_counted(&mut self) {
-        self.lifecycle.mark_ws_active_counted();
-    }
-
-    #[inline]
-    pub(crate) fn is_long_connection(&self) -> bool {
-        self.lifecycle.is_long_connection()
-    }
-
-    #[inline]
-    pub(crate) fn mark_long_connection(&mut self) {
-        self.lifecycle.mark_long_connection();
-    }
-
-    #[inline]
-    pub(crate) fn suppress_proxy_error_log(&self) -> bool {
-        self.lifecycle.suppress_proxy_error_log()
     }
 
     /// 构造当前请求的插件只读视图（基于核心元数据、冷路径扩展与已锚定路由）。
@@ -323,13 +324,14 @@ impl ProxyCtx {
         self.core.set_request_id(id);
     }
 
-    pub(crate) fn ensure_request_id(&mut self) -> &str {
+    #[inline]
+    pub(crate) fn ensure_request_id(&mut self) -> RequestIdDisplay<'_> {
         self.core.ensure_request_id()
     }
 
     #[inline]
-    pub(crate) fn request_id_str(&self) -> &str {
-        self.core.request_id_str()
+    pub(crate) fn request_id_display(&self) -> RequestIdDisplay<'_> {
+        self.core.request_id_display()
     }
 
     #[inline]
@@ -370,15 +372,6 @@ impl ProxyCtx {
     #[inline]
     pub(crate) fn generation(&self) -> Option<&GatewayGeneration> {
         self.generation.as_deref()
-    }
-
-    /// 返回编译期固化的协议执行器；未命中路由时按普通 HTTP 执行。
-    #[inline]
-    pub fn route_executor(&self) -> RouteExecutor {
-        self.matched_entry
-            .as_ref()
-            .map(|entry| entry.payload.executor())
-            .unwrap_or(RouteExecutor::Http)
     }
 
     #[inline]
@@ -501,15 +494,9 @@ impl ProxyCtx {
             .map_or("unmatched", |entry| entry.route.id.as_ref())
     }
 
-    /// 提取当前请求的目标服务名（零分配借用），供错误响应、Span 与访问日志共享。
+    /// 提取当前路由定义的目标服务名（不含协议会话覆写，零分配借用）。
     #[inline]
-    pub(crate) fn target_service(&self) -> &str {
-        if let Some(state) = self.mcp_ctx() {
-            return state.upstream_service.as_deref().unwrap_or("mcp");
-        }
-        if let Some(tc) = self.grpc_transcode() {
-            return tc.matched.binding.service_id.as_str();
-        }
+    pub(crate) fn route_target_service(&self) -> &str {
         self.route()
             .map(|r| match &r.target {
                 UpstreamTarget::LoadBalance { service_name, .. } => service_name.as_str(),
@@ -575,7 +562,8 @@ mod tests {
     fn route_id_derives_from_core_matched_entry() {
         let ctx = ProxyCtx::default();
         assert_eq!(ctx.route_id(), "unmatched");
-        let view = ProxyCtx::build_view(&ctx.core, ctx.matched_entry.as_ref(), ctx.cold.as_deref());
+        let view =
+            RequestState::build_view(&ctx.core, ctx.matched_entry.as_ref(), ctx.cold.as_deref());
         assert_eq!(view.route_id, "unmatched");
     }
 

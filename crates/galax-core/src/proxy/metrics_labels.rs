@@ -6,7 +6,7 @@ use crate::metrics::GatewayMetrics;
 /// 每请求执行 Prometheus 标签哈希查找与全局锁竞争。
 pub(crate) fn record_request_for_ctx(
     metrics: &GatewayMetrics,
-    ctx: &crate::ProxyCtx,
+    ctx: &crate::proxy::RequestState,
     method: &str,
     status: u16,
 ) {

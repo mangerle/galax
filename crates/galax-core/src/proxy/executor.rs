@@ -1,24 +1,25 @@
-//! 协议执行器分发层：将编译期固化的 [`RouteExecutor`] 静态分派到 HTTP 或 MCP 协议实现。
+//! 协议无关的数据面统一驱动层（三态开放内核：`Proxy` / `Local` / `Hybrid`）。
 //!
 //! # 设计原理（Why）
-//! 路由匹配阶段已一次性确定协议执行器，请求生命周期仅执行静态枚举分派即可避免虚表
-//! 与装箱开销。将协议分发集中在本模块后，[`super::handler::HttpExecutor`] 回归纯 HTTP
-//! 代理职责，MCP 会话逻辑收敛在 `mcp` 模块，避免单一处理器文件随协议能力增长而混杂膨胀。
+//! 本模块完全不感知具体协议（MCP / gRPC / Static 等）：
+//! - 普通 HTTP/WebSocket 请求（`stream_codec == None`）走零虚表、零额外分配的直通热路径；
+//! - 挂载了 [`super::protocol::StreamCodecSession`] 的流式协议通过 `ProxyCtx` 顶层字段分片
+//!   同时借用 `&mut ctx.stream_codec` 与 `&mut ctx.state`，彻底消除 `take / restore`
+//!   在异步取消路径丢失协议会话的隐患；
+//! - 命中 [`super::protocol::LocalRouteHandler`] 的纯本地终端必返回 `Ok(true)` 终结，
+//!   命中 [`super::protocol::HybridRouteHandler`] 的混合处理器按返回值决定短路或转入上游代理。
 
 use std::time::Duration;
 
-use http::header::{CONTENT_ENCODING, CONTENT_LENGTH, HOST};
+use http::header::{CONTENT_ENCODING, CONTENT_LENGTH, HOST, HeaderMap};
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::proxy::Session;
 use pingora::upstreams::peer::HttpPeer;
 
-use super::ProxyErrorCode;
 use super::handler::HttpExecutor;
 use crate::ProxyCtx;
-use crate::engine::{ProxyEngine, RouteExecutor};
+use crate::engine::{CompiledTarget, ProxyEngine};
 use crate::error::{GatewayErrorResponse, respond_short_circuit};
-use crate::grpc_transcode::GrpcTranscodeHandler;
-use crate::mcp::McpSessionHandler;
 use crate::tracing_ctx::{TRACEPARENT_HEADER, TRACESTATE_HEADER};
 
 /// 上游代理失败时的错误信息载体（收敛多参列表）。
@@ -49,98 +50,74 @@ async fn respond_gateway_error(
     respond_short_circuit(session, status_code, err_body, None).await
 }
 
-impl RouteExecutor {
-    /// 挑选并构建上游节点 [`HttpPeer`]。
-    pub(crate) async fn upstream_peer(
-        self,
-        engine: &ProxyEngine,
+impl ProxyEngine {
+    /// 挑选并构建上游节点 [`HttpPeer`]：优先交由流式协议会话接管，默认走标准 HTTP 上游管线。
+    pub(crate) async fn dispatch_upstream_peer(
+        &self,
         session: &mut Session,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<Box<HttpPeer>> {
-        match self {
-            Self::Http => HttpExecutor::upstream_peer(engine, session, ctx).await,
-            Self::Mcp => McpSessionHandler::on_upstream_peer(engine, session, ctx)
-                .await
-                .unwrap_or_else(|| Err(ProxyErrorCode::McpUpstreamMissing.into_pingora_error())),
-            Self::Static => Err(ProxyErrorCode::StaticRouteNoUpstream.into_pingora_error()),
-            Self::GrpcTranscode => {
-                GrpcTranscodeHandler::on_upstream_peer(engine, session, ctx).await
-            }
+        if let Some(codec) = ctx.stream_codec.as_deref_mut()
+            && let Some(result) = codec.upstream_peer(self, session, &mut ctx.state).await
+        {
+            return result;
         }
+        HttpExecutor::upstream_peer(self, session, ctx).await
     }
 
-    /// 路由命中且前置插件放行后的协议收尾动作（如 MCP 控制面分流）；返回 `true` 表示已短路。
-    pub(crate) async fn post_request_filter(
-        self,
-        engine: &ProxyEngine,
+    /// 路由命中且前置插件放行后的本地/混合托管分发；返回 `true` 表示已由本地完整短路。
+    pub(crate) async fn dispatch_post_request_filter(
+        &self,
         session: &mut Session,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<bool> {
-        match self {
-            Self::Http => Ok(false),
-            Self::Mcp => McpSessionHandler::handle_control_request(engine, session, ctx).await,
-            Self::Static => {
-                super::static_files::handle_static_request(session, ctx).await?;
+        let target = ctx
+            .matched_entry
+            .as_ref()
+            .map(|entry| entry.payload.target.clone());
+        match target {
+            Some(CompiledTarget::Local(handler)) => {
+                handler.handle(self, session, ctx).await?;
                 Ok(true)
             }
-            Self::GrpcTranscode => Ok(false),
+            Some(CompiledTarget::Hybrid(handler)) => handler.handle(self, session, ctx).await,
+            Some(CompiledTarget::Proxy { .. }) | None => Ok(false),
         }
     }
 
-    /// 下游请求体流式过滤阶段。
-    pub(crate) async fn request_body_filter(
-        self,
-        engine: &ProxyEngine,
+    /// 下游请求体流式过滤：先执行统一请求体插件链，再按需交由流式协议会话变换。
+    pub(crate) async fn dispatch_request_body_filter(
+        &self,
         session: &mut Session,
         body: &mut Option<bytes::Bytes>,
         end_of_stream: bool,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
-        match self {
-            Self::Http => {
-                HttpExecutor::request_body_filter(engine, session, body, end_of_stream, ctx).await
-            }
-            Self::Mcp => {
-                // 控制面预读阶段已执行过插件链时此处直接跳过，避免对转换后的上游请求体重复执行；
-                // 若未执行则作为兜底在同一阶段运行，随后由协议层完成上游体替换。
-                super::request_body::run_request_body_stage(
-                    &engine.resources.metrics,
+        super::request_body::run_request_body_stage(
+            &self.resources.metrics,
+            session,
+            body,
+            end_of_stream,
+            ctx,
+        )
+        .await?;
+        if let Some(codec) = ctx.stream_codec.as_deref_mut() {
+            return codec
+                .on_request_body(
+                    &self.resources.metrics,
                     session,
-                    body,
-                    end_of_stream,
-                    ctx,
-                )
-                .await?;
-                McpSessionHandler::on_request_body_filter(ctx, body);
-                Ok(())
-            }
-            Self::Static => Ok(()),
-            Self::GrpcTranscode => {
-                // 先执行请求体插件链（如 BodySizeLimit/WAF/JSON 校验），再编码为 Protobuf gRPC 请求帧。
-                super::request_body::run_request_body_stage(
-                    &engine.resources.metrics,
-                    session,
-                    body,
-                    end_of_stream,
-                    ctx,
-                )
-                .await?;
-                GrpcTranscodeHandler::on_request_body_filter(
-                    &engine.resources.metrics,
-                    session,
-                    ctx,
+                    &mut ctx.state,
                     body,
                     end_of_stream,
                 )
-                .await
-            }
+                .await;
         }
+        Ok(())
     }
 
     /// 发往上游前的请求头改写阶段（纯同步执行，避免冗余异步状态机）。
-    pub(crate) fn upstream_request_filter(
-        self,
-        _session: &mut Session,
+    pub(crate) fn dispatch_upstream_request_filter(
+        &self,
         upstream_request: &mut RequestHeader,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
@@ -159,29 +136,23 @@ impl RouteExecutor {
         if directives.strip_content_encoding() {
             let _ = upstream_request.remove_header(&CONTENT_ENCODING);
         }
-        if matches!(self, Self::Mcp) {
-            McpSessionHandler::on_upstream_request_filter(ctx, upstream_request);
-        } else if matches!(self, Self::GrpcTranscode) {
-            GrpcTranscodeHandler::on_upstream_request_filter(ctx, upstream_request);
+        if let Some(codec) = ctx.stream_codec.as_deref_mut() {
+            codec.on_upstream_request(upstream_request);
         }
         Ok(())
     }
 
-    /// 收到上游响应头后的过滤阶段（纯同步执行，避免冗余异步状态机）。
-    pub(crate) fn response_filter(
-        self,
-        engine: &ProxyEngine,
+    /// 收到上游响应头后的过滤阶段（纯同步执行）。
+    pub(crate) fn dispatch_response_filter(
+        &self,
         session: &mut Session,
         upstream_response: &mut ResponseHeader,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
-        match self {
-            Self::Http => HttpExecutor::on_response_header(engine, ctx),
-            Self::Mcp => McpSessionHandler::on_response_filter(ctx, upstream_response),
-            Self::Static => {}
-            Self::GrpcTranscode => {
-                GrpcTranscodeHandler::on_response_filter(ctx, upstream_response);
-            }
+        if let Some(codec) = ctx.stream_codec.as_deref_mut() {
+            codec.on_response_header(&mut ctx.state, upstream_response);
+        } else {
+            HttpExecutor::on_response_header(self, ctx);
         }
         if let Some(res) = ctx.with_plugin_ctx(|plugins, plugin_ctx| {
             super::plugin_runner::run_response_filters(
@@ -197,77 +168,52 @@ impl RouteExecutor {
     }
 
     /// 上游响应体流式过滤阶段。
-    pub(crate) fn response_body_filter(
-        self,
-        engine: &ProxyEngine,
+    pub(crate) fn dispatch_response_body_filter(
+        &self,
         session: &mut Session,
         body: &mut Option<bytes::Bytes>,
         end_of_stream: bool,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<Option<Duration>> {
-        match self {
-            Self::Http => {
-                HttpExecutor::response_body_filter(engine, session, body, end_of_stream, ctx)
-            }
-            Self::Mcp => {
-                McpSessionHandler::on_response_body_filter(engine, body, end_of_stream, ctx);
-                Ok(None)
-            }
-            Self::Static => Ok(None),
-            Self::GrpcTranscode => {
-                // 先完成 gRPC 帧 -> JSON/SSE 解码，再交由响应体插件链处理（如脱敏/改写/压缩）。
-                GrpcTranscodeHandler::on_response_body_filter(ctx, body, end_of_stream);
-                HttpExecutor::response_body_filter(engine, session, body, end_of_stream, ctx)
-            }
+        let run_http_plugins = if let Some(codec) = ctx.stream_codec.as_deref_mut() {
+            codec.on_response_body(self, &mut ctx.state, body, end_of_stream)
+        } else {
+            true
+        };
+        if run_http_plugins {
+            HttpExecutor::response_body_filter(self, session, body, end_of_stream, ctx)
+        } else {
+            Ok(None)
         }
     }
 
-    /// 上游 HTTP/2 响应 Trailers 过滤阶段（用于 gRPC 转码感知流尾 `grpc-status` 与错误帧输出）。
-    pub(crate) fn response_trailer_filter(
-        self,
-        upstream_trailers: &http::HeaderMap,
+    /// 上游 HTTP/2 响应 Trailers 过滤阶段。
+    pub(crate) fn handle_response_trailer_filter(
+        &self,
+        upstream_trailers: &HeaderMap,
         ctx: &mut ProxyCtx,
     ) -> Option<bytes::Bytes> {
-        match self {
-            Self::GrpcTranscode => {
-                GrpcTranscodeHandler::on_response_trailer_filter(ctx, upstream_trailers)
-            }
-            Self::Http | Self::Mcp | Self::Static => None,
-        }
+        let codec = ctx.stream_codec.as_deref_mut()?;
+        codec.on_response_trailers(&mut ctx.state, upstream_trailers)
     }
 
-    /// 上游代理失败时的错误响应写回。
-    pub(crate) async fn respond_proxy_error(
-        self,
-        engine: &ProxyEngine,
+    /// 上游代理失败时的错误响应写回：优先由流式协议会话接管，否则输出统一 JSON 错误。
+    pub(crate) async fn dispatch_proxy_error(
+        &self,
         session: &mut Session,
         ctx: &mut ProxyCtx,
         info: ProxyErrorInfo<'_>,
     ) -> pingora::Result<()> {
-        match self {
-            Self::Http | Self::Static | Self::GrpcTranscode => {
-                if !info.responded {
-                    respond_gateway_error(session, info.status_code, info.err_code, info.err_msg)
-                        .await?;
-                }
-                Ok(())
-            }
-            Self::Mcp => {
-                if !McpSessionHandler::on_proxy_error(
-                    engine,
-                    session,
-                    ctx,
-                    info.err_msg,
-                    info.responded,
-                )
+        if let Some(codec) = ctx.stream_codec.as_deref_mut()
+            && codec
+                .on_proxy_error(self, session, &mut ctx.state, info.err_msg, info.responded)
                 .await?
-                    && !info.responded
-                {
-                    respond_gateway_error(session, info.status_code, info.err_code, info.err_msg)
-                        .await?;
-                }
-                Ok(())
-            }
+        {
+            return Ok(());
         }
+        if !info.responded {
+            respond_gateway_error(session, info.status_code, info.err_code, info.err_msg).await?;
+        }
+        Ok(())
     }
 }

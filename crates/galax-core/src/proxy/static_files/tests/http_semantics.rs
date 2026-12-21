@@ -37,8 +37,11 @@ async fn serves_static_file_and_head_with_metadata_headers() {
         Some(200),
         "静态响应必须正常计入状态码指标"
     );
-    assert!(!ctx.is_short_circuited(), "静态响应不得标记为插件短路");
-    assert!(ctx.is_local_response_committed());
+    assert!(
+        !ctx.lifecycle.is_short_circuited(),
+        "静态响应不得标记为插件短路"
+    );
+    assert!(ctx.lifecycle.is_local_response_committed());
 
     let (head, _) = send_request(&gateway, "HEAD", "/app.js", &[]).await;
     assert_eq!(head.status, 200);
@@ -587,7 +590,7 @@ async fn stream_write_failure_marks_local_response_stream_failed() {
     reader_task.await.unwrap();
     assert!(result.is_err(), "响应头写出后下游断开应返回写回错误");
     assert!(
-        ctx.is_stream_aborted(),
+        ctx.lifecycle.is_stream_aborted(),
         "响应头写出后响应体失败必须进入流式中断状态供日志与指标感知"
     );
 }

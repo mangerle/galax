@@ -235,7 +235,7 @@ impl McpControlPlane {
             })?;
             session.req_header_mut().set_uri(uri);
         }
-        ctx.set_mcp_ctx(state);
+        ctx.set_stream_codec(Box::new(crate::mcp::McpStreamCodecSession::new(state)));
         Ok(false)
     }
 

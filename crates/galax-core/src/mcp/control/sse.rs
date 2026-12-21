@@ -108,7 +108,7 @@ impl McpControlPlane {
         // 在写响应头前即进入 MCP 控制面长连接状态：SSE GET 生命周期最长 30 分钟，
         // logging 阶段据此跳过 REQUEST_DURATION 直方图；同时若握手写回失败，
         // 异常路径也能从状态机识别已接管响应，避免二次错误响应覆盖半截流。
-        ctx.mark_mcp_control(200, true);
+        ctx.mark_local_responded("MCP", 200, true);
 
         write_sse_stream_handshake(
             session,

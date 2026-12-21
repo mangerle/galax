@@ -111,9 +111,12 @@ async fn test_mcp_route_executes_request_body_plugins() {
         result.is_err(),
         "请求体插件短路后应终止后续转发并保留已写回响应"
     );
-    assert_eq!(ctx.short_circuit_status(), Some(400));
-    assert!(ctx.is_short_circuited());
-    assert_eq!(ctx.short_circuit_plugin(), Some("RequestValidator"));
+    assert_eq!(ctx.lifecycle.short_circuit_status(), Some(400));
+    assert!(ctx.lifecycle.is_short_circuited());
+    assert_eq!(
+        ctx.lifecycle.short_circuit_plugin(),
+        Some("RequestValidator")
+    );
 }
 
 #[tokio::test]

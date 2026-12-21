@@ -186,7 +186,7 @@ async fn test_encoded_path_traversal_is_rejected_without_waf_plugin() {
         .expect("请求过滤不应返回内部错误");
 
     assert!(short_circuited, "编码路径穿越必须在前置路由阶段短路");
-    assert_eq!(ctx.short_circuit_status(), Some(400));
+    assert_eq!(ctx.lifecycle.short_circuit_status(), Some(400));
 }
 
 #[tokio::test]
@@ -232,7 +232,7 @@ async fn test_literal_backslash_path_is_rejected() {
         .await
         .expect("字面反斜杠路径应被安全短路");
     assert!(handled);
-    assert_eq!(ctx.short_circuit_status(), Some(400));
+    assert_eq!(ctx.lifecycle.short_circuit_status(), Some(400));
 }
 
 #[test]
@@ -474,5 +474,5 @@ async fn test_duplicate_host_header_is_rejected_before_route_match() {
         .await
         .expect("重复 Host 请求应被安全短路");
     assert!(handled, "重复 Host 必须在前置阶段短路拒绝");
-    assert_eq!(ctx.short_circuit_status(), Some(400));
+    assert_eq!(ctx.lifecycle.short_circuit_status(), Some(400));
 }

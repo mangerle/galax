@@ -14,10 +14,7 @@ use galax_plugin::{CompiledPluginPipeline, GatewayPlugin, PluginPipelineLayout};
 use galax_router::{Route, RouteEntry, RouteRegistry};
 
 use super::super::generation::GRPC_ROUTE_ID_PREFIX;
-use super::super::{
-    CompiledRoute, CompiledStaticTarget, CompiledTarget, CompiledUpstream, MCP_ROUTE_ID,
-    ServiceSlot,
-};
+use super::super::{CompiledRoute, CompiledTarget, CompiledUpstream, MCP_ROUTE_ID, ServiceSlot};
 use super::plugin_cache::{
     PluginCacheGcPlan, PluginCacheStaged, PluginChain, PluginInstanceCache,
     resolve_global_plugin_list,
@@ -26,8 +23,12 @@ use super::policy_slots::PolicySlotTable;
 use super::route_fingerprint::{
     plugin_defs_fingerprint, route_definition_fingerprint, route_fingerprint_from_route,
 };
+use crate::grpc_transcode::GrpcStreamCodecFactory;
+use crate::mcp::McpRouteHandler;
 use crate::proxy::dns::parse_direct_target;
+use crate::proxy::protocol::StreamCodecFactory;
 use crate::proxy::retry::CompiledRetryPolicy;
+use crate::proxy::static_files::StaticRouteHandler;
 use crate::static_site::StaticSiteRuntime;
 
 /// 路由编译上下文（收敛插件缓存、事务暂存区与可变槽位草稿，隔离锁外编译副作用）。
@@ -196,8 +197,8 @@ struct RouteCompileState<'a> {
     shared_global_chain_opt: Option<PluginChain>,
     /// 当前代际编译的静态站点运行视图映射，供 `static://` 路由绑定。
     static_sites: &'a HashMap<String, Arc<StaticSiteRuntime>>,
-    /// 合成 gRPC 转码路由 ID 到预编译绑定载荷的映射，编译期直接嵌入 `CompiledRoute`。
-    grpc_bindings: &'a HashMap<String, CompiledTranscodeBinding>,
+    /// 合成 gRPC 转码路由 ID 到流式协议工厂的映射，编译期直接挂入 `CompiledTarget::Proxy`。
+    grpc_codecs: &'a HashMap<String, Arc<dyn StreamCodecFactory>>,
     /// 插件流水线布局 interning 表：指纹 -> (规范化插件定义, 共享布局)。
     ///
     /// 相同插件定义组合的路由共享阶段布局骨架与插件名摘要，仅保留各自独立的插件实例；
@@ -234,7 +235,7 @@ impl RouteCompileState<'_> {
             }
             _ => None,
         };
-        let target = if let Some(binding) = self.grpc_bindings.get(route.id.as_ref()).cloned() {
+        let target = if let Some(codec) = self.grpc_codecs.get(route.id.as_ref()).cloned() {
             let upstream =
                 compile_network_upstream(&route.target, service_slot).ok_or_else(|| {
                     std::io::Error::new(
@@ -245,9 +246,9 @@ impl RouteCompileState<'_> {
                         ),
                     )
                 })?;
-            CompiledTarget::GrpcTranscode {
-                binding: Box::new(binding),
+            CompiledTarget::Proxy {
                 upstream,
+                codec: Some(codec),
             }
         } else {
             match &route.target {
@@ -258,12 +259,12 @@ impl RouteCompileState<'_> {
                             format!("路由 [{}] 引用的静态站点 [{}] 不存在", route.id, site_id),
                         )
                     })?;
-                    CompiledTarget::Static(CompiledStaticTarget {
-                        site_id: Arc::from(site.id()),
-                        alias_segments: static_alias_segments_for_route(route),
-                    })
+                    CompiledTarget::Local(Arc::new(StaticRouteHandler::new(
+                        Arc::from(site.id()),
+                        static_alias_segments_for_route(route),
+                    )))
                 }
-                UpstreamTarget::Mcp => CompiledTarget::Mcp,
+                UpstreamTarget::Mcp => CompiledTarget::Hybrid(Arc::new(McpRouteHandler)),
                 UpstreamTarget::LoadBalance { .. } | UpstreamTarget::Direct { .. } => {
                     let upstream = compile_network_upstream(&route.target, service_slot)
                         .ok_or_else(|| {
@@ -272,7 +273,10 @@ impl RouteCompileState<'_> {
                                 format!("路由 [{}] 无法编译为网络上游目标", route.id),
                             )
                         })?;
-                    CompiledTarget::Http(upstream)
+                    CompiledTarget::Proxy {
+                        upstream,
+                        codec: None,
+                    }
                 }
             }
         };
@@ -378,7 +382,7 @@ fn collect_incremental_route_diff(
     base: &RuntimeConfig,
     mcp_route: Option<&RouteDefinition>,
     grpc_routes: &[RouteDefinition],
-    grpc_bindings: &HashMap<String, CompiledTranscodeBinding>,
+    grpc_codecs: &HashMap<String, Arc<dyn StreamCodecFactory>>,
     prev_reg: &RouteRegistry<CompiledRoute>,
     static_sites: &HashMap<String, Arc<StaticSiteRuntime>>,
 ) -> (Vec<RouteDefinition>, Vec<String>) {
@@ -394,21 +398,21 @@ fn collect_incremental_route_diff(
         new_ids.insert(def.id.as_str());
         let fingerprint = route_definition_fingerprint(def);
         let unchanged = prev_reg.get_entry(def.id.as_str()).is_some_and(|old| {
-            let static_ref_valid = old
-                .payload
-                .static_target()
-                .is_none_or(|target| static_sites.contains_key(target.site_id.as_ref()));
-            // 若该路由对应新编译的 gRPC 绑定，比较 Arc 指针确保描述符/限制参数热更新必然重绑定。
-            let grpc_binding_same = match (
-                old.payload.grpc_binding(),
-                grpc_bindings.get(def.id.as_str()),
+            let local_target_valid = match &old.route.target {
+                UpstreamTarget::Static { site_id } => static_sites.contains_key(site_id.as_str()),
+                _ => true,
+            };
+            // 若该路由对应流式协议工厂（如 gRPC 转码），比对绑定指针确保热更新必然重绑定。
+            let stream_codec_same = match (
+                old.payload.target.stream_codec(),
+                grpc_codecs.get(def.id.as_str()),
             ) {
-                (Some(prev_b), Some(next_b)) => Arc::ptr_eq(&prev_b.binding, &next_b.binding),
+                (Some(prev_c), Some(next_c)) => prev_c.same_binding(next_c.as_ref()),
                 (None, None) => true,
                 _ => false,
             };
-            static_ref_valid
-                && grpc_binding_same
+            local_target_valid
+                && stream_codec_same
                 && old.payload.definition_fingerprint == fingerprint
         });
         if !unchanged {
@@ -442,13 +446,22 @@ pub(crate) fn build_compiled_route_registry(
 ) -> Result<CompiledRouteRegistry> {
     let mcp_route = build_mcp_catchall_route(base);
     let (grpc_routes, grpc_bindings) = build_grpc_transcode_routes(build_ctx.grpc_transcode);
+    let grpc_codecs: HashMap<String, Arc<dyn StreamCodecFactory>> = grpc_bindings
+        .into_iter()
+        .map(|(id, binding)| {
+            (
+                id,
+                Arc::new(GrpcStreamCodecFactory::new(binding)) as Arc<dyn StreamCodecFactory>,
+            )
+        })
+        .collect();
 
     if global_plugins_unchanged && let Some(prev_reg) = prev {
         let (upserts, removals) = collect_incremental_route_diff(
             base,
             mcp_route.as_ref(),
             &grpc_routes,
-            &grpc_bindings,
+            &grpc_codecs,
             prev_reg,
             build_ctx.static_sites,
         );
@@ -474,7 +487,7 @@ pub(crate) fn build_compiled_route_registry(
             global_list_opt: None,
             shared_global_chain_opt: None,
             static_sites: build_ctx.static_sites,
-            grpc_bindings: &grpc_bindings,
+            grpc_codecs: &grpc_codecs,
             pipeline_layouts: HashMap::new(),
         };
         return prev_reg
@@ -496,7 +509,7 @@ pub(crate) fn build_compiled_route_registry(
         global_list_opt: None,
         shared_global_chain_opt: None,
         static_sites: build_ctx.static_sites,
-        grpc_bindings: &grpc_bindings,
+        grpc_codecs: &grpc_codecs,
         pipeline_layouts: HashMap::new(),
     };
     RouteRegistry::with_payload_refs(
@@ -588,11 +601,14 @@ pub(crate) fn build_dynamic_routes(
             Arc::new(RouteEntry {
                 route: route.clone(),
                 payload: CompiledRoute {
-                    target: CompiledTarget::Http(CompiledUpstream::LoadBalance {
-                        service_slot,
-                        is_tls: tls,
-                        protocol,
-                    }),
+                    target: CompiledTarget::Proxy {
+                        upstream: CompiledUpstream::LoadBalance {
+                            service_slot,
+                            is_tls: tls,
+                            protocol,
+                        },
+                        codec: None,
+                    },
                     plugins: global_plugin_chain.clone(),
                     timeout_slot: None,
                     retry_policy: None,

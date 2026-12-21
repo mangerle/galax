@@ -17,14 +17,18 @@ mod tests;
 use std::path::Path;
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use http::header::HeaderValue;
 use log::warn;
 use pingora::proxy::Session;
 
 use super::ProxyErrorCode;
+use super::RequestState;
 use super::path::rewrite_static_resolve_path;
+use super::protocol::LocalRouteHandler;
 use super::static_http::{self, FileValidators, NegotiationHints, RangeDecision};
 use crate::ProxyCtx;
+use crate::engine::ProxyEngine;
 use crate::static_site::StaticSiteRuntime;
 use path::{ParsedRequestPath, PathParseOutcome, build_redirect_location, parse_request_path};
 use resolve::{
@@ -62,12 +66,56 @@ struct FileWritePlan<'a> {
     payload: FilePayload,
 }
 
+/// 静态资源路由本地托管处理器（实现开放扩展点 [`LocalRouteHandler`]）。
+///
+/// 仅持有轻量的站点 ID 与 `alias` 裁剪段数，运行期从同代际 `GatewayGeneration::static_sites`
+/// 查询 [`StaticSiteRuntime`]，使静态站点配置热更新无需重建显式路由树。
+pub(crate) struct StaticRouteHandler {
+    site_id: Arc<str>,
+    alias_segments: Option<usize>,
+}
+
+impl StaticRouteHandler {
+    pub(crate) fn new(site_id: Arc<str>, alias_segments: Option<usize>) -> Self {
+        Self {
+            site_id,
+            alias_segments,
+        }
+    }
+}
+
+#[async_trait]
+impl LocalRouteHandler for StaticRouteHandler {
+    fn preserves_session_uri(&self) -> bool {
+        true
+    }
+
+    fn needs_generation_anchor(&self) -> bool {
+        true
+    }
+
+    fn on_route_matched(&self, ctx: &mut RequestState) {
+        ctx.begin_local_streaming();
+    }
+
+    async fn handle(
+        &self,
+        _engine: &ProxyEngine,
+        session: &mut Session,
+        ctx: &mut ProxyCtx,
+    ) -> pingora::Result<()> {
+        handle_static_request(session, ctx, self.site_id.as_ref(), self.alias_segments).await
+    }
+}
+
 /// 静态资源请求入口（在路由前置插件链执行之后调用）。
-pub(crate) async fn handle_static_request(
+async fn handle_static_request(
     session: &mut Session,
     ctx: &mut ProxyCtx,
+    site_id: &str,
+    alias_segments: Option<usize>,
 ) -> pingora::Result<()> {
-    let site = resolve_matched_site(ctx)?;
+    let site = resolve_matched_site(ctx, site_id)?;
     let is_head = match session.req_header().method {
         http::Method::GET => false,
         http::Method::HEAD => true,
@@ -77,11 +125,6 @@ pub(crate) async fn handle_static_request(
     let parsed = {
         let req_header = session.req_header();
         let client_path = req_header.uri.path();
-        let alias_segments = ctx
-            .matched_entry
-            .as_ref()
-            .and_then(|entry| entry.payload.static_target())
-            .and_then(|target| target.alias_segments);
         let route = ctx.route();
         let strip_prefix = route.and_then(|r| r.strip_prefix);
         let strip_index = route.and_then(|r| r.strip_index);
@@ -106,13 +149,7 @@ pub(crate) async fn handle_static_request(
 }
 
 /// 从当前代际快照中解析已匹配路由绑定的 [`StaticSiteRuntime`]。
-fn resolve_matched_site(ctx: &ProxyCtx) -> pingora::Result<Arc<StaticSiteRuntime>> {
-    let site_id = ctx
-        .matched_entry
-        .as_ref()
-        .and_then(|entry| entry.payload.static_target())
-        .map(|target| target.site_id.as_ref())
-        .ok_or_else(|| ProxyErrorCode::RouteMissing.into_pingora_error())?;
+fn resolve_matched_site(ctx: &ProxyCtx, site_id: &str) -> pingora::Result<Arc<StaticSiteRuntime>> {
     ctx.generation()
         .and_then(|generation| generation.static_sites().get(site_id))
         .cloned()

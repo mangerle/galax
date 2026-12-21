@@ -11,7 +11,6 @@ use pingora::proxy::Session;
 use pingora::upstreams::peer::HttpPeer;
 
 use super::ProxyErrorCode;
-use super::request_body::run_request_body_stage;
 use super::short_circuit::record_plugin_short_circuit;
 use crate::ProxyCtx;
 use crate::engine::ProxyEngine;
@@ -35,21 +34,13 @@ impl HttpExecutor {
 
     /// 响应头阶段 HTTP 专属副作用：WebSocket 101 升级时计入活跃连接指标。
     pub(super) fn on_response_header(engine: &ProxyEngine, ctx: &mut ProxyCtx) {
-        if ctx.is_websocket() && ctx.upstream_status() == Some(101) && !ctx.ws_active_counted() {
+        if ctx.is_websocket()
+            && ctx.upstream_status() == Some(101)
+            && !ctx.lifecycle.ws_active_counted()
+        {
             engine.resources.metrics.ws_active_connections.inc();
-            ctx.mark_ws_active_counted();
+            ctx.lifecycle.mark_ws_active_counted();
         }
-    }
-
-    /// 下游请求体流式过滤阶段。
-    pub(super) async fn request_body_filter(
-        engine: &ProxyEngine,
-        session: &mut Session,
-        body: &mut Option<bytes::Bytes>,
-        end_of_stream: bool,
-        ctx: &mut ProxyCtx,
-    ) -> pingora::Result<()> {
-        run_request_body_stage(&engine.resources.metrics, session, body, end_of_stream, ctx).await
     }
 
     /// 上游响应体流式过滤阶段。
@@ -91,8 +82,8 @@ impl HttpExecutor {
         ctx.mark_response_body_truncated(status, plugin_name, Some(failure.reason));
         record_plugin_short_circuit(&engine.resources.metrics, ctx, session, plugin_name, status);
         let _ = ctx.ensure_request_id();
-        let request_id = ctx.request_id_str();
-        let reason = ctx.short_circuit_reason().unwrap_or("未提供详情");
+        let request_id = ctx.request_id_display();
+        let reason = ctx.lifecycle.short_circuit_reason().unwrap_or("未提供详情");
         log::warn!(
             "[{}] 插件 [{}] 在响应体阶段截断(status={}),已终止响应 | 原因: {}",
             request_id,

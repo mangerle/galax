@@ -11,6 +11,7 @@ pub(crate) mod metrics_labels;
 pub(crate) mod path;
 pub(crate) mod peer;
 pub(crate) mod plugin_runner;
+pub(crate) mod protocol;
 pub(crate) mod request_body;
 pub(crate) mod retry;
 mod retry_flow;
@@ -21,6 +22,7 @@ pub(crate) mod timeout;
 
 pub use access_log::set_access_log_query_policy;
 pub use ctx::ProxyCtx;
+pub(crate) use ctx::RequestState;
 pub(crate) use error_code::ProxyErrorCode;
 
 use std::time::Duration;
@@ -86,7 +88,7 @@ impl ProxyHttp for ProxyEngine {
             .inc();
         log::debug!(
             "[{}] 上游连接就绪: peer={}, reused={}",
-            ctx.request_id_str(),
+            ctx.request_id_display(),
             peer._address,
             reused
         );
@@ -160,7 +162,7 @@ impl ProxyHttp for ProxyEngine {
     /// 插件在 body 过滤阶段已写完短路响应(如请求体超限)时,错误仅用于终止转发流程,
     /// 不是真实代理故障:吞掉 "Fail to proxy" 伪错误日志。
     fn suppress_error_log(&self, _session: &Session, ctx: &Self::CTX, _e: &pingora::Error) -> bool {
-        ctx.suppress_proxy_error_log()
+        ctx.lifecycle.suppress_proxy_error_log()
     }
 
     /// 建连重试已由 `fail_to_connect` 记录结构化中文重试日志，抑制 Pingora 0.9.1 内置的
@@ -176,7 +178,7 @@ impl ProxyHttp for ProxyEngine {
             && ctx.upstream_retry_count() > 0
     }
 
-    /// 4.5 下游响应 Trailers 过滤阶段（感知 gRPC 流尾 `grpc-status` 并按需输出错误帧）
+    /// 4.5 下游响应 Trailers 过滤阶段（由可选流式协议会话按需处理）
     async fn response_trailer_filter(
         &self,
         _session: &mut Session,
@@ -186,9 +188,7 @@ impl ProxyHttp for ProxyEngine {
     where
         Self::CTX: Send + Sync,
     {
-        Ok(ctx
-            .route_executor()
-            .response_trailer_filter(upstream_trailers, ctx))
+        Ok(self.handle_response_trailer_filter(upstream_trailers, ctx))
     }
 
     /// 6. 上游建连失败自动重试阶段

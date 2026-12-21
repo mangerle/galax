@@ -18,12 +18,12 @@ use galax_router::{HeaderLookup, Route, RouteEntry};
 use http::header::{HOST, HeaderName};
 use std::borrow::Cow;
 
+use super::RequestState;
 use super::path::{rebuild_uri_with_path, rewrite_path};
 use super::plugin_runner::{RequestPluginOutcome, run_request_filters};
 use crate::ProxyCtx;
-use crate::engine::{CompiledRoute, CompiledTarget, LifecycleState, ProxyEngine, RouteExecutor};
+use crate::engine::{CompiledRoute, CompiledTarget, LifecycleState, ProxyEngine};
 use crate::error::{GatewayErrorResponse, respond_short_circuit};
-use crate::grpc_transcode::GrpcTranscodeHandler;
 use crate::tracing_ctx::{TRACEPARENT_HEADER, TRACESTATE_HEADER, TraceContext};
 
 /// 基于 Pingora [`RequestHeader`] 的只读路由头查询视图，
@@ -171,10 +171,9 @@ impl ProxyEngine {
             route.id, route.uri
         );
 
-        // 静态路由的 alias 裁剪与 strip_prefix/strip_index 仅影响磁盘文件路径映射，
-        // 留在静态执行器内部零拷贝处理，不篡改 Session URI，保证插件与访问日志读取真实客户端路径。
-        let executor = entry.payload.executor();
-        if !matches!(executor, RouteExecutor::Static)
+        // 声明保留原始 Session URI 的本地处理器（如静态站点）在内部零拷贝裁剪路径，
+        // 不篡改 Session URI，保证插件与访问日志读取真实客户端路径。
+        if !entry.payload.target.preserves_session_uri()
             && (route.strip_prefix.is_some() || route.strip_index.is_some())
         {
             Self::apply_route_path_rewrite(
@@ -185,16 +184,17 @@ impl ProxyEngine {
             )?;
         }
 
-        ctx.begin_executor(executor);
+        ctx.begin_proxying();
+        if let Some(handler) = entry.payload.target.local_handler() {
+            handler.on_route_matched(ctx);
+        }
         ctx.matched_entry = Some(entry);
         if self.run_request_plugins(session, ctx).await? {
             return Ok(true);
         }
         ctx.tap_mark_upstream_connect_start();
 
-        ctx.route_executor()
-            .post_request_filter(self, session, ctx)
-            .await
+        self.dispatch_post_request_filter(session, ctx).await
     }
 
     /// 拦截并直接短路响应 ACME HTTP-01 挑战请求（`GET /.well-known/acme-challenge/{token}`）。
@@ -354,46 +354,35 @@ impl ProxyEngine {
         let method = req_header.method.as_str();
 
         let headers = RouteHeaderLookup(req_header);
-        let (entry, mcp_dispatch, grpc_dispatch) = if let Some(entry) = state
+        let (entry, stream_codec) = if let Some(entry) = state
             .route_registry()
             .match_route_fast_entry(path, method, req_header.uri.query(), &headers)
         {
-            let (mcp_hint, grpc_hint) = match &entry.payload.target {
-                CompiledTarget::Mcp => (
-                    Some((state.mcp().clone(), state.mcp().match_endpoint(path))),
-                    None,
-                ),
-                CompiledTarget::GrpcTranscode { binding, .. } => {
-                    let grpc_ctx = GrpcTranscodeHandler::from_compiled_binding(
-                        binding,
-                        req_header,
-                        self.resources.body_budget.clone(),
-                    )?;
-                    (None, Some(grpc_ctx))
-                }
-                CompiledTarget::Http(_) | CompiledTarget::Static(_) => (None, None),
+            let codec = match &entry.payload.target {
+                CompiledTarget::Proxy {
+                    codec: Some(factory),
+                    ..
+                } => Some(factory.start_session(req_header, self.resources.body_budget.clone())?),
+                _ => None,
             };
-            (entry.clone(), mcp_hint, grpc_hint)
+            (entry.clone(), codec)
         } else if !state.dynamic_routes().is_empty()
             && let Some(first_seg) = path.split('/').find(|s| !s.is_empty())
             && let Some(dyn_entry) = state.dynamic_routes().get(first_seg)
         {
-            (dyn_entry.clone(), None, None)
+            (dyn_entry.clone(), None)
         } else {
-            let (entry, endpoint) = crate::mcp::match_fallback_route(state, path)?;
-            (entry, Some((state.mcp().clone(), endpoint)), None)
+            let entry = crate::mcp::match_fallback_route(state, path)?;
+            (entry, None)
         };
 
-        // 仅在后续钩子需要按槽位读取同代际服务策略/路由超时或解析静态站点表时才锚定
+        // 仅在后续钩子需要按槽位读取同代际服务策略/路由超时或本地处理器声明需要代际视图时才锚定
         // `GatewayGeneration`，免去直连无槽位路由每请求对全局代际 Arc 的原子引用计数争抢。
         if entry.payload.needs_generation_anchor() {
             ctx.set_generation(Arc::clone(state));
         }
-        if let Some((mcp_snapshot, endpoint)) = mcp_dispatch {
-            ctx.set_mcp_dispatch(mcp_snapshot, endpoint);
-        }
-        if let Some(grpc_ctx) = grpc_dispatch {
-            ctx.set_grpc_transcode(grpc_ctx);
+        if let Some(codec) = stream_codec {
+            ctx.set_stream_codec(codec);
         }
         Some(entry)
     }
@@ -436,18 +425,18 @@ impl ProxyEngine {
     ) -> pingora::Result<bool> {
         let mut tap_timings = ctx.tap_profiler_mut().map(|_| Vec::new());
         let outcome = {
-            let ProxyCtx {
+            let RequestState {
                 core,
                 plugin: plugin_state,
                 matched_entry,
                 cold,
                 ..
-            } = ctx;
+            } = &mut ctx.state;
             let Some(matched) = matched_entry.as_ref() else {
                 return Ok(false);
             };
             let mut plugin_ctx = PluginCtx::new(
-                ProxyCtx::build_view(core, Some(matched), cold.as_deref()),
+                RequestState::build_view(core, Some(matched), cold.as_deref()),
                 plugin_state,
             );
             run_request_filters(
@@ -482,8 +471,7 @@ impl ProxyEngine {
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
         ctx.set_upstream_status(upstream_response.status.as_u16());
-        ctx.route_executor()
-            .response_filter(self, session, upstream_response, ctx)
+        self.dispatch_response_filter(session, upstream_response, ctx)
     }
 
     pub(crate) async fn handle_request_body_filter(
@@ -493,8 +481,7 @@ impl ProxyEngine {
         end_of_stream: bool,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
-        ctx.route_executor()
-            .request_body_filter(self, session, body, end_of_stream, ctx)
+        self.dispatch_request_body_filter(session, body, end_of_stream, ctx)
             .await?;
         if end_of_stream {
             ctx.mark_upstream_start(Instant::now());
@@ -504,15 +491,14 @@ impl ProxyEngine {
 
     pub(crate) fn handle_upstream_request_filter(
         &self,
-        session: &mut Session,
+        _session: &mut Session,
         upstream_request: &mut RequestHeader,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<()> {
         if ctx.upstream_start().is_none() {
             ctx.mark_upstream_start(Instant::now());
         }
-        ctx.route_executor()
-            .upstream_request_filter(session, upstream_request, ctx)
+        self.dispatch_upstream_request_filter(upstream_request, ctx)
     }
 
     pub(crate) fn handle_response_body_filter(
@@ -522,7 +508,6 @@ impl ProxyEngine {
         end_of_stream: bool,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<Option<std::time::Duration>> {
-        ctx.route_executor()
-            .response_body_filter(self, session, body, end_of_stream, ctx)
+        self.dispatch_response_body_filter(session, body, end_of_stream, ctx)
     }
 }

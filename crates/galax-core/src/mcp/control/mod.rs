@@ -60,7 +60,7 @@ pub(super) fn session_id_from_query(session: &Session) -> Option<String> {
 /// CORS 白名单硬编码 `*`。复用共享本地响应装饰链路，使跨域策略完全由路由
 /// 挂载的 `Cors` 插件决定。
 ///
-/// 顺带补记 REQUESTS 指标:控制面响应由 `RequestLifecycle::McpControl` 标记为
+/// 顺带补记 REQUESTS 指标:控制面响应由 `RequestLifecycle::LocalResponded` 标记为
 /// 网关自管本地响应，`handle_logging` 会跳过重复计数，因此短路点必须自行记账，
 /// 否则 MCP 控制面流量(404/406/413/405/503/控制面响应)在 REQUESTS 中完全不可见
 /// ——监控盲区(SSE GET 长连接在其自身路径手动计数且跳过本入口,不重复)。
@@ -72,7 +72,7 @@ pub(super) async fn respond_mcp_short_circuit(
     body: impl Into<bytes::Bytes>,
     headers: Option<ShortCircuitHeaders>,
 ) -> Result<bool> {
-    ctx.mark_mcp_control(status, false);
+    ctx.mark_local_responded("MCP", status, false);
     // 控制面请求在 request_filter 阶段短路,此时 method 未改写,直接取原始值
     let method = session.req_header().method.as_str();
     record_request_for_ctx(metrics, ctx, method, status);
@@ -109,18 +109,23 @@ impl McpControlPlane {
         session: &mut Session,
         ctx: &mut ProxyCtx,
     ) -> Result<bool> {
-        // 优先消费路由阶段同代际快照预匹配的端点与快照句柄；若绕过路由阶段直接进入
-        // （例如单元测试），则按需执行单次加载并匹配，保证始终来自同一个不可变快照。
-        let (mcp, endpoint) = match ctx.take_mcp_dispatch() {
-            Some(cached) => cached,
+        // 优先复用请求入口锚定的同代际快照，避免热重载瞬间跨代际读到不一致的路由与 MCP 注册表；
+        // 仅在测试直接调用无锚定上下文时回落全局快照。
+        let (mcp, session_registry) = match ctx.generation.as_ref() {
+            Some(gen_state) => (
+                gen_state.mcp().clone(),
+                gen_state.runtime().session_registry.clone(),
+            ),
             None => {
-                let mcp = gateway.state.load().mcp().clone();
-                let endpoint = mcp.match_endpoint(session.req_header().uri.path());
-                (mcp, endpoint)
+                let state = gateway.state.load();
+                (
+                    state.mcp().clone(),
+                    state.runtime().session_registry.clone(),
+                )
             }
         };
+        let endpoint = mcp.match_endpoint(session.req_header().uri.path());
         let mcp_registry = mcp.registry();
-        let session_registry = gateway.session_registry();
 
         let service_name = match &endpoint {
             galax_mcp::EndpointMatch::StreamableHttp { service_name }

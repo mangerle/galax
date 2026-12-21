@@ -40,13 +40,12 @@ pub(crate) use builder::{
     try_build_state, try_rebuild_state_selective,
 };
 pub use generation::{
-    CompiledDirectTarget, CompiledLbBinding, CompiledRoute, CompiledStaticTarget, CompiledTarget,
-    CompiledUpstream, RouteExecutor, RouteTimeoutSlot, ServiceSlot,
+    CompiledDirectTarget, CompiledLbBinding, CompiledRoute, RouteTimeoutSlot, ServiceSlot,
 };
 pub(crate) use generation::{
-    ControlConfigSnapshot, DefaultPeerPolicies, GatewayGeneration, GatewayGenerationRuntime,
-    GenerationParts, GenerationPatch, MCP_ROUTE_ID, PolicySnapshot, ProtocolPeerPolicies,
-    RouteSnapshot, RouteSnapshotParts, ServiceRuntimePolicy,
+    CompiledTarget, CompiledUpstream, ControlConfigSnapshot, DefaultPeerPolicies,
+    GatewayGeneration, GatewayGenerationRuntime, GenerationParts, GenerationPatch, MCP_ROUTE_ID,
+    PolicySnapshot, ProtocolPeerPolicies, RouteSnapshot, RouteSnapshotParts, ServiceRuntimePolicy,
 };
 pub use lifecycle::LifecycleState;
 
@@ -211,8 +210,8 @@ impl Gateway {
         resources.metrics.routes_count.set(route_count as i64);
         resources.metrics.set_applied_local_revision(0);
 
-        let l4_snapshot = Arc::new(ArcSwap::from(Arc::clone(state.l4_snapshot())));
-        let acme_challenges = Arc::new(ArcSwap::from(Arc::clone(state.acme_challenges())));
+        let l4_snapshot = Arc::new(ArcSwap::from(initial.l4_snapshot));
+        let acme_challenges = Arc::new(ArcSwap::from(initial.acme_challenges));
         let engine = ProxyEngine {
             state: Arc::new(ArcSwap::new(Arc::new(state))),
             l4_snapshot,
@@ -284,10 +283,13 @@ impl Gateway {
             let outcome = self
                 .control
                 .commit_if_base_current(&self.engine.state, &current, |base| {
-                    let next_l4 =
-                        Arc::new(base.l4_snapshot().with_connect_timeout(new_global.connect));
-                    let next_state =
-                        Arc::new(base.derive(patch.with_l4_snapshot(Arc::clone(&next_l4))));
+                    let next_l4 = Arc::new(
+                        self.engine
+                            .l4_snapshot
+                            .load()
+                            .with_connect_timeout(new_global.connect),
+                    );
+                    let next_state = Arc::new(base.derive(patch));
                     self.engine.l4_snapshot.store(next_l4);
                     self.engine.state.store(next_state);
                     LockedCommitOutcome::Committed(())

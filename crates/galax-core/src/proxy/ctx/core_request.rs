@@ -1,5 +1,6 @@
 //! 网关核心引擎拥有的请求热路径元数据。
 
+use std::fmt;
 use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Instant;
@@ -7,9 +8,34 @@ use std::time::Instant;
 use galax_model::ServiceInstance;
 use galax_plugin::{ClientIpDisplay, RequestCoreView};
 use galax_router::RouteEntry;
+use uuid::Uuid;
 
 use super::ColdCtx;
 use crate::engine::CompiledRoute;
+
+/// 请求 ID 栈上紧凑表示：自动生成 UUID 时直接栈上存储 16 字节 `Uuid`，
+/// 访问日志与错误日志格式化时零堆分配；仅在客户端显式传入 `X-Request-Id` 时使用 `Box<str>`。
+#[derive(Default)]
+enum RequestId {
+    #[default]
+    None,
+    Generated(Uuid),
+    External(Box<str>),
+}
+
+/// 请求 ID 零堆分配格式化视图。
+#[derive(Clone, Copy)]
+pub(crate) struct RequestIdDisplay<'a>(&'a RequestId);
+
+impl fmt::Display for RequestIdDisplay<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            RequestId::None => f.write_str("-"),
+            RequestId::Generated(id) => write!(f, "{id}"),
+            RequestId::External(id) => f.write_str(id),
+        }
+    }
+}
 
 /// 网关核心引擎拥有的请求热路径元数据。
 ///
@@ -32,26 +58,35 @@ pub(crate) struct CoreRequest {
     pub(super) client_ip_addr: Option<IpAddr>,
     /// TCP 直连对端 IP（仅来自内核套接字对端地址，不受未受信任代理头影响）
     pub(super) direct_client_ip: Option<IpAddr>,
-    /// 全局唯一请求 ID（访问日志启用时常规请求会惰性生成，使用 Box<str> 紧凑内联）
-    request_id: Option<Box<str>>,
+    /// 全局唯一请求 ID（访问日志启用时惰性生成栈上 `Uuid`，零堆分配）
+    request_id: RequestId,
 }
 
 impl CoreRequest {
     #[inline]
+    pub(super) fn request_id_display(&self) -> RequestIdDisplay<'_> {
+        RequestIdDisplay(&self.request_id)
+    }
+
+    #[inline]
     pub(super) fn request_id_str(&self) -> &str {
-        self.request_id.as_deref().unwrap_or("-")
+        match &self.request_id {
+            RequestId::External(id) => id.as_ref(),
+            RequestId::None | RequestId::Generated(_) => "-",
+        }
     }
 
     #[inline]
     pub(super) fn set_request_id(&mut self, id: String) {
-        self.request_id = Some(id.into_boxed_str());
+        self.request_id = RequestId::External(id.into_boxed_str());
     }
 
-    pub(super) fn ensure_request_id(&mut self) -> &str {
-        if self.request_id.is_none() {
-            self.request_id = Some(uuid::Uuid::new_v4().to_string().into_boxed_str());
+    #[inline]
+    pub(super) fn ensure_request_id(&mut self) -> RequestIdDisplay<'_> {
+        if matches!(self.request_id, RequestId::None) {
+            self.request_id = RequestId::Generated(Uuid::new_v4());
         }
-        self.request_id.as_deref().unwrap_or("-")
+        RequestIdDisplay(&self.request_id)
     }
 
     #[inline]

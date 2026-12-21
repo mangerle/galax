@@ -4,15 +4,19 @@
 
 use std::sync::Arc;
 
+use async_trait::async_trait;
 use galax_router::RouteEntry;
 pub mod control;
 pub mod data;
 pub mod session;
 
 use crate::ProxyCtx;
-use crate::engine::{CompiledRoute, GatewayGeneration, MCP_ROUTE_ID};
+use crate::engine::{CompiledRoute, GatewayGeneration, MCP_ROUTE_ID, ProxyEngine};
+use crate::metrics::GatewayMetrics;
 use crate::proxy::ProxyErrorCode;
+use crate::proxy::RequestState;
 use crate::proxy::peer::PeerBuildSpec;
+use crate::proxy::protocol::{HybridRouteHandler, StreamCodecSession};
 use crate::proxy::short_circuit::respond_decorated_short_circuit;
 #[cfg(test)]
 use crate::proxy::timeout::PrecomputedPeerPolicy;
@@ -42,7 +46,7 @@ fn push_sse_and_count_drop<T: serde::Serialize>(
 /// 写回经路由本地响应插件装饰的 MCP 短路响应。
 async fn write_mcp_short_circuit(
     session: &mut Session,
-    ctx: &mut ProxyCtx,
+    ctx: &mut RequestState,
     status: u16,
     body: impl Into<Bytes>,
 ) -> Result<()> {
@@ -101,11 +105,11 @@ pub(crate) fn resolve_mcp_peer_policy<'a>(
         })
 }
 
-/// 当常规路由未命中且存在 MCP 端点匹配时，回退至内置 MCP 聚合路由并附带预匹配端点结果。
+/// 当常规路由未命中且存在 MCP 端点匹配时，回退至内置 MCP 聚合路由。
 pub(crate) fn match_fallback_route(
     state: &GatewayGeneration,
     req_path: &str,
-) -> Option<(Arc<RouteEntry<CompiledRoute>>, galax_mcp::EndpointMatch)> {
+) -> Option<Arc<RouteEntry<CompiledRoute>>> {
     if state.mcp().registry().is_empty() {
         return None;
     }
@@ -113,57 +117,150 @@ pub(crate) fn match_fallback_route(
     if matches!(endpoint, galax_mcp::EndpointMatch::NoMatch) {
         return None;
     }
-    let entry = state.route_registry().get_entry(MCP_ROUTE_ID).cloned()?;
-    Some((entry, endpoint))
+    state.route_registry().get_entry(MCP_ROUTE_ID).cloned()
 }
 
-/// MCP 统一会话处理器：集中封装 MCP 路由在代理各生命周期阶段的控制面、数据面与错误面职责。
-pub struct McpSessionHandler;
+/// MCP 路由混合协议处理器（实现开放扩展点 [`HybridRouteHandler`]）。
+///
+/// 控制面请求（`initialize`/`tools/list`/SSE GET）直接短路返回 `Ok(true)`；
+/// `tools/call` 转发请求挂载 [`McpStreamCodecSession`] 后返回 `Ok(false)` 进入流式上游代理。
+pub(crate) struct McpRouteHandler;
 
-impl McpSessionHandler {
-    /// 控制面请求分流（`tools/list` / `initialize` / SSE 握手等）；返回 `true` 表示已完成响应短路。
-    pub async fn handle_control_request(
-        gateway: &crate::ProxyEngine,
+#[async_trait]
+impl HybridRouteHandler for McpRouteHandler {
+    fn needs_generation_anchor(&self) -> bool {
+        true
+    }
+
+    async fn handle(
+        &self,
+        engine: &ProxyEngine,
         session: &mut Session,
         ctx: &mut ProxyCtx,
     ) -> Result<bool> {
-        control::McpControlPlane::handle_mcp_request(gateway, session, ctx).await
+        control::McpControlPlane::handle_mcp_request(engine, session, ctx).await
+    }
+}
+
+/// MCP `tools/call` 数据面流式协议会话（实现 [`StreamCodecSession`]，完全与核心上下文解耦）。
+pub(crate) struct McpStreamCodecSession {
+    state: McpCtx,
+}
+
+impl McpStreamCodecSession {
+    pub(crate) fn new(state: McpCtx) -> Self {
+        Self { state }
+    }
+}
+
+#[async_trait]
+impl StreamCodecSession for McpStreamCodecSession {
+    fn target_service_override(&self) -> Option<&str> {
+        Some(self.state.upstream_service.as_deref().unwrap_or("mcp"))
     }
 
-    /// MCP 数据面 `upstream_peer` 分派：按 `upstream_service` 解析协议/TLS 并选取负载节点。
-    pub async fn on_upstream_peer(
-        gateway: &crate::ProxyEngine,
+    async fn upstream_peer(
+        &mut self,
+        engine: &ProxyEngine,
         session: &mut Session,
-        ctx: &mut ProxyCtx,
+        ctx: &mut RequestState,
     ) -> Option<Result<Box<HttpPeer>>> {
-        let (raw_service_name, mcp_snapshot) = {
-            let state = ctx.mcp_ctx_mut()?;
-            (state.upstream_service.clone(), state.mcp_snapshot.clone())
-        };
-        let Some(raw_service_name) = raw_service_name else {
-            return Some(Err(ProxyErrorCode::McpUpstreamMissing.into_pingora_error()));
+        Some(McpSessionHandler::on_upstream_peer(&self.state, engine, session, ctx).await)
+    }
+
+    async fn on_request_body(
+        &mut self,
+        _metrics: &GatewayMetrics,
+        _session: &mut Session,
+        _ctx: &mut RequestState,
+        body: &mut Option<Bytes>,
+        _end_of_stream: bool,
+    ) -> Result<()> {
+        data::McpDataPlane::handle_request_body_filter(&mut self.state, body);
+        Ok(())
+    }
+
+    fn on_upstream_request(&mut self, upstream_request: &mut RequestHeader) {
+        data::McpDataPlane::handle_upstream_request_filter(&self.state, upstream_request);
+    }
+
+    fn on_response_header(
+        &mut self,
+        _ctx: &mut RequestState,
+        upstream_response: &mut ResponseHeader,
+    ) {
+        if let Some(ct) = upstream_response
+            .headers
+            .get("Content-Type")
+            .and_then(|v| v.to_str().ok())
+        {
+            self.state.upstream_content_type = Some(ct.to_string());
+        }
+        data::McpDataPlane::handle_response_filter(&self.state, upstream_response);
+    }
+
+    fn on_response_body(
+        &mut self,
+        engine: &ProxyEngine,
+        ctx: &mut RequestState,
+        body: &mut Option<Bytes>,
+        end_of_stream: bool,
+    ) -> bool {
+        McpSessionHandler::on_response_body_filter(
+            &mut self.state,
+            engine,
+            body,
+            end_of_stream,
+            ctx,
+        );
+        false
+    }
+
+    async fn on_proxy_error(
+        &mut self,
+        engine: &ProxyEngine,
+        session: &mut Session,
+        ctx: &mut RequestState,
+        err_msg: &str,
+        responded: bool,
+    ) -> Result<bool> {
+        McpSessionHandler::on_proxy_error(&self.state, engine, session, ctx, err_msg, responded)
+            .await
+    }
+}
+
+/// MCP 统一会话处理器：集中封装 MCP 路由在代理各生命周期阶段的数据面与错误面逻辑。
+pub struct McpSessionHandler;
+
+impl McpSessionHandler {
+    /// MCP 数据面 `upstream_peer` 分派：按 `upstream_service` 解析协议/TLS 并选取负载节点。
+    async fn on_upstream_peer(
+        state: &McpCtx,
+        gateway: &ProxyEngine,
+        session: &mut Session,
+        ctx: &mut RequestState,
+    ) -> Result<Box<HttpPeer>> {
+        let Some(ref raw_service_name) = state.upstream_service else {
+            return Err(ProxyErrorCode::McpUpstreamMissing.into_pingora_error());
         };
 
-        let (service_name, prefix_tls, prefix_protocol) =
-            match parse_mcp_upstream(&raw_service_name) {
-                McpUpstreamTarget::LoadBalance {
-                    service_name,
-                    tls,
-                    protocol,
-                } => (service_name, tls, protocol),
-                McpUpstreamTarget::InvalidDirect => {
-                    return Some(Err(
-                        ProxyErrorCode::McpUpstreamMustBeLbService.into_pingora_error()
-                    ));
-                }
-                McpUpstreamTarget::InvalidMcpScheme => {
-                    return Some(Err(
-                        ProxyErrorCode::McpUpstreamCannotBeMcpScheme.into_pingora_error()
-                    ));
-                }
-            };
+        let (service_name, prefix_tls, prefix_protocol) = match parse_mcp_upstream(raw_service_name)
+        {
+            McpUpstreamTarget::LoadBalance {
+                service_name,
+                tls,
+                protocol,
+            } => (service_name, tls, protocol),
+            McpUpstreamTarget::InvalidDirect => {
+                return Err(ProxyErrorCode::McpUpstreamMustBeLbService.into_pingora_error());
+            }
+            McpUpstreamTarget::InvalidMcpScheme => {
+                return Err(ProxyErrorCode::McpUpstreamCannotBeMcpScheme.into_pingora_error());
+            }
+        };
 
-        let upstream_config = mcp_snapshot
+        let upstream_config = state
+            .mcp_snapshot
             .as_ref()
             .and_then(|snapshot| snapshot.upstream_config(&service_name))
             .unwrap_or_default();
@@ -171,13 +268,9 @@ impl McpSessionHandler {
             (Some(t), Some(p)) => (t, p),
             _ => (upstream_config.tls, upstream_config.protocol),
         };
-        let (socket_addr, sni_domain, _) = match gateway
+        let (socket_addr, sni_domain, _) = gateway
             .select_lb_peer(session, ctx, &service_name, is_tls, protocol)
-            .await
-        {
-            Ok(res) => res,
-            Err(e) => return Some(Err(e)),
-        };
+            .await?;
         let peer = gateway.assemble_http_peer(
             ctx,
             PeerBuildSpec {
@@ -191,49 +284,19 @@ impl McpSessionHandler {
                 service_name: Some(&service_name),
             },
         );
-        Some(Ok(peer))
-    }
-
-    /// MCP 请求体替换（将 JSON-RPC 入参转为下游 REST 上游请求体）。
-    pub fn on_request_body_filter(ctx: &mut ProxyCtx, body: &mut Option<Bytes>) {
-        if let Some(state) = ctx.mcp_ctx_mut() {
-            data::McpDataPlane::handle_request_body_filter(state, body);
-        }
-    }
-
-    /// MCP 发往上游前的请求头与重算长度注入。
-    pub fn on_upstream_request_filter(ctx: &mut ProxyCtx, upstream_request: &mut RequestHeader) {
-        if let Some(state) = ctx.mcp_ctx_mut() {
-            data::McpDataPlane::handle_upstream_request_filter(state, upstream_request);
-        }
-    }
-
-    /// MCP 响应头过滤与 `Content-Type` 记录。
-    pub fn on_response_filter(ctx: &mut ProxyCtx, upstream_response: &mut ResponseHeader) {
-        if let Some(state) = ctx.mcp_ctx_mut() {
-            if let Some(ct) = upstream_response
-                .headers
-                .get("Content-Type")
-                .and_then(|v| v.to_str().ok())
-            {
-                state.upstream_content_type = Some(ct.to_string());
-            }
-            data::McpDataPlane::handle_response_filter(state, upstream_response);
-        }
+        Ok(peer)
     }
 
     /// MCP 响应体组装：缓冲上游体并在 `end_of_stream` 时输出 JSON-RPC 响应。
-    pub fn on_response_body_filter(
-        gateway: &crate::ProxyEngine,
+    fn on_response_body_filter(
+        state: &mut McpCtx,
+        gateway: &ProxyEngine,
         body: &mut Option<Bytes>,
         end_of_stream: bool,
-        ctx: &mut ProxyCtx,
+        ctx: &mut RequestState,
     ) {
         let status = ctx.upstream_status().unwrap_or(200);
         let start = ctx.upstream_start().or(ctx.request_start());
-        let Some(state) = ctx.mcp_ctx_mut() else {
-            return;
-        };
 
         let limit = state.response_buffer_limit;
         data::McpDataPlane::handle_response_body_filter(state, body, limit);
@@ -260,53 +323,42 @@ impl McpSessionHandler {
     }
 
     /// MCP 代理错误响应处理；返回 `true` 表示当前请求由 MCP 会话处理器接管写回。
-    pub async fn on_proxy_error(
-        gateway: &crate::ProxyEngine,
+    async fn on_proxy_error(
+        state: &McpCtx,
+        gateway: &ProxyEngine,
         session: &mut Session,
-        ctx: &mut ProxyCtx,
+        ctx: &mut RequestState,
         err_msg: &str,
         responded: bool,
     ) -> Result<bool> {
-        let (transport_mode, is_notification, request_id) = {
-            let Some(state) = ctx.mcp_ctx_mut() else {
-                return Ok(false);
-            };
-            if responded {
-                if state.transport_mode == TransportMode::Sse {
-                    let err = galax_mcp::JsonRpcError::new(
-                        state.request_id.clone(),
-                        galax_mcp::jsonrpc::error_code::INTERNAL_ERROR,
-                        err_msg.to_string(),
-                    );
-                    push_sse_and_count_drop(gateway, state, &err);
-                }
-                return Ok(true);
+        if responded {
+            if state.transport_mode == TransportMode::Sse {
+                let err = galax_mcp::JsonRpcError::new(
+                    state.request_id.clone(),
+                    galax_mcp::jsonrpc::error_code::INTERNAL_ERROR,
+                    err_msg.to_string(),
+                );
+                push_sse_and_count_drop(gateway, state, &err);
             }
-            (
-                state.transport_mode,
-                state.is_notification,
-                state.request_id.clone(),
-            )
-        };
+            return Ok(true);
+        }
 
-        if is_notification {
+        if state.is_notification {
             log::warn!(
                 "MCP 通知类请求 [{:?}] 转发上游失败,按规范不回发错误响应: {err_msg}",
-                request_id
+                state.request_id
             );
             write_mcp_short_circuit(session, ctx, 202, Bytes::new()).await?;
             return Ok(true);
         }
 
         let err = galax_mcp::JsonRpcError::new(
-            request_id,
+            state.request_id.clone(),
             galax_mcp::jsonrpc::error_code::INTERNAL_ERROR,
             err_msg.to_string(),
         );
-        if transport_mode == TransportMode::Sse {
-            if let Some(state) = ctx.mcp_ctx() {
-                push_sse_and_count_drop(gateway, state, &err);
-            }
+        if state.transport_mode == TransportMode::Sse {
+            push_sse_and_count_drop(gateway, state, &err);
             write_mcp_short_circuit(session, ctx, 202, Bytes::new()).await?;
         } else {
             let err_body = serde_json::to_vec(&err).unwrap_or_default();

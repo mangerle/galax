@@ -72,7 +72,7 @@ impl ProxyEngine {
             .unwrap_or_else(|| req.uri.path());
         let event = TapEvent {
             timestamp_ms,
-            request_id: ctx.request_id_str().to_string(),
+            request_id: ctx.request_id_display().to_string(),
             method: req.method.as_str().to_string(),
             uri: access_log_uri(pq_str).into_owned(),
             host,
@@ -83,7 +83,10 @@ impl ProxyEngine {
                 .target_instance()
                 .map(|inst| format!("{}:{}", inst.ip, inst.port)),
             status: ctx.final_status(),
-            short_circuit_plugin: ctx.short_circuit_plugin().map(ToString::to_string),
+            short_circuit_plugin: ctx
+                .lifecycle
+                .short_circuit_plugin()
+                .map(ToString::to_string),
             route_match_us: profiler.route_match_us,
             plugins: profiler.plugins,
             upstream_connect_us: profiler.upstream_connect_us,
@@ -123,7 +126,7 @@ impl ProxyEngine {
             upstream_service: ctx.target_service().to_string(),
             upstream_peer,
             retry_count: ctx.upstream_retry_count(),
-            short_circuit_plugin: ctx.short_circuit_plugin(),
+            short_circuit_plugin: ctx.lifecycle.short_circuit_plugin(),
         };
         self.tracing.record_span(span);
     }
@@ -137,7 +140,7 @@ impl ProxyEngine {
         if ctx.request_start().is_some() {
             metrics.active_requests.dec();
         }
-        if ctx.ws_active_counted() {
+        if ctx.lifecycle.ws_active_counted() {
             metrics.ws_active_connections.dec();
         }
 
@@ -148,17 +151,17 @@ impl ProxyEngine {
             .as_ref()
             .map_or(&metrics.unmatched_metrics, |entry| &entry.payload.metrics);
 
-        if !ctx.is_gateway_local_response() {
+        if !ctx.lifecycle.is_gateway_local_response() {
             let status = ctx.final_status();
             metric_cache.record_request(metrics, route, method, status);
         }
-        if ctx.is_stream_aborted() {
+        if ctx.lifecycle.is_stream_aborted() {
             metric_cache.record_upstream_error(metrics, route, "static_stream_error");
         }
 
         // 长连接(WS/SSE GET)不记 REQUEST_DURATION，避免长连接时长扭曲直方图统计。
         if !ctx.is_websocket()
-            && !ctx.is_long_connection()
+            && !ctx.lifecycle.is_long_connection()
             && let Some(start) = ctx.request_start()
         {
             let elapsed_duration = start.elapsed();
@@ -183,7 +186,7 @@ impl ProxyEngine {
 
         if let Some(lb) = ctx.active_lb()
             && let Some(inst) = ctx.target_instance()
-            && !ctx.is_gateway_local_response()
+            && !ctx.lifecycle.is_gateway_local_response()
         {
             // 客户端断连或网关本地请求校验/配额短路不得计入上游故障，避免误熔断健康后端。
             let downstream_error =
@@ -210,7 +213,7 @@ impl ProxyEngine {
             }
         }
         ctx.ensure_request_id();
-        let req_id = ctx.request_id_str();
+        let req_id = ctx.request_id_display();
         let target_service = ctx.target_service();
         let target_peer = PeerDisplay(ctx.target_instance());
         let latency_ms = recorded_elapsed_secs
@@ -221,7 +224,7 @@ impl ProxyEngine {
             .upstream_start()
             .map(|s| s.elapsed().as_secs_f64() * 1000.0);
         let final_status = ctx.final_status();
-        let upstream_status = if ctx.is_gateway_local_response() {
+        let upstream_status = if ctx.lifecycle.is_gateway_local_response() {
             None
         } else {
             ctx.upstream_status()
@@ -247,9 +250,9 @@ impl ProxyEngine {
         let span_id = span_id_buf.as_ref().map(|h| h.as_str()).unwrap_or("-");
 
         match ctx.lifecycle() {
-            RequestLifecycle::ShortCircuited(_) | RequestLifecycle::McpControl { .. } => {
-                let plugin = ctx.short_circuit_plugin().unwrap_or("Gateway");
-                let reason = ctx.short_circuit_reason().unwrap_or("已短路拦截");
+            RequestLifecycle::ShortCircuited(_) | RequestLifecycle::LocalResponded { .. } => {
+                let plugin = ctx.lifecycle.short_circuit_plugin().unwrap_or("Gateway");
+                let reason = ctx.lifecycle.short_circuit_reason().unwrap_or("已短路拦截");
                 tracing::info!(
                     target: "access",
                     request_id = %req_id,

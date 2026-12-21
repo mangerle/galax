@@ -8,7 +8,7 @@ use galax_plugin::PluginPhase;
 use pingora::proxy::{FailToProxy, Session};
 
 use super::ProxyErrorCode;
-use super::ctx::{LocalStaticPhase, RequestLifecycle};
+use super::ctx::{LocalStreamPhase, RequestLifecycle};
 use super::executor::ProxyErrorInfo;
 use crate::ProxyCtx;
 use crate::engine::ProxyEngine;
@@ -23,7 +23,7 @@ impl ProxyEngine {
     ) -> FailToProxy {
         match ctx.lifecycle() {
             RequestLifecycle::StreamAborted
-            | RequestLifecycle::LocalStatic(LocalStaticPhase::Committed) => {
+            | RequestLifecycle::LocalStreaming(LocalStreamPhase::Committed) => {
                 // 本地响应头已写出后失败（多为下游中断或文件截断），不能再拼装错误响应；
                 // 关闭连接防止半截流进入复用连接池造成串流。
                 return FailToProxy {
@@ -39,8 +39,8 @@ impl ProxyEngine {
                     can_reuse_downstream: !phase.truncated,
                 };
             }
-            RequestLifecycle::McpControl { .. } => {
-                // MCP 控制面本地响应（含 SSE 握手）写回失败时可能已写出部分流，异常关闭连接。
+            RequestLifecycle::LocalResponded { .. } => {
+                // 本地托管响应（含长连接握手）写回失败时可能已写出部分流，异常关闭连接。
                 return FailToProxy {
                     error_code: 0,
                     can_reuse_downstream: false,
@@ -162,18 +162,16 @@ impl ProxyEngine {
         err_msg: &str,
         responded: bool,
     ) -> pingora::Result<()> {
-        ctx.route_executor()
-            .respond_proxy_error(
-                self,
-                session,
-                ctx,
-                ProxyErrorInfo {
-                    status_code,
-                    err_code,
-                    err_msg,
-                    responded,
-                },
-            )
-            .await
+        self.dispatch_proxy_error(
+            session,
+            ctx,
+            ProxyErrorInfo {
+                status_code,
+                err_code,
+                err_msg,
+                responded,
+            },
+        )
+        .await
     }
 }

@@ -270,7 +270,7 @@ pub(super) async fn write_static_header(
         .write_response_header(Box::new(header), end_of_stream)
         .await?;
     ctx.set_upstream_status(status);
-    ctx.mark_local_static_committed();
+    ctx.lifecycle.mark_local_stream_committed();
     Ok(())
 }
 
