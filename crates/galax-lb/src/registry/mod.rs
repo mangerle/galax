@@ -5,6 +5,7 @@ mod watch;
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use arc_swap::ArcSwap;
 use tokio::sync::OnceCell;
@@ -184,41 +185,48 @@ impl LoadBalancerRegistry {
             .clone();
 
         // OnceCell::get_or_init 提供 SingleFlight:并发首次访问只执行一次初始化闭包,
-        // 其余请求等待并共享结果;同时覆盖「cell 已存在但尚未初始化」的中间态。
+        // 其余请求等待并共享结果;通过 did_init 确保仅唯一初始化者执行二次核对与缓存刷新。
+        let did_init = AtomicBool::new(false);
         let result = cell
             .get_or_init(|| async {
+                did_init.store(true, Ordering::Release);
                 self.build_load_balancer(service_name, discovery_client.clone(), &cell)
                     .await
             })
             .await;
+        let is_initializer = did_init.load(Ordering::Acquire);
         match result {
             Ok((lb, handle)) => {
                 if !self.is_current_cell(service_name, &cell) {
-                    // 初始化期间 cell 已被 GC 回收或替换，刚派生的 watch 任务不能继续存活
-                    handle.abort();
-                    log::warn!(
-                        "服务 [{}] 初始化完成时 cell 已被回收，放弃本次构建并中止 watch 任务",
-                        service_name
-                    );
+                    if is_initializer {
+                        // 初始化期间 cell 已被 GC 回收或替换，刚派生的 watch 任务不能继续存活
+                        handle.abort();
+                        log::warn!(
+                            "服务 [{}] 初始化完成时 cell 已被回收，放弃本次构建并中止 watch 任务",
+                            service_name
+                        );
+                    }
                     return Err(LoadBalancerRegistryError::RemovedDuringInitialization {
                         service_name: service_name.to_string(),
                     });
                 }
-                // 二次核对策略与健康检查配置：防止 build_load_balancer 跨 await 期间并发热更新被跳过
-                let latest_policy = self
-                    .service_policies
-                    .load()
-                    .get(service_name)
-                    .copied()
-                    .unwrap_or(LbPolicy::RoundRobin);
-                lb.reconfigure_policy(latest_policy);
-                let latest_health = self
-                    .health_check_configs
-                    .load()
-                    .get(service_name)
-                    .and_then(|config| config.clone());
-                lb.reconfigure_health_check(latest_health.as_ref());
-                self.refresh_ready_cache();
+                if is_initializer {
+                    // 仅初始化者二次核对策略与健康检查配置并刷新缓存，避免并发等待请求重复全表重建。
+                    let latest_policy = self
+                        .service_policies
+                        .load()
+                        .get(service_name)
+                        .copied()
+                        .unwrap_or(LbPolicy::RoundRobin);
+                    lb.reconfigure_policy(latest_policy);
+                    let latest_health = self
+                        .health_check_configs
+                        .load()
+                        .get(service_name)
+                        .and_then(|config| config.clone());
+                    lb.reconfigure_health_check(latest_health.as_ref());
+                    self.refresh_ready_cache();
+                }
                 Ok(lb.clone())
             }
             Err(e) => {
