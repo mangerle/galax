@@ -32,6 +32,7 @@ reqwest = { workspace = true }
 fs2 = { workspace = true }
 prometheus = { workspace = true }
 url = { workspace = true }
+jiff = { workspace = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }

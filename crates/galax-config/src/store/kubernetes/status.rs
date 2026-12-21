@@ -7,9 +7,8 @@
 //!   通过标准 K8s `Lease` 对象执行轻量 Leader Election，仅持有租约的 Leader 副本执行 Status 回写，
 //!   其余副本保持纯只读消费。
 
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use galax_common::k8s::K8sHttpClient;
+use jiff::Timestamp;
 use serde_json::{Value, json};
 
 use super::model::{LeaseMeta, LeaseResource, LeaseSpec};
@@ -346,9 +345,31 @@ pub(super) async fn reconcile_gateway_api_status(k8s: &K8sHttpClient, plan: &Gat
             })
             .collect();
 
+        // 先读取现有 status.parents，保留其他 GatewayController 写入的条目，避免 merge-patch 整体覆写。
+        let mut merged_parents = Vec::new();
+        if let Ok(existing) = k8s
+            .get_json::<Value>(&url, "Gateway API Route Status")
+            .await
+            && let Some(items) = existing
+                .get("status")
+                .and_then(|s| s.get("parents"))
+                .and_then(Value::as_array)
+        {
+            for item in items {
+                let is_ours = item
+                    .get("controllerName")
+                    .and_then(Value::as_str)
+                    .is_some_and(|name| name == GALAX_CONTROLLER_NAME);
+                if !is_ours {
+                    merged_parents.push(item.clone());
+                }
+            }
+        }
+        merged_parents.extend(parents);
+
         let payload = json!({
             "status": {
-                "parents": parents
+                "parents": merged_parents
             }
         });
         if let Err(err) = k8s
@@ -369,23 +390,17 @@ fn bool_str(v: bool) -> &'static str {
     if v { "True" } else { "False" }
 }
 
-/// 生成 UTC RFC3339 微秒时间戳（兼容 K8s MicroTime 与 Time 字段）。
+/// 生成 UTC RFC3339 微秒时间戳（复用工作区 `jiff::Timestamp`，兼容 K8s MicroTime 与 Time）。
 fn format_rfc3339_utc_now() -> String {
-    let dur = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    let secs = dur.as_secs() as i64;
-    let micros = dur.subsec_micros();
-    let (year, month, day, hour, min, sec) = unix_secs_to_utc_ymd_hms(secs);
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}.{micros:06}Z")
+    Timestamp::now().to_string()
 }
 
-/// 判断 Lease 是否已超过 `leaseDurationSeconds` 过期（纯 UTC 时间解析，零额外依赖）。
+/// 判断 Lease 是否已超过 `leaseDurationSeconds` 过期（复用 `jiff::Timestamp`，支持任意时区偏移且无 UTF-8 切片 panic）。
 fn is_lease_expired(spec: &LeaseSpec, fallback_duration: i32) -> bool {
     let Some(renew_str) = spec.renew_time.as_deref() else {
         return true;
     };
-    let Some(renew_secs) = parse_rfc3339_utc_secs(renew_str) else {
+    let Ok(renew_ts) = renew_str.parse::<Timestamp>() else {
         return true;
     };
     let duration = i64::from(
@@ -393,59 +408,44 @@ fn is_lease_expired(spec: &LeaseSpec, fallback_duration: i32) -> bool {
             .unwrap_or(fallback_duration)
             .max(1),
     );
-    let now_secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs() as i64;
-    now_secs.saturating_sub(renew_secs) > duration
+    Timestamp::now()
+        .as_second()
+        .saturating_sub(renew_ts.as_second())
+        > duration
 }
 
-fn unix_secs_to_utc_ymd_hms(secs: i64) -> (i32, u32, u32, u32, u32, u32) {
-    let days = secs.div_euclid(86_400);
-    let rem = secs.rem_euclid(86_400) as u32;
-    let hour = rem / 3600;
-    let min = (rem % 3600) / 60;
-    let sec = rem % 60;
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use jiff::Span;
 
-    // Howard Hinnant 公历转换算法（无闰秒，精确覆盖公元 1970..9999）
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u32;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = (yoe as i64 + era * 400) as i32;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { y + 1 } else { y };
-    (year, month, day, hour, min, sec)
-}
+    #[test]
+    fn is_lease_expired_handles_non_ascii_and_timezone_offsets() {
+        let bad = LeaseSpec {
+            renew_time: Some("2026-01-01T00:00:中".to_string()),
+            lease_duration_seconds: Some(15),
+            ..LeaseSpec::default()
+        };
+        assert!(
+            is_lease_expired(&bad, 15),
+            "非 ASCII 输入不得 panic 并应判为过期"
+        );
 
-fn parse_rfc3339_utc_secs(s: &str) -> Option<i64> {
-    // 期望格式: YYYY-MM-DDTHH:MM:SS(.frac)?Z
-    let b = s.as_bytes();
-    if b.len() < 20
-        || b[4] != b'-'
-        || b[7] != b'-'
-        || b[10] != b'T'
-        || b[13] != b':'
-        || b[16] != b':'
-    {
-        return None;
+        let future = Timestamp::now()
+            .checked_add(Span::new().seconds(60))
+            .expect("构造未来时间戳应成功");
+        let fresh = LeaseSpec {
+            renew_time: Some(future.to_string()),
+            lease_duration_seconds: Some(15),
+            ..LeaseSpec::default()
+        };
+        assert!(!is_lease_expired(&fresh, 15));
+
+        let offset_old = LeaseSpec {
+            renew_time: Some("2020-01-01T08:00:00+08:00".to_string()),
+            lease_duration_seconds: Some(15),
+            ..LeaseSpec::default()
+        };
+        assert!(is_lease_expired(&offset_old, 15));
     }
-    let year: i64 = s[0..4].parse().ok()?;
-    let month: i64 = s[5..7].parse().ok()?;
-    let day: i64 = s[8..10].parse().ok()?;
-    let hour: i64 = s[11..13].parse().ok()?;
-    let min: i64 = s[14..16].parse().ok()?;
-    let sec: i64 = s[17..19].parse().ok()?;
-
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = y - era * 400;
-    let m = if month > 2 { month - 3 } else { month + 9 };
-    let doy = (153 * m + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    Some(days * 86_400 + hour * 3600 + min * 60 + sec)
 }
