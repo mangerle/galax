@@ -17,9 +17,9 @@ use std::sync::Arc;
 
 pub use galax_plugin_schema::request_validator::*;
 
-/// 超过此阈值 (4 KiB) 的 JSON 请求体卸载到阻塞线程池执行反序列化与 Schema 校验，
-/// 降低复杂 Schema 正则/嵌套约束同步占用 Pingora Tokio 事件循环工作线程的风险。
-const VALIDATE_OFFLOAD_THRESHOLD: usize = 4 * 1024;
+/// 超过此阈值 (64 KiB) 的 JSON 请求体卸载到阻塞线程池执行反序列化与 Schema 校验，
+/// 既避免常规 API 请求频繁切换阻塞池，又防止超大 payload 占用事件循环工作线程。
+const VALIDATE_OFFLOAD_THRESHOLD: usize = 64 * 1024;
 
 /// 暂存在插件槽位状态中的请求体校验激活标记（零大小零堆分配）
 pub(crate) struct ValidatorState;
@@ -212,16 +212,9 @@ impl GatewayPlugin for RequestValidatorPlugin {
                 self.reject_status,
                 self.verbose_error,
             );
-            return HookOutput::Ready(Ok(match validation {
-                Err(action) => action,
-                Ok(parsed_dom) => {
-                    if let Some(dom) = parsed_dom {
-                        set_cached_request_json(ctx, full_bytes.clone(), dom);
-                    }
-                    *body = Some(full_bytes);
-                    PluginAction::Continue
-                }
-            }));
+            return HookOutput::Ready(Ok(apply_validation_outcome(
+                ctx, body, full_bytes, validation,
+            )));
         }
         let validator = Arc::clone(&self.validator);
         let selective_plan = self.selective_plan.clone();
@@ -241,18 +234,30 @@ impl GatewayPlugin for RequestValidatorPlugin {
                 );
                 (full_bytes, validation)
             },
-            move |(full_bytes, validation)| match validation {
-                Err(action) => action,
-                Ok(parsed_dom) => {
-                    if let Some(dom) = parsed_dom {
-                        set_cached_request_json(ctx, full_bytes.clone(), dom);
-                    }
-                    // 校验通过：一次性注入完整的请求体发往上游后端
-                    *body = Some(full_bytes);
-                    PluginAction::Continue
-                }
+            move |(full_bytes, validation)| {
+                apply_validation_outcome(ctx, body, full_bytes, validation)
             },
         )
+    }
+}
+
+/// 统一处理同步与异步校验完成后的 DOM 缓存回写及请求体注入。
+fn apply_validation_outcome(
+    ctx: &mut PluginCtx,
+    body: &mut Option<Bytes>,
+    full_bytes: Bytes,
+    validation: Result<Option<serde_json::Value>, PluginAction>,
+) -> PluginAction {
+    match validation {
+        Err(action) => action,
+        Ok(parsed_dom) => {
+            if let Some(dom) = parsed_dom {
+                set_cached_request_json(ctx, full_bytes.clone(), dom);
+            }
+            // 校验通过：一次性注入完整的请求体发往上游后端
+            *body = Some(full_bytes);
+            PluginAction::Continue
+        }
     }
 }
 
