@@ -10,15 +10,15 @@
 use std::collections::{HashMap, HashSet};
 
 use galax_model::{
-    DiscoveryConfig, DynamicConfig, HeaderMatch, L4Protocol, L4RouteDefinition, PluginDefinition,
-    Predicates, RegexSpec, RouteDefinition, RuntimeConfig, SecretString,
+    DiscoveryConfig, DynamicConfig, HeaderMatch, L4Protocol, L4RouteDefinition, Predicates,
+    RegexSpec, RouteDefinition, RuntimeConfig, SecretString,
 };
-use serde_json::json;
 
+use super::compiler_filters::{compile_filters_to_plugins, detect_replace_prefix_root};
 use super::model::{
-    GatewayClassResource, GatewayResource, GrpcRouteResource, HttpBackendRef, HttpHeaderFilter,
-    HttpPathMatch, HttpRouteFilter, HttpRouteMatch, HttpRouteResource, ParentReference,
-    ReferenceGrantResource, SecretResource, TlsRouteResource,
+    GatewayClassResource, GatewayResource, GrpcRouteResource, HttpBackendRef, HttpPathMatch,
+    HttpRouteMatch, HttpRouteResource, ParentReference, ReferenceGrantResource, SecretResource,
+    TlsRouteResource,
 };
 use super::reference_grant::{CrossNamespaceRef, REASON_REF_NOT_PERMITTED, ReferenceGrantIndex};
 use super::status::{
@@ -854,7 +854,7 @@ fn compile_grpc_path(method: Option<&super::model::GrpcMethodMatch>) -> String {
     }
 }
 
-fn effective_namespace(ns: &str) -> &str {
+pub(super) fn effective_namespace(ns: &str) -> &str {
     if ns.trim().is_empty() {
         "default"
     } else {
@@ -965,7 +965,11 @@ fn resolve_effective_hosts(
 }
 
 /// 将 K8s Service 坐标格式化为 Galax EndpointSlice 服务发现 `lb://` URI。
-fn format_lb_backend_uri(namespace: &str, service_name: &str, port: Option<u16>) -> String {
+pub(super) fn format_lb_backend_uri(
+    namespace: &str,
+    service_name: &str,
+    port: Option<u16>,
+) -> String {
     match port {
         Some(p) if p > 0 => format!("lb://{namespace}/{service_name}:{p}"),
         _ => format!("lb://{namespace}/{service_name}"),
@@ -1061,140 +1065,4 @@ fn build_value_matcher(name: &str, match_type: Option<&str>, value: &str) -> Hea
         }
     }
     HeaderMatch::Exact(value.to_string())
-}
-
-/// 将 `RequestHeaderModifier` / `ResponseHeaderModifier` / `RequestMirror` 翻译为 Galax 原生插件。
-struct CompiledFiltersOutcome {
-    plugins: Vec<PluginDefinition>,
-    ref_not_permitted_msg: Option<String>,
-}
-
-fn compile_filters_to_plugins(
-    route_ns: &str,
-    route_name: &str,
-    rule_idx: usize,
-    filters: &[HttpRouteFilter],
-    grants: &ReferenceGrantIndex<'_>,
-) -> CompiledFiltersOutcome {
-    let mut plugins = Vec::new();
-    let mut header_rules = Vec::new();
-    let mut ref_not_permitted_msg = None;
-    for filter in filters {
-        if filter
-            .filter_type
-            .eq_ignore_ascii_case("RequestHeaderModifier")
-            && let Some(modifier) = &filter.request_header_modifier
-        {
-            push_header_rules(&mut header_rules, "request", modifier);
-        } else if filter
-            .filter_type
-            .eq_ignore_ascii_case("ResponseHeaderModifier")
-            && let Some(modifier) = &filter.response_header_modifier
-        {
-            push_header_rules(&mut header_rules, "response", modifier);
-        } else if filter.filter_type.eq_ignore_ascii_case("RequestMirror")
-            && let Some(mirror) = &filter.request_mirror
-            && let Some(backend) = &mirror.backend_ref
-            && !backend.name.trim().is_empty()
-        {
-            let target_ns = backend
-                .namespace
-                .as_deref()
-                .map(effective_namespace)
-                .unwrap_or(route_ns);
-            let to_group = backend.group.as_deref().unwrap_or("");
-            let to_kind = backend.kind.as_deref().unwrap_or("Service");
-            // 强制与主后端一致的跨命名空间 ReferenceGrant 校验，杜绝越权流量镜像。
-            if !grants.is_permitted(&CrossNamespaceRef {
-                from_group: "gateway.networking.k8s.io",
-                from_kind: "HTTPRoute",
-                from_namespace: route_ns,
-                to_group,
-                to_kind,
-                to_namespace: target_ns,
-                to_name: backend.name.trim(),
-            }) {
-                let msg = format!(
-                    "HTTPRoute [{route_ns}/{route_name}] 第 {rule_idx} 条规则的 RequestMirror 跨命名空间引用 {to_kind} [{target_ns}/{}] 缺少合法 ReferenceGrant ({REASON_REF_NOT_PERMITTED})",
-                    backend.name.trim()
-                );
-                log::warn!("{msg}");
-                ref_not_permitted_msg = Some(msg);
-                continue;
-            }
-            let target = format_lb_backend_uri(target_ns, backend.name.trim(), backend.port);
-            let sample_rate = if let Some(frac) = &mirror.fraction {
-                let denom = frac.denominator.unwrap_or(100).max(1);
-                (f64::from(frac.numerator) / f64::from(denom)).clamp(0.0, 1.0)
-            } else if let Some(pct) = mirror.percent {
-                (f64::from(pct) / 100.0).clamp(0.0, 1.0)
-            } else {
-                1.0
-            };
-            plugins.push(PluginDefinition {
-                name: "TrafficMirror".to_string(),
-                args: Some(json!({
-                    "target": target,
-                    "sample_rate": sample_rate,
-                })),
-                order: 10,
-            });
-        }
-    }
-    if !header_rules.is_empty() {
-        plugins.push(PluginDefinition {
-            name: "Header".to_string(),
-            args: Some(json!({ "rules": header_rules })),
-            order: 0,
-        });
-    }
-    CompiledFiltersOutcome {
-        plugins,
-        ref_not_permitted_msg,
-    }
-}
-
-fn push_header_rules(out: &mut Vec<serde_json::Value>, target: &str, modifier: &HttpHeaderFilter) {
-    for pair in &modifier.set {
-        if !pair.name.trim().is_empty() {
-            out.push(json!({
-                "action": "set",
-                "target": target,
-                "name": pair.name.trim(),
-                "value": pair.value,
-            }));
-        }
-    }
-    for pair in &modifier.add {
-        if !pair.name.trim().is_empty() {
-            out.push(json!({
-                "action": "add",
-                "target": target,
-                "name": pair.name.trim(),
-                "value": pair.value,
-            }));
-        }
-    }
-    for name in &modifier.remove {
-        if !name.trim().is_empty() {
-            out.push(json!({
-                "action": "remove",
-                "target": target,
-                "name": name.trim(),
-            }));
-        }
-    }
-}
-
-/// 当过滤器配置了 `URLRewrite` + `ReplacePrefixMatch: "/"` 时，自动启用 `strip_prefix` 裁剪匹配前缀。
-fn detect_replace_prefix_root(filters: &[HttpRouteFilter]) -> bool {
-    filters.iter().any(|f| {
-        f.filter_type.eq_ignore_ascii_case("URLRewrite")
-            && f.url_rewrite.as_ref().is_some_and(|rw| {
-                rw.path.as_ref().is_some_and(|p| {
-                    p.modifier_type.eq_ignore_ascii_case("ReplacePrefixMatch")
-                        && p.replace_prefix_match.as_deref() == Some("/")
-                })
-            })
-    })
 }
