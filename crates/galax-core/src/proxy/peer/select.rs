@@ -1,39 +1,17 @@
+//! 负载均衡选点器：负责快路径零原子写选点、慢路径 LB 懒加载绑定与插件候选过滤。
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 
 use log::{debug, error};
 use pingora::proxy::Session;
-use pingora::upstreams::peer::HttpPeer;
 
 use galax_lb::{CompiledBackendSet, LbNode, LbPolicy, ServiceLoadBalancer};
 use galax_model::{UpstreamProtocol, UpstreamTarget};
 use galax_plugin::{PeerCandidateSelection, PeerCandidates, PluginPhase};
 
-use super::ProxyCtx;
-
-use super::ProxyErrorCode;
-use crate::engine::{
-    CompiledUpstream, GatewayGeneration, ProxyEngine, RouteTimeoutSlot, ServiceSlot,
-};
-
-/// 上游 [`HttpPeer`] 统一装配规格（供 HTTP/WebSocket 与 MCP 数据面共享）。
-///
-/// # 设计原理（Why）
-/// 将 Peer 构建、四级超时策略应用、服务级上游 mTLS 凭据注入以及请求级读超时收紧收敛为
-/// 单一装配管线，彻底消除 HTTP 与 MCP 两条转发链路各自手写 Peer 构造导致的能力漂移。
-pub(crate) struct PeerBuildSpec<'a> {
-    pub(crate) socket_addr: SocketAddr,
-    pub(crate) sni_domain: String,
-    pub(crate) is_tls: bool,
-    pub(crate) is_ws: bool,
-    pub(crate) protocol: UpstreamProtocol,
-    /// 可选路由级自定义超时槽位（仅普通 HTTP 路由携带）。
-    pub(crate) timeout_slot: Option<RouteTimeoutSlot>,
-    /// 可选服务策略槽位（热路径 O(1) 切片索引）。
-    pub(crate) service_slot: Option<ServiceSlot>,
-    /// 无槽位时的服务名回退键（如 MCP 动态目标服务名）。
-    pub(crate) service_name: Option<&'a str>,
-}
+use crate::engine::ProxyEngine;
+use crate::proxy::{ProxyErrorCode, RequestState};
 
 /// 零原子写快路径选点结果。
 enum ActivePickResult {
@@ -62,153 +40,13 @@ fn peer_sni(node: &LbNode, service_name: &str, is_tls: bool) -> String {
 }
 
 impl ProxyEngine {
-    /// 目标主机 IP 挑选与 HttpPeer 构建阶段。
-    pub(crate) async fn handle_upstream_peer(
-        &self,
-        session: &mut Session,
-        ctx: &mut ProxyCtx,
-    ) -> pingora::Result<Box<HttpPeer>> {
-        Self::wait_pending_retry_backoff(ctx).await;
-        ctx.route_executor().upstream_peer(self, session, ctx).await
-    }
-
-    /// 若上一次重试写入了退避时长，则在重新选点建连前异步等待退避窗口。
-    pub(crate) async fn wait_pending_retry_backoff(ctx: &mut ProxyCtx) {
-        if let Some(backoff) = ctx.retry_mut_if_init().and_then(|r| r.take_backoff())
-            && !backoff.is_zero()
-        {
-            tokio::time::sleep(backoff).await;
-        }
-    }
-
-    /// 统一驱动已编译网络上游目标（HTTP/WS 与 gRPC 转码共享）的选点/解析与 [`HttpPeer`] 装配。
-    ///
-    /// # 设计原理（Why）
-    /// 将 `CompiledUpstream::LoadBalance` / `Direct` 的选点、解析与 `assemble_http_peer` 收敛为
-    /// 单一管线，避免 HTTP 代理与 gRPC 转码各自复制一份几乎相同的分支逻辑；
-    /// `protocol_override` 允许 gRPC 转码强制覆盖为 `UpstreamProtocol::Http2`。
-    pub(crate) async fn resolve_compiled_upstream_peer(
-        &self,
-        session: &mut Session,
-        ctx: &mut ProxyCtx,
-        protocol_override: Option<UpstreamProtocol>,
-        is_ws: bool,
-    ) -> pingora::Result<Box<HttpPeer>> {
-        let (upstream, timeout_slot) = {
-            let matched = ctx
-                .matched_entry
-                .as_ref()
-                .ok_or_else(|| ProxyErrorCode::RouteMissing.into_pingora_error())?;
-            let upstream = matched
-                .payload
-                .target
-                .upstream()
-                .cloned()
-                .ok_or_else(|| ProxyErrorCode::RouteMissing.into_pingora_error())?;
-            (upstream, matched.payload.timeout_slot)
-        };
-
-        let (socket_addr, sni_domain, is_tls, protocol, service_slot) = match upstream {
-            CompiledUpstream::LoadBalance {
-                service_slot,
-                is_tls,
-                protocol,
-            } => {
-                let effective_proto = protocol_override.unwrap_or(protocol);
-                let (addr, sni, proto) = self
-                    .select_matched_lb_peer(session, ctx, is_tls, effective_proto)
-                    .await?;
-                (addr, sni, is_tls, proto, service_slot)
-            }
-            CompiledUpstream::Direct {
-                target,
-                is_tls,
-                protocol,
-            } => {
-                let effective_proto = protocol_override.unwrap_or(protocol);
-                let (addr, sni, proto) = self
-                    .resolve_direct_peer_compiled(&target, is_tls, effective_proto)
-                    .await?;
-                (addr, sni, is_tls, proto, None)
-            }
-        };
-
-        Ok(self.assemble_http_peer(
-            ctx,
-            PeerBuildSpec {
-                socket_addr,
-                sni_domain,
-                is_tls,
-                is_ws,
-                protocol,
-                timeout_slot,
-                service_slot,
-                service_name: None,
-            },
-        ))
-    }
-
-    /// 统一装配 [`HttpPeer`]：应用四级预计算超时、服务级上游 mTLS 凭据及请求级读超时收紧。
-    pub(crate) fn assemble_http_peer(
-        &self,
-        ctx: &ProxyCtx,
-        spec: PeerBuildSpec<'_>,
-    ) -> Box<HttpPeer> {
-        debug!(
-            "构建连接 Peer: 地址={}, TLS={}, SNI={:?}, 协议={:?}",
-            spec.socket_addr, spec.is_tls, spec.sni_domain, spec.protocol
-        );
-        let mut peer = HttpPeer::new(spec.socket_addr, spec.is_tls, spec.sni_domain);
-        let fallback_guard;
-        let state: &GatewayGeneration = match ctx.generation() {
-            Some(snapshot) => snapshot,
-            None => {
-                fallback_guard = self.state.load();
-                &fallback_guard
-            }
-        };
-        let service_policy = spec
-            .service_slot
-            .and_then(|slot| state.service_policy_by_slot(slot))
-            .or_else(|| {
-                spec.service_name
-                    .and_then(|name| state.service_policy_by_name(name))
-            });
-        let peer_policy = if let Some(timeout_slot) = spec.timeout_slot
-            && let Some(compiled) = state.route_timeout_policy_by_slot(timeout_slot)
-        {
-            compiled.for_protocol(spec.protocol, spec.is_ws)
-        } else if let Some(svc) = service_policy {
-            svc.peer_policy_for(spec.protocol, spec.is_ws)
-        } else {
-            state
-                .default_peer_policies()
-                .for_protocol(spec.protocol, spec.is_ws)
-        };
-        peer_policy.apply_to(&mut peer);
-        if spec.is_tls
-            && let Some(svc) = service_policy
-            && let Some(ref upstream_tls) = svc.upstream_tls
-        {
-            upstream_tls.apply_to(&mut peer);
-        }
-        // 仅允许请求级超时（如 gRPC grpc-timeout）向更短方向收紧读超时，防止外部请求绕过网关上限
-        if let Some(override_read) = ctx.plugin.upstream_read_timeout() {
-            peer.options.read_timeout = Some(match peer.options.read_timeout {
-                Some(configured) => configured.min(override_read),
-                None => override_read,
-            });
-        }
-        Box::new(peer)
-    }
-
     /// 为已命中普通 HTTP 负载均衡路由的请求选点。
     ///
     /// 直接从 `ctx.matched_entry` 读取服务名与槽位，避免调用方为规避借用冲突克隆 `Arc<RouteEntry>`。
     pub(crate) async fn select_matched_lb_peer(
         &self,
         session: &mut Session,
-        ctx: &mut ProxyCtx,
+        ctx: &mut RequestState,
         is_tls: bool,
         protocol: UpstreamProtocol,
     ) -> pingora::Result<(SocketAddr, String, UpstreamProtocol)> {
@@ -237,7 +75,7 @@ impl ProxyEngine {
     pub(crate) async fn select_lb_peer(
         &self,
         session: &mut Session,
-        ctx: &mut ProxyCtx,
+        ctx: &mut RequestState,
         service_name: &str,
         is_tls: bool,
         protocol: UpstreamProtocol,
@@ -250,7 +88,7 @@ impl ProxyEngine {
     async fn pick_lb_node_for_matched_route(
         &self,
         session: &mut Session,
-        ctx: &mut ProxyCtx,
+        ctx: &mut RequestState,
     ) -> pingora::Result<(Arc<LbNode>, bool)> {
         let has_peer_filter = ctx
             .plugins()
@@ -291,7 +129,7 @@ impl ProxyEngine {
     async fn pick_lb_node(
         &self,
         session: &mut Session,
-        ctx: &mut ProxyCtx,
+        ctx: &mut RequestState,
         service_name: &str,
     ) -> pingora::Result<(Arc<LbNode>, bool)> {
         let has_peer_filter = ctx
@@ -310,7 +148,7 @@ impl ProxyEngine {
     /// 尝试直接从已锚定代际槽位或已缓存 `resolved_lb` 零原子写完成选点或提取候选快照。
     fn try_pick_from_active_lb(
         &self,
-        ctx: &ProxyCtx,
+        ctx: &RequestState,
         need_filter: bool,
     ) -> pingora::Result<Option<ActivePickResult>> {
         let lb = match ctx.active_lb() {
@@ -335,7 +173,7 @@ impl ProxyEngine {
     async fn pick_lb_node_slow(
         &self,
         session: &mut Session,
-        ctx: &mut ProxyCtx,
+        ctx: &mut RequestState,
         service_name: &str,
         need_filter: bool,
     ) -> pingora::Result<(Arc<LbNode>, bool)> {
@@ -359,7 +197,7 @@ impl ProxyEngine {
     /// 组装最终上游目标并绑定在途连接守卫。
     fn finalize_selected_peer(
         &self,
-        ctx: &mut ProxyCtx,
+        ctx: &mut RequestState,
         node: Arc<LbNode>,
         track_conns: bool,
         service_name: &str,
@@ -380,7 +218,7 @@ impl ProxyEngine {
     /// 解析并缓存当前请求应使用的负载均衡器与代际固定策略，供慢路径与无槽位路径（如 MCP）使用。
     async fn resolve_lb_binding(
         &self,
-        ctx: &mut ProxyCtx,
+        ctx: &mut RequestState,
         service_name: &str,
     ) -> pingora::Result<LbPolicy> {
         let service_slot = ctx
@@ -388,15 +226,7 @@ impl ProxyEngine {
             .as_ref()
             .and_then(|entry| entry.payload.service_slot());
         let need_prebound = ctx.resolved_lb().is_none_or(|lb| lb.is_watch_closed());
-        let (prebound_lb, policy) = {
-            let fallback_guard;
-            let state: &GatewayGeneration = match ctx.generation() {
-                Some(snapshot) => snapshot,
-                None => {
-                    fallback_guard = self.state.load();
-                    &fallback_guard
-                }
-            };
+        let (prebound_lb, policy) = self.with_generation(ctx, |state| {
             match service_slot
                 .and_then(|slot| state.service_policy_by_slot(slot))
                 .or_else(|| state.service_policy_by_name(service_name))
@@ -411,7 +241,7 @@ impl ProxyEngine {
                 ),
                 None => (None, None),
             }
-        };
+        });
         if let Some(prebound) = prebound_lb
             && !prebound.is_watch_closed()
         {
@@ -425,22 +255,14 @@ impl ProxyEngine {
                 .await
                 .map_err(|_| ProxyErrorCode::LoadBalancerError.into_pingora_error())?;
             // 懒加载成功后将 LB 写回当前代际的绑定单元，使同代际后续请求直接命中零原子写快路径
-            {
-                let fallback_guard;
-                let state: &GatewayGeneration = match ctx.generation() {
-                    Some(snapshot) => snapshot,
-                    None => {
-                        fallback_guard = self.state.load();
-                        &fallback_guard
-                    }
-                };
+            self.with_generation(ctx, |state| {
                 let entry = service_slot
                     .and_then(|slot| state.service_policy_by_slot(slot))
                     .or_else(|| state.service_policy_by_name(service_name));
                 if let Some(entry) = entry {
                     entry.lb.bind(Arc::clone(&lb));
                 }
-            }
+            });
             let resolved_policy = policy.unwrap_or_else(|| lb.policy());
             ctx.set_resolved_lb(lb);
             return Ok(resolved_policy);
@@ -452,7 +274,7 @@ impl ProxyEngine {
     /// 无插件过滤且无失败节点排除时，走单次编译快照选点快路径。
     fn select_primary_peer(
         &self,
-        ctx: &ProxyCtx,
+        ctx: &RequestState,
         lb: &ServiceLoadBalancer,
         policy: LbPolicy,
     ) -> pingora::Result<(Arc<LbNode>, bool)> {
@@ -466,7 +288,7 @@ impl ProxyEngine {
     fn select_filtered_peer_from_compiled(
         &self,
         session: &mut Session,
-        ctx: &mut ProxyCtx,
+        ctx: &mut RequestState,
         compiled: &CompiledBackendSet,
     ) -> pingora::Result<(Arc<LbNode>, bool)> {
         let candidates = self.build_peer_candidates(session, ctx, compiled)?;
@@ -490,7 +312,7 @@ impl ProxyEngine {
     fn build_peer_candidates<'a>(
         &self,
         session: &mut Session,
-        ctx: &mut ProxyCtx,
+        ctx: &mut RequestState,
         compiled: &'a CompiledBackendSet,
     ) -> pingora::Result<PeerCandidates<'a>> {
         let failed_list = ctx.failed_instances();
