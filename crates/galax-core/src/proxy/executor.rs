@@ -116,6 +116,15 @@ impl RouteExecutor {
             }
             Self::Static => Ok(()),
             Self::GrpcTranscode => {
+                // 先执行请求体插件链（如 BodySizeLimit/WAF/JSON 校验），再编码为 Protobuf gRPC 请求帧。
+                super::request_body::run_request_body_stage(
+                    &engine.resources.metrics,
+                    session,
+                    body,
+                    end_of_stream,
+                    ctx,
+                )
+                .await?;
                 GrpcTranscodeHandler::on_request_body_filter(ctx, body, end_of_stream)
             }
         }
@@ -199,8 +208,9 @@ impl RouteExecutor {
             }
             Self::Static => Ok(None),
             Self::GrpcTranscode => {
+                // 先完成 gRPC 帧 -> JSON/SSE 解码，再交由响应体插件链处理（如脱敏/改写/压缩）。
                 GrpcTranscodeHandler::on_response_body_filter(ctx, body, end_of_stream);
-                Ok(None)
+                HttpExecutor::response_body_filter(engine, session, body, end_of_stream, ctx)
             }
         }
     }
