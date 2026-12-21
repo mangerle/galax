@@ -463,4 +463,25 @@ mod tests {
             Some(Duration::from_millis(200))
         );
     }
+
+    #[test]
+    fn test_take_state_type_mismatch_preserves_existing_slot_value() {
+        let mut state = PluginState::default();
+        let mut ctx = PluginCtx::new(RequestCoreView::default(), &mut state);
+        ctx.set_active_slot(1);
+        assert!(ctx.set_state::<u64>(42));
+
+        assert_eq!(
+            ctx.take_state::<String>(),
+            None,
+            "错误类型 take_state 应返回 None"
+        );
+        assert_eq!(
+            ctx.get_state::<u64>(),
+            Some(&42),
+            "错误类型 take_state 不得静默销毁槽位中原有数据"
+        );
+        assert_eq!(ctx.take_state::<u64>(), Some(42));
+        assert_eq!(ctx.get_state::<u64>(), None);
+    }
 }

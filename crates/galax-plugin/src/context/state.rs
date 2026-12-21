@@ -174,15 +174,16 @@ impl PluginState {
     }
 
     /// 取出并移除当前插件槽位的扩展状态。
+    ///
+    /// 先校验动态类型 `is::<T>()` 再执行 `take()`，避免类型不匹配时静默销毁槽位中的既有状态。
     #[inline]
     pub(crate) fn take_state<T: Any>(&mut self) -> Option<T> {
         let slot = self.active_slot_index()?;
-        let entry = self
-            .cold
-            .as_deref_mut()?
-            .slot_states
-            .get_mut(slot)?
-            .take()?;
+        let slot_entry = self.cold.as_deref_mut()?.slot_states.get_mut(slot)?;
+        if !slot_entry.as_deref()?.is::<T>() {
+            return None;
+        }
+        let entry = slot_entry.take()?;
         entry.downcast::<T>().ok().map(|boxed| *boxed)
     }
 
