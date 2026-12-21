@@ -68,6 +68,7 @@ impl GrpcGovernancePlugin {
                 .get(&GRPC_MESSAGE)
                 .and_then(|v| v.to_str().ok())
                 .map(galax_model::url_util::percent_decode);
+            ctx.set_protocol_status(code, message.clone());
             ctx.set_extension(GrpcStatusState {
                 status: code,
                 message,

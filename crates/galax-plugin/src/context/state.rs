@@ -44,6 +44,16 @@ impl UpstreamHeaderDirectives {
     }
 }
 
+/// 协议无关的结构化 RPC 状态记录（如 gRPC `grpc-status`/`grpc-message`），
+/// 供核心访问日志只读消费，避免核心代理层反向依赖具体插件类型。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtocolStatusRecord {
+    /// 协议状态码（如 gRPC 状态码 0..=16）
+    pub code: u32,
+    /// 可选状态描述文本
+    pub message: Option<String>,
+}
+
 /// 单次请求的插件运行时私有状态。
 ///
 /// # 设计原理（Why）
@@ -67,6 +77,8 @@ pub struct PluginState {
     upstream_headers: UpstreamHeaderDirectives,
     /// 插件请求头阶段声明的上游读超时上限（如 gRPC `grpc-timeout`）。
     upstream_read_timeout: Option<Duration>,
+    /// 协议无关的结构化 RPC 状态记录（供访问日志消费，仅在相关协议响应时按需堆分配）。
+    protocol_status: Option<Box<ProtocolStatusRecord>>,
 }
 
 impl PluginState {
@@ -212,5 +224,17 @@ impl PluginState {
     #[inline]
     pub fn upstream_header_directives_mut(&mut self) -> &mut UpstreamHeaderDirectives {
         &mut self.upstream_headers
+    }
+
+    /// 记录协议无关的结构化 RPC 状态，供核心访问日志只读消费。
+    #[inline]
+    pub fn set_protocol_status(&mut self, code: u32, message: Option<String>) {
+        self.protocol_status = Some(Box::new(ProtocolStatusRecord { code, message }));
+    }
+
+    /// 读取协议无关的结构化 RPC 状态。
+    #[inline]
+    pub fn protocol_status(&self) -> Option<&ProtocolStatusRecord> {
+        self.protocol_status.as_deref()
     }
 }

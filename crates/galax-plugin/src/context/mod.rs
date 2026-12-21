@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
-pub use state::{PluginState, UpstreamHeaderDirectives};
+pub use state::{PluginState, ProtocolStatusRecord, UpstreamHeaderDirectives};
 pub use view::{ClientIpDisplay, RequestCoreView};
 
 /// 插件请求上下文（只读核心元数据视图 + 可变插件私有状态借用）。
@@ -143,6 +143,18 @@ impl<'a> PluginCtx<'a> {
     #[inline]
     pub fn upstream_header_directives_mut(&mut self) -> &mut UpstreamHeaderDirectives {
         self.state.upstream_header_directives_mut()
+    }
+
+    /// 记录协议无关的结构化 RPC 状态，供核心访问日志只读消费。
+    #[inline]
+    pub fn set_protocol_status(&mut self, code: u32, message: Option<String>) {
+        self.state.set_protocol_status(code, message);
+    }
+
+    /// 读取协议无关的结构化 RPC 状态。
+    #[inline]
+    pub fn protocol_status(&self) -> Option<&ProtocolStatusRecord> {
+        self.state.protocol_status()
     }
 }
 
