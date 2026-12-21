@@ -343,11 +343,10 @@ impl Gateway {
         self.engine.resources.tap.subscribe()
     }
 
-    /// 构造绑定到指定监听端口的原生 L4 TCP / TLS SNI 透传代理应用（直读独立无锁 `ArcSwap<L4Snapshot>`）。
-    pub fn l4_proxy_app(&self, listen_port: u16) -> crate::L4ProxyApp {
+    /// 构造多端口共享的原生 L4 TCP / TLS SNI 透传代理应用（直读独立无锁 `ArcSwap<L4Snapshot>`）。
+    pub fn l4_proxy_app(&self) -> crate::L4ProxyApp {
         let lb_registry = Arc::clone(&self.engine.state.load().runtime().lb_registry);
         crate::L4ProxyApp::with_shared_runtime(
-            listen_port,
             Arc::clone(&self.engine.l4_snapshot),
             lb_registry,
             Arc::clone(&self.engine.dns),

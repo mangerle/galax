@@ -46,24 +46,27 @@ struct ConnectedUpstream {
     _in_flight_guard: Option<InFlightGuard>,
 }
 
-/// 绑定到单个静态监听端口的 Pingora L4 代理应用（直读独立 `ArcSwap<L4Snapshot>`，与 L7 代际解耦）。
+/// 多端口共享的 Pingora 原生 L4 代理应用（直读独立 `ArcSwap<L4Snapshot>`，与 L7 代际解耦）。
+///
+/// # 设计原理（Why）
+/// Pingora 会为每个注册到 `Server` 的 `Service` 独立创建一套工作线程池与 Tokio Runtime。
+/// 若为每个 L4 端口单独注册 `Service`，多端口部署会导致线程数线性膨胀；因此本应用不绑定固定端口，
+/// 而是在 `ServerApp::process_new` 接管连接时从底层 `SocketDigest::local_addr()` 动态读取本地监听端口，
+/// 使所有 L4 监听器合并注册至单一 `GalaxL4ProxyService`，共享同一套线程池。
 pub struct L4ProxyApp {
-    listen_port: u16,
     snapshot: Arc<ArcSwap<L4Snapshot>>,
     lb_registry: Arc<LoadBalancerRegistry>,
     dns: Arc<DnsResolver>,
 }
 
 impl L4ProxyApp {
-    /// 构造直读独立 `ArcSwap<L4Snapshot>` 与共享 `DnsResolver` 的 L4 代理应用。
+    /// 构造直读独立 `ArcSwap<L4Snapshot>` 与共享 `DnsResolver` 的多端口 L4 代理应用。
     pub(crate) fn with_shared_runtime(
-        listen_port: u16,
         snapshot: Arc<ArcSwap<L4Snapshot>>,
         lb_registry: Arc<LoadBalancerRegistry>,
         dns: Arc<DnsResolver>,
     ) -> Self {
         Self {
-            listen_port,
             snapshot,
             lb_registry,
             dns,
@@ -72,13 +75,8 @@ impl L4ProxyApp {
 
     /// 供单元测试直接注入独立 `L4Snapshot` 的构造器。
     #[cfg(test)]
-    pub fn new(
-        listen_port: u16,
-        snapshot: Arc<ArcSwap<L4Snapshot>>,
-        lb_registry: Arc<LoadBalancerRegistry>,
-    ) -> Self {
+    pub fn new(snapshot: Arc<ArcSwap<L4Snapshot>>, lb_registry: Arc<LoadBalancerRegistry>) -> Self {
         Self {
-            listen_port,
             snapshot,
             lb_registry,
             dns: Arc::new(DnsResolver::new()),
@@ -231,7 +229,7 @@ impl L4ProxyApp {
     }
 
     /// 核心双向透传处理（独立抽离为泛型 `AsyncRead + AsyncWrite`，便于端到端单测覆盖）。
-    async fn handle_stream<S>(&self, mut downstream: S, shutdown: &ShutdownWatch)
+    async fn handle_stream<S>(&self, listen_port: u16, mut downstream: S, shutdown: &ShutdownWatch)
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
     {
@@ -239,14 +237,14 @@ impl L4ProxyApp {
         let mut peek_buf = Vec::new();
         let mut detected_sni: Option<String> = None;
 
-        if snap.port_needs_sni_sniff(self.listen_port) {
+        if snap.port_needs_sni_sniff(listen_port) {
             peek_buf.reserve(1024);
             let mut tmp = [0u8; 2048];
             let deadline = tokio::time::Instant::now() + SNI_PEEK_TIMEOUT;
             loop {
                 let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remain.is_zero() {
-                    log::debug!("L4 端口 [{}] 等待 TLS ClientHello 超时", self.listen_port);
+                    log::debug!("L4 端口 [{}] 等待 TLS ClientHello 超时", listen_port);
                     break;
                 }
                 match tokio::time::timeout(remain, downstream.read(&mut tmp)).await {
@@ -272,10 +270,10 @@ impl L4ProxyApp {
             }
         }
 
-        let Some(route) = snap.match_route(self.listen_port, detected_sni.as_deref()) else {
+        let Some(route) = snap.match_route(listen_port, detected_sni.as_deref()) else {
             log::debug!(
                 "L4 端口 [{}] 未匹配任何路由 (sni={:?})，关闭连接",
-                self.listen_port,
+                listen_port,
                 detected_sni
             );
             return;
@@ -452,7 +450,16 @@ async fn wait_for_idle_timeout(activity_seen: &AtomicBool, idle_timeout: Duratio
 #[async_trait]
 impl ServerApp for L4ProxyApp {
     async fn process_new(self: &Arc<Self>, io: Stream, shutdown: &ShutdownWatch) -> Option<Stream> {
-        self.handle_stream(io, shutdown).await;
+        let Some(listen_port) = io.get_socket_digest().and_then(|digest| {
+            digest
+                .local_addr()
+                .and_then(|addr| addr.as_inet())
+                .map(|inet| inet.port())
+        }) else {
+            log::warn!("L4 连接无法解析本地监听端口，已拒绝关闭");
+            return None;
+        };
+        self.handle_stream(listen_port, io, shutdown).await;
         None
     }
 }
@@ -511,13 +518,13 @@ mod tests {
         ])));
 
         let lb_registry = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
-        let app = Arc::new(L4ProxyApp::new(8443, snap, lb_registry));
+        let app = Arc::new(L4ProxyApp::new(snap, lb_registry));
         let (_tx, shutdown) = tokio::sync::watch::channel(false);
 
         let (mut client, server_side) = tokio::io::duplex(4096);
         let app_bg = Arc::clone(&app);
         let task = tokio::spawn(async move {
-            app_bg.handle_stream(server_side, &shutdown).await;
+            app_bg.handle_stream(8443, server_side, &shutdown).await;
         });
 
         let hello = build_test_client_hello(Some("pg.internal.local"));
@@ -609,5 +616,55 @@ mod tests {
         );
         let picked = select_excluding_id(&multi, "node-1").expect("多实例应切换到其他健康节点");
         assert_eq!(picked.0.instance.instance_id, "node-2");
+    }
+
+    #[tokio::test]
+    async fn single_l4_app_dispatches_multiple_listen_ports_independently() {
+        let (upstream_a, h_a) = spawn_echo_tcp_server().await;
+        let (upstream_b, h_b) = spawn_echo_tcp_server().await;
+
+        let snap = Arc::new(ArcSwap::from_pointee(L4Snapshot::compile(&[
+            L4RouteDefinition {
+                id: "tcp-9001".to_string(),
+                listen_port: 9001,
+                protocol: L4Protocol::Tcp,
+                sni_hosts: Vec::new(),
+                upstream: upstream_a,
+                idle_timeout_secs: Some(5),
+            },
+            L4RouteDefinition {
+                id: "tcp-9002".to_string(),
+                listen_port: 9002,
+                protocol: L4Protocol::Tcp,
+                sni_hosts: Vec::new(),
+                upstream: upstream_b,
+                idle_timeout_secs: Some(5),
+            },
+        ])));
+
+        let lb_registry = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
+        let app = Arc::new(L4ProxyApp::new(snap, lb_registry));
+        let (_tx, shutdown) = tokio::sync::watch::channel(false);
+
+        for (port, payload) in [(9001u16, b"hello-9001".as_slice()), (9002, b"hello-9002")] {
+            let (mut client, server_side) = tokio::io::duplex(1024);
+            let app_bg = Arc::clone(&app);
+            let shutdown_bg = shutdown.clone();
+            let task = tokio::spawn(async move {
+                app_bg.handle_stream(port, server_side, &shutdown_bg).await;
+            });
+            client.write_all(payload).await.expect("写入请求负载失败");
+            let mut echoed = vec![0u8; payload.len()];
+            client
+                .read_exact(&mut echoed)
+                .await
+                .expect("读取回显负载失败");
+            assert_eq!(echoed, payload);
+            drop(client);
+            let _ = task.await;
+        }
+
+        h_a.abort();
+        h_b.abort();
     }
 }

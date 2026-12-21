@@ -16,7 +16,9 @@ use pingora::services::listening::Service;
 use galax_common::runtime_info::{DynamicConfigInfo, GatewaySystemInfoInput, build_system_info};
 use galax_common::{NodeHeartbeat, PortInfo, SystemInfo};
 use galax_config::{ConfigViewHandle, GatewayConfig};
-use galax_core::{ControlPlaneConfig, ControlPlaneService, Gateway, ManagedBackgroundTask};
+use galax_core::{
+    ControlPlaneConfig, ControlPlaneService, Gateway, L4ProxyApp, ManagedBackgroundTask,
+};
 use galax_lb::LoadBalancerRegistry;
 use galax_model::{RuntimeConfig, SecretString};
 
@@ -69,18 +71,23 @@ fn setup_gateway_proxy(
     Ok(())
 }
 
-/// 为启动配置中声明的每个原生 L4 监听端口注册 Pingora `ServerApp` 代理服务。
+/// 将启动配置中声明的所有原生 L4 监听端口合并注册到单一 Pingora `ServerApp` 服务，
+/// 避免为每个端口单独拉起一套工作线程池与 Tokio Runtime。
 fn setup_l4_proxies(server: &mut Server, gateway: &Arc<Gateway>, config: &GatewayConfig) {
+    let mut svc: Option<Service<L4ProxyApp>> = None;
     for listener in &config.l4_listeners {
         if listener.port == 0 {
             continue;
         }
-        let app = gateway.l4_proxy_app(listener.port);
-        let mut svc = Service::new(format!("GalaxL4Proxy-{}", listener.port), app);
+        let target = svc.get_or_insert_with(|| {
+            Service::new("GalaxL4ProxyService".to_string(), gateway.l4_proxy_app())
+        });
         let addr = socket_addr_string(listener.host, listener.port);
-        svc.add_tcp(&addr);
-        server.add_service(svc);
+        target.add_tcp(&addr);
         info!("已启用原生 L4 TCP/TLS SNI 透传监听: {}", addr);
+    }
+    if let Some(svc) = svc {
+        server.add_service(svc);
     }
 }
 
