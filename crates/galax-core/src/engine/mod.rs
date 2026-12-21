@@ -29,6 +29,7 @@ mod builder;
 mod coordinator;
 mod generation;
 mod lifecycle;
+mod upstream_tls;
 
 #[cfg(test)]
 mod tests;
