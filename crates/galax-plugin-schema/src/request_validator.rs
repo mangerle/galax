@@ -32,10 +32,13 @@ pub struct RequestValidatorConfig {
 ///
 /// 除字段范围检查外，还会一次性编译 Schema 并在配置期用规范化引擎静态检测恒假 Schema，
 /// 避免矛盾规则导致所有请求被全量误拦截；编译器仅作为校验结果使用，不持有运行期实例。
+/// 校验 `RequestValidatorConfig` 并返回一次性编译的 JSON Schema Validator（消除重复编译）。
 ///
 /// # Errors
 /// 状态码不在 `[200, 599]`、`max_body_size` 为 0、Schema 无法编译或恒假时返回中文错误。
-pub fn validate_config_fields(config: &RequestValidatorConfig) -> anyhow::Result<()> {
+pub fn validate_and_compile_validator(
+    config: &RequestValidatorConfig,
+) -> anyhow::Result<jsonschema::Validator> {
     if !(200..=599).contains(&config.reject_status) {
         anyhow::bail!(
             "无效的 HTTP 拦截状态码: {}, 必须落在 [200, 599] 范围内",
@@ -48,7 +51,7 @@ pub fn validate_config_fields(config: &RequestValidatorConfig) -> anyhow::Result
     }
 
     // 构造期一次性编译 JSON Schema 为 Validator，运行时零编译开销
-    let _validator = jsonschema::validator_for(&config.schema)
+    let validator = jsonschema::validator_for(&config.schema)
         .map_err(|e| anyhow::anyhow!("编译 JSON Schema 失败: {:?}", e))?;
 
     // 利用规范化引擎在配置期静态检测恒假 Schema，防止矛盾规则导致所有请求被全量误拦截
@@ -58,6 +61,14 @@ pub fn validate_config_fields(config: &RequestValidatorConfig) -> anyhow::Result
         anyhow::bail!("JSON Schema 存在逻辑矛盾，任何请求体都无法满足该规则（恒假 Schema）");
     }
 
+    Ok(validator)
+}
+
+///
+/// # Errors
+/// 状态码不在 `[200, 599]`、`max_body_size` 为 0、Schema 无法编译或恒假时返回中文错误。
+pub fn validate_config_fields(config: &RequestValidatorConfig) -> anyhow::Result<()> {
+    let _ = validate_and_compile_validator(config)?;
     Ok(())
 }
 

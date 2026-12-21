@@ -264,6 +264,8 @@ impl BodyBufferCollector {
             return match chunk {
                 Some(c) if c.len() > self.max_size => {
                     self.exceeded = true;
+                    self.retained_len = c.len();
+                    self.reservation.clear();
                     BufferResult::Exceeded {
                         current_len: c.len(),
                         limit: self.max_size,
@@ -271,6 +273,9 @@ impl BodyBufferCollector {
                 }
                 Some(c) => {
                     if !self.ensure_reserved_for_len(c.len()) {
+                        self.exceeded = true;
+                        self.retained_len = c.len();
+                        self.reservation.clear();
                         return BufferResult::BudgetExhausted;
                     }
                     BufferResult::Completed(c.clone())

@@ -194,14 +194,10 @@ fn run_response_filter_slots<'a>(
                 .error_policy(PluginPhase::ResponseFilter)
                 .should_abort()
             {
-                log::error!(
-                    "后置插件 [{}] 执行失败，按 Fail-Closed 策略终止响应: {:?}",
-                    plugin.name(),
-                    plugin_error
-                );
+                // 遵守禁止双重记录原则：直接携带上下文向上抛出，由顶层 error_handler 统一记录。
                 return Err(pingora::Error::because(
                     pingora::ErrorType::InternalError,
-                    "响应头插件执行失败",
+                    format!("后置插件 [{}] 按 Fail-Closed 策略终止响应", plugin.name()),
                     anyhow::Error::from(plugin_error),
                 ));
             }
@@ -247,11 +243,7 @@ pub(crate) fn run_response_body_filters(
                     .error_policy(PluginPhase::ResponseBodyFilter)
                     .should_abort()
                 {
-                    log::error!(
-                        "插件 [name={}] 执行 response_body_filter 失败，按 Fail-Closed 策略截断响应: {:?}",
-                        plugin.name(),
-                        error
-                    );
+                    // 遵守禁止双重记录原则：交由 handler.rs 统一输出截断日志。
                     return Some(ResponseBodyFailure {
                         plugin_index: index,
                         reason: Cow::Owned(format!("响应体插件执行失败: {error}")),

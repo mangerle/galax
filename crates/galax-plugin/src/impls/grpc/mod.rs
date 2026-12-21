@@ -17,29 +17,6 @@ use std::sync::Arc;
 
 pub use galax_plugin_schema::grpc::*;
 
-/// gRPC 响应状态扩展状态（以请求级类型化扩展存放在插件私有状态中）。
-#[derive(Debug, Clone)]
-pub struct GrpcStatusState {
-    /// gRPC 状态码
-    status: u32,
-    /// gRPC 状态描述（可选）
-    message: Option<String>,
-}
-
-impl GrpcStatusState {
-    /// 返回 gRPC 状态码。
-    #[inline]
-    pub fn status(&self) -> u32 {
-        self.status
-    }
-
-    /// 返回 gRPC 状态描述。
-    #[inline]
-    pub fn message(&self) -> Option<&str> {
-        self.message.as_deref()
-    }
-}
-
 /// gRPC 治理与状态感知插件（GrpcGovernance）
 pub struct GrpcGovernancePlugin {
     pub status_mapping: bool,
@@ -68,11 +45,7 @@ impl GrpcGovernancePlugin {
                 .get(&GRPC_MESSAGE)
                 .and_then(|v| v.to_str().ok())
                 .map(galax_model::url_util::percent_decode);
-            ctx.set_protocol_status(code, message.clone());
-            ctx.set_extension(GrpcStatusState {
-                status: code,
-                message,
-            });
+            ctx.set_protocol_status(code, message);
             return Some(grpc_status);
         }
         None
@@ -135,8 +108,8 @@ impl GatewayPlugin for GrpcGovernancePlugin {
             }
             if self.log_details && grpc_status != GrpcStatusCode::Ok {
                 let msg = ctx
-                    .extension::<GrpcStatusState>()
-                    .and_then(|s| s.message())
+                    .protocol_status()
+                    .and_then(|s| s.message.as_deref())
                     .unwrap_or_else(|| grpc_status.description_zh());
                 log::warn!(
                     "GrpcGovernance: 上游 gRPC 响应业务错误 [{} ({}): {}]",
@@ -152,17 +125,18 @@ impl GatewayPlugin for GrpcGovernancePlugin {
 
     fn logging(&self, _session: &mut Session, ctx: &mut PluginCtx) {
         if self.log_details
-            && let Some(grpc) = ctx.extension::<GrpcStatusState>()
+            && let Some(record) = ctx.protocol_status()
         {
-            let grpc_status = GrpcStatusCode::from_u32(grpc.status());
-            let msg = grpc
-                .message()
+            let grpc_status = GrpcStatusCode::from_u32(record.code);
+            let msg = record
+                .message
+                .as_deref()
                 .unwrap_or_else(|| grpc_status.description_zh());
             log::debug!(
                 "GrpcGovernance: 请求 [{}] gRPC 状态: {} ({} - \"{}\")",
                 ctx.request_id_str(),
                 grpc_status.as_str(),
-                grpc.status,
+                record.code,
                 msg
             );
         }

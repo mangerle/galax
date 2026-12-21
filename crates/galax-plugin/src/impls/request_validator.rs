@@ -122,10 +122,9 @@ impl RequestValidatorPlugin {
     }
 
     pub fn new(config: RequestValidatorConfig) -> anyhow::Result<Self> {
-        galax_plugin_schema::request_validator::validate_config_fields(&config)?;
-        // 构造期一次性编译 JSON Schema 为 Validator，运行时零编译开销
-        let validator = jsonschema::validator_for(&config.schema)
-            .map_err(|e| anyhow::anyhow!("编译 JSON Schema 失败: {:?}", e))?;
+        // 单次完成字段校验、恒假静态检测与 Validator 编译，消除原本 2~3 次重复编译。
+        let validator =
+            galax_plugin_schema::request_validator::validate_and_compile_validator(&config)?;
         let selective_plan = SelectiveSchemaPlan::compile(&config.schema).map(Arc::new);
 
         Ok(Self {
