@@ -10,7 +10,17 @@ use pingora::http::ResponseHeader;
 use pingora::protocols::http::ServerSession;
 use pingora::server::ShutdownWatch;
 use prometheus::{Encoder, TextEncoder};
+use tokio::sync::Semaphore;
 use tokio_util::bytes::Bytes;
+
+/// 单节点最大并发 Tap SSE 订阅数，防止挂起客户端长期激活数据面全量打点。
+const MAX_NODE_TAP_SUBSCRIBERS: usize = 4;
+/// 可观测性端口请求头读取超时。
+const OBS_READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// 可观测性端口 Tap SSE 帧写出超时（超时即断开并释放 `TapSubscription`）。
+const TAP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// 单条 Tap SSE 订阅最大持续时长。
+const TAP_MAX_DURATION: Duration = Duration::from_secs(30 * 60);
 
 use crate::node_runtime_api::NodeRuntimeApi;
 use galax_common::tap::TapFilter;
@@ -35,6 +45,8 @@ pub struct ObservabilityApp {
     paths: ObservabilityPaths,
     /// 节点内部运行态只读接口
     node_runtime_api: NodeRuntimeApi,
+    /// Tap SSE 并发订阅闸，防止异常连接堆积放大数据面开销
+    tap_semaphore: Arc<Semaphore>,
 }
 
 struct ObservabilityPaths {
@@ -68,6 +80,7 @@ impl ObservabilityApp {
                 health: config.health_path.clone(),
             },
             node_runtime_api,
+            tap_semaphore: Arc::new(Semaphore::new(MAX_NODE_TAP_SUBSCRIBERS)),
         }
     }
 
@@ -123,19 +136,23 @@ fn encode_metrics_payload(runtime: &Gateway, config_view: &ConfigViewHandle) -> 
         metric_families.extend(view.metric_families());
     }
     let mut buffer = Vec::with_capacity(metric_families.len().saturating_mul(256));
-    // 编码失败时返回空 body,避免管理端口自身异常
-    let _ = encoder.encode(&metric_families, &mut buffer);
+    if let Err(err) = encoder.encode(&metric_families, &mut buffer) {
+        log::warn!("可观测性 /metrics 文本编码失败: {err}");
+    }
     (encoder.format_type().to_string(), buffer)
 }
 
 impl ObservabilityApp {
     /// 处理常规一次性 HTTP 响应端点（健康检查、指标、节点内部运行态快照）。
     async fn handle_unary_response(&self, http_session: &mut ServerSession) -> Response<Vec<u8>> {
-        let path = http_session.req_header().uri.path();
-        let query = http_session.req_header().uri.query();
+        let req = http_session.req_header();
+        let path = req.uri.path();
+        let query = req.uri.query();
         if path.starts_with(paths::PREFIX) {
-            let headers = http_session.req_header().headers.clone();
-            return self.node_runtime_api.response(path, query, &headers).await;
+            return self
+                .node_runtime_api
+                .response(path, query, &req.headers)
+                .await;
         }
         if path == self.paths.live.as_str() {
             text_response(200, "ok")
@@ -154,32 +171,45 @@ impl ObservabilityApp {
         }
     }
 
-    /// 处理 `GET /internal/tap` 实时流量透视 SSE 流（受 `x-galax-node-token` 鉴权保护）。
+    /// 处理 `GET /internal/tap` 实时流量透视 SSE 流（受令牌鉴权、并发上限、写超时与最大时长保护）。
     async fn handle_tap_sse(&self, http: &mut ServerSession, shutdown: &ShutdownWatch) {
-        let headers = http.req_header().headers.clone();
-        if !self.node_runtime_api.authorize_node(&headers) {
+        let req = http.req_header();
+        if req.method != http::Method::GET {
+            let resp = text_response(405, "仅支持 GET 请求");
+            let _ = write_http_response(http, resp).await;
+            return;
+        }
+        if !self.node_runtime_api.authorize_node(&req.headers) {
             let resp = text_response(401, "节点内部接口鉴权失败");
             let _ = write_http_response(http, resp).await;
             return;
         }
+        let Ok(_permit) = self.tap_semaphore.clone().try_acquire_owned() else {
+            let resp = text_response(429, "节点实时流量透视并发订阅数已达上限");
+            let _ = write_http_response(http, resp).await;
+            return;
+        };
 
-        let filter = parse_tap_filter(http.req_header().uri.query());
+        let filter = parse_tap_filter(req.uri.query());
         let Ok(mut header) = ResponseHeader::build(200, Some(4)) else {
             return;
         };
         let _ = header.insert_header("content-type", "text/event-stream; charset=utf-8");
         let _ = header.insert_header("cache-control", "no-cache");
-        let _ = header.insert_header("connection", "keep-alive");
+        let _ = header.insert_header("connection", "close");
         let _ = header.insert_header("x-accel-buffering", "no");
 
-        if http.write_response_header(Box::new(header)).await.is_err() {
+        if !matches!(
+            tokio::time::timeout(
+                TAP_WRITE_TIMEOUT,
+                http.write_response_header(Box::new(header))
+            )
+            .await,
+            Ok(Ok(()))
+        ) {
             return;
         }
-        if http
-            .write_response_body(Bytes::from_static(b": galax tap connected\n\n"), false)
-            .await
-            .is_err()
-        {
+        if !write_tap_chunk(http, Bytes::from_static(b": galax tap connected\n\n")).await {
             return;
         }
 
@@ -187,21 +217,22 @@ impl ObservabilityApp {
         let mut shutdown_rx = shutdown.clone();
         let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
         heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let max_deadline = tokio::time::sleep(TAP_MAX_DURATION);
+        tokio::pin!(max_deadline);
 
         loop {
             tokio::select! {
                 biased;
-                _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() {
+                changed = shutdown_rx.changed() => {
+                    if changed.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
+                _ = &mut max_deadline => {
+                    break;
+                }
                 _ = heartbeat.tick() => {
-                    if http
-                        .write_response_body(Bytes::from_static(b": keepalive\n\n"), false)
-                        .await
-                        .is_err()
-                    {
+                    if !write_tap_chunk(http, Bytes::from_static(b": keepalive\n\n")).await {
                         break;
                     }
                 }
@@ -215,15 +246,30 @@ impl ObservabilityApp {
                     let Ok(json_line) = serde_json::to_string(&*ev) else {
                         continue;
                     };
-                    let frame = format!("data: {json_line}\n\n");
-                    if http.write_response_body(Bytes::from(frame), false).await.is_err() {
+                    let mut frame = Vec::with_capacity(json_line.len().saturating_add(8));
+                    frame.extend_from_slice(b"data: ");
+                    frame.extend_from_slice(json_line.as_bytes());
+                    frame.extend_from_slice(b"\n\n");
+                    if !write_tap_chunk(http, Bytes::from(frame)).await {
                         break;
                     }
                 }
             }
         }
-        let _ = http.write_response_body(Bytes::new(), true).await;
+        let _ = tokio::time::timeout(
+            TAP_WRITE_TIMEOUT,
+            http.write_response_body(Bytes::new(), true),
+        )
+        .await;
     }
+}
+
+/// 带写超时保护地写出单个 SSE 数据帧，返回是否成功。
+async fn write_tap_chunk(http: &mut ServerSession, chunk: Bytes) -> bool {
+    matches!(
+        tokio::time::timeout(TAP_WRITE_TIMEOUT, http.write_response_body(chunk, false)).await,
+        Ok(Ok(()))
+    )
 }
 
 #[async_trait]
@@ -233,9 +279,25 @@ impl HttpServerApp for ObservabilityApp {
         mut http: ServerSession,
         shutdown: &ShutdownWatch,
     ) -> Option<ReusedHttpStream> {
-        match http.read_request().await {
-            Ok(true) => {}
-            Ok(false) | Err(_) => return None,
+        let read_res = {
+            let mut shutdown_rx = shutdown.clone();
+            let read_fut = tokio::time::timeout(OBS_READ_TIMEOUT, http.read_request());
+            tokio::pin!(read_fut);
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            return None;
+                        }
+                    }
+                    res = &mut read_fut => break res,
+                }
+            }
+        };
+        match read_res {
+            Ok(Ok(true)) => {}
+            Ok(Ok(false)) | Ok(Err(_)) | Err(_) => return None,
         }
 
         if http.req_header().uri.path() == paths::TAP {
@@ -244,7 +306,7 @@ impl HttpServerApp for ObservabilityApp {
         }
 
         let resp = self.handle_unary_response(&mut http).await;
-        let _ = write_http_response(&mut http, resp).await;
+        let _ = tokio::time::timeout(TAP_WRITE_TIMEOUT, write_http_response(&mut http, resp)).await;
         None
     }
 }

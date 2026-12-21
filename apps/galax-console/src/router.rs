@@ -107,6 +107,8 @@ pub fn build_app_router(state: Arc<AppState>) -> Router {
             put(update_static_site).delete(delete_static_site),
         )
         .route("/system/info", get(system_info_handler))
+        // 实时流量透视可观测全集群请求路径、来源 IP 与未列入黑名单的请求头，必须收归 admin。
+        .route("/traffic/tap", get(stream_traffic_tap))
         .layer(from_fn_with_state(state.clone(), require_admin));
 
     // 数据面与控制面 CRUD 接口及运行监控指标需经过认证中间件拦截
@@ -157,7 +159,6 @@ pub fn build_app_router(state: Arc<AppState>) -> Router {
             "/grpc-transcode/reflect",
             post(reflect_grpc_transcode_upstream),
         )
-        .route("/traffic/tap", get(stream_traffic_tap))
         .merge(admin_router)
         .layer(from_fn_with_state(state.clone(), auth_middleware));
 

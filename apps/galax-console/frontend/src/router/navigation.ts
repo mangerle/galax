@@ -64,6 +64,8 @@ export const NAV_GROUPS: NavGroup[] = [
         title: '实时流量透视',
         icon: RadarChartOutlined,
         component: () => import('../views/traffic-tap/index.vue'),
+        // 流量透视接口已 admin-only(router.rs):菜单与路由同步收敛,user 不可见
+        requireAdmin: true,
       },
     ],
   },

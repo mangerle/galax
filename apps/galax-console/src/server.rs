@@ -39,6 +39,8 @@ pub struct AppState {
     pub(crate) setup_semaphore: Arc<Semaphore>,
     /// 登录 Argon2 验签并发闸（防止高频多用户名登录打满阻塞线程池与 CPU）
     pub(crate) login_argon2_semaphore: Arc<Semaphore>,
+    /// 实时流量透视 SSE 并发订阅闸（防止大量挂起长连接耗尽 FD 与数据面打点放大）
+    pub(crate) tap_semaphore: Arc<Semaphore>,
     /// 节点内部接口与心跳共享令牌
     pub(crate) node_token: SecretString,
     service_app: ServiceApplication,
@@ -98,6 +100,7 @@ impl AppState {
             jwt_validation: init.jwt_validation,
             setup_semaphore: Arc::new(Semaphore::new(1)),
             login_argon2_semaphore: Arc::new(Semaphore::new(8)),
+            tap_semaphore: Arc::new(Semaphore::new(8)),
             node_token: init.node_token,
             service_app,
             discovery_app,

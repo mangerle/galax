@@ -1,15 +1,33 @@
 //! 实时流量透视（Tap）控制面 SSE 代理端点：将指定在线网关节点的 `/internal/tap` 流转发至管理端浏览器。
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use axum::body::Body;
 use axum::extract::{Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
+use futures::Stream;
 use serde::Deserialize;
+use tokio::sync::OwnedSemaphorePermit;
 
 use super::common::*;
 use crate::server::AppState;
+
+/// 绑定并发许可的 SSE 响应流包装器：流正常结束或客户端断开 Drop 时自动归还并发配额。
+struct PermitGuardedStream<S> {
+    inner: S,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl<S: Stream + Unpin> Stream for PermitGuardedStream<S> {
+    type Item = S::Item;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Pin::new(&mut self.inner).poll_next(cx)
+    }
+}
 
 /// 管理端实时流量透视查询参数。
 #[derive(Debug, Deserialize)]
@@ -31,11 +49,21 @@ pub struct TapStreamQuery {
     pub header: Option<String>,
 }
 
-/// 代理网关数据面 `/internal/tap` SSE 事件流至控制台前端。
+/// 代理网关数据面 `/internal/tap` SSE 事件流至控制台前端（受管理员鉴权与并发连接数上限保护）。
 pub async fn stream_traffic_tap(
     State(state): State<Arc<AppState>>,
     Query(query): Query<TapStreamQuery>,
 ) -> Result<Response, ApiError> {
+    let permit = state
+        .tap_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            ApiError::too_many_requests(
+                "实时流量透视并发连接数已达上限，请关闭其他透视标签页后重试",
+            )
+        })?;
+
     let mut filters: Vec<(&str, String)> = Vec::new();
     if let Some(ref r) = query.route
         && !r.trim().is_empty()
@@ -62,7 +90,10 @@ pub async fn stream_traffic_tap(
         .await
         .map_err(|err| map_runtime_error("建立实时流量透视 SSE 流失败", err))?;
 
-    let stream = upstream_resp.bytes_stream();
+    let stream = PermitGuardedStream {
+        inner: upstream_resp.bytes_stream(),
+        _permit: permit,
+    };
     let body = Body::from_stream(stream);
     let response = Response::builder()
         .status(StatusCode::OK)
