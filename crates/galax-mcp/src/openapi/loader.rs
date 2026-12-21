@@ -174,10 +174,15 @@ pub async fn prefetch_openapi_services(services: &[McpServiceConfig]) -> Prefetc
             OpenapiLocation::Inline { content } => {
                 let content = content.clone();
                 set.spawn(async move {
-                    let loc = OpenapiLocation::Inline { content };
                     let outcome = tokio::task::spawn_blocking(move || {
-                        let text = load_local_or_inline_openapi(&loc)?;
-                        super::parse_openapi(&text, &include, &exclude)
+                        if content.len() > MAX_OPENAPI_BYTES {
+                            bail!(
+                                "内联 OpenAPI 规范大小 {} 字节超出 {} 字节上限",
+                                content.len(),
+                                MAX_OPENAPI_BYTES
+                            );
+                        }
+                        super::parse_openapi(&content, &include, &exclude)
                             .map(PrefetchedTools::from_pairs)
                     })
                     .await
@@ -334,8 +339,13 @@ fn load_local_or_inline_openapi(source: &OpenapiLocation) -> Result<String> {
         OpenapiLocation::Local { path } => {
             let sandbox_root = std::env::var_os(OPENAPI_SANDBOX_DIR_ENV)
                 .filter(|v| !v.is_empty())
-                .map(PathBuf::from);
-            let canonical = resolve_safe_local_openapi_path(path, sandbox_root.as_deref())?;
+                .map(PathBuf::from)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "未配置受控沙箱目录环境变量 {OPENAPI_SANDBOX_DIR_ENV}，拒绝读取本地 OpenAPI 文件 [{path}]（Fail-Closed）"
+                    )
+                })?;
+            let canonical = resolve_safe_local_openapi_path(path, Some(sandbox_root.as_path()))?;
             fs::read_to_string(&canonical)
                 .with_context(|| format!("读取本地 OpenAPI 文件失败: {path}"))
         }

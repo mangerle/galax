@@ -3,12 +3,14 @@
 //! # 设计原理（Why）
 //! - 网关级的全局 JWT / RateLimit 插件只能感知到 HTTP 路径（如 `/mcp-servers/sse`），
 //!   无法识别 JSON-RPC 请求体中的 `tools/call` 工具名；本模块在协议分发层执行细粒度治理。
-//! - 限流桶容器采用有界 `DashMap`（上限 `MAX_TOOL_BUCKETS`），防止恶意伪造 `X-Mcp-Caller`
-//!   制造高基数 Key 耗尽内存。
+//! - 限流桶容器采用有界 `ShardedBoundedCache`（上限 `MAX_TOOL_BUCKETS`），并对外部 `caller_id`
+//!   施加长度前缀与超长哈希收敛，防止高基数或超长 Key 耗尽内存及分隔符碰撞。
 //! - 所有 RBAC 规则与通配符在快照构建期预编译，热路径零正则编译、零锁争用。
 
 use std::collections::HashSet;
+use std::collections::hash_map::DefaultHasher;
 use std::fmt::Write as _;
+use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
 use galax_common::bounded_cache::ShardedBoundedCache;
@@ -19,6 +21,16 @@ use parking_lot::Mutex;
 const MAX_TOOL_BUCKETS: u64 = 4096;
 /// 空闲限流桶的自动过期回收时长。
 const TOOL_BUCKET_IDLE_TTL: Duration = Duration::from_secs(300);
+/// 限流桶键中直接保留的 `caller_id` 最大字节数，超过后改用定长哈希防止内存放大。
+const MAX_INLINE_CALLER_KEY_BYTES: usize = 64;
+
+/// 清洗外部不可信日志字段（剥离 CR/LF/控制字符并截断），防止日志伪造注入。
+fn sanitize_log_field(raw: &str) -> String {
+    raw.chars()
+        .take(128)
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect()
+}
 
 /// MCP 工具治理按需读取请求头与链路追踪 ID 的只读视图。
 ///
@@ -209,10 +221,16 @@ impl McpToolGovernor {
         let now = Instant::now();
         let bucket = self.buckets.get_or_init_with_buf(
             |key| {
-                let _ = write!(key, "{rule_idx}:{tool_name}");
+                // 使用长度前缀消除 `:` 分隔符碰撞，超长 caller 哈希收敛防单桶 Key 内存放大。
+                let _ = write!(key, "{rule_idx}:{}:{tool_name}", tool_name.len());
                 if let Some(caller) = caller_id {
-                    key.push(':');
-                    key.push_str(caller);
+                    if caller.len() <= MAX_INLINE_CALLER_KEY_BYTES {
+                        let _ = write!(key, ":r{}:{caller}", caller.len());
+                    } else {
+                        let mut hasher = DefaultHasher::new();
+                        caller.hash(&mut hasher);
+                        let _ = write!(key, ":h{}:{:016x}", caller.len(), hasher.finish());
+                    }
                 }
             },
             || {
@@ -295,8 +313,8 @@ impl McpToolGovernor {
                                 "MCP 工具调用审计[拒绝-RBAC]: service={}, tool={}, caller={}, trace_id={}",
                                 service_id,
                                 tool_name,
-                                caller_id,
-                                trace_id
+                                sanitize_log_field(caller_id),
+                                sanitize_log_field(trace_id)
                             );
                         }
                         return Err(ToolGovernanceDenied::Forbidden(reason));
@@ -328,8 +346,8 @@ impl McpToolGovernor {
                         "MCP 工具调用审计[拒绝-限流]: service={}, tool={}, caller={}, trace_id={}",
                         service_id,
                         tool_name,
-                        caller_id,
-                        trace_id
+                        sanitize_log_field(caller_id),
+                        sanitize_log_field(trace_id)
                     );
                 }
                 return Err(ToolGovernanceDenied::RateLimited(reason));
