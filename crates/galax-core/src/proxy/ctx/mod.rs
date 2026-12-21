@@ -729,5 +729,11 @@ mod tests {
             "CoreRequest 热路径结构体应保持紧凑，实际大小={}B",
             std::mem::size_of::<CoreRequest>()
         );
+        // 同步守卫真正每请求创建的 ProxyCtx 顶层尺寸，防止后续改动静默膨胀热路径上下文。
+        assert!(
+            std::mem::size_of::<ProxyCtx>() <= 384,
+            "ProxyCtx 热路径结构体应保持紧凑，实际大小={}B",
+            std::mem::size_of::<ProxyCtx>()
+        );
     }
 }

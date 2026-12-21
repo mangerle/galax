@@ -369,13 +369,11 @@ impl NacosCleanupGuard {
     }
 
     async fn finish(&self) {
-        let cleanup = self.cleanup.lock().clone();
-        let Some(cleanup) = cleanup else {
+        let Some(cleanup) = self.cleanup.lock().take() else {
             return;
         };
         match cleanup.remove_once().await {
             Ok(()) => {
-                self.cleanup.lock().take();
                 log::debug!(
                     "已注销 Nacos 配置监听器 [data_id={}, group={}, listener_id={}]",
                     cleanup.data_id,
@@ -384,9 +382,10 @@ impl NacosCleanupGuard {
                 );
             }
             Err(error) => log::warn!(
-                "注销 Nacos 配置监听器失败，保留句柄待后台重试 [data_id={}, group={}]: {error}",
+                "注销 Nacos 配置监听器失败 [data_id={}, group={}, listener_id={}]: {error}",
                 cleanup.data_id,
-                cleanup.group
+                cleanup.group,
+                cleanup.listener_id
             ),
         }
     }
@@ -397,6 +396,12 @@ impl Drop for NacosCleanupGuard {
         let Some(cleanup) = self.cleanup.lock().take() else {
             return;
         };
+        // 仅在异常提前析构（未经过 finish()）时记录告警并尝试后台补删一次，杜绝 finish 失败后重复派发。
+        log::debug!(
+            "NacosCleanupGuard 析构检测到未注销监听器，尝试后台清理 [data_id={}, group={}]",
+            cleanup.data_id,
+            cleanup.group
+        );
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
                 if let Err(error) = cleanup.remove_once().await {
