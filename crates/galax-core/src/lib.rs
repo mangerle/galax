@@ -5,15 +5,15 @@ mod engine;
 mod error;
 mod fs_capabilities;
 mod mcp;
-mod metrics;
-mod otlp_exporter;
+mod observability;
 mod proxy;
 mod resources;
-mod route_metrics;
-mod sharded_metrics;
 mod static_site;
 mod tls;
-mod tracing_ctx;
+
+pub(crate) use observability::{
+    metrics, otlp_exporter, route_metrics, sharded_metrics, tracing_ctx,
+};
 
 pub use control::{
     ControlPlaneConfig, ControlPlaneService, LogLevelUpdater, ManagedBackgroundTask,
