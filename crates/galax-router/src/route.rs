@@ -151,6 +151,8 @@ pub struct Route {
     compiled_headers: Vec<(HeaderName, galax_model::predicates::HeaderMatch)>,
     /// Header 断言中存在非法名称时置位，保证该路由永不匹配（与原按字符串查询失败语义一致）。
     has_invalid_header_predicate: bool,
+    /// 编译期预解析的 `predicates.expr` 引用请求头表，消除热路径 `HeaderName::from_bytes`。
+    compiled_expr_headers: Vec<(Box<str>, HeaderName)>,
 }
 
 /// 从路由配置一次性预计算出的编译期派生字段。
@@ -160,6 +162,7 @@ struct CompiledRouteFields {
     compiled_hosts: Vec<CompiledHostPattern>,
     compiled_headers: Vec<(HeaderName, galax_model::predicates::HeaderMatch)>,
     has_invalid_header_predicate: bool,
+    compiled_expr_headers: Vec<(Box<str>, HeaderName)>,
 }
 
 impl CompiledRouteFields {
@@ -187,12 +190,23 @@ impl CompiledRouteFields {
                 }
             }
         }
+        let mut compiled_expr_headers = Vec::new();
+        if let Some(expr) = predicates.expr.as_ref() {
+            let names = expr.referenced_request_headers();
+            compiled_expr_headers.reserve(names.len());
+            for lower_name in names {
+                if let Ok(header_name) = HeaderName::from_bytes(lower_name.as_bytes()) {
+                    compiled_expr_headers.push((Box::<str>::from(lower_name), header_name));
+                }
+            }
+        }
         Self {
             target,
             method_mask,
             compiled_hosts,
             compiled_headers,
             has_invalid_header_predicate,
+            compiled_expr_headers,
         }
     }
 }
@@ -242,7 +256,17 @@ impl Route {
             compiled_hosts: compiled.compiled_hosts,
             compiled_headers: compiled.compiled_headers,
             has_invalid_header_predicate: compiled.has_invalid_header_predicate,
+            compiled_expr_headers: compiled.compiled_expr_headers,
         }
+    }
+
+    /// 查找 `predicates.expr` 编译期预解析的请求头名（热路径零 `HeaderName::from_bytes` 解析）。
+    #[inline]
+    pub(crate) fn expr_header_name(&self, lower_name: &str) -> Option<&HeaderName> {
+        self.compiled_expr_headers
+            .iter()
+            .find(|(k, _)| k.as_ref() == lower_name)
+            .map(|(_, name)| name)
     }
 
     /// 基于只读配置引用的池化构建，避免先全量克隆 `RouteDefinition` 数组再转换。

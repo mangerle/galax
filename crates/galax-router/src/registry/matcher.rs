@@ -196,6 +196,7 @@ where
         let expr_ctx = RouterExprCtx {
             method: req.method,
             path: req.path,
+            route,
             get_headers: std::cell::RefCell::new(get_headers),
             query: std::cell::RefCell::new(query),
         };
@@ -207,12 +208,39 @@ where
     true
 }
 
-/// 路由匹配阶段的轻量 [`galax_model::ExprContext`] 视图，零额外克隆复用当前请求回调。
+/// 路由匹配阶段的轻量 [`galax_model::ExprContext`] 视图。
+///
+/// 复用编译期预解析的 `HeaderName` 表，并通过 `with_host` / `with_header` 在请求头回调内
+/// 就地执行字面量比较，常见路由表达式全程零堆分配、零 `HeaderName::from_bytes`。
 struct RouterExprCtx<'a, 'q, F> {
     method: &'a str,
     path: &'a str,
+    route: &'a Route,
     get_headers: std::cell::RefCell<&'a mut F>,
     query: std::cell::RefCell<&'a mut ParsedQuery<'q>>,
+}
+
+impl<F> RouterExprCtx<'_, '_, F>
+where
+    F: FnMut(&HeaderName, &mut dyn FnMut(&str) -> bool),
+{
+    fn visit_header_by_name<R>(&self, name: &HeaderName, f: impl FnOnce(&str) -> R) -> R {
+        let mut cb_slot = Some(f);
+        let mut out = None;
+        (self.get_headers.borrow_mut())(name, &mut |raw| {
+            if let Some(cb) = cb_slot.take() {
+                out = Some(cb(raw));
+            }
+            false
+        });
+        if let Some(res) = out {
+            res
+        } else if let Some(cb) = cb_slot.take() {
+            cb("")
+        } else {
+            unreachable!("回调未被消费时 cb_slot 必为 Some")
+        }
+    }
 }
 
 impl<F> galax_model::ExprContext for RouterExprCtx<'_, '_, F>
@@ -239,17 +267,28 @@ where
     }
 
     fn header(&self, lower_name: &str) -> std::borrow::Cow<'_, str> {
-        let Ok(name) = HeaderName::from_bytes(lower_name.as_bytes()) else {
+        let Some(name) = self.route.expr_header_name(lower_name) else {
             return std::borrow::Cow::Borrowed("");
         };
         let mut found = None;
-        (self.get_headers.borrow_mut())(&name, &mut |raw| {
+        (self.get_headers.borrow_mut())(name, &mut |raw| {
             found = Some(raw.to_string());
             false
         });
         found
             .map(std::borrow::Cow::Owned)
             .unwrap_or(std::borrow::Cow::Borrowed(""))
+    }
+
+    fn with_host<R>(&self, f: impl FnOnce(&str) -> R) -> R {
+        self.visit_header_by_name(&http::header::HOST, f)
+    }
+
+    fn with_header<R>(&self, lower_name: &str, f: impl FnOnce(&str) -> R) -> R {
+        match self.route.expr_header_name(lower_name) {
+            Some(name) => self.visit_header_by_name(name, f),
+            None => f(""),
+        }
     }
 
     fn query(&self, name: &str) -> std::borrow::Cow<'_, str> {
@@ -316,6 +355,30 @@ mod expr_tests {
             })
             .expect("应命中路由");
         assert_eq!(m3.0.id.as_ref(), "r-stable");
+    }
+
+    #[test]
+    fn route_predicates_expr_supports_dynamic_header_to_header_comparison() {
+        let mut def = RouteDefinition::new("r-same-tenant", "lb://tenant-svc");
+        def.predicates = Predicates {
+            path: Some(vec!["/t/**".to_string()]),
+            expr: Some(
+                ExprSpec::new(r#"request.header["X-Tenant"] == request.header["X-Target-Tenant"]"#)
+                    .expect("双动态头比较表达式合法"),
+            ),
+            ..Default::default()
+        };
+        let reg = RouteRegistry::new(vec![def]).expect("构建路由表");
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-tenant", HeaderValue::from_static("acme"));
+        headers.insert("x-target-tenant", HeaderValue::from_static("acme"));
+        assert!(
+            reg.match_route("/t/1", "GET", None, |name| {
+                headers.get(name).and_then(|v| v.to_str().ok())
+            })
+            .is_some()
+        );
     }
 }
 

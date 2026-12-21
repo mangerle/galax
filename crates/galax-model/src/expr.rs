@@ -72,6 +72,16 @@ pub trait ExprContext {
     fn response_header(&self, _lower_name: &str) -> Cow<'_, str> {
         Cow::Borrowed("")
     }
+
+    /// 以回调方式零拷贝访问 `Host` 值（供回调式数据源如路由匹配器避免临时 `String` 分配）。
+    fn with_host<R>(&self, f: impl FnOnce(&str) -> R) -> R {
+        f(self.host().as_ref())
+    }
+
+    /// 以回调方式零拷贝访问指定请求头值（供回调式数据源如路由匹配器避免临时 `String` 分配）。
+    fn with_header<R>(&self, lower_name: &str, f: impl FnOnce(&str) -> R) -> R {
+        f(self.header(lower_name).as_ref())
+    }
 }
 
 /// 字符串值表达式节点。
@@ -137,6 +147,13 @@ impl ExprSpec {
         &self.compiled
     }
 
+    /// 收集表达式中引用的全部去重小写请求头名称，供调用方在编译期预解析 `HeaderName`。
+    pub fn referenced_request_headers(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        collect_bool_request_headers(&self.compiled, &mut out);
+        out
+    }
+
     /// 在给定上下文上求值（泛型单态化，零虚表派发开销）。
     #[inline]
     pub fn matches<C: ExprContext + ?Sized>(&self, ctx: &C) -> bool {
@@ -179,17 +196,77 @@ pub fn eval_value<'a, C: ExprContext + ?Sized>(expr: &'a ValueExpr, ctx: &'a C) 
     }
 }
 
-/// 在给定上下文上求值布尔表达式（泛型单态化，零虚表派发开销）。
+fn eval_value_with<C, R>(expr: &ValueExpr, ctx: &C, f: impl FnOnce(&str) -> R) -> R
+where
+    C: ExprContext + ?Sized,
+{
+    match expr {
+        ValueExpr::Literal(s) => f(s.as_str()),
+        ValueExpr::Method => f(ctx.method()),
+        ValueExpr::Path => f(ctx.path()),
+        ValueExpr::Host => ctx.with_host(f),
+        ValueExpr::Header(lower_name) => ctx.with_header(lower_name, f),
+        other => f(eval_value(other, ctx).as_ref()),
+    }
+}
+
+fn eval_cmp<C>(a: &ValueExpr, b: &ValueExpr, ctx: &C, pred: impl FnOnce(&str, &str) -> bool) -> bool
+where
+    C: ExprContext + ?Sized,
+{
+    match (a, b) {
+        (_, ValueExpr::Literal(rhs)) => eval_value_with(a, ctx, |lhs| pred(lhs, rhs.as_str())),
+        (ValueExpr::Literal(lhs), _) => eval_value_with(b, ctx, |rhs| pred(lhs.as_str(), rhs)),
+        // 双动态字段比较先后各自求值，避免嵌套回调触发 RefCell 重入借用
+        _ => pred(eval_value(a, ctx).as_ref(), eval_value(b, ctx).as_ref()),
+    }
+}
+
+/// 在给定上下文上求值布尔表达式（泛型单态化，常见字面量比较全程零堆分配）。
 pub fn eval_bool<C: ExprContext + ?Sized>(expr: &BoolExpr, ctx: &C) -> bool {
     match expr {
         BoolExpr::Or(a, b) => eval_bool(a, ctx) || eval_bool(b, ctx),
         BoolExpr::And(a, b) => eval_bool(a, ctx) && eval_bool(b, ctx),
         BoolExpr::Not(inner) => !eval_bool(inner, ctx),
-        BoolExpr::Eq(a, b) => eval_value(a, ctx) == eval_value(b, ctx),
-        BoolExpr::Ne(a, b) => eval_value(a, ctx) != eval_value(b, ctx),
-        BoolExpr::StartsWith(a, b) => eval_value(a, ctx).starts_with(eval_value(b, ctx).as_ref()),
-        BoolExpr::EndsWith(a, b) => eval_value(a, ctx).ends_with(eval_value(b, ctx).as_ref()),
-        BoolExpr::Contains(a, b) => eval_value(a, ctx).contains(eval_value(b, ctx).as_ref()),
+        BoolExpr::Eq(a, b) => eval_cmp(a, b, ctx, |lhs, rhs| lhs == rhs),
+        BoolExpr::Ne(a, b) => eval_cmp(a, b, ctx, |lhs, rhs| lhs != rhs),
+        BoolExpr::StartsWith(a, b) => eval_cmp(a, b, ctx, |lhs, rhs| lhs.starts_with(rhs)),
+        BoolExpr::EndsWith(a, b) => eval_cmp(a, b, ctx, |lhs, rhs| lhs.ends_with(rhs)),
+        BoolExpr::Contains(a, b) => eval_cmp(a, b, ctx, |lhs, rhs| lhs.contains(rhs)),
+    }
+}
+
+fn collect_bool_request_headers<'a>(expr: &'a BoolExpr, out: &mut Vec<&'a str>) {
+    match expr {
+        BoolExpr::Or(a, b) | BoolExpr::And(a, b) => {
+            collect_bool_request_headers(a, out);
+            collect_bool_request_headers(b, out);
+        }
+        BoolExpr::Not(inner) => collect_bool_request_headers(inner, out),
+        BoolExpr::Eq(a, b)
+        | BoolExpr::Ne(a, b)
+        | BoolExpr::StartsWith(a, b)
+        | BoolExpr::EndsWith(a, b)
+        | BoolExpr::Contains(a, b) => {
+            collect_value_request_headers(a, out);
+            collect_value_request_headers(b, out);
+        }
+    }
+}
+
+fn collect_value_request_headers<'a>(expr: &'a ValueExpr, out: &mut Vec<&'a str>) {
+    match expr {
+        ValueExpr::Header(lower_name) => {
+            if !out.contains(&lower_name.as_str()) {
+                out.push(lower_name.as_str());
+            }
+        }
+        ValueExpr::Concat(parts) => {
+            for part in parts {
+                collect_value_request_headers(part, out);
+            }
+        }
+        _ => {}
     }
 }
 
