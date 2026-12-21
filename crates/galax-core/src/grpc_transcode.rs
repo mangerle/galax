@@ -17,7 +17,7 @@ use galax_grpc_transcode::{
     encode_http_request_to_grpc_frame, grpc_status_to_http_status,
 };
 use galax_model::{UpstreamProtocol, UpstreamTarget};
-use galax_plugin::{BodyBufferCollector, BodyMemoryBudget, BufferResult};
+use galax_plugin::{BodyBufferCollector, BodyMemoryBudget, BodyMemoryReservation, BufferResult};
 use http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, TE};
 use http::{Method, Uri};
 use pingora::http::{RequestHeader, ResponseHeader};
@@ -37,6 +37,8 @@ pub(crate) struct GrpcTranscodeCtx {
     pub req_body_collector: BodyBufferCollector,
     pub req_body_encoded: bool,
     pub frame_decoder: GrpcFrameDecoder,
+    /// 响应侧帧解码缓冲共享的全局 `BodyMemoryBudget` 租约（RAII 自动归还配额）。
+    resp_budget_reservation: BodyMemoryReservation,
     pub unary_json_sent: bool,
 }
 
@@ -51,11 +53,34 @@ impl GrpcTranscodeCtx {
         Self {
             matched,
             query_params,
-            req_body_collector: BodyBufferCollector::with_budget(max_req, body_budget),
+            req_body_collector: BodyBufferCollector::with_budget(max_req, body_budget.clone()),
             req_body_encoded: false,
             frame_decoder: GrpcFrameDecoder::new(max_frame),
+            resp_budget_reservation: BodyMemoryReservation::new(body_budget),
             unary_json_sent: false,
         }
+    }
+
+    /// 终止响应帧解码并立即归还响应侧内存配额。
+    #[inline]
+    fn abort_response_decoder(&mut self) {
+        self.frame_decoder.abort();
+        self.resp_budget_reservation.clear();
+    }
+
+    /// 在喂入响应字节块前按增量申请全局 `BodyMemoryBudget` 配额。
+    #[inline]
+    fn reserve_response_chunk(&mut self, chunk_len: usize) -> bool {
+        let projected = self.frame_decoder.buffered_len().saturating_add(chunk_len);
+        let extra = projected.saturating_sub(self.resp_budget_reservation.bytes());
+        self.resp_budget_reservation.try_grow(extra)
+    }
+
+    /// 解包消费后按当前实际残留缓冲收缩响应侧内存租约。
+    #[inline]
+    fn reconcile_response_budget(&mut self) {
+        self.resp_budget_reservation
+            .shrink_to(self.frame_decoder.buffered_len());
     }
 }
 
@@ -244,6 +269,9 @@ impl GrpcTranscodeHandler {
     }
 
     /// 流式转码上游 gRPC 响应体：Server Streaming 逐帧输出 SSE，Unary 解包单帧输出 JSON（零每帧字符串克隆）。
+    ///
+    /// - 喂入字节前接入全局 `BodyMemoryBudget`，超配额时立即中止解码并输出错误帧；
+    /// - 出错或 Unary 完成首帧后进入终态并释放缓冲，阻止后续分块继续扩容或重复报错。
     pub(crate) fn on_response_body_filter(
         ctx: &mut ProxyCtx,
         body: &mut Option<Bytes>,
@@ -252,7 +280,29 @@ impl GrpcTranscodeHandler {
         let Some(tc) = ctx.grpc_transcode_mut() else {
             return;
         };
+        if tc.frame_decoder.is_aborted() || tc.unary_json_sent {
+            *body = None;
+            return;
+        }
         let chunk = body.take().unwrap_or_default();
+        if !chunk.is_empty() && !tc.reserve_response_chunk(chunk.len()) {
+            log::warn!(
+                "gRPC 转码响应缓冲触发全局 BodyMemoryBudget 配额上限 [method={}]",
+                tc.matched.binding.full_method
+            );
+            let is_streaming = tc.matched.binding.is_server_streaming;
+            tc.abort_response_decoder();
+            tc.unary_json_sent = true;
+            let json =
+                encode_error_json(Some(8), Some(503), "全局 Body 缓冲内存配额耗尽，请稍后重试");
+            *body = Some(if is_streaming {
+                Bytes::from(format!("event: error\ndata: {json}\n\n"))
+            } else {
+                Bytes::from(json)
+            });
+            return;
+        }
+
         let output_desc = tc.matched.binding.method_desc.output();
         let response_body = tc.matched.binding.response_body.as_deref();
         let full_method = tc.matched.binding.full_method.as_str();
@@ -264,10 +314,15 @@ impl GrpcTranscodeHandler {
                 response_body,
                 full_method,
             ) {
-                Ok(sse_bytes) if !sse_bytes.is_empty() => *body = Some(sse_bytes),
-                Ok(_) => {}
+                Ok(sse_bytes) => {
+                    tc.reconcile_response_budget();
+                    if !sse_bytes.is_empty() {
+                        *body = Some(sse_bytes);
+                    }
+                }
                 Err(err) => {
                     log::warn!("gRPC Server Streaming 响应帧转码失败: {err}");
+                    tc.abort_response_decoder();
                     let json = encode_error_json(None, None, &err.to_string());
                     *body = Some(Bytes::from(format!("event: error\ndata: {json}\n\n")));
                 }
@@ -275,33 +330,38 @@ impl GrpcTranscodeHandler {
             return;
         }
 
-        // Unary 模式：增量收集直至收齐完整单帧并输出 JSON
+        // Unary 模式：增量收集直至收齐完整单帧并输出 JSON，随后立刻进入终态释放缓冲。
         match tc.frame_decoder.push_chunk(&chunk) {
             Ok(frames) => {
                 if let Some(first) = frames.into_iter().next() {
-                    match decode_protobuf_payload_to_json(
+                    let result = decode_protobuf_payload_to_json(
                         &output_desc,
                         &first,
                         response_body,
                         full_method,
-                    ) {
+                    );
+                    tc.abort_response_decoder();
+                    tc.unary_json_sent = true;
+                    match result {
                         Ok(json_bytes) => {
-                            tc.unary_json_sent = true;
                             *body = Some(Bytes::from(json_bytes));
                         }
                         Err(err) => {
                             log::warn!("gRPC Unary 响应解码失败: {err}");
-                            tc.unary_json_sent = true;
                             *body =
                                 Some(Bytes::from(encode_error_json(None, None, &err.to_string())));
                         }
                     }
-                } else if end_of_stream && !tc.unary_json_sent {
-                    // 空帧结束：先交由 HTTP/2 Trailer 钩子判定是否携带非 0 grpc-status 错误。
+                } else {
+                    tc.reconcile_response_budget();
+                    if end_of_stream && !tc.unary_json_sent {
+                        // 空帧结束：先交由 HTTP/2 Trailer 钩子判定是否携带非 0 grpc-status 错误。
+                    }
                 }
             }
             Err(err) => {
                 log::warn!("gRPC Unary 响应帧解包失败: {err}");
+                tc.abort_response_decoder();
                 tc.unary_json_sent = true;
                 *body = Some(Bytes::from(encode_error_json(None, None, &err.to_string())));
             }

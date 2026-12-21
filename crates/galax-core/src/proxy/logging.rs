@@ -183,8 +183,13 @@ impl ProxyEngine {
 
         if let Some(lb) = ctx.active_lb()
             && let Some(inst) = ctx.target_instance()
+            && !ctx.is_gateway_local_response()
         {
-            let ok = e.is_none() && ctx.upstream_status().is_none_or(|s| s < 500);
+            // 客户端断连或网关本地请求校验/配额短路不得计入上游故障，避免误熔断健康后端。
+            let downstream_error =
+                e.is_some_and(|err| matches!(err.esource(), pingora::ErrorSource::Downstream));
+            let ok =
+                (e.is_none() || downstream_error) && ctx.upstream_status().is_none_or(|s| s < 500);
             lb.record_passive_outcome(&inst.instance_id, ok);
         }
     }

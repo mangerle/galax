@@ -51,20 +51,27 @@ impl ProxyEngine {
             _ => {}
         }
 
-        let target_service = ctx.target_service().to_string();
-        let (status_code, err_code, err_msg) = Self::classify_proxy_error(e, &target_service);
+        let target_service = ctx.target_service();
+        let (status_code, err_code, err_msg) = Self::classify_proxy_error(e, target_service);
 
         // 捕获「响应头是否已到达」:
-        // - 若上游从未响应(responded=false)，记录上游错误指标并将 upstream_status 置为 502/503/504；
-        // - 若响应头已成功到达(responded=true)，保留上游真实状态码(如 200)，避免因下游断开被错误覆写为 502。
+        // - 若上游从未响应(responded=false) 且属本地请求/配额错误，走统一短路记账通道；
+        // - 若上游从未响应(responded=false) 且非本地错误，记录上游错误指标并置 upstream_status；
+        // - 若响应头已成功到达(responded=true)，保留上游真实状态码，避免因下游断开被错误覆写为 502。
         let responded = ctx.upstream_status().is_some();
-        let is_local_req_err = ProxyErrorCode::from_error_type(e.etype())
-            .is_some_and(ProxyErrorCode::is_local_request_error);
+        let local_short_circuit_source = ProxyErrorCode::from_error_type(e.etype())
+            .and_then(ProxyErrorCode::local_short_circuit_source);
+        let is_local_req_err = local_short_circuit_source.is_some();
 
-        if !responded && is_local_req_err {
-            // 本地请求体超限/预算耗尽/JSON 编码错误属客户端或本地配额范畴，
-            // 不计入 upstream_error 也不覆写 upstream_status，仅记录短路状态供访问日志与指标口径一致。
-            ctx.mark_short_circuit(status_code, "grpc_transcode", Some(Cow::Borrowed(err_code)));
+        if let (false, Some(source)) = (responded, local_short_circuit_source) {
+            ctx.mark_short_circuit(status_code, source, Some(Cow::Borrowed(err_code)));
+            super::short_circuit::record_short_circuit(
+                &self.resources.metrics,
+                ctx,
+                session,
+                source,
+                status_code,
+            );
         } else if !responded {
             let error_type = match status_code {
                 502 => "connect_upstream_failed",

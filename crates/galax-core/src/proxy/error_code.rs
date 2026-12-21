@@ -101,15 +101,18 @@ impl ProxyErrorCode {
         }
     }
 
-    /// 是否属于网关本地请求校验/配额错误（非上游故障，不应计入 `upstream_error` 或触发熔断器 `on_proxy_error`）。
+    /// 返回本地请求/配额短路错误的统一指标来源标签（单源驱动 `error_handler` 与 `logging`）。
+    ///
+    /// 返回 `Some(source)` 表示属于客户端请求校验或网关本地配额范畴，非上游故障，
+    /// 不应计入 `upstream_error` 或触发熔断器 `on_proxy_error`。
     #[inline]
-    pub(crate) const fn is_local_request_error(self) -> bool {
-        matches!(
-            self,
+    pub(crate) const fn local_short_circuit_source(self) -> Option<&'static str> {
+        match self {
             Self::GrpcRequestBodyTooLarge
-                | Self::GrpcBodyBudgetExhausted
-                | Self::GrpcRequestEncodeFailed
-        )
+            | Self::GrpcBodyBudgetExhausted
+            | Self::GrpcRequestEncodeFailed => Some("grpc_transcode"),
+            _ => None,
+        }
     }
 
     /// 构造对应的 Pingora `BError`。
@@ -244,12 +247,33 @@ mod tests {
             assert!(msg.contains("orders"));
         }
 
-        assert!(ProxyErrorCode::GrpcRequestBodyTooLarge.is_local_request_error());
-        assert!(ProxyErrorCode::GrpcBodyBudgetExhausted.is_local_request_error());
-        assert!(ProxyErrorCode::GrpcRequestEncodeFailed.is_local_request_error());
-        assert!(!ProxyErrorCode::NoAvailableInstance.is_local_request_error());
-        assert!(!ProxyErrorCode::LoadBalancerError.is_local_request_error());
-        assert!(!ProxyErrorCode::DnsResolveFailed.is_local_request_error());
-        assert!(!ProxyErrorCode::RetryOnStatus.is_local_request_error());
+        assert_eq!(
+            ProxyErrorCode::GrpcRequestBodyTooLarge.local_short_circuit_source(),
+            Some("grpc_transcode")
+        );
+        assert_eq!(
+            ProxyErrorCode::GrpcBodyBudgetExhausted.local_short_circuit_source(),
+            Some("grpc_transcode")
+        );
+        assert_eq!(
+            ProxyErrorCode::GrpcRequestEncodeFailed.local_short_circuit_source(),
+            Some("grpc_transcode")
+        );
+        assert_eq!(
+            ProxyErrorCode::NoAvailableInstance.local_short_circuit_source(),
+            None
+        );
+        assert_eq!(
+            ProxyErrorCode::LoadBalancerError.local_short_circuit_source(),
+            None
+        );
+        assert_eq!(
+            ProxyErrorCode::DnsResolveFailed.local_short_circuit_source(),
+            None
+        );
+        assert_eq!(
+            ProxyErrorCode::RetryOnStatus.local_short_circuit_source(),
+            None
+        );
     }
 }
