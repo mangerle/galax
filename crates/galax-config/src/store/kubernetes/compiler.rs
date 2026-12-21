@@ -16,14 +16,14 @@ use galax_model::{
 
 use super::compiler_filters::{compile_filters_to_plugins, detect_replace_prefix_root};
 use super::compiler_matching::{
-    BackendSelectOutcome, EffectiveHosts, MatchedGateway, RouteStatusParams, build_route_status,
-    compile_grpc_path, compile_kv_matches, compile_path_match, compile_predicates,
-    increment_attached_counts, index_target_gateways, match_parent_gateways_detailed,
-    resolve_effective_hosts, select_primary_backend_uri_checked,
+    BackendSelectOutcome, EffectiveHosts, MatchedGateway, ParentMatchOutcome, RouteStatusParams,
+    build_route_status, compile_grpc_path, compile_kv_matches, compile_path_match,
+    compile_predicates, increment_attached_counts, index_target_gateways,
+    match_parent_gateways_detailed, resolve_effective_hosts, select_primary_backend_uri_checked,
 };
 use super::model::{
     GatewayClassResource, GatewayResource, GrpcRouteMatch, GrpcRouteResource, HttpRouteMatch,
-    HttpRouteResource, ReferenceGrantResource, SecretResource, TlsRouteResource,
+    HttpRouteResource, ObjectMeta, ReferenceGrantResource, SecretResource, TlsRouteResource,
 };
 use super::reference_grant::{REASON_REF_NOT_PERMITTED, ReferenceGrantIndex};
 use super::status::{
@@ -35,6 +35,7 @@ use super::tls_compile::{ListenerTlsDiagnostic, compile_gateway_tls_resources};
 pub(super) use super::compiler_matching::{effective_namespace, format_lb_backend_uri};
 
 /// Gateway API 编译选项。
+#[derive(Clone)]
 pub(super) struct CompileOptions {
     pub gateway_class_name: String,
     pub gateway_name: Option<String>,
@@ -155,6 +156,94 @@ pub(super) fn compile_gateway_api_snapshot(
     }
 }
 
+/// 按 `(namespace, name)` 稳定排序任意 K8s 路由资源，确保编译产物与路由 order 确定性。
+fn sort_resources_by_meta<'a, T>(
+    items: &'a [T],
+    meta_of: impl Fn(&'a T) -> &'a ObjectMeta,
+) -> Vec<&'a T> {
+    let mut sorted: Vec<&'a T> = items.iter().collect();
+    sorted.sort_by(|a, b| {
+        let ma = meta_of(a);
+        let mb = meta_of(b);
+        ma.namespace
+            .cmp(&mb.namespace)
+            .then_with(|| ma.name.cmp(&mb.name))
+    });
+    sorted
+}
+
+/// 被拒绝路由的 Status 构造参数。
+struct RejectedRouteStatus<'a> {
+    kind: RouteResourceKind,
+    route_ns: &'a str,
+    meta: &'a ObjectMeta,
+    match_res: &'a ParentMatchOutcome,
+    reason: &'a str,
+    message: &'a str,
+}
+
+/// 已接受路由的 Status 构造参数。
+struct AcceptedRouteStatus<'a> {
+    kind: RouteResourceKind,
+    route_ns: &'a str,
+    meta: &'a ObjectMeta,
+    match_res: &'a ParentMatchOutcome,
+    accepted_message: &'a str,
+    produced_any: bool,
+    any_ref_not_permitted: bool,
+    ref_error_msg: &'a str,
+}
+
+impl RouteCompileAccum {
+    /// 写入被拒绝（域名交集为空或缺少有效端口）的路由 Status 条目。
+    fn push_rejected_status(&mut self, params: RejectedRouteStatus<'_>) {
+        self.route_statuses
+            .push(build_route_status(RouteStatusParams {
+                kind: params.kind,
+                route_ns: params.route_ns,
+                meta: params.meta,
+                parents: &params.match_res.matched_parents,
+                accepted: false,
+                accepted_reason: params.reason,
+                accepted_message: params.message,
+                resolved_refs_ok: true,
+                resolved_refs_reason: "ResolvedRefs",
+                resolved_refs_message: "未进入后端解析",
+            }));
+    }
+
+    /// 写入已接受的路由 Status 条目并按需累加父 Listener 的 `attachedRoutes` 计数。
+    fn push_accepted_status(&mut self, params: AcceptedRouteStatus<'_>) {
+        if params.produced_any {
+            increment_attached_counts(
+                &params.match_res.matched_listeners,
+                &mut self.attached_counts,
+            );
+        }
+        self.route_statuses
+            .push(build_route_status(RouteStatusParams {
+                kind: params.kind,
+                route_ns: params.route_ns,
+                meta: params.meta,
+                parents: &params.match_res.matched_parents,
+                accepted: true,
+                accepted_reason: "Accepted",
+                accepted_message: params.accepted_message,
+                resolved_refs_ok: !params.any_ref_not_permitted,
+                resolved_refs_reason: if params.any_ref_not_permitted {
+                    REASON_REF_NOT_PERMITTED
+                } else {
+                    "ResolvedRefs"
+                },
+                resolved_refs_message: if params.any_ref_not_permitted {
+                    params.ref_error_msg
+                } else {
+                    "所有后端引用已解析"
+                },
+            }));
+    }
+}
+
 /// 编译所有 `HTTPRoute` 资源并累积路由定义、Listener 挂载计数与状态回写条目。
 fn compile_http_routes(
     httproutes: &[HttpRouteResource],
@@ -162,40 +251,28 @@ fn compile_http_routes(
     grants: &ReferenceGrantIndex<'_>,
     accum: &mut RouteCompileAccum,
 ) {
-    let mut sorted_http: Vec<&HttpRouteResource> = httproutes.iter().collect();
-    sorted_http.sort_by(|a, b| {
-        a.metadata
-            .namespace
-            .cmp(&b.metadata.namespace)
-            .then_with(|| a.metadata.name.cmp(&b.metadata.name))
-    });
+    let sorted_http = sort_resources_by_meta(httproutes, |r| &r.metadata);
 
     for hr in sorted_http {
         let hr_ns = effective_namespace(&hr.metadata.namespace);
         let match_res =
             match_parent_gateways_detailed(&hr.spec.parent_refs, hr_ns, matched_gateways);
-        let Some(gateway_hosts) = match_res.gateway_hosts else {
+        let Some(ref gateway_hosts) = match_res.gateway_hosts else {
             continue;
         };
 
-        let effective_hosts = match resolve_effective_hosts(&hr.spec.hostnames, &gateway_hosts) {
+        let effective_hosts = match resolve_effective_hosts(&hr.spec.hostnames, gateway_hosts) {
             EffectiveHosts::Wildcard => None,
             EffectiveHosts::Restricted(hosts) => Some(hosts),
             EffectiveHosts::EmptyIntersection => {
-                accum
-                    .route_statuses
-                    .push(build_route_status(RouteStatusParams {
-                        kind: RouteResourceKind::Http,
-                        route_ns: hr_ns,
-                        meta: &hr.metadata,
-                        parents: &match_res.matched_parents,
-                        accepted: false,
-                        accepted_reason: "NoMatchingListenerHostname",
-                        accepted_message: "HTTPRoute 与父 Gateway Listener 域名交集为空",
-                        resolved_refs_ok: true,
-                        resolved_refs_reason: "ResolvedRefs",
-                        resolved_refs_message: "未进入后端解析",
-                    }));
+                accum.push_rejected_status(RejectedRouteStatus {
+                    kind: RouteResourceKind::Http,
+                    route_ns: hr_ns,
+                    meta: &hr.metadata,
+                    match_res: &match_res,
+                    reason: "NoMatchingListenerHostname",
+                    message: "HTTPRoute 与父 Gateway Listener 域名交集为空",
+                });
                 continue;
             }
         };
@@ -274,31 +351,16 @@ fn compile_http_routes(
             }
         }
 
-        if produced_any_route {
-            increment_attached_counts(&match_res.matched_listeners, &mut accum.attached_counts);
-        }
-        accum
-            .route_statuses
-            .push(build_route_status(RouteStatusParams {
-                kind: RouteResourceKind::Http,
-                route_ns: hr_ns,
-                meta: &hr.metadata,
-                parents: &match_res.matched_parents,
-                accepted: true,
-                accepted_reason: "Accepted",
-                accepted_message: "HTTPRoute 已被 Galax 接受",
-                resolved_refs_ok: !any_ref_not_permitted,
-                resolved_refs_reason: if any_ref_not_permitted {
-                    REASON_REF_NOT_PERMITTED
-                } else {
-                    "ResolvedRefs"
-                },
-                resolved_refs_message: if any_ref_not_permitted {
-                    &ref_error_msg
-                } else {
-                    "所有后端引用已解析"
-                },
-            }));
+        accum.push_accepted_status(AcceptedRouteStatus {
+            kind: RouteResourceKind::Http,
+            route_ns: hr_ns,
+            meta: &hr.metadata,
+            match_res: &match_res,
+            accepted_message: "HTTPRoute 已被 Galax 接受",
+            produced_any: produced_any_route,
+            any_ref_not_permitted,
+            ref_error_msg: &ref_error_msg,
+        });
     }
 }
 
@@ -309,39 +371,27 @@ fn compile_grpc_routes(
     grants: &ReferenceGrantIndex<'_>,
     accum: &mut RouteCompileAccum,
 ) {
-    let mut sorted_grpc: Vec<&GrpcRouteResource> = grpcroutes.iter().collect();
-    sorted_grpc.sort_by(|a, b| {
-        a.metadata
-            .namespace
-            .cmp(&b.metadata.namespace)
-            .then_with(|| a.metadata.name.cmp(&b.metadata.name))
-    });
+    let sorted_grpc = sort_resources_by_meta(grpcroutes, |r| &r.metadata);
 
     for gr in sorted_grpc {
         let gr_ns = effective_namespace(&gr.metadata.namespace);
         let match_res =
             match_parent_gateways_detailed(&gr.spec.parent_refs, gr_ns, matched_gateways);
-        let Some(gateway_hosts) = match_res.gateway_hosts else {
+        let Some(ref gateway_hosts) = match_res.gateway_hosts else {
             continue;
         };
-        let effective_hosts = match resolve_effective_hosts(&gr.spec.hostnames, &gateway_hosts) {
+        let effective_hosts = match resolve_effective_hosts(&gr.spec.hostnames, gateway_hosts) {
             EffectiveHosts::Wildcard => None,
             EffectiveHosts::Restricted(hosts) => Some(hosts),
             EffectiveHosts::EmptyIntersection => {
-                accum
-                    .route_statuses
-                    .push(build_route_status(RouteStatusParams {
-                        kind: RouteResourceKind::Grpc,
-                        route_ns: gr_ns,
-                        meta: &gr.metadata,
-                        parents: &match_res.matched_parents,
-                        accepted: false,
-                        accepted_reason: "NoMatchingListenerHostname",
-                        accepted_message: "GRPCRoute 与父 Gateway Listener 域名交集为空",
-                        resolved_refs_ok: true,
-                        resolved_refs_reason: "ResolvedRefs",
-                        resolved_refs_message: "未进入后端解析",
-                    }));
+                accum.push_rejected_status(RejectedRouteStatus {
+                    kind: RouteResourceKind::Grpc,
+                    route_ns: gr_ns,
+                    meta: &gr.metadata,
+                    match_res: &match_res,
+                    reason: "NoMatchingListenerHostname",
+                    message: "GRPCRoute 与父 Gateway Listener 域名交集为空",
+                });
                 continue;
             }
         };
@@ -411,31 +461,16 @@ fn compile_grpc_routes(
                 accum.order_seq = accum.order_seq.saturating_add(1);
             }
         }
-        if produced_any {
-            increment_attached_counts(&match_res.matched_listeners, &mut accum.attached_counts);
-        }
-        accum
-            .route_statuses
-            .push(build_route_status(RouteStatusParams {
-                kind: RouteResourceKind::Grpc,
-                route_ns: gr_ns,
-                meta: &gr.metadata,
-                parents: &match_res.matched_parents,
-                accepted: true,
-                accepted_reason: "Accepted",
-                accepted_message: "GRPCRoute 已被 Galax 接受",
-                resolved_refs_ok: !any_ref_not_permitted,
-                resolved_refs_reason: if any_ref_not_permitted {
-                    REASON_REF_NOT_PERMITTED
-                } else {
-                    "ResolvedRefs"
-                },
-                resolved_refs_message: if any_ref_not_permitted {
-                    &ref_error_msg
-                } else {
-                    "所有后端引用已解析"
-                },
-            }));
+        accum.push_accepted_status(AcceptedRouteStatus {
+            kind: RouteResourceKind::Grpc,
+            route_ns: gr_ns,
+            meta: &gr.metadata,
+            match_res: &match_res,
+            accepted_message: "GRPCRoute 已被 Galax 接受",
+            produced_any,
+            any_ref_not_permitted,
+            ref_error_msg: &ref_error_msg,
+        });
     }
 }
 
@@ -446,39 +481,27 @@ fn compile_tls_routes(
     grants: &ReferenceGrantIndex<'_>,
     accum: &mut RouteCompileAccum,
 ) {
-    let mut sorted_tls: Vec<&TlsRouteResource> = tlsroutes.iter().collect();
-    sorted_tls.sort_by(|a, b| {
-        a.metadata
-            .namespace
-            .cmp(&b.metadata.namespace)
-            .then_with(|| a.metadata.name.cmp(&b.metadata.name))
-    });
+    let sorted_tls = sort_resources_by_meta(tlsroutes, |r| &r.metadata);
 
     for tr in sorted_tls {
         let tr_ns = effective_namespace(&tr.metadata.namespace);
         let match_res =
             match_parent_gateways_detailed(&tr.spec.parent_refs, tr_ns, matched_gateways);
-        let Some(gateway_hosts) = match_res.gateway_hosts else {
+        let Some(ref gateway_hosts) = match_res.gateway_hosts else {
             continue;
         };
-        let effective_hosts = match resolve_effective_hosts(&tr.spec.hostnames, &gateway_hosts) {
+        let effective_hosts = match resolve_effective_hosts(&tr.spec.hostnames, gateway_hosts) {
             EffectiveHosts::Wildcard => Vec::new(),
             EffectiveHosts::Restricted(hosts) => hosts,
             EffectiveHosts::EmptyIntersection => {
-                accum
-                    .route_statuses
-                    .push(build_route_status(RouteStatusParams {
-                        kind: RouteResourceKind::Tls,
-                        route_ns: tr_ns,
-                        meta: &tr.metadata,
-                        parents: &match_res.matched_parents,
-                        accepted: false,
-                        accepted_reason: "NoMatchingListenerHostname",
-                        accepted_message: "TLSRoute 与父 Gateway Listener 域名交集为空",
-                        resolved_refs_ok: true,
-                        resolved_refs_reason: "ResolvedRefs",
-                        resolved_refs_message: "未进入后端解析",
-                    }));
+                accum.push_rejected_status(RejectedRouteStatus {
+                    kind: RouteResourceKind::Tls,
+                    route_ns: tr_ns,
+                    meta: &tr.metadata,
+                    match_res: &match_res,
+                    reason: "NoMatchingListenerHostname",
+                    message: "TLSRoute 与父 Gateway Listener 域名交集为空",
+                });
                 continue;
             }
         };
@@ -493,20 +516,14 @@ fn compile_tls_routes(
         listen_ports.sort_unstable();
         listen_ports.dedup();
         if listen_ports.is_empty() {
-            accum
-                .route_statuses
-                .push(build_route_status(RouteStatusParams {
-                    kind: RouteResourceKind::Tls,
-                    route_ns: tr_ns,
-                    meta: &tr.metadata,
-                    parents: &match_res.matched_parents,
-                    accepted: false,
-                    accepted_reason: "NoMatchingParent",
-                    accepted_message: "TLSRoute 匹配的父 Gateway Listener 未声明有效监听端口",
-                    resolved_refs_ok: true,
-                    resolved_refs_reason: "ResolvedRefs",
-                    resolved_refs_message: "未进入后端解析",
-                }));
+            accum.push_rejected_status(RejectedRouteStatus {
+                kind: RouteResourceKind::Tls,
+                route_ns: tr_ns,
+                meta: &tr.metadata,
+                match_res: &match_res,
+                reason: "NoMatchingParent",
+                message: "TLSRoute 匹配的父 Gateway Listener 未声明有效监听端口",
+            });
             continue;
         }
 
@@ -555,31 +572,16 @@ fn compile_tls_routes(
             }
             produced_any = true;
         }
-        if produced_any {
-            increment_attached_counts(&match_res.matched_listeners, &mut accum.attached_counts);
-        }
-        accum
-            .route_statuses
-            .push(build_route_status(RouteStatusParams {
-                kind: RouteResourceKind::Tls,
-                route_ns: tr_ns,
-                meta: &tr.metadata,
-                parents: &match_res.matched_parents,
-                accepted: true,
-                accepted_reason: "Accepted",
-                accepted_message: "TLSRoute 已被 Galax 接受",
-                resolved_refs_ok: !any_ref_not_permitted,
-                resolved_refs_reason: if any_ref_not_permitted {
-                    REASON_REF_NOT_PERMITTED
-                } else {
-                    "ResolvedRefs"
-                },
-                resolved_refs_message: if any_ref_not_permitted {
-                    &ref_error_msg
-                } else {
-                    "所有后端引用已解析"
-                },
-            }));
+        accum.push_accepted_status(AcceptedRouteStatus {
+            kind: RouteResourceKind::Tls,
+            route_ns: tr_ns,
+            meta: &tr.metadata,
+            match_res: &match_res,
+            accepted_message: "TLSRoute 已被 Galax 接受",
+            produced_any,
+            any_ref_not_permitted,
+            ref_error_msg: &ref_error_msg,
+        });
     }
 }
 

@@ -151,6 +151,9 @@ pub struct KubernetesGatewayStore {
     status_notify: Notify,
     revision_seq: AtomicU64,
     last_rv_fingerprint: Mutex<Option<u64>>,
+    /// 仅针对 `probe_resource_versions`（Gateway + HTTPRoute）的探测指纹，与 7 类全量指纹隔离，
+    /// 避免 `poll_revision` 拿 2 类资源哈希对比 7 类资源哈希导致每轮必然误判变更。
+    last_probe_fingerprint: Mutex<Option<u64>>,
     rv_cache: Mutex<[String; 7]>,
 }
 
@@ -227,6 +230,7 @@ impl KubernetesGatewayStore {
             status_notify: Notify::new(),
             revision_seq: AtomicU64::new(0),
             last_rv_fingerprint: Mutex::new(None),
+            last_probe_fingerprint: Mutex::new(None),
             rv_cache: Mutex::new(Default::default()),
         })
     }
@@ -445,24 +449,36 @@ impl ConfigBackend for KubernetesGatewayStore {
 
         let fp =
             hash_resource_versions(&[&gw_rv, &hr_rv, &gc_rv, &grpc_rv, &tls_rv, &rg_rv, &sec_rv]);
+        let probe_fp = hash_resource_versions(&[&gw_rv, &hr_rv]);
         let fp_changed = {
             let mut guard = self.last_rv_fingerprint.lock();
             let changed = *guard != Some(fp);
             *guard = Some(fp);
             changed
         };
-        let compiled = compile_gateway_api_snapshot(
-            &GatewayApiSnapshot {
-                gateway_classes: &gateway_classes,
-                gateways: &gateways,
-                httproutes: &httproutes,
-                grpcroutes: &grpcroutes,
-                tlsroutes: &tlsroutes,
-                reference_grants: &reference_grants,
-                secrets: &secrets,
-            },
-            &self.compile_opts,
-        );
+        *self.last_probe_fingerprint.lock() = Some(probe_fp);
+
+        // 全量 CRD 排序、域名交集、过滤器翻译与 Secret Base64 解码属 CPU 密集型计算，
+        // 卸载至阻塞线程池避免大规模集群变更阻塞 Tokio 异步工作线程。
+        let compile_opts = self.compile_opts.clone();
+        let compiled = tokio::task::spawn_blocking(move || {
+            compile_gateway_api_snapshot(
+                &GatewayApiSnapshot {
+                    gateway_classes: &gateway_classes,
+                    gateways: &gateways,
+                    httproutes: &httproutes,
+                    grpcroutes: &grpcroutes,
+                    tlsroutes: &tlsroutes,
+                    reference_grants: &reference_grants,
+                    secrets: &secrets,
+                },
+                &compile_opts,
+            )
+        })
+        .await
+        .map_err(|err| {
+            StoreError::Backend(format!("编译 Kubernetes Gateway API 快照任务异常: {err}"))
+        })?;
 
         let has_status = !compiled.status_plan.gateway_classes.is_empty()
             || !compiled.status_plan.gateways.is_empty()
@@ -499,10 +515,10 @@ impl ConfigBackend for KubernetesGatewayStore {
 #[async_trait]
 impl RevisionedBackend for KubernetesGatewayStore {
     async fn poll_revision(&self) -> ConfigStoreResult<Option<u64>> {
-        let fp = self.probe_resource_versions().await?;
+        let probe_fp = self.probe_resource_versions().await?;
         let changed = {
-            let guard = self.last_rv_fingerprint.lock();
-            *guard != Some(fp)
+            let guard = self.last_probe_fingerprint.lock();
+            *guard != Some(probe_fp)
         };
         let current = self.revision_seq.load(Ordering::Acquire);
         if changed {
