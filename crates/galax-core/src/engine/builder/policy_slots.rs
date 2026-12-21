@@ -163,6 +163,30 @@ impl PolicySlotTable {
         empty.saturating_mul(2) > total
     }
 
+    /// 综合判断路由超时槽位与服务槽位是否均需触发紧凑重排（防止高频增删服务名导致槽位表只增不减）。
+    pub(crate) fn should_compact_for(
+        &self,
+        services: &BTreeMap<String, ServiceConfig>,
+        discovered: &HashSet<ServiceName>,
+    ) -> bool {
+        if self.should_compact() {
+            return true;
+        }
+        let total_services = self.service_slots.names_by_slot.len();
+        if total_services <= COMPACT_MIN_SLOTS {
+            return false;
+        }
+        let active_count = self
+            .service_slots
+            .names_by_slot
+            .iter()
+            .filter(|name| {
+                services.contains_key(name.as_str()) || discovered.contains(name.as_str())
+            })
+            .count();
+        active_count.saturating_mul(2) < total_services
+    }
+
     /// 确保配置服务与发现服务均已登记槽位，并构建与槽位号严格对齐的密集 [`ServiceRuntimePolicy`] 切片。
     /// 确保配置服务与发现服务均已登记连续槽位（不重建策略切片）。
     pub(crate) fn ensure_service_slots(
@@ -407,6 +431,27 @@ mod tests {
         assert!(
             err.to_string().contains("secure-svc"),
             "错误信息必须附带服务名上下文: {err}"
+        );
+    }
+
+    #[test]
+    fn service_slots_trigger_independent_compaction_when_stale() {
+        let mut slots = PolicySlotTable::default();
+        let mut services = BTreeMap::new();
+        for idx in 0..1050 {
+            let name = format!("ephemeral-svc-{idx}");
+            slots.register_service(&name);
+            if idx < 100 {
+                services.insert(name, ServiceConfig::default());
+            }
+        }
+        assert!(
+            !slots.should_compact(),
+            "路由超时槽位为空时旧检查不会触发压缩"
+        );
+        assert!(
+            slots.should_compact_for(&services, &HashSet::new()),
+            "服务槽位过期占比超过 50% 且总数 > 1024 时必须触发独立紧凑重排"
         );
     }
 }

@@ -201,7 +201,7 @@ pub(crate) fn try_rebuild_state_selective(
     } = params;
     let base = base_config.as_ref();
     let prev_slots = prev.policy_slots();
-    let compact_slots = need_route && prev_slots.should_compact();
+    let compact_slots = need_route && prev_slots.should_compact_for(&base.services, discovered);
     let static_sites_changed = (change_mask.contains(galax_config::ChangeMask::STATIC_SITES)
         || change_mask.contains(galax_config::ChangeMask::FULL_RELOAD))
         && prev.control_meta().static_sites.as_ref() != &base.static_sites;
