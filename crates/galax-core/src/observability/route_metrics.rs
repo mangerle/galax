@@ -442,30 +442,6 @@ fn build_family(
     family
 }
 
-impl RouteMetricsEntry {
-    fn is_empty(&self) -> bool {
-        let Some(inner) = self.inner.get() else {
-            return true;
-        };
-        inner.methods.iter().all(|slot| {
-            slot.get().is_none_or(|metrics| {
-                metrics.count.load(Ordering::Relaxed) == 0
-                    && metrics
-                        .status_counts
-                        .iter()
-                        .all(|c| c.load(Ordering::Relaxed) == 0)
-            })
-        }) && inner
-            .upstream_errors
-            .iter()
-            .all(|c| c.load(Ordering::Relaxed) == 0)
-            && inner
-                .short_circuits
-                .get()
-                .is_none_or(|table| table.entries.read().is_empty())
-    }
-}
-
 #[derive(Default)]
 struct RouteMetricsStoreState {
     /// 已登记的路由指标条目（仅包含实际写入过指标的路由）。
@@ -586,15 +562,21 @@ impl Collector for RouteMetricsStore {
     }
 
     fn collect(&self) -> Vec<MetricFamily> {
-        let state = self.inner.state.read();
+        // 读锁内仅克隆轻量 `(String, Arc<RouteMetricsEntry>)` 快照并立即释放读锁，
+        // 避免万级路由高频抓取期间持读锁执行大量 String/Protobuf 堆分配阻塞首次建档与淘汰写锁。
+        let entries: Vec<(String, Arc<RouteMetricsEntry>)> = {
+            let state = self.inner.state.read();
+            state
+                .entries
+                .iter()
+                .map(|(route, entry)| (route.clone(), Arc::clone(entry)))
+                .collect()
+        };
         let mut requests = Vec::new();
         let mut durations = Vec::new();
         let mut upstream_errors = Vec::new();
         let mut short_circuits = Vec::new();
-        for (route, entry) in state.entries.iter() {
-            if entry.is_empty() {
-                continue;
-            }
+        for (route, entry) in &entries {
             entry.collect_requests(route, &mut requests);
             entry.collect_durations(route, &mut durations);
             entry.collect_upstream_errors(route, &mut upstream_errors);
