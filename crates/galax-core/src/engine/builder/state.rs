@@ -27,13 +27,19 @@ use crate::static_site::{StaticSiteRuntime, compile_static_sites};
 /// 写入收敛到单一提交点，避免编译产物携带半成品快照在并发冲突时产生字段漂移。
 pub(crate) struct CompiledGeneration {
     pub patch: GenerationPatch,
+    /// L4 独立通道新快照（仅本次 L4 维度有变更时为 `Some`）
+    pub l4_snapshot: Option<Arc<L4Snapshot>>,
+    /// ACME HTTP-01 独立通道新表（仅本次 TLS/ACME 维度有变更时为 `Some`）
+    pub acme_challenges: Option<Arc<HashMap<String, String>>>,
     pub staged_plugins: PluginCacheStaged,
     pub plugin_gc: PluginCacheGcPlan,
 }
 
-/// 首次完整构建产物：初始运行代际与待原子提交的插件派生暂存集。
+/// 首次完整构建产物：初始运行代际、独立 L4/ACME 通道快照与待提交插件暂存集。
 pub(crate) struct InitialGeneration {
     pub generation: GatewayGeneration,
+    pub l4_snapshot: Arc<L4Snapshot>,
+    pub acme_challenges: Arc<HashMap<String, String>>,
     pub staged_plugins: PluginCacheStaged,
 }
 
@@ -143,14 +149,12 @@ pub(crate) fn try_build_state(
             routes,
             policies,
             tls_cert_manager: Arc::new(tls_cert_manager),
-            acme_challenges,
             mcp: Arc::new(galax_mcp::McpGatewaySnapshot::build(
                 &base.mcp,
                 &base.services,
                 &base.mcp_services,
                 prefetched,
             )),
-            l4_snapshot,
             grpc_transcode,
             control_meta: Arc::new(ControlConfigSnapshot::from_runtime_config(base)),
         },
@@ -158,6 +162,8 @@ pub(crate) fn try_build_state(
     Ok((
         InitialGeneration {
             generation,
+            l4_snapshot,
+            acme_challenges,
             staged_plugins,
         },
         merged_count,
@@ -321,16 +327,14 @@ pub(crate) fn try_rebuild_state_selective(
     } else {
         prev.tls_cert_manager().clone()
     };
-    let acme_challenges = if need_tls {
+    let acme_challenges = need_tls.then(|| {
         Arc::new(
             base.acme_http_challenges
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect(),
         )
-    } else {
-        Arc::clone(prev.acme_challenges())
-    };
+    });
     let mcp = if need_mcp {
         if change_mask
             .intersects(galax_config::ChangeMask::MCP | galax_config::ChangeMask::FULL_RELOAD)
@@ -369,22 +373,18 @@ pub(crate) fn try_rebuild_state_selective(
         prev.default_peer_policies().clone(),
         global_timeouts.clone(),
     );
-    let l4_snapshot = if need_l4 {
+    let l4_snapshot = need_l4.then(|| {
         Arc::new(L4Snapshot::compile_with_registry(
             &base.l4_routes,
             Some(lb_registry),
             global_timeouts.connect,
         ))
-    } else {
-        Arc::clone(prev.l4_snapshot())
-    };
+    });
     let patch = GenerationPatch::new()
         .with_routes(routes)
         .with_policies(policies)
         .with_tls_cert_manager(tls_cert_manager)
-        .with_acme_challenges(acme_challenges)
         .with_mcp(mcp)
-        .with_l4_snapshot(l4_snapshot)
         .with_grpc_transcode(grpc_transcode)
         .with_control_meta(Arc::new(ControlConfigSnapshot::selective(
             base,
@@ -393,6 +393,8 @@ pub(crate) fn try_rebuild_state_selective(
         )));
     Ok(CompiledGeneration {
         patch,
+        l4_snapshot,
+        acme_challenges,
         staged_plugins,
         plugin_gc,
     })

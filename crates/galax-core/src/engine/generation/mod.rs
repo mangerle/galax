@@ -22,16 +22,14 @@ use galax_model::{
 use galax_router::{RouteEntry, RouteRegistry};
 
 use super::builder::{PluginChain, PluginInstanceCache, PolicySlotTable};
-use crate::l4::L4Snapshot;
 use crate::proxy::timeout::GlobalTimeouts;
 use crate::static_site::StaticSiteRuntime;
 use crate::tls::TlsCertificateManager;
 
-pub use compiled_route::{
-    CompiledDirectTarget, CompiledRoute, CompiledStaticTarget, CompiledTarget, CompiledUpstream,
-    RouteExecutor,
+pub use compiled_route::{CompiledDirectTarget, CompiledRoute};
+pub(crate) use compiled_route::{
+    CompiledTarget, CompiledUpstream, GRPC_ROUTE_ID_PREFIX, MCP_ROUTE_ID,
 };
-pub(crate) use compiled_route::{GRPC_ROUTE_ID_PREFIX, MCP_ROUTE_ID};
 pub use policy::{CompiledLbBinding, RouteTimeoutSlot, ServiceSlot};
 pub(crate) use policy::{
     DefaultPeerPolicies, PolicySnapshot, ProtocolPeerPolicies, ServiceRuntimePolicy,
@@ -166,9 +164,7 @@ pub(crate) struct GenerationParts {
     pub(crate) routes: RouteSnapshot,
     pub(crate) policies: PolicySnapshot,
     pub(crate) tls_cert_manager: Arc<TlsCertificateManager>,
-    pub(crate) acme_challenges: Arc<HashMap<String, String>>,
     pub(crate) mcp: Arc<McpGatewaySnapshot>,
-    pub(crate) l4_snapshot: Arc<L4Snapshot>,
     pub(crate) grpc_transcode: Arc<GrpcTranscodeRegistry>,
     pub(crate) control_meta: Arc<ControlConfigSnapshot>,
 }
@@ -180,9 +176,7 @@ pub(crate) struct GenerationPatch {
     routes: Option<RouteSnapshot>,
     policies: Option<PolicySnapshot>,
     tls_cert_manager: Option<Arc<TlsCertificateManager>>,
-    acme_challenges: Option<Arc<HashMap<String, String>>>,
     mcp: Option<Arc<McpGatewaySnapshot>>,
-    l4_snapshot: Option<Arc<L4Snapshot>>,
     grpc_transcode: Option<Arc<GrpcTranscodeRegistry>>,
     control_meta: Option<Arc<ControlConfigSnapshot>>,
     applied_local_revision: Option<u64>,
@@ -211,21 +205,8 @@ impl GenerationPatch {
         self
     }
 
-    pub(crate) fn with_acme_challenges(
-        mut self,
-        acme_challenges: Arc<HashMap<String, String>>,
-    ) -> Self {
-        self.acme_challenges = Some(acme_challenges);
-        self
-    }
-
     pub(crate) fn with_mcp(mut self, mcp: Arc<McpGatewaySnapshot>) -> Self {
         self.mcp = Some(mcp);
-        self
-    }
-
-    pub(crate) fn with_l4_snapshot(mut self, l4_snapshot: Arc<L4Snapshot>) -> Self {
-        self.l4_snapshot = Some(l4_snapshot);
         self
     }
 
@@ -249,6 +230,9 @@ impl GenerationPatch {
 }
 
 /// 数据面代际快照：封装了路由表、策略、TLS、MCP、控制面元信息以及实例内本地修订号。
+///
+/// L4 快照与 ACME HTTP-01 挑战表由 `ProxyEngine` 独立无锁 `ArcSwap` 通道承载，
+/// 不在本代际对象中重复存放，避免双份真源。
 #[derive(Clone)]
 pub(crate) struct GatewayGeneration {
     generation_id: u64,
@@ -256,9 +240,7 @@ pub(crate) struct GatewayGeneration {
     routes: RouteSnapshot,
     policies: PolicySnapshot,
     tls_cert_manager: Arc<TlsCertificateManager>,
-    acme_challenges: Arc<HashMap<String, String>>,
     mcp: Arc<McpGatewaySnapshot>,
-    l4_snapshot: Arc<L4Snapshot>,
     grpc_transcode: Arc<GrpcTranscodeRegistry>,
     control_meta: Arc<ControlConfigSnapshot>,
     applied_local_revision: u64,
@@ -273,9 +255,7 @@ impl GatewayGeneration {
             routes: parts.routes,
             policies: parts.policies,
             tls_cert_manager: parts.tls_cert_manager,
-            acme_challenges: parts.acme_challenges,
             mcp: parts.mcp,
-            l4_snapshot: parts.l4_snapshot,
             grpc_transcode: parts.grpc_transcode,
             control_meta: parts.control_meta,
             applied_local_revision: 0,
@@ -292,13 +272,7 @@ impl GatewayGeneration {
             tls_cert_manager: patch
                 .tls_cert_manager
                 .unwrap_or_else(|| Arc::clone(&self.tls_cert_manager)),
-            acme_challenges: patch
-                .acme_challenges
-                .unwrap_or_else(|| Arc::clone(&self.acme_challenges)),
             mcp: patch.mcp.unwrap_or_else(|| Arc::clone(&self.mcp)),
-            l4_snapshot: patch
-                .l4_snapshot
-                .unwrap_or_else(|| Arc::clone(&self.l4_snapshot)),
             grpc_transcode: patch
                 .grpc_transcode
                 .unwrap_or_else(|| Arc::clone(&self.grpc_transcode)),
@@ -378,18 +352,8 @@ impl GatewayGeneration {
     }
 
     #[inline]
-    pub(crate) fn acme_challenges(&self) -> &Arc<HashMap<String, String>> {
-        &self.acme_challenges
-    }
-
-    #[inline]
     pub(crate) fn mcp(&self) -> &Arc<McpGatewaySnapshot> {
         &self.mcp
-    }
-
-    #[inline]
-    pub(crate) fn l4_snapshot(&self) -> &Arc<L4Snapshot> {
-        &self.l4_snapshot
     }
 
     #[inline]

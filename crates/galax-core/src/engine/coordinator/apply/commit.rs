@@ -144,6 +144,8 @@ impl Gateway {
         } = params;
         let CompiledGeneration {
             patch,
+            l4_snapshot,
+            acme_challenges,
             staged_plugins,
             plugin_gc,
         } = compiled;
@@ -167,15 +169,11 @@ impl Gateway {
             .metrics
             .set_applied_local_revision(new_state.applied_local_revision());
         self.engine.state.store(new_state.clone());
-        if !Arc::ptr_eq(base.l4_snapshot(), new_state.l4_snapshot()) {
-            self.engine
-                .l4_snapshot
-                .store(Arc::clone(new_state.l4_snapshot()));
+        if let Some(next_l4) = l4_snapshot {
+            self.engine.l4_snapshot.store(next_l4);
         }
-        if !Arc::ptr_eq(base.acme_challenges(), new_state.acme_challenges()) {
-            self.engine
-                .acme_challenges
-                .store(Arc::clone(new_state.acme_challenges()));
+        if let Some(next_acme) = acme_challenges {
+            self.engine.acme_challenges.store(next_acme);
         }
         if routes_changed {
             self.refresh_route_metrics_liveness(&new_state);
@@ -186,7 +184,7 @@ impl Gateway {
         );
         let discovered = self.control.discovered_services();
         let route_lb_services = new_state.route_lb_services();
-        let l4_snapshot = new_state.l4_snapshot();
+        let l4_snapshot = self.engine.l4_snapshot.load();
         self.engine.lb_registry().gc_unused_where(|service| {
             route_lb_services.contains(service)
                 || l4_snapshot.contains_lb_service(service)
