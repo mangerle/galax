@@ -7,7 +7,7 @@
 //!   通过标准 K8s `Lease` 对象执行轻量 Leader Election，仅持有租约的 Leader 副本执行 Status 回写，
 //!   其余副本保持纯只读消费。
 
-use galax_common::k8s::K8sHttpClient;
+use galax_k8s_client::K8sHttpClient;
 use jiff::Timestamp;
 use serde_json::{Value, json};
 

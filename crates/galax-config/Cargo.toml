@@ -8,7 +8,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-galax-common = { path = "../galax-common", features = ["k8s-client"] }
+galax-common = { path = "../galax-common" }
+galax-k8s-client = { path = "../galax-k8s-client" }
 galax-model = { path = "../galax-model" }
 galax-plugin-schema = { path = "../galax-plugin-schema" }
 serde = { workspace = true }

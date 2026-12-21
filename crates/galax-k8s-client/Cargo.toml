@@ -1,0 +1,16 @@
+[package]
+name = "galax-k8s-client"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Galax Kubernetes API 公共 HTTP 客户端与自动轮换凭据提供器"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+log = { workspace = true }
+parking_lot = { workspace = true }
+reqwest = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tokio = { workspace = true }

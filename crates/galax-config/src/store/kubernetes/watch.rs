@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use galax_common::k8s::K8sWatchOutcome;
 use galax_common::sleep_or_shutdown;
+use galax_k8s_client::K8sWatchOutcome;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;

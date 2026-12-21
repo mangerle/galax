@@ -8,8 +8,6 @@ mod auth;
 #[cfg(feature = "bounded-cache")]
 pub mod bounded_cache;
 pub mod config_status;
-#[cfg(feature = "k8s-client")]
-pub mod k8s;
 pub mod logging;
 mod metrics;
 mod net;

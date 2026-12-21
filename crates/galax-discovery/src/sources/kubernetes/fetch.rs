@@ -1,13 +1,13 @@
 //! Kubernetes EndpointSlice API 拉取与服务实例映射。
 //!
 //! # 设计原理（Why）
-//! 复用 `galax_common::k8s::K8sHttpClient` 统一完成 API Server 解析、异步 CA 加载、
+//! 复用 `galax_k8s_client::K8sHttpClient` 统一完成 API Server 解析、异步 CA 加载、
 //! Bound ServiceAccount Token 自动轮换与分页拉取；实例去重采用 `HashSet` 实现 O(1) 判定，
 //! 彻底消除大规模 Service 下 O(N²) 线性去重退化。
 
 use std::collections::{HashMap, HashSet};
 
-use galax_common::k8s::{
+use galax_k8s_client::{
     K8sClientParams, K8sHttpClient, K8sHttpError, MAX_K8S_LIST_PAGES, append_query_param,
     encode_query_component,
 };
