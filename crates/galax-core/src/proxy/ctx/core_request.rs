@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use galax_model::ServiceInstance;
-use galax_plugin::{ClientIpDisplay, RequestCoreView};
+use galax_plugin::{ClientIpDisplay, RequestCoreView, RequestIdView};
 use galax_router::RouteEntry;
 use uuid::Uuid;
 
@@ -69,16 +69,17 @@ impl CoreRequest {
     }
 
     #[inline]
-    pub(super) fn request_id_str(&self) -> &str {
+    pub(super) fn request_id_view(&self) -> RequestIdView<'_> {
         match &self.request_id {
-            RequestId::External(id) => id.as_ref(),
-            RequestId::None | RequestId::Generated(_) => "-",
+            RequestId::None => RequestIdView::None,
+            RequestId::Generated(id) => RequestIdView::Generated(*id),
+            RequestId::External(id) => RequestIdView::External(id.as_ref()),
         }
     }
 
     #[inline]
-    pub(super) fn set_request_id(&mut self, id: String) {
-        self.request_id = RequestId::External(id.into_boxed_str());
+    pub(super) fn set_request_id(&mut self, id: &str) {
+        self.request_id = RequestId::External(Box::<str>::from(id));
     }
 
     #[inline]
@@ -137,7 +138,7 @@ impl CoreRequest {
             upstream_start: self.upstream_start,
             upstream_status: self.upstream_status,
             target_instance: self.target_instance.as_deref(),
-            request_id: self.request_id_str(),
+            request_id: self.request_id_view(),
             is_websocket: route.is_some_and(|route| route.target.is_ws()),
             original_path: cold.and_then(|c| c.original_path.as_deref()),
             direct_client_ip: self.direct_client_ip,

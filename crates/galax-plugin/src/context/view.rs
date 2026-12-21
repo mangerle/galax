@@ -1,9 +1,33 @@
 //! 插件可见的核心请求元数据只读视图。
 
+use std::fmt;
 use std::net::IpAddr;
 use std::time::Instant;
 
 use galax_model::ServiceInstance;
+use uuid::Uuid;
+
+/// 请求 ID 的零分配只读视图：与核心惰性生成 `Uuid` 保持语义一致，避免对 `Generated(Uuid)` 退化为 `"-"`。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RequestIdView<'a> {
+    /// 尚未生成且请求未携带外部 `X-Request-Id`
+    #[default]
+    None,
+    /// 网关核心惰性生成的 UUID v4
+    Generated(Uuid),
+    /// 客户端请求头传入的外部请求 ID
+    External(&'a str),
+}
+
+impl fmt::Display for RequestIdView<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::None => f.write_str("-"),
+            Self::Generated(id) => write!(f, "{id}"),
+            Self::External(id) => f.write_str(id),
+        }
+    }
+}
 
 /// 客户端 IP 的轻量 Display 包装器，避免访问日志为每个请求分配临时 String。
 pub struct ClientIpDisplay<'a> {
@@ -51,8 +75,8 @@ pub struct RequestCoreView<'a> {
     pub upstream_status: Option<u16>,
     /// 当前选中的目标物理服务实例。
     pub target_instance: Option<&'a ServiceInstance>,
-    /// 当前请求 ID，未生成时固定为 `"-"`。
-    pub request_id: &'a str,
+    /// 当前请求 ID 零分配只读视图（与核心日志语义完全一致）。
+    pub request_id: RequestIdView<'a>,
     /// 路由目标是否为 WebSocket。
     pub is_websocket: bool,
     /// 路由内置 URI 改写前的原始路径。
@@ -74,7 +98,7 @@ impl<'a> Default for RequestCoreView<'a> {
             upstream_start: None,
             upstream_status: None,
             target_instance: None,
-            request_id: "-",
+            request_id: RequestIdView::None,
             is_websocket: false,
             original_path: None,
             direct_client_ip: None,

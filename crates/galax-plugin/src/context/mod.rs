@@ -10,7 +10,7 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 pub use state::{PluginState, ProtocolStatusRecord, UpstreamHeaderDirectives};
-pub use view::{ClientIpDisplay, RequestCoreView};
+pub use view::{ClientIpDisplay, RequestCoreView, RequestIdView};
 
 /// 插件请求上下文（只读核心元数据视图 + 可变插件私有状态借用）。
 ///
@@ -160,8 +160,8 @@ impl<'a> PluginCtx<'a> {
 
 /// 请求元数据只读视图：插件与内核通过该领域接口读取请求标识、连接属性与认证标记。
 pub trait RequestInfo {
-    /// 只读获取当前请求 ID（若尚未生成则返回 `"-"`）。
-    fn request_id_str(&self) -> &str;
+    /// 只读获取当前请求 ID 的零分配展示视图（支持外部传入与核心惰性生成的 UUID）。
+    fn request_id(&self) -> RequestIdView<'_>;
     /// 读取已缓存的 TCP 直连对端 IP（仅来自内核套接字对端地址，不受未受信任代理头影响）。
     fn direct_client_ip(&self) -> Option<IpAddr>;
     /// 返回零分配的客户端 IP Display 包装器，供访问日志直接写入格式化器。
@@ -198,7 +198,7 @@ pub trait UpstreamInfo {
 
 impl RequestInfo for PluginCtx<'_> {
     #[inline]
-    fn request_id_str(&self) -> &str {
+    fn request_id(&self) -> RequestIdView<'_> {
         self.view.request_id
     }
     #[inline]
@@ -445,14 +445,15 @@ mod tests {
             plugin_names_header: Some("Cors, Jwt"),
             request_start: Some(Instant::now()),
             upstream_status: Some(200),
-            request_id: "req-1",
+            request_id: RequestIdView::External("req-1"),
             ..Default::default()
         };
         let mut state = PluginState::default();
         let mut ctx = PluginCtx::new(view, &mut state);
         assert_eq!(ctx.route_id(), "route-a");
         assert_eq!(ctx.plugin_names_header(), Some("Cors, Jwt"));
-        assert_eq!(ctx.request_id_str(), "req-1");
+        assert_eq!(ctx.request_id(), RequestIdView::External("req-1"));
+        assert_eq!(ctx.request_id().to_string(), "req-1");
         assert_eq!(ctx.upstream_status(), Some(200));
         ctx.set_has_auth_credentials(true);
         assert!(ctx.has_auth_credentials());

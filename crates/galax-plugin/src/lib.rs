@@ -26,7 +26,7 @@ pub use body_collector::{
     is_non_identity_content_encoding, parse_content_length,
 };
 pub use context::{
-    ClientIpDisplay, PluginCtx, PluginState, RequestCoreView, RequestInfo,
+    ClientIpDisplay, PluginCtx, PluginState, RequestCoreView, RequestIdView, RequestInfo,
     UpstreamHeaderDirectives, UpstreamInfo,
 };
 pub use factory::{PluginRegistry, create_plugin, create_plugin_with_context, validate_plugin};

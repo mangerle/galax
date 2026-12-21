@@ -90,7 +90,7 @@ impl ProxyEngine {
             .or_else(|| session.req_header().headers.get(&X_TRACE_ID))
             .and_then(|v| v.to_str().ok())
         {
-            ctx.set_request_id(req_id.to_string());
+            ctx.set_request_id(req_id);
         }
 
         // 2. 提取客户端真实 IP 地址（优先使用栈上 IpAddr，零堆分配，并缓存直连对端 IP 供插件复用）

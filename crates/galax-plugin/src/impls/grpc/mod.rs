@@ -134,7 +134,7 @@ impl GatewayPlugin for GrpcGovernancePlugin {
                 .unwrap_or_else(|| grpc_status.description_zh());
             log::debug!(
                 "GrpcGovernance: 请求 [{}] gRPC 状态: {} ({} - \"{}\")",
-                ctx.request_id_str(),
+                ctx.request_id(),
                 grpc_status.as_str(),
                 record.code,
                 msg

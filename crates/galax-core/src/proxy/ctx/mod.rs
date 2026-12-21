@@ -320,7 +320,7 @@ impl RequestState {
     }
 
     #[inline]
-    pub(crate) fn set_request_id(&mut self, id: String) {
+    pub(crate) fn set_request_id(&mut self, id: &str) {
         self.core.set_request_id(id);
     }
 
