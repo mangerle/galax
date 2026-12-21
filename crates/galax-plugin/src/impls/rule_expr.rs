@@ -18,14 +18,32 @@ use crate::traits::{
 
 pub use galax_plugin_schema::rule_expr::*;
 
+/// 跨规则复用的懒解析 query 参数缓存（脱离 `Session` 借用生命周期，允许在修改请求头/响应头的规则循环间持久复用）。
+pub(crate) type SharedQueryCache = OnceCell<Vec<(Box<str>, Box<str>)>>;
+
+enum QueryCacheStorage<'a> {
+    Owned(SharedQueryCache),
+    Shared(&'a SharedQueryCache),
+}
+
+impl QueryCacheStorage<'_> {
+    #[inline]
+    fn as_cell(&self) -> &SharedQueryCache {
+        match self {
+            Self::Owned(cell) => cell,
+            Self::Shared(cell) => cell,
+        }
+    }
+}
+
 /// 基于 Pingora `Session`、可选 `ResponseHeader` 与 `PluginCtx` 的零拷贝 [`ExprContext`] 视图，
 /// 供 `RuleExprPlugin` 与 `RateLimitPlugin` 共享复用。
-/// 内置懒解析的 query 参数缓存，避免同一表达式内多处引用 query 时重复拆分与百分号解码。
+/// 内置懒解析的 query 参数缓存，支持在多条规则求值之间共享，避免重复拆分与百分号解码。
 pub(crate) struct SessionExprCtx<'a> {
     session: &'a Session,
     ctx: &'a PluginCtx<'a>,
     response: Option<&'a ResponseHeader>,
-    query_cache: OnceCell<Vec<(Cow<'a, str>, Cow<'a, str>)>>,
+    query_cache: QueryCacheStorage<'a>,
 }
 
 impl<'a> SessionExprCtx<'a> {
@@ -34,20 +52,34 @@ impl<'a> SessionExprCtx<'a> {
             session,
             ctx,
             response: None,
-            query_cache: OnceCell::new(),
+            query_cache: QueryCacheStorage::Owned(OnceCell::new()),
         }
     }
 
-    pub(crate) fn for_response(
+    pub(crate) fn for_request_with_cache(
+        session: &'a Session,
+        ctx: &'a PluginCtx<'a>,
+        query_cache: &'a SharedQueryCache,
+    ) -> Self {
+        Self {
+            session,
+            ctx,
+            response: None,
+            query_cache: QueryCacheStorage::Shared(query_cache),
+        }
+    }
+
+    pub(crate) fn for_response_with_cache(
         session: &'a Session,
         ctx: &'a PluginCtx<'a>,
         response: &'a ResponseHeader,
+        query_cache: &'a SharedQueryCache,
     ) -> Self {
         Self {
             session,
             ctx,
             response: Some(response),
-            query_cache: OnceCell::new(),
+            query_cache: QueryCacheStorage::Shared(query_cache),
         }
     }
 }
@@ -86,7 +118,7 @@ impl ExprContext for SessionExprCtx<'_> {
     }
 
     fn query(&self, name: &str) -> Cow<'_, str> {
-        let pairs = self.query_cache.get_or_init(|| {
+        let pairs = self.query_cache.as_cell().get_or_init(|| {
             let Some(query) = self.session.req_header().uri.query() else {
                 return Vec::new();
             };
@@ -95,14 +127,14 @@ impl ExprContext for SessionExprCtx<'_> {
                 .filter_map(|pair| {
                     let (k, v) = pair.split_once('=')?;
                     let key = if !k.contains('%') && !k.contains('+') {
-                        Cow::Borrowed(k)
+                        Box::<str>::from(k)
                     } else {
-                        Cow::Owned(galax_model::url_util::percent_decode(k))
+                        galax_model::url_util::percent_decode(k).into_boxed_str()
                     };
                     let val = if !v.contains('%') && !v.contains('+') {
-                        Cow::Borrowed(v)
+                        Box::<str>::from(v)
                     } else {
-                        Cow::Owned(galax_model::url_util::percent_decode(v))
+                        galax_model::url_util::percent_decode(v).into_boxed_str()
                     };
                     Some((key, val))
                 })
@@ -204,8 +236,12 @@ impl GatewayPlugin for RuleExprPlugin {
         session: &'a mut Session,
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
+        let query_cache = SharedQueryCache::new();
         for rule in &self.request_rules {
-            let matched = eval_bool(&rule.when, &SessionExprCtx::for_request(session, ctx));
+            let matched = eval_bool(
+                &rule.when,
+                &SessionExprCtx::for_request_with_cache(session, ctx, &query_cache),
+            );
             if !matched {
                 continue;
             }
@@ -234,10 +270,16 @@ impl GatewayPlugin for RuleExprPlugin {
         upstream_response: &mut ResponseHeader,
         ctx: &mut PluginCtx,
     ) -> crate::PluginResult<()> {
+        let query_cache = SharedQueryCache::new();
         for rule in &self.response_rules {
             let matched = eval_bool(
                 &rule.when,
-                &SessionExprCtx::for_response(session, ctx, upstream_response),
+                &SessionExprCtx::for_response_with_cache(
+                    session,
+                    ctx,
+                    upstream_response,
+                    &query_cache,
+                ),
             );
             if matched {
                 let _ = upstream_response.insert_header(rule.name.clone(), rule.value.clone());
