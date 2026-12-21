@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use http::Response;
-use pingora::apps::{HttpServerApp, ReusedHttpStream};
+use pingora::apps::{HttpPersistentSettings, HttpServerApp, ReusedHttpStream};
 use pingora::http::ResponseHeader;
 use pingora::protocols::http::ServerSession;
 use pingora::server::ShutdownWatch;
@@ -19,6 +19,8 @@ const MAX_NODE_TAP_SUBSCRIBERS: usize = 4;
 const OBS_READ_TIMEOUT: Duration = Duration::from_secs(10);
 /// 可观测性端口 Tap SSE 帧写出超时（超时即断开并释放 `TapSubscription`）。
 const TAP_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// 普通可观测性端点（健康检查、指标等）HTTP Keep-Alive 空闲保持秒数。
+const OBS_KEEPALIVE_SECS: u64 = 60;
 /// 单条 Tap SSE 订阅最大持续时长。
 const TAP_MAX_DURATION: Duration = Duration::from_secs(30 * 60);
 
@@ -305,9 +307,35 @@ impl HttpServerApp for ObservabilityApp {
             return None;
         }
 
+        if *shutdown.borrow() {
+            http.set_keepalive(None);
+        } else {
+            http.set_keepalive(Some(OBS_KEEPALIVE_SECS));
+        }
+
         let resp = self.handle_unary_response(&mut http).await;
-        let _ = tokio::time::timeout(TAP_WRITE_TIMEOUT, write_http_response(&mut http, resp)).await;
-        None
+        if !matches!(
+            tokio::time::timeout(TAP_WRITE_TIMEOUT, write_http_response(&mut http, resp)).await,
+            Ok(Ok(()))
+        ) {
+            return None;
+        }
+        let persistent_settings = HttpPersistentSettings::for_session(&http);
+        match tokio::time::timeout(TAP_WRITE_TIMEOUT, http.finish()).await {
+            Ok(Ok(Some(stream))) => Some(ReusedHttpStream::from_reusable_stream(
+                stream,
+                persistent_settings,
+            )),
+            Ok(Ok(None)) => None,
+            Ok(Err(error)) => {
+                log::debug!("可观测性连接结束复用失败: {error}");
+                None
+            }
+            Err(_) => {
+                log::debug!("可观测性连接 finish 超时，放弃复用");
+                None
+            }
+        }
     }
 }
 
