@@ -70,9 +70,10 @@ impl ProxyEngine {
             .path_and_query()
             .map(|pq| pq.as_str())
             .unwrap_or_else(|| req.uri.path());
+        let request_id = ctx.ensure_request_id().to_string();
         let event = TapEvent {
             timestamp_ms,
-            request_id: ctx.request_id_display().to_string(),
+            request_id,
             method: req.method.as_str().to_string(),
             uri: access_log_uri(pq_str).into_owned(),
             host,

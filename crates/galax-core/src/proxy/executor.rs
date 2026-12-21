@@ -9,6 +9,7 @@
 //! - 命中 [`super::protocol::LocalRouteHandler`] 的纯本地终端必返回 `Ok(true)` 终结，
 //!   命中 [`super::protocol::HybridRouteHandler`] 的混合处理器按返回值决定短路或转入上游代理。
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use http::header::{CONTENT_ENCODING, CONTENT_LENGTH, HOST, HeaderMap};
@@ -17,6 +18,7 @@ use pingora::proxy::Session;
 use pingora::upstreams::peer::HttpPeer;
 
 use super::handler::HttpExecutor;
+use super::protocol::{HybridRouteHandler, LocalRouteHandler};
 use crate::ProxyCtx;
 use crate::engine::{CompiledTarget, ProxyEngine};
 use crate::error::{GatewayErrorResponse, respond_short_circuit};
@@ -71,17 +73,22 @@ impl ProxyEngine {
         session: &mut Session,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<bool> {
-        let target = ctx
-            .matched_entry
-            .as_ref()
-            .map(|entry| entry.payload.target.clone());
-        match target {
-            Some(CompiledTarget::Local(handler)) => {
+        enum PostAction {
+            Local(Arc<dyn LocalRouteHandler>),
+            Hybrid(Arc<dyn HybridRouteHandler>),
+        }
+        // 普通 HTTP/WS/gRPC 代理路径直接按借用短路返回 `Ok(false)`，零 Arc 克隆原子写。
+        let action = match ctx.matched_entry.as_ref().map(|e| &e.payload.target) {
+            Some(CompiledTarget::Local(handler)) => PostAction::Local(Arc::clone(handler)),
+            Some(CompiledTarget::Hybrid(handler)) => PostAction::Hybrid(Arc::clone(handler)),
+            Some(CompiledTarget::Proxy { .. }) | None => return Ok(false),
+        };
+        match action {
+            PostAction::Local(handler) => {
                 handler.handle(self, session, ctx).await?;
                 Ok(true)
             }
-            Some(CompiledTarget::Hybrid(handler)) => handler.handle(self, session, ctx).await,
-            Some(CompiledTarget::Proxy { .. }) | None => Ok(false),
+            PostAction::Hybrid(handler) => handler.handle(self, session, ctx).await,
         }
     }
 

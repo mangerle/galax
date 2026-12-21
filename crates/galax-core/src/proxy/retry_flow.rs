@@ -95,7 +95,7 @@ impl ProxyEngine {
             None
         };
         let retry_count = ctx.retry_mut().record_attempt(inst_id.clone(), backoff);
-        let req_id = ctx.ensure_request_id().to_string();
+        let req_id = ctx.ensure_request_id();
         log::warn!(
             "[{}] 上游节点 {} (instance_id={}) {}，触发第 {}/{} 次重试 (backoff={}ms)",
             req_id,
