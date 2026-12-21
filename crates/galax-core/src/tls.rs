@@ -1,15 +1,113 @@
+use std::collections::HashMap;
+use std::fs;
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use log::{debug, error, info};
+use openssl::pkey::PKey;
 use openssl::ssl::{NameType, SslAcceptor, SslContext, SslMethod};
+use openssl::x509::X509;
 use pingora::listeners::TlsAccept;
 use pingora::protocols::tls::TlsRef;
-use std::collections::HashMap;
-use std::sync::Arc;
+use sha2::{Digest, Sha256};
 
 use crate::engine::GatewayGeneration;
-use galax_model::{CertificateConfig, DomainConfig, SecretString};
+use galax_model::{CertificateConfig, DomainConfig};
+
+/// 证书链与私钥内容的 SHA-256 指纹（用于热重载增量比对）。
+///
+/// # 设计原理（Why）
+/// 1. 路径模式证书（如 cert-manager 原地覆盖 `.pem`）路径字符串不变但文件内容变化，
+///    仅比对字符串会导致增量热重载失效；改为内容指纹后可精确感知磁盘原地轮换；
+/// 2. 内存中仅保留 32 字节不可逆摘要，不再常驻保存私钥明文副本，缩小敏感凭据暴露面。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CertFingerprint([u8; 32]);
+
+/// 单次解析后的证书与私钥原始 PEM 字节（用于消除“先算哈希再读文件”的 TOCTOU 窗口）。
+enum CertMaterial<'a> {
+    Borrowed { cert: &'a [u8], key: &'a [u8] },
+    Owned { cert: Vec<u8>, key: Vec<u8> },
+}
+
+impl CertMaterial<'_> {
+    fn as_slices(&self) -> (&[u8], &[u8]) {
+        match self {
+            Self::Borrowed { cert, key } => (cert, key),
+            Self::Owned { cert, key } => (cert.as_slice(), key.as_slice()),
+        }
+    }
+
+    fn fingerprint(&self) -> CertFingerprint {
+        let (cert, key) = self.as_slices();
+        compute_cert_fingerprint(cert, key)
+    }
+}
+
+/// 基于证书与私钥原始字节计算带长度分隔的 SHA-256 指纹，防止拼接歧义碰撞。
+fn compute_cert_fingerprint(cert_bytes: &[u8], key_bytes: &[u8]) -> CertFingerprint {
+    let mut hasher = Sha256::new();
+    hasher.update((cert_bytes.len() as u64).to_le_bytes());
+    hasher.update(cert_bytes);
+    hasher.update((key_bytes.len() as u64).to_le_bytes());
+    hasher.update(key_bytes);
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    CertFingerprint(out)
+}
+
+/// 判断证书配置是否为内联 PEM 文本（而非磁盘文件路径）。
+fn is_inline_pem(cert: &str, key: &str) -> bool {
+    cert.trim().starts_with("-----BEGIN") || key.trim().starts_with("-----BEGIN")
+}
+
+/// 加载证书配置对应的原始 PEM 字节：内联模式零拷贝借用，文件路径模式单次读取磁盘避免 TOCTOU。
+fn load_cert_material<'a>(c: &'a CertificateConfig) -> Result<CertMaterial<'a>> {
+    let key_raw = c.key.expose_secret();
+    if is_inline_pem(&c.cert, key_raw) {
+        return Ok(CertMaterial::Borrowed {
+            cert: c.cert.as_bytes(),
+            key: key_raw.as_bytes(),
+        });
+    }
+    let cert = fs::read(&c.cert).with_context(|| format!("读取证书链文件 [{}] 失败", c.cert))?;
+    let key = fs::read(key_raw).with_context(|| format!("读取证书 [{}] 的私钥文件失败", c.id))?;
+    Ok(CertMaterial::Owned { cert, key })
+}
+
+/// 从已读取的 PEM 字节构建并校验 OpenSSL `SslContext`（符合 Mozilla Intermediate 安全基线）。
+fn build_ssl_context_from_pem(
+    label: &str,
+    cert_bytes: &[u8],
+    key_bytes: &[u8],
+) -> Result<SslContext> {
+    let mut acceptor =
+        SslAcceptor::mozilla_intermediate(SslMethod::tls()).context("构建 SslAcceptor 失败")?;
+    let certs =
+        X509::stack_from_pem(cert_bytes).with_context(|| format!("解析证书链 [{label}] 失败"))?;
+    let leaf_cert = certs
+        .first()
+        .with_context(|| format!("证书 [{label}] 的证书链为空"))?;
+    acceptor
+        .set_certificate(leaf_cert)
+        .with_context(|| format!("设置证书 [{label}] 失败"))?;
+    for extra_cert in certs.iter().skip(1) {
+        acceptor
+            .add_extra_chain_cert(extra_cert.clone())
+            .with_context(|| format!("添加证书 [{label}] 的中间证书失败"))?;
+    }
+    let pkey = PKey::private_key_from_pem(key_bytes)
+        .with_context(|| format!("解析私钥 [{label}] 失败"))?;
+    acceptor
+        .set_private_key(&pkey)
+        .with_context(|| format!("设置私钥 [{label}] 失败"))?;
+    acceptor
+        .check_private_key()
+        .with_context(|| format!("证书 [{label}] 的私钥与证书链不匹配"))?;
+    Ok(acceptor.build().into_context())
+}
 
 /// 证书上下文管理器，负责域名与 SSL 证书上下文的映射管理。
 pub struct TlsCertificateManager {
@@ -23,10 +121,10 @@ pub struct TlsCertificateManager {
     exact_cert_by_lower_domain: HashMap<String, String>,
     // 证书 ID 与底层已预构建的 SslContext 的映射关系，避免每次握手都重新加载证书文件
     cert_contexts: HashMap<String, SslContext>,
-    // 证书 ID -> 证书原始内容配置，用于热更新时增量比对复用未变更的 SslContext
-    cert_configs: HashMap<String, (String, SecretString)>,
-    // 默认证书路径快照，用于复用 default_context
-    default_cert_paths: Option<(String, String)>,
+    // 证书 ID -> 证书与私钥内容的 SHA-256 指纹（用于热重载精准增量复用，不常驻明文私钥）
+    cert_fingerprints: HashMap<String, CertFingerprint>,
+    // 默认证书内容 SHA-256 指纹快照，用于原地轮换检测与复用 default_context
+    default_cert_fingerprint: Option<CertFingerprint>,
     // 默认证书的 SslContext，作为客户端未提供 SNI 或 SNI 匹配失败时的兜底证书
     pub default_context: Option<SslContext>,
 }
@@ -50,13 +148,16 @@ impl TlsCertificateManager {
         certificates: &[CertificateConfig],
         domains: &[DomainConfig],
     ) -> bool {
-        if self.cert_configs.len() != certificates.len() {
+        if self.cert_fingerprints.len() != certificates.len() {
             return false;
         }
         for c in certificates {
-            match self.cert_configs.get(&c.id) {
-                Some((cert, key)) if *cert == c.cert && *key == c.key => {}
-                _ => return false,
+            let Ok(material) = load_cert_material(c) else {
+                return false;
+            };
+            let fingerprint = material.fingerprint();
+            if self.cert_fingerprints.get(&c.id) != Some(&fingerprint) {
+                return false;
             }
         }
         let mut expected_exact = 0usize;
@@ -115,107 +216,56 @@ impl TlsCertificateManager {
         }
 
         let mut cert_contexts = HashMap::with_capacity(certificates.len());
-        let mut cert_configs = HashMap::with_capacity(certificates.len());
+        let mut cert_fingerprints = HashMap::with_capacity(certificates.len());
         for c in certificates {
-            let key_pair = (c.cert.clone(), c.key.clone());
+            let material = load_cert_material(c)?;
+            let fingerprint = material.fingerprint();
             if let Some(prev_mgr) = prev
-                && prev_mgr.cert_configs.get(&c.id) == Some(&key_pair)
+                && prev_mgr.cert_fingerprints.get(&c.id) == Some(&fingerprint)
                 && let Some(reused_ctx) = prev_mgr.cert_contexts.get(&c.id)
             {
                 cert_contexts.insert(c.id.clone(), reused_ctx.clone());
-                cert_configs.insert(c.id.clone(), key_pair);
+                cert_fingerprints.insert(c.id.clone(), fingerprint);
                 continue;
             }
-            // 采用与 Pingora 内部对齐的 Mozilla Intermediate 安全基线标准配置 SSL 选项
-            let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls())
-                .context("构建 SslAcceptor 失败")?;
 
-            let key_raw = c.key.expose_secret();
-            let is_pem =
-                c.cert.trim().starts_with("-----BEGIN") || key_raw.trim().starts_with("-----BEGIN");
-
-            if is_pem {
-                // 1. 从 PEM 内存字节解析证书链，支持包含中间证书的链式证书
-                let certs = openssl::x509::X509::stack_from_pem(c.cert.as_bytes())
-                    .with_context(|| format!("从内存解析证书链 [{}] 失败", c.id))?;
-
-                let leaf_cert = certs
-                    .first()
-                    .with_context(|| format!("证书 [{}] 的证书链为空", c.id))?;
-
-                acceptor
-                    .set_certificate(leaf_cert)
-                    .with_context(|| format!("设置证书 [{}] 失败", c.id))?;
-
-                // 将剩余的中间证书加入到 acceptor 链中
-                for extra_cert in certs.iter().skip(1) {
-                    acceptor
-                        .add_extra_chain_cert(extra_cert.clone())
-                        .with_context(|| format!("添加证书 [{}] 的中间证书失败", c.id))?;
-                }
-
-                // 2. 从 PEM 内存字节解析私钥
-                let pkey = openssl::pkey::PKey::private_key_from_pem(key_raw.as_bytes())
-                    .with_context(|| format!("从内存解析私钥 [{}] 失败", c.id))?;
-
-                acceptor
-                    .set_private_key(&pkey)
-                    .with_context(|| format!("设置私钥 [{}] 失败", c.id))?;
-            } else {
-                // 3. 传统文件路径模式
-                acceptor
-                    .set_certificate_chain_file(&c.cert)
-                    .with_context(|| format!("加载证书链文件 [{}] 失败", c.cert))?;
-
-                acceptor
-                    .set_private_key_file(key_raw, openssl::ssl::SslFiletype::PEM)
-                    .with_context(|| format!("加载证书 [{}] 的私钥文件失败", c.id))?;
-            }
-
-            acceptor
-                .check_private_key()
-                .with_context(|| format!("证书 [{}] 的私钥与证书链不匹配", c.id))?;
-
-            cert_contexts.insert(c.id.clone(), acceptor.build().into_context());
-            cert_configs.insert(c.id.clone(), key_pair);
+            let (cert_bytes, key_bytes) = material.as_slices();
+            let ctx = build_ssl_context_from_pem(&c.id, cert_bytes, key_bytes)?;
+            cert_contexts.insert(c.id.clone(), ctx);
+            cert_fingerprints.insert(c.id.clone(), fingerprint);
             info!("已成功加载并缓存证书: {}", c.id);
         }
 
-        let owned_default_paths = default_cert_paths.map(|(c, k)| (c.to_string(), k.to_string()));
-        let mut default_context = None;
-        if let Some(prev_mgr) = prev
-            && prev_mgr.default_cert_paths == owned_default_paths
-        {
-            default_context = prev_mgr.default_context.clone();
-        } else if let Some((cert_path, key_path)) = default_cert_paths
+        let (default_cert_fingerprint, default_context) = if let Some((cert_path, key_path)) =
+            default_cert_paths
             && !cert_path.is_empty()
             && !key_path.is_empty()
         {
-            let mut acceptor = SslAcceptor::mozilla_intermediate(SslMethod::tls())
-                .context("构建默认 SslAcceptor 失败")?;
-
-            acceptor
-                .set_certificate_chain_file(cert_path)
-                .with_context(|| format!("加载默认证书链文件 [{}] 失败", cert_path))?;
-
-            acceptor
-                .set_private_key_file(key_path, openssl::ssl::SslFiletype::PEM)
-                .with_context(|| format!("加载默认私钥文件 [{}] 失败", key_path))?;
-
-            acceptor
-                .check_private_key()
-                .context("默认证书与私钥不匹配")?;
-
-            default_context = Some(acceptor.build().into_context());
-            info!("已成功加载并缓存默认证书");
-        }
+            let cert_bytes = fs::read(cert_path)
+                .with_context(|| format!("读取默认证书链文件 [{cert_path}] 失败"))?;
+            let key_bytes = fs::read(key_path)
+                .with_context(|| format!("读取默认私钥文件 [{key_path}] 失败"))?;
+            let fingerprint = compute_cert_fingerprint(&cert_bytes, &key_bytes);
+            if let Some(prev_mgr) = prev
+                && prev_mgr.default_cert_fingerprint == Some(fingerprint)
+                && let Some(reused_default) = prev_mgr.default_context.clone()
+            {
+                (Some(fingerprint), Some(reused_default))
+            } else {
+                let ctx = build_ssl_context_from_pem("default", &cert_bytes, &key_bytes)?;
+                info!("已成功加载并缓存默认证书");
+                (Some(fingerprint), Some(ctx))
+            }
+        } else {
+            (None, None)
+        };
 
         Ok(Self {
             wildcard_cert_by_pattern,
             exact_cert_by_lower_domain,
             cert_contexts,
-            cert_configs,
-            default_cert_paths: owned_default_paths,
+            cert_fingerprints,
+            default_cert_fingerprint,
             default_context,
         })
     }
@@ -325,5 +375,90 @@ impl TlsAccept for GatewayTlsAcceptor {
                 error!("动态切换默认证书上下文失败: {:?}", e);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use galax_model::SecretString;
+    use openssl::asn1::Asn1Time;
+    use openssl::hash::MessageDigest;
+    use openssl::pkey::PKey;
+    use openssl::rsa::Rsa;
+    use openssl::x509::X509NameBuilder;
+
+    fn generate_self_signed_pem(cn: &str) -> (Vec<u8>, Vec<u8>) {
+        let rsa = Rsa::generate(2048).expect("生成测试 RSA 密钥失败");
+        let pkey = PKey::from_rsa(rsa).expect("构建 PKey 失败");
+        let mut name = X509NameBuilder::new().expect("创建 X509NameBuilder 失败");
+        name.append_entry_by_text("CN", cn).expect("写入 CN 失败");
+        let name = name.build();
+        let mut builder = X509::builder().expect("创建 X509 builder 失败");
+        builder.set_version(2).expect("设置版本失败");
+        builder.set_subject_name(&name).expect("设置主体失败");
+        builder.set_issuer_name(&name).expect("设置签发者失败");
+        builder.set_pubkey(&pkey).expect("设置公钥失败");
+        let not_before = Asn1Time::days_from_now(0).expect("构造生效时间失败");
+        let not_after = Asn1Time::days_from_now(1).expect("构造过期时间失败");
+        builder
+            .set_not_before(&not_before)
+            .expect("设置生效时间失败");
+        builder.set_not_after(&not_after).expect("设置过期时间失败");
+        builder
+            .sign(&pkey, MessageDigest::sha256())
+            .expect("签发测试证书失败");
+        let cert = builder.build();
+        (
+            cert.to_pem().expect("导出证书 PEM 失败"),
+            pkey.private_key_to_pem_pkcs8().expect("导出私钥 PEM 失败"),
+        )
+    }
+
+    #[test]
+    fn file_mode_certificate_detects_in_place_rotation_via_content_fingerprint() {
+        let dir =
+            std::env::temp_dir().join(format!("galax-tls-rotate-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).expect("创建临时证书目录失败");
+        let cert_path = dir.join("tls.crt");
+        let key_path = dir.join("tls.key");
+
+        let (cert_v1, key_v1) = generate_self_signed_pem("v1.example.com");
+        fs::write(&cert_path, &cert_v1).expect("写入 v1 证书失败");
+        fs::write(&key_path, &key_v1).expect("写入 v1 私钥失败");
+
+        let certs = vec![CertificateConfig {
+            id: "cert-1".to_string(),
+            cert: cert_path.to_string_lossy().into_owned(),
+            key: SecretString::from(key_path.to_string_lossy().into_owned()),
+        }];
+        let domains = vec![DomainConfig {
+            host: "api.example.com".to_string(),
+            certificate_id: Some("cert-1".to_string()),
+            https_mode: Default::default(),
+        }];
+
+        let mgr_v1 = TlsCertificateManager::new(&certs, &domains, None).expect("首次加载证书失败");
+        assert!(mgr_v1.matches_config(&certs, &domains));
+
+        // 模拟 cert-manager 在磁盘上原地覆盖同一路径的证书与私钥文件
+        let (cert_v2, key_v2) = generate_self_signed_pem("v2.example.com");
+        fs::write(&cert_path, &cert_v2).expect("覆盖写入 v2 证书失败");
+        fs::write(&key_path, &key_v2).expect("覆盖写入 v2 私钥失败");
+
+        assert!(
+            !mgr_v1.matches_config(&certs, &domains),
+            "路径未变但文件内容轮换后，matches_config 必须返回 false"
+        );
+        let mgr_v2 = mgr_v1
+            .rebuild_incremental(&certs, &domains, None)
+            .expect("原地轮换后增量重建证书失败");
+        assert!(mgr_v2.matches_config(&certs, &domains));
+        assert_ne!(
+            mgr_v1.cert_fingerprints.get("cert-1"),
+            mgr_v2.cert_fingerprints.get("cert-1")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

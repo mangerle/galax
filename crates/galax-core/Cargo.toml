@@ -43,6 +43,7 @@ httpdate = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
 rand = { workspace = true }
+sha2 = { workspace = true }
 reqwest = { workspace = true }
 
 [dev-dependencies]
