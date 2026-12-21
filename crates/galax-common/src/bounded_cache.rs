@@ -20,6 +20,10 @@ use parking_lot::Mutex;
 
 /// 分片冷启动初始化锁数量（2 的幂，按位掩码分片）。
 const INIT_LOCK_SHARDS: usize = 64;
+/// 线程本地组合键缓冲区的高水位阈值：超过该容量后收缩回目标容量，避免偶发超大键永久占满线程内存。
+const FORMAT_BUF_SHRINK_THRESHOLD: usize = 4096;
+/// 线程本地组合键缓冲区触发收缩后的保留容量。
+const FORMAT_BUF_RETAIN_CAPACITY: usize = 1024;
 
 /// 有界并发分片缓存。
 pub struct ShardedBoundedCache<K, V> {
@@ -89,35 +93,22 @@ impl<V> ShardedBoundedCache<String, V>
 where
     V: Send + Sync + 'static,
 {
-    /// 按 `Cow<'_, str>` 查询或原子初始化；命中路径复用线程本地缓冲零堆分配。
+    /// 按 `Cow<'_, str>` 查询或原子初始化；
+    /// - `Cow::Owned` 直接进入通用路径，免一次缓冲拷贝；
+    /// - `Cow::Borrowed` 复用线程本地缓冲（因 `mini_moka::Cache::get` 要求 `Arc<K>: Borrow<Q>`，
+    ///   而 `Arc<String>` 仅实现 `Borrow<String>`），查表后立即释放 `RefCell` 并在超限时收缩容量。
     #[inline]
     pub fn get_or_init_str(&self, key: Cow<'_, str>, init: impl FnOnce() -> V) -> Arc<V> {
-        thread_local! {
-            static LOOKUP_BUF: RefCell<String> = const { RefCell::new(String::new()) };
+        match key {
+            Cow::Owned(owned) => self.get_or_init(owned, init),
+            Cow::Borrowed(s) => self.get_or_init_with_buf(|buf| buf.push_str(s), init),
         }
-        LOOKUP_BUF.with(|buf| {
-            let mut lookup = buf.borrow_mut();
-            lookup.clear();
-            lookup.push_str(key.as_ref());
-            if let Some(existing) = self.cache.get(&*lookup) {
-                return existing;
-            }
-            let shard = (self.hasher.hash_one(lookup.as_str()) as usize) & (INIT_LOCK_SHARDS - 1);
-            let _guard = self.init_locks[shard].lock();
-            if let Some(existing) = self.cache.get(&*lookup) {
-                return existing;
-            }
-            let created = Arc::new(init());
-            let owned_key = match key {
-                Cow::Owned(owned) => owned,
-                Cow::Borrowed(_) => lookup.clone(),
-            };
-            self.cache.insert(owned_key, Arc::clone(&created));
-            created
-        })
     }
 
     /// 通过闭包向线程本地 `String` 缓冲直接写入组合键并查表；命中路径全程零堆分配。
+    ///
+    /// 在 `write_key` 填充完组合键并查表后、调用 `init` 之前显式释放 `RefCell` 借用，
+    /// 彻底避免 `init` 发生间接重入触发 panic，并在超长键导致缓冲区超过高水位时自动收缩容量。
     #[inline]
     pub fn get_or_init_with_buf(
         &self,
@@ -127,22 +118,25 @@ where
         thread_local! {
             static FORMAT_BUF: RefCell<String> = const { RefCell::new(String::new()) };
         }
-        FORMAT_BUF.with(|buf| {
+        let lookup_result = FORMAT_BUF.with(|buf| {
             let mut lookup = buf.borrow_mut();
             lookup.clear();
             write_key(&mut lookup);
-            if let Some(existing) = self.cache.get(&*lookup) {
-                return existing;
+            let result = if let Some(existing) = self.cache.get(&*lookup) {
+                Ok(existing)
+            } else {
+                Err(lookup.clone())
+            };
+            if lookup.capacity() > FORMAT_BUF_SHRINK_THRESHOLD {
+                lookup.clear();
+                lookup.shrink_to(FORMAT_BUF_RETAIN_CAPACITY);
             }
-            let shard = (self.hasher.hash_one(lookup.as_str()) as usize) & (INIT_LOCK_SHARDS - 1);
-            let _guard = self.init_locks[shard].lock();
-            if let Some(existing) = self.cache.get(&*lookup) {
-                return existing;
-            }
-            let created = Arc::new(init());
-            self.cache.insert(lookup.clone(), Arc::clone(&created));
-            created
-        })
+            result
+        });
+        match lookup_result {
+            Ok(existing) => existing,
+            Err(key) => self.get_or_init(key, init),
+        }
     }
 }
 
