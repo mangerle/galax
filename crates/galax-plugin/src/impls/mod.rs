@@ -364,11 +364,12 @@ pub(super) fn strip_query_credentials(
     names: &[String],
 ) {
     let uri = session.req_header().uri.clone();
-    if let Some(query) = uri.query() {
+    if let Some(query) = uri.query()
+        && let Some(filtered) = strip_query_keys(query, names)
+    {
+        // 仅在真正移除了 query 凭据参数时才记录原始 query 快照，避免无凭据请求被 ResponseCache 误禁缓存。
         ensure_original_query(ctx, query);
-        if let Some(filtered) = strip_query_keys(query, names)
-            && let Some(new_uri) = rebuild_uri_with_query(&uri, &filtered)
-        {
+        if let Some(new_uri) = rebuild_uri_with_query(&uri, &filtered) {
             session.req_header_mut().set_uri(new_uri);
         }
     }

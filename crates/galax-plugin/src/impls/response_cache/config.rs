@@ -85,21 +85,6 @@ impl ResponseCachePool {
     }
 }
 
-/// 扫描缓存并主动摘除已超过自身 TTL 的条目，避免过期条目长期占用容量与内存直到空闲淘汰。
-pub(super) fn sweep_expired_entries(
-    cache: &Cache<ResponseCacheKey, Arc<CacheEntry>>,
-    now: Instant,
-) {
-    let expired_keys: Vec<ResponseCacheKey> = cache
-        .iter()
-        .filter(|entry| entry.value().is_expired(now))
-        .map(|entry| entry.key().clone())
-        .collect();
-    for key in expired_keys {
-        cache.invalidate(&key);
-    }
-}
-
 pub(super) fn build_bounded_cache(
     max_mem: u64,
     max_entries: usize,
@@ -107,6 +92,8 @@ pub(super) fn build_bounded_cache(
     let effective_mem = max_mem.max(1);
     // 通过将单条目最低权重设为 ceil(effective_mem / max_entries)，
     // 使单一 max_capacity 同时强制满足内存上限与条目数上限。
+    // 注：mini-moka 0.10 不提供逐条目 Expiry trait，过期条目在读取命中时 O(1) 立即 invalidate，
+    // 容量逼近上限时由 W-TinyLFU 自动淘汰，彻底消除热路径同步全表 O(N) 扫描尾延迟尖峰。
     let min_entry_weight = if max_entries > 0 {
         effective_mem.div_ceil(max_entries as u64).max(1)
     } else {

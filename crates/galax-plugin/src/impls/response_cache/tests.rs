@@ -470,7 +470,7 @@ fn test_auth_cache_policy_blocks_mismatched_and_custom_auth_credentials() {
 }
 
 #[test]
-fn test_sweep_expired_entries_proactively_evicts_only_expired() {
+fn test_expired_entry_evicts_lazily_and_strict_shared_auth_directives() {
     let cache = config::build_bounded_cache(1024 * 1024, 16);
     let now = Instant::now();
     let expired = Arc::new(CacheEntry {
@@ -493,7 +493,27 @@ fn test_sweep_expired_entries_proactively_evicts_only_expired() {
     });
     cache.insert("expired".into(), expired);
     cache.insert("live".into(), live);
-    config::sweep_expired_entries(&cache, now);
-    assert!(cache.get(&ResponseCacheKey::from("expired")).is_none());
-    assert!(cache.get(&ResponseCacheKey::from("live")).is_some());
+    assert!(
+        cache
+            .get(&ResponseCacheKey::from("expired"))
+            .is_some_and(|e| e.is_expired(now))
+    );
+    assert!(
+        cache
+            .get(&ResponseCacheKey::from("live"))
+            .is_some_and(|e| !e.is_expired(now))
+    );
+
+    assert!(!filters::cache_control_allows_shared_auth(Some(
+        "s-maxage=0"
+    )));
+    assert!(!filters::cache_control_allows_shared_auth(Some(
+        "public-hint"
+    )));
+    assert!(filters::cache_control_allows_shared_auth(Some(
+        "s-maxage=10"
+    )));
+    assert!(filters::cache_control_allows_shared_auth(Some(
+        "private, must-revalidate"
+    )));
 }

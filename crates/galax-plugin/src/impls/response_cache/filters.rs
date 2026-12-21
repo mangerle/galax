@@ -14,34 +14,8 @@ use http::header::{AGE, CONTENT_LENGTH, ETAG, HeaderName, LAST_MODIFIED};
 use pingora::http::{RequestHeader, ResponseHeader};
 use pingora::proxy::Session;
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
-
-/// 过期条目扫描节流间隔上限：仅在缓存请求上周期性触发，避免每次请求全量遍历。
-const EXPIRED_SWEEP_INTERVAL_MS: u64 = 30_000;
-
-/// 周期性扫描并主动清理已过期缓存条目：全局节流且单线程抢占执行，避免请求热路径重复扫描。
-fn maybe_sweep_expired_entries(cache: &mini_moka::sync::Cache<ResponseCacheKey, Arc<CacheEntry>>) {
-    static PROCESS_START: OnceLock<Instant> = OnceLock::new();
-    static LAST_SWEEP_MS: AtomicU64 = AtomicU64::new(0);
-    let now = Instant::now();
-    let elapsed_ms = PROCESS_START
-        .get_or_init(Instant::now)
-        .elapsed()
-        .as_millis()
-        .min(u128::from(u64::MAX)) as u64;
-    let last = LAST_SWEEP_MS.load(Ordering::Relaxed);
-    if elapsed_ms.saturating_sub(last) < EXPIRED_SWEEP_INTERVAL_MS {
-        return;
-    }
-    if LAST_SWEEP_MS
-        .compare_exchange(last, elapsed_ms, Ordering::AcqRel, Ordering::Relaxed)
-        .is_ok()
-    {
-        config::sweep_expired_entries(cache, now);
-    }
-}
+use std::sync::Arc;
+use std::time::Instant;
 
 impl GatewayPlugin for ResponseCachePlugin {
     fn name(&self) -> &'static str {
@@ -234,10 +208,14 @@ impl ResponseCachePlugin {
         auth_policy: AuthCachePolicy,
     ) -> Option<PluginAction> {
         let cache = self.cache.get();
-        maybe_sweep_expired_entries(cache);
         let entry = cache.get(cache_key)?;
         let now = Instant::now();
-        if entry.is_expired(now) || !authenticated_cache_entry_can_serve(&entry, auth_policy) {
+        if entry.is_expired(now) {
+            // O(1) 单键惰性淘汰过期条目，避免在请求热路径触发 O(N) 全表扫描。
+            cache.invalidate(cache_key);
+            return None;
+        }
+        if !authenticated_cache_entry_can_serve(&entry, auth_policy) {
             return None;
         }
         let age_secs = now.saturating_duration_since(entry.created_at).as_secs();
@@ -400,13 +378,24 @@ pub(super) fn authenticated_response_is_cacheable(
     cache_control_allows_shared_auth(cache_control)
 }
 
-fn cache_control_allows_shared_auth(cache_control: Option<&str>) -> bool {
+/// 按 RFC 9111 指令粒度精确判定 `Cache-Control` 是否允许共享缓存认证响应（排除 `s-maxage=0` 与扩展指令子串误判）。
+pub(super) fn cache_control_allows_shared_auth(cache_control: Option<&str>) -> bool {
     let Some(cc) = cache_control else {
         return false;
     };
-    config::contains_ascii_ignore_case(cc, "public")
-        || config::contains_ascii_ignore_case(cc, "s-maxage")
-        || config::contains_ascii_ignore_case(cc, "must-revalidate")
+    cc.split(',').any(|raw_dir| {
+        let dir = raw_dir.trim();
+        if dir.eq_ignore_ascii_case("public") || dir.eq_ignore_ascii_case("must-revalidate") {
+            return true;
+        }
+        if let Some((name, val)) = dir.split_once('=')
+            && name.trim().eq_ignore_ascii_case("s-maxage")
+        {
+            let trimmed_val = val.trim().trim_matches('"');
+            return trimmed_val.parse::<u64>().is_ok_and(|secs| secs > 0);
+        }
+        false
+    })
 }
 
 fn conditional_not_modified_action(
@@ -520,12 +509,23 @@ pub(super) fn disallowed_vary(
 }
 
 fn joined_cache_control(headers: &http::HeaderMap) -> Option<String> {
-    let parts: Vec<&str> = headers
+    let mut iter = headers
         .get_all(http::header::CACHE_CONTROL)
         .iter()
-        .filter_map(|value| value.to_str().ok())
-        .collect();
-    (!parts.is_empty()).then(|| parts.join(", "))
+        .filter_map(|value| value.to_str().ok());
+    let first = iter.next()?;
+    let Some(second) = iter.next() else {
+        return Some(first.to_string());
+    };
+    let mut joined = String::with_capacity(first.len() + second.len() + 2);
+    joined.push_str(first);
+    joined.push_str(", ");
+    joined.push_str(second);
+    for extra in iter {
+        joined.push_str(", ");
+        joined.push_str(extra);
+    }
+    Some(joined)
 }
 
 fn is_hop_by_hop_cache_header(name: &str) -> bool {
