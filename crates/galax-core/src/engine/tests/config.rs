@@ -691,7 +691,7 @@ async fn test_route_timeout_premerged_slot_updates_with_service_without_rebuildi
         .get_entry("r-custom-timeout")
         .expect("路由必须存在");
     let timeout_slot = entry.payload.timeout_slot.expect("应分配预合并超时槽位");
-    assert!(entry.payload.service_slot.is_some(), "应分配服务槽位");
+    assert!(entry.payload.service_slot().is_some(), "应分配服务槽位");
     let pre = before
         .route_timeout_policy_by_slot(timeout_slot)
         .expect("预合并超时槽位必须可 O(1) 读取");
@@ -783,7 +783,7 @@ async fn test_lb_binding_cell_refreshes_and_seeds_from_ready_registry() {
     let slot = first
         .route_registry()
         .get_entry("r-lb")
-        .and_then(|entry| entry.payload.service_slot)
+        .and_then(|entry| entry.payload.service_slot())
         .expect("LB 路由应分配服务槽位");
     let first_binding = &first
         .service_policy_by_slot(slot)

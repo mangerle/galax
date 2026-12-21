@@ -103,14 +103,19 @@ pub(crate) fn try_build_state(
     let default_peer_policies = DefaultPeerPolicies::from_global(global_timeouts);
     let merged_count = route_registry.route_count() + dynamic_routes.len();
 
-    // 初始化证书与域名管理器
+    // 初始化证书与域名管理器（ACME HTTP-01 挑战表作为独立轻量视图发布）
     let tls_cert_manager = crate::tls::TlsCertificateManager::new(
         &base.certificates,
         &base.domains,
         default_cert_paths,
     )
-    .map_err(BuildError::generic)?
-    .with_acme_challenges(&base.acme_http_challenges);
+    .map_err(BuildError::generic)?;
+    let acme_challenges = Arc::new(
+        base.acme_http_challenges
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+    );
 
     let route_lb_services = collect_explicit_lb_services(&route_registry);
     let routes = RouteSnapshot::new(RouteSnapshotParts {
@@ -127,13 +132,18 @@ pub(crate) fn try_build_state(
         default_peer_policies,
         global_timeouts.clone(),
     );
-    let l4_snapshot = Arc::new(L4Snapshot::compile(&base.l4_routes));
+    let l4_snapshot = Arc::new(L4Snapshot::compile_with_registry(
+        &base.l4_routes,
+        Some(lb_registry),
+        global_timeouts.connect,
+    ));
     let generation = GatewayGeneration::initial(
         runtime,
         GenerationParts {
             routes,
             policies,
             tls_cert_manager: Arc::new(tls_cert_manager),
+            acme_challenges,
             mcp: Arc::new(galax_mcp::McpGatewaySnapshot::build(
                 &base.mcp,
                 &base.services,
@@ -298,15 +308,28 @@ pub(crate) fn try_rebuild_state_selective(
     } else {
         prev.route_timeout_policies().clone()
     };
-    let tls_cert_manager = if need_tls {
+    let tls_cert_manager = if need_tls
+        && !prev
+            .tls_cert_manager()
+            .matches_config(&base.certificates, &base.domains)
+    {
         Arc::new(
             prev.tls_cert_manager()
                 .rebuild_incremental(&base.certificates, &base.domains, default_cert_paths)
-                .map_err(BuildError::generic)?
-                .with_acme_challenges(&base.acme_http_challenges),
+                .map_err(BuildError::generic)?,
         )
     } else {
         prev.tls_cert_manager().clone()
+    };
+    let acme_challenges = if need_tls {
+        Arc::new(
+            base.acme_http_challenges
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        )
+    } else {
+        Arc::clone(prev.acme_challenges())
     };
     let mcp = if need_mcp {
         if change_mask
@@ -347,7 +370,11 @@ pub(crate) fn try_rebuild_state_selective(
         global_timeouts.clone(),
     );
     let l4_snapshot = if need_l4 {
-        Arc::new(L4Snapshot::compile(&base.l4_routes))
+        Arc::new(L4Snapshot::compile_with_registry(
+            &base.l4_routes,
+            Some(lb_registry),
+            global_timeouts.connect,
+        ))
     } else {
         Arc::clone(prev.l4_snapshot())
     };
@@ -355,6 +382,7 @@ pub(crate) fn try_rebuild_state_selective(
         .with_routes(routes)
         .with_policies(policies)
         .with_tls_cert_manager(tls_cert_manager)
+        .with_acme_challenges(acme_challenges)
         .with_mcp(mcp)
         .with_l4_snapshot(l4_snapshot)
         .with_grpc_transcode(grpc_transcode)

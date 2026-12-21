@@ -1,21 +1,54 @@
 //! 无锁热更新 L4 路由快照（按监听端口索引精确/通配 SNI 与纯 TCP 路由）。
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use galax_lb::{LoadBalancerRegistry, ServiceLoadBalancer};
 use galax_model::{L4Protocol, L4RouteDefinition, matches_wildcard_suffix};
+
+use crate::engine::CompiledDirectTarget;
+use crate::proxy::dns::parse_direct_target;
 
 /// 默认 L4 双向转发空闲超时（秒）。
 const DEFAULT_L4_IDLE_TIMEOUT_SECS: u64 = 300;
+/// 默认 L4 上游 TCP 建连超时（秒，生产路径由全局 `TimeoutConfig::connect` 覆盖）。
+const DEFAULT_L4_CONNECT_TIMEOUT_SECS: u64 = 5;
 
 /// 编译期预解析的 L4 上游目标。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub enum CompiledL4Upstream {
     /// 通过 `galax-lb` 负载均衡与主动健康检查解析服务实例。
-    LoadBalanced(String),
-    /// 直接连接 `host:port`。
-    Direct(String),
+    ///
+    /// 内嵌代际级 `OnceLock` 绑定单元：编译期以就绪 LB 预播种，热路径零查表借用，
+    /// 仅首连懒加载或 watch 关闭后回落注册表查找。
+    LoadBalanced {
+        service: Arc<str>,
+        lb: Arc<OnceLock<Arc<ServiceLoadBalancer>>>,
+    },
+    /// 编译期预解析的直连目标（`SocketAddr` 或域名+端口，运行期复用共享 `DnsResolver`）。
+    Direct(CompiledDirectTarget),
+}
+
+impl std::fmt::Debug for CompiledL4Upstream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::LoadBalanced { service, .. } => {
+                f.debug_tuple("LoadBalanced").field(service).finish()
+            }
+            Self::Direct(target) => match target {
+                CompiledDirectTarget::SocketAddr { addr, .. } => {
+                    f.debug_tuple("DirectSocket").field(addr).finish()
+                }
+                CompiledDirectTarget::Domain { cache_key, .. } => {
+                    f.debug_tuple("DirectDomain").field(cache_key).finish()
+                }
+                CompiledDirectTarget::Invalid(code) => {
+                    f.debug_tuple("DirectInvalid").field(code).finish()
+                }
+            },
+        }
+    }
 }
 
 /// 单条编译后的 L4 路由条目。
@@ -45,26 +78,49 @@ impl PortTable {
     }
 }
 
-/// 全量不可变 L4 路由快照（通过 `ArcSwap<L4Snapshot>` 在数据面零锁热替换）。
-#[derive(Debug, Default)]
+/// 全量不可变 L4 路由快照（通过独立 `ArcSwap<L4Snapshot>` 在数据面零锁热替换）。
+#[derive(Debug)]
 pub struct L4Snapshot {
     ports: HashMap<u16, PortTable>,
     /// 本快照全部 `lb://` 路由引用的服务名集合，供代际提交期 LB 回收 O(1) 保活判定。
     lb_services: HashSet<String>,
+    /// 上游 TCP 建连超时（继承自全局 `TimeoutConfig::connect`，支持热更新）。
+    connect_timeout: Duration,
+}
+
+impl Default for L4Snapshot {
+    fn default() -> Self {
+        Self {
+            ports: HashMap::new(),
+            lb_services: HashSet::new(),
+            connect_timeout: Duration::from_secs(DEFAULT_L4_CONNECT_TIMEOUT_SECS),
+        }
+    }
 }
 
 impl L4Snapshot {
-    /// 从动态配置 `l4_routes` 编译不可变 L4 路由快照。
+    /// 从动态配置 `l4_routes` 编译不可变 L4 路由快照（无预绑定注册表版本，供独立测试使用）。
     pub fn compile(routes: &[L4RouteDefinition]) -> Self {
+        Self::compile_with_registry(routes, None, None)
+    }
+
+    /// 从动态配置 `l4_routes` 编译不可变 L4 路由快照，并按需以当前就绪 LB 预播种绑定单元。
+    pub fn compile_with_registry(
+        routes: &[L4RouteDefinition],
+        lb_registry: Option<&LoadBalancerRegistry>,
+        connect_timeout: Option<Duration>,
+    ) -> Self {
+        let connect_timeout =
+            connect_timeout.unwrap_or(Duration::from_secs(DEFAULT_L4_CONNECT_TIMEOUT_SECS));
         let mut ports: HashMap<u16, PortTable> = HashMap::new();
         let mut lb_services = HashSet::new();
         for def in routes {
             if def.listen_port == 0 || def.upstream.trim().is_empty() {
                 continue;
             }
-            let upstream = parse_l4_upstream(&def.upstream);
-            if let CompiledL4Upstream::LoadBalanced(ref service) = upstream {
-                lb_services.insert(service.clone());
+            let upstream = parse_l4_upstream(&def.upstream, lb_registry);
+            if let CompiledL4Upstream::LoadBalanced { ref service, .. } = upstream {
+                lb_services.insert(service.to_string());
             }
             let compiled = Arc::new(CompiledL4Route {
                 id: Arc::from(def.id.as_str()),
@@ -106,7 +162,40 @@ impl L4Snapshot {
                 }
             }
         }
-        Self { ports, lb_services }
+        Self {
+            ports,
+            lb_services,
+            connect_timeout,
+        }
+    }
+
+    /// 返回当前快照生效的上游 TCP 建连超时。
+    #[inline]
+    pub fn connect_timeout(&self) -> Duration {
+        self.connect_timeout
+    }
+
+    /// 派生仅更新上游建连超时的新快照（复用所有端口路由与预绑定 LB，零重编译）。
+    pub(crate) fn with_connect_timeout(&self, connect_timeout: Option<Duration>) -> Self {
+        let connect_timeout =
+            connect_timeout.unwrap_or(Duration::from_secs(DEFAULT_L4_CONNECT_TIMEOUT_SECS));
+        let mut ports = HashMap::with_capacity(self.ports.len());
+        for (&port, table) in &self.ports {
+            ports.insert(
+                port,
+                PortTable {
+                    tcp_default: table.tcp_default.clone(),
+                    tls_exact: table.tls_exact.clone(),
+                    tls_wildcards: table.tls_wildcards.clone(),
+                    tls_fallback: table.tls_fallback.clone(),
+                },
+            );
+        }
+        Self {
+            ports,
+            lb_services: self.lb_services.clone(),
+            connect_timeout,
+        }
     }
 
     /// O(1) 判定指定负载均衡服务是否仍被本代际任一 L4 路由引用（防止配置提交误回收）。
@@ -155,14 +244,22 @@ impl L4Snapshot {
     }
 }
 
-fn parse_l4_upstream(raw: &str) -> CompiledL4Upstream {
+fn parse_l4_upstream(raw: &str, lb_registry: Option<&LoadBalancerRegistry>) -> CompiledL4Upstream {
     let trimmed = raw.trim();
     if let Some(svc) = trimmed
         .strip_prefix("lb://")
         .or_else(|| trimmed.strip_prefix("lbs://"))
     {
-        CompiledL4Upstream::LoadBalanced(svc.trim().to_string())
+        let service_name = svc.trim();
+        let cell = OnceLock::new();
+        if let Some(ready) = lb_registry.and_then(|reg| reg.get_ready(service_name)) {
+            let _ = cell.set(ready);
+        }
+        CompiledL4Upstream::LoadBalanced {
+            service: Arc::from(service_name),
+            lb: Arc::new(cell),
+        }
     } else {
-        CompiledL4Upstream::Direct(trimmed.to_string())
+        CompiledL4Upstream::Direct(parse_direct_target(trimmed, false))
     }
 }

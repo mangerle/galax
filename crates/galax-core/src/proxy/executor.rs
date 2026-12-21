@@ -125,7 +125,14 @@ impl RouteExecutor {
                     ctx,
                 )
                 .await?;
-                GrpcTranscodeHandler::on_request_body_filter(ctx, body, end_of_stream)
+                GrpcTranscodeHandler::on_request_body_filter(
+                    &engine.resources.metrics,
+                    session,
+                    ctx,
+                    body,
+                    end_of_stream,
+                )
+                .await
             }
         }
     }

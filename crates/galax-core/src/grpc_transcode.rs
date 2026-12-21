@@ -6,11 +6,13 @@
 //!   与路由级指标；
 //! - 上游选点直接复用 [`ProxyEngine::select_matched_lb_peer`] 与
 //!   [`ProxyEngine::resolve_direct_peer_compiled`]，彻底消除旁路 LB 与裸 `lookup_host`；
-//! - 请求体缓冲接入全局 [`galax_plugin::BodyMemoryBudget`]，超限与配额耗尽分别映射为强类型
-//!   [`ProxyErrorCode::GrpcRequestBodyTooLarge`]（413）与 [`ProxyErrorCode::GrpcBodyBudgetExhausted`]（503）；
+//! - 请求体缓冲接入全局 [`galax_plugin::BodyMemoryBudget`]，超限（413）、配额耗尽（503）
+//!   与编码失败（400）均在异步请求体阶段直接短路写回响应并记账，不再借 `ProxyErrorCode` 伪装上游错误；
+//! - 大请求体（>= 64 KiB）的 JSON → Protobuf 反射编码自动卸载至 `spawn_blocking`，避免阻塞 Pingora 工作线程；
 //! - 同时在响应头与 HTTP/2 Trailers 写入 `ctx.plugin.set_protocol_status`，保证访问日志
 //!   `grpc_status` / `grpc_message` 准确落值，且不在 Trailer 阶段覆写已发出的 HTTP 状态码。
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -18,7 +20,7 @@ use galax_grpc_transcode::{
     CompiledTranscodeBinding, GrpcFrameDecoder, TranscodeMatch, decode_protobuf_payload_to_json,
     encode_http_request_to_grpc_frame, grpc_status_to_http_status,
 };
-use galax_model::{UpstreamProtocol, UpstreamTarget};
+use galax_model::UpstreamProtocol;
 use galax_plugin::{BodyBufferCollector, BodyMemoryBudget, BodyMemoryReservation, BufferResult};
 use http::header::{CACHE_CONTROL, CONTENT_LENGTH, CONTENT_TYPE, HeaderMap, TE};
 use http::{Method, Uri};
@@ -28,8 +30,19 @@ use pingora::upstreams::peer::HttpPeer;
 
 use crate::ProxyCtx;
 use crate::engine::ProxyEngine;
-use crate::proxy::ProxyErrorCode;
-use crate::proxy::peer::PeerBuildSpec;
+use crate::error::GatewayErrorResponse;
+use crate::metrics::GatewayMetrics;
+use crate::proxy::short_circuit::{record_short_circuit, respond_decorated_short_circuit};
+
+/// 触发 `spawn_blocking` 卸载的大请求体阈值（64 KiB），避免大 JSON 反射编码阻塞 Pingora I/O 线程。
+const GRPC_ENCODE_BLOCKING_THRESHOLD_BYTES: usize = 64 * 1024;
+/// Pingora 同步 `response_body_filter` 回调中允许单帧同步反射解码的硬上限（4 MiB）。
+///
+/// # 设计原理（Why）
+/// Pingora 0.9 的 `response_body_filter` 为同步方法，运行在 Tokio 工作线程上。
+/// 即使路由配置了更大的 `max_response_frame_bytes`，同步解码单帧也必须受此硬上限约束，
+/// 防止超大 Protobuf 反射解码与 JSON 序列化长时间阻塞同线程上的其他普通 HTTP 连接。
+const MAX_SYNC_RESPONSE_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 /// 单笔 gRPC 转码请求的冷路径状态。
 pub(crate) struct GrpcTranscodeCtx {
@@ -51,7 +64,10 @@ impl GrpcTranscodeCtx {
         body_budget: BodyMemoryBudget,
     ) -> Self {
         let max_req = matched.binding.max_request_body_bytes;
-        let max_frame = matched.binding.max_response_frame_bytes;
+        let max_frame = matched
+            .binding
+            .max_response_frame_bytes
+            .min(MAX_SYNC_RESPONSE_FRAME_BYTES);
         Self {
             matched,
             query_params,
@@ -118,114 +134,145 @@ impl GrpcTranscodeHandler {
         ))
     }
 
-    /// 复用主路由 `ServiceSlot` / `timeout_slot` / `select_matched_lb_peer` 装配强制 HTTP/2 的 [`HttpPeer`]。
+    /// 复用主路由统一上游装配管线构建强制 HTTP/2 的 [`HttpPeer`]。
     pub(crate) async fn on_upstream_peer(
         engine: &ProxyEngine,
         session: &mut Session,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<Box<HttpPeer>> {
-        let (target, direct_target, service_slot, timeout_slot) = ctx
-            .matched_entry
-            .as_ref()
-            .map(|e| {
-                (
-                    e.route.target.clone(),
-                    e.payload.direct_target.clone(),
-                    e.payload.service_slot,
-                    e.payload.timeout_slot,
-                )
-            })
-            .ok_or_else(|| ProxyErrorCode::RouteMissing.into_pingora_error())?;
-
-        let (socket_addr, sni_domain, is_tls, svc_name) = match target {
-            UpstreamTarget::LoadBalance {
-                service_name,
-                is_tls,
-                ..
-            } => {
-                let (addr, sni, _) = engine
-                    .select_matched_lb_peer(session, ctx, is_tls, UpstreamProtocol::Http2)
-                    .await?;
-                (addr, sni, is_tls, Some(service_name))
-            }
-            UpstreamTarget::Direct { host, is_tls, .. } => {
-                let (addr, sni, _) = match direct_target.as_ref() {
-                    Some(compiled) => {
-                        engine
-                            .resolve_direct_peer_compiled(compiled, is_tls, UpstreamProtocol::Http2)
-                            .await?
-                    }
-                    None => {
-                        engine
-                            .resolve_direct_peer(&host, is_tls, UpstreamProtocol::Http2)
-                            .await?
-                    }
-                };
-                (addr, sni, is_tls, None)
-            }
-            _ => return Err(ProxyErrorCode::RouteMissing.into_pingora_error()),
-        };
-
-        Ok(engine.assemble_http_peer(
-            ctx,
-            PeerBuildSpec {
-                socket_addr,
-                sni_domain,
-                is_tls,
-                is_ws: false,
-                protocol: UpstreamProtocol::Http2,
-                timeout_slot,
-                service_slot,
-                service_name: svc_name.as_deref(),
-            },
-        ))
+        engine
+            .resolve_compiled_upstream_peer(session, ctx, Some(UpstreamProtocol::Http2), false)
+            .await
     }
 
     /// 经全局 `BodyMemoryBudget` 收集有界 HTTP 请求体并转码为 5 字节帧头 + Protobuf 二进制请求帧。
-    pub(crate) fn on_request_body_filter(
+    ///
+    /// 超限、配额耗尽或编码失败直接在当前异步阶段写出短路响应并记账，
+    /// 大于 64 KiB 的请求体自动卸载至 `spawn_blocking` 执行反射编码。
+    pub(crate) async fn on_request_body_filter(
+        metrics: &GatewayMetrics,
+        session: &mut Session,
         ctx: &mut ProxyCtx,
         body: &mut Option<Bytes>,
         end_of_stream: bool,
     ) -> pingora::Result<()> {
-        let Some(tc) = ctx.grpc_transcode_mut() else {
-            return Ok(());
-        };
-        if tc.req_body_encoded {
-            return Ok(());
-        }
+        let collected = {
+            let Some(tc) = ctx.grpc_transcode_mut() else {
+                return Ok(());
+            };
+            if tc.req_body_encoded {
+                return Ok(());
+            }
 
-        match tc.req_body_collector.collect_chunk(body, end_of_stream) {
-            BufferResult::Buffering => Ok(()),
-            BufferResult::Exceeded { current_len, limit } => {
-                log::warn!(
-                    "gRPC 转码请求体超过上限 [method={}, size={current_len}, limit={limit}]",
-                    tc.matched.binding.full_method
-                );
-                Err(ProxyErrorCode::GrpcRequestBodyTooLarge.into_pingora_error())
+            match tc.req_body_collector.collect_chunk(body, end_of_stream) {
+                BufferResult::Buffering => return Ok(()),
+                BufferResult::Exceeded { current_len, limit } => {
+                    let full_method = tc.matched.binding.full_method.clone();
+                    log::warn!(
+                        "gRPC 转码请求体超过上限 [method={full_method}, size={current_len}, limit={limit}]"
+                    );
+                    let target_svc = ctx.target_service().to_string();
+                    return Self::short_circuit_request_error(
+                        metrics,
+                        session,
+                        ctx,
+                        body,
+                        413,
+                        "PAYLOAD_TOO_LARGE",
+                        format!("gRPC 转码服务 [{target_svc}] 请求体大小超过允许上限"),
+                    )
+                    .await;
+                }
+                BufferResult::BudgetExhausted => {
+                    let full_method = tc.matched.binding.full_method.clone();
+                    log::warn!(
+                        "gRPC 转码请求体触发全局 BodyMemoryBudget 配额上限 [method={full_method}]"
+                    );
+                    let target_svc = ctx.target_service().to_string();
+                    return Self::short_circuit_request_error(
+                        metrics,
+                        session,
+                        ctx,
+                        body,
+                        503,
+                        "BODY_BUDGET_EXHAUSTED",
+                        format!(
+                            "gRPC 转码服务 [{target_svc}] 触发全局 Body 内存配额上限，请稍后重试"
+                        ),
+                    )
+                    .await;
+                }
+                BufferResult::Completed(collected) => {
+                    tc.req_body_encoded = true;
+                    collected
+                }
             }
-            BufferResult::BudgetExhausted => {
-                log::warn!(
-                    "gRPC 转码请求体触发全局 BodyMemoryBudget 配额上限 [method={}]",
-                    tc.matched.binding.full_method
-                );
-                Err(ProxyErrorCode::GrpcBodyBudgetExhausted.into_pingora_error())
-            }
-            BufferResult::Completed(collected) => {
-                tc.req_body_encoded = true;
-                let frame = encode_http_request_to_grpc_frame(
-                    &tc.matched.binding,
-                    &tc.matched.path_params,
-                    &tc.query_params,
-                    &collected,
-                )
-                .map_err(|err| {
-                    log::warn!("HTTP 请求转码为 gRPC 失败: {err}");
-                    ProxyErrorCode::GrpcRequestEncodeFailed.into_pingora_error()
-                })?;
+        };
+
+        let encode_result = if collected.len() >= GRPC_ENCODE_BLOCKING_THRESHOLD_BYTES {
+            let Some(tc) = ctx.grpc_transcode() else {
+                return Ok(());
+            };
+            let binding = Arc::clone(&tc.matched.binding);
+            let path_params = tc.matched.path_params.clone();
+            let query_params = tc.query_params.clone();
+            tokio::task::spawn_blocking(move || {
+                encode_http_request_to_grpc_frame(&binding, &path_params, &query_params, &collected)
+            })
+            .await
+            .map_err(|err| format!("gRPC 请求体编码阻塞任务异常退出: {err}"))
+            .and_then(|res| res.map_err(|err| err.to_string()))
+        } else {
+            let Some(tc) = ctx.grpc_transcode() else {
+                return Ok(());
+            };
+            encode_http_request_to_grpc_frame(
+                &tc.matched.binding,
+                &tc.matched.path_params,
+                &tc.query_params,
+                &collected,
+            )
+            .map_err(|err| err.to_string())
+        };
+
+        match encode_result {
+            Ok(frame) => {
                 *body = Some(frame);
                 Ok(())
             }
+            Err(err) => {
+                log::warn!("HTTP 请求转码为 gRPC 失败: {err}");
+                let target_svc = ctx.target_service().to_string();
+                Self::short_circuit_request_error(
+                    metrics,
+                    session,
+                    ctx,
+                    body,
+                    400,
+                    "GRPC_TRANSCODE_ENCODE_FAILED",
+                    format!("gRPC 转码服务 [{target_svc}] 请求参数或 JSON 体编码失败"),
+                )
+                .await
+            }
         }
+    }
+
+    /// 统一写回 gRPC 转码本地请求校验/配额短路响应，直接走 `ShortCircuited` 终态通道。
+    async fn short_circuit_request_error(
+        metrics: &GatewayMetrics,
+        session: &mut Session,
+        ctx: &mut ProxyCtx,
+        body: &mut Option<Bytes>,
+        status: u16,
+        err_code: &'static str,
+        err_msg: String,
+    ) -> pingora::Result<()> {
+        ctx.mark_short_circuit(status, "grpc_transcode", Some(Cow::Borrowed(err_code)));
+        let err_body = GatewayErrorResponse::new_json(Some(err_code), "Gateway Error", &err_msg);
+        respond_decorated_short_circuit(session, ctx, status, err_body, None).await?;
+        record_short_circuit(metrics, ctx, session, "grpc_transcode", status);
+        *body = None;
+        Err(pingora::Error::new(pingora::ErrorType::ReadError))
     }
 
     /// 改写发往上游的请求头为标准 gRPC HTTP/2 请求格式。

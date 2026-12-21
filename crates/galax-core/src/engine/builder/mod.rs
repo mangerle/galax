@@ -6,6 +6,7 @@
 mod plugin_cache;
 mod policy_slots;
 mod route_compiler;
+mod route_fingerprint;
 mod state;
 
 /// 锁外预取的远程 OpenAPI 解析结果：`service_id -> 解析结果`。

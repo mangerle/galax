@@ -11,12 +11,10 @@ use pingora::proxy::Session;
 use pingora::upstreams::peer::HttpPeer;
 
 use super::ProxyErrorCode;
-use super::peer::PeerBuildSpec;
 use super::request_body::run_request_body_stage;
 use super::short_circuit::record_plugin_short_circuit;
 use crate::ProxyCtx;
 use crate::engine::ProxyEngine;
-use galax_model::{UpstreamProtocol, UpstreamTarget};
 use galax_plugin::PluginPhase;
 
 /// HTTP/WebSocket 路由协议执行器。
@@ -29,94 +27,10 @@ impl HttpExecutor {
         session: &mut Session,
         ctx: &mut ProxyCtx,
     ) -> pingora::Result<Box<HttpPeer>> {
-        enum TargetKind {
-            LoadBalance {
-                is_tls: bool,
-                protocol: UpstreamProtocol,
-            },
-            Direct {
-                is_tls: bool,
-                protocol: UpstreamProtocol,
-            },
-        }
-
-        let (target_kind, is_tls, is_ws, timeout_slot, service_slot) = {
-            let matched = ctx
-                .matched_entry
-                .as_ref()
-                .ok_or_else(|| ProxyErrorCode::RouteMissing.into_pingora_error())?;
-            let route = &matched.route;
-            let kind = match &route.target {
-                UpstreamTarget::LoadBalance {
-                    is_tls, protocol, ..
-                } => TargetKind::LoadBalance {
-                    is_tls: *is_tls,
-                    protocol: *protocol,
-                },
-                UpstreamTarget::Direct {
-                    is_tls, protocol, ..
-                } => TargetKind::Direct {
-                    is_tls: *is_tls,
-                    protocol: *protocol,
-                },
-                UpstreamTarget::Mcp => {
-                    return Err(ProxyErrorCode::McpRouteDirectProxyForbidden.into_pingora_error());
-                }
-                UpstreamTarget::Static { .. } => {
-                    return Err(ProxyErrorCode::StaticRouteNoUpstream.into_pingora_error());
-                }
-            };
-            (
-                kind,
-                route.target.is_tls(),
-                route.target.is_ws(),
-                matched.payload.timeout_slot,
-                matched.payload.service_slot,
-            )
-        };
-
-        let (socket_addr, sni_domain, protocol) = match target_kind {
-            TargetKind::LoadBalance {
-                is_tls: lb_tls,
-                protocol: lb_proto,
-            } => {
-                engine
-                    .select_matched_lb_peer(session, ctx, lb_tls, lb_proto)
-                    .await?
-            }
-            TargetKind::Direct {
-                is_tls: dir_tls,
-                protocol: dir_proto,
-            } => {
-                let matched = ctx
-                    .matched_entry
-                    .as_ref()
-                    .ok_or_else(|| ProxyErrorCode::RouteMissing.into_pingora_error())?;
-                if let Some(ref precompiled) = matched.payload.direct_target {
-                    engine
-                        .resolve_direct_peer_compiled(precompiled, dir_tls, dir_proto)
-                        .await?
-                } else if let UpstreamTarget::Direct { host, .. } = &matched.route.target {
-                    engine.resolve_direct_peer(host, dir_tls, dir_proto).await?
-                } else {
-                    return Err(ProxyErrorCode::RouteMissing.into_pingora_error());
-                }
-            }
-        };
-
-        Ok(engine.assemble_http_peer(
-            ctx,
-            PeerBuildSpec {
-                socket_addr,
-                sni_domain,
-                is_tls,
-                is_ws,
-                protocol,
-                timeout_slot,
-                service_slot,
-                service_name: None,
-            },
-        ))
+        let is_ws = ctx.is_websocket();
+        engine
+            .resolve_compiled_upstream_peer(session, ctx, None, is_ws)
+            .await
     }
 
     /// 响应头阶段 HTTP 专属副作用：WebSocket 101 升级时计入活跃连接指标。

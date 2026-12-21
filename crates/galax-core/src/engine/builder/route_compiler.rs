@@ -1,30 +1,31 @@
 //! 路由表与兜底发现路由编译器：负责增量差异比对、插件流水线装配与直连目标预解析。
 
-use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 
 use galax_grpc_transcode::{CompiledTranscodeBinding, GrpcTranscodeRegistry, to_router_pattern};
 use galax_model::{
-    HeaderMatch, PluginDefinition, Predicates, RetryConfig, RouteDefinition, RuntimeConfig,
-    ServiceConfig, ServiceName, StaticMountMode, TimeoutConfig, UpstreamTarget,
-    static_alias_prefix_segments,
+    PluginDefinition, Predicates, RouteDefinition, RuntimeConfig, ServiceConfig, ServiceName,
+    StaticMountMode, UpstreamTarget, static_alias_prefix_segments,
 };
 use galax_plugin::{CompiledPluginPipeline, GatewayPlugin, PluginPipelineLayout};
 use galax_router::{Route, RouteEntry, RouteRegistry};
 
 use super::super::generation::GRPC_ROUTE_ID_PREFIX;
 use super::super::{
-    CompiledDirectTarget, CompiledRoute, CompiledStaticTarget, MCP_ROUTE_ID, RouteExecutor,
+    CompiledRoute, CompiledStaticTarget, CompiledTarget, CompiledUpstream, MCP_ROUTE_ID,
+    ServiceSlot,
 };
 use super::plugin_cache::{
     PluginCacheGcPlan, PluginCacheStaged, PluginChain, PluginInstanceCache,
     resolve_global_plugin_list,
 };
 use super::policy_slots::PolicySlotTable;
+use super::route_fingerprint::{
+    plugin_defs_fingerprint, route_definition_fingerprint, route_fingerprint_from_route,
+};
 use crate::proxy::dns::parse_direct_target;
 use crate::proxy::retry::CompiledRetryPolicy;
 use crate::static_site::StaticSiteRuntime;
@@ -66,12 +67,30 @@ fn static_alias_segments_for_route(route: &Route) -> Option<usize> {
         .map(|pattern| static_alias_prefix_segments(pattern))
 }
 
-/// 编译期预解析 `UpstreamTarget::Direct` 为强类型结构，消除热路径 IPv6/端口解析与 `format!`。
-fn preparse_direct_target(route: &Route) -> Option<CompiledDirectTarget> {
-    let UpstreamTarget::Direct { host, is_tls, .. } = &route.target else {
-        return None;
-    };
-    Some(parse_direct_target(host, *is_tls))
+/// 编译期将网络上游目标转换为强类型 [`CompiledUpstream`]（排除非网络目标）。
+fn compile_network_upstream(
+    target: &UpstreamTarget,
+    service_slot: Option<ServiceSlot>,
+) -> Option<CompiledUpstream> {
+    match target {
+        UpstreamTarget::LoadBalance {
+            is_tls, protocol, ..
+        } => Some(CompiledUpstream::LoadBalance {
+            service_slot,
+            is_tls: *is_tls,
+            protocol: *protocol,
+        }),
+        UpstreamTarget::Direct {
+            host,
+            is_tls,
+            protocol,
+        } => Some(CompiledUpstream::Direct {
+            target: parse_direct_target(host, *is_tls),
+            is_tls: *is_tls,
+            protocol: *protocol,
+        }),
+        UpstreamTarget::Mcp | UpstreamTarget::Static { .. } => None,
+    }
 }
 
 /// 将已编译的 gRPC 转码绑定展开为标准 `RouteDefinition` 与预编译绑定映射，
@@ -186,238 +205,6 @@ struct RouteCompileState<'a> {
     pipeline_layouts: PipelineLayoutCache,
 }
 
-/// 计算规范化插件定义序列的哈希指纹（含名称、顺序与参数内容）。
-fn plugin_defs_fingerprint(defs: &[&PluginDefinition]) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    for def in defs {
-        def.name.hash(&mut hasher);
-        def.order.hash(&mut hasher);
-        match def.args.as_ref() {
-            None => 0u8.hash(&mut hasher),
-            Some(value) => {
-                1u8.hash(&mut hasher);
-                hash_json_value(value, &mut hasher);
-            }
-        }
-    }
-    hasher.finish()
-}
-
-/// 对 JSON 参数做结构化哈希，避免序列化临时字符串；对象键在默认 `BTreeMap` 下有序遍历。
-fn hash_json_value<H: Hasher>(value: &serde_json::Value, hasher: &mut H) {
-    use serde_json::Value;
-    match value {
-        Value::Null => 0u8.hash(hasher),
-        Value::Bool(value) => {
-            1u8.hash(hasher);
-            value.hash(hasher);
-        }
-        Value::Number(number) => {
-            2u8.hash(hasher);
-            if let Some(value) = number.as_i64() {
-                0u8.hash(hasher);
-                value.hash(hasher);
-            } else if let Some(value) = number.as_u64() {
-                1u8.hash(hasher);
-                value.hash(hasher);
-            } else if let Some(value) = number.as_f64() {
-                2u8.hash(hasher);
-                value.to_bits().hash(hasher);
-            } else {
-                3u8.hash(hasher);
-                number.to_string().hash(hasher);
-            }
-        }
-        Value::String(value) => {
-            3u8.hash(hasher);
-            value.hash(hasher);
-        }
-        Value::Array(items) => {
-            4u8.hash(hasher);
-            items.len().hash(hasher);
-            for item in items {
-                hash_json_value(item, hasher);
-            }
-        }
-        Value::Object(map) => {
-            5u8.hash(hasher);
-            map.len().hash(hasher);
-            for (key, value) in map {
-                key.hash(hasher);
-                hash_json_value(value, hasher);
-            }
-        }
-    }
-}
-
-/// 路由指纹计算所需字段集合（收敛参数列表，统一来自 `RouteDefinition` 或已编译 `Route`）。
-struct RouteFingerprintFields<'a> {
-    uri: &'a str,
-    order: i32,
-    predicates: &'a Predicates,
-    plugins: &'a [PluginDefinition],
-    strip_prefix: Option<usize>,
-    strip_index: Option<usize>,
-    static_mount: Option<StaticMountMode>,
-    timeout: Option<&'a TimeoutConfig>,
-    retry: Option<&'a RetryConfig>,
-}
-
-/// 计算路由定义规范化指纹的公共字段哈希实现。
-///
-/// 浮点参数按 JSON 语义以位模式哈希，谓词中的 HashMap 按键排序后哈希，
-/// 确保同一配置在任意哈希表迭代顺序下产生一致指纹。
-fn hash_route_fields<H: Hasher>(fields: &RouteFingerprintFields<'_>, hasher: &mut H) {
-    fields.uri.hash(hasher);
-    fields.order.hash(hasher);
-    hash_predicates(fields.predicates, hasher);
-    fields.plugins.len().hash(hasher);
-    for def in fields.plugins {
-        def.name.hash(hasher);
-        def.order.hash(hasher);
-        match def.args.as_ref() {
-            None => 0u8.hash(hasher),
-            Some(value) => {
-                1u8.hash(hasher);
-                hash_json_value(value, hasher);
-            }
-        }
-    }
-    fields.strip_prefix.hash(hasher);
-    fields.strip_index.hash(hasher);
-    match fields.static_mount {
-        None => 0u8.hash(hasher),
-        Some(StaticMountMode::Root) => 1u8.hash(hasher),
-        Some(StaticMountMode::Alias) => 2u8.hash(hasher),
-    }
-    match fields.timeout {
-        None => 0u8.hash(hasher),
-        Some(tc) => {
-            1u8.hash(hasher);
-            tc.connect.hash(hasher);
-            tc.read.hash(hasher);
-            tc.write.hash(hasher);
-            tc.idle.hash(hasher);
-            match tc.tcp_keepalive.as_ref() {
-                None => 0u8.hash(hasher),
-                Some(keepalive) => {
-                    1u8.hash(hasher);
-                    keepalive.idle.hash(hasher);
-                    keepalive.interval.hash(hasher);
-                    keepalive.count.hash(hasher);
-                }
-            }
-        }
-    }
-    match fields.retry {
-        None => 0u8.hash(hasher),
-        Some(retry) => {
-            1u8.hash(hasher);
-            retry.enabled.hash(hasher);
-            retry.max_retries.hash(hasher);
-            hash_string_list(retry.methods.as_deref(), hasher);
-            retry.on_connect.hash(hasher);
-            retry.on_timeout.hash(hasher);
-            retry.on_status.hash(hasher);
-            retry.on_grpc_status.hash(hasher);
-            retry.backoff_ms.hash(hasher);
-            retry.max_backoff_ms.hash(hasher);
-            retry.total_budget_ms.hash(hasher);
-        }
-    }
-}
-
-fn hash_predicates<H: Hasher>(predicates: &Predicates, hasher: &mut H) {
-    hash_string_list(predicates.path.as_deref(), hasher);
-    hash_string_list(predicates.method.as_deref(), hasher);
-    hash_string_list(predicates.host.as_deref(), hasher);
-    hash_match_map(predicates.header.as_ref(), hasher);
-    hash_match_map(predicates.query.as_ref(), hasher);
-    predicates.expr.as_ref().map(|e| e.source()).hash(hasher);
-}
-
-fn hash_string_list<H: Hasher>(values: Option<&[String]>, hasher: &mut H) {
-    match values {
-        None => 0u8.hash(hasher),
-        Some(values) => {
-            1u8.hash(hasher);
-            values.len().hash(hasher);
-            for value in values {
-                value.hash(hasher);
-            }
-        }
-    }
-}
-
-fn hash_match_map<H: Hasher>(map: Option<&HashMap<String, HeaderMatch>>, hasher: &mut H) {
-    match map {
-        None => 0u8.hash(hasher),
-        Some(map) => {
-            1u8.hash(hasher);
-            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
-            keys.sort_unstable();
-            keys.len().hash(hasher);
-            for key in keys {
-                key.hash(hasher);
-                if let Some(matcher) = map.get(key) {
-                    match matcher {
-                        HeaderMatch::Exact(value) => {
-                            1u8.hash(hasher);
-                            value.hash(hasher);
-                        }
-                        HeaderMatch::Prefix(value) => {
-                            2u8.hash(hasher);
-                            value.hash(hasher);
-                        }
-                        HeaderMatch::Regex(spec) => {
-                            3u8.hash(hasher);
-                            spec.pattern().hash(hasher);
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn route_definition_fingerprint(def: &RouteDefinition) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    hash_route_fields(
-        &RouteFingerprintFields {
-            uri: &def.uri,
-            order: def.order,
-            predicates: &def.predicates,
-            plugins: &def.plugins,
-            strip_prefix: def.strip_prefix,
-            strip_index: def.strip_index,
-            static_mount: def.static_mount,
-            timeout: def.timeout.as_ref(),
-            retry: def.retry.as_ref(),
-        },
-        &mut hasher,
-    );
-    hasher.finish()
-}
-
-fn route_fingerprint_from_route(route: &Route) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    hash_route_fields(
-        &RouteFingerprintFields {
-            uri: &route.uri,
-            order: route.order,
-            predicates: &route.predicates,
-            plugins: &route.plugins,
-            strip_prefix: route.strip_prefix,
-            strip_index: route.strip_index,
-            static_mount: route.static_mount,
-            timeout: route.timeout.as_ref(),
-            retry: route.retry.as_ref(),
-        },
-        &mut hasher,
-    );
-    hasher.finish()
-}
-
 impl RouteCompileState<'_> {
     /// 编译单条路由的插件流水线、策略槽位与指标缓存。
     fn compile_route(
@@ -447,32 +234,53 @@ impl RouteCompileState<'_> {
             }
             _ => None,
         };
-        let static_target = match &route.target {
-            UpstreamTarget::Static { site_id } => {
-                let site = self.static_sites.get(site_id).ok_or_else(|| {
+        let target = if let Some(binding) = self.grpc_bindings.get(route.id.as_ref()).cloned() {
+            let upstream =
+                compile_network_upstream(&route.target, service_slot).ok_or_else(|| {
                     std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        format!("路由 [{}] 引用的静态站点 [{}] 不存在", route.id, site_id),
+                        std::io::ErrorKind::InvalidInput,
+                        format!(
+                            "gRPC 转码路由 [{}] 的上游目标必须为网络服务或直连地址",
+                            route.id
+                        ),
                     )
                 })?;
-                Some(CompiledStaticTarget {
-                    site_id: Arc::from(site.id()),
-                    alias_segments: static_alias_segments_for_route(route),
-                })
+            CompiledTarget::GrpcTranscode {
+                binding: Box::new(binding),
+                upstream,
             }
-            _ => None,
+        } else {
+            match &route.target {
+                UpstreamTarget::Static { site_id } => {
+                    let site = self.static_sites.get(site_id).ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::NotFound,
+                            format!("路由 [{}] 引用的静态站点 [{}] 不存在", route.id, site_id),
+                        )
+                    })?;
+                    CompiledTarget::Static(CompiledStaticTarget {
+                        site_id: Arc::from(site.id()),
+                        alias_segments: static_alias_segments_for_route(route),
+                    })
+                }
+                UpstreamTarget::Mcp => CompiledTarget::Mcp,
+                UpstreamTarget::LoadBalance { .. } | UpstreamTarget::Direct { .. } => {
+                    let upstream = compile_network_upstream(&route.target, service_slot)
+                        .ok_or_else(|| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                format!("路由 [{}] 无法编译为网络上游目标", route.id),
+                            )
+                        })?;
+                    CompiledTarget::Http(upstream)
+                }
+            }
         };
-        let grpc_binding = self.grpc_bindings.get(route.id.as_ref()).cloned();
-        let executor = RouteExecutor::for_route(&route.target, grpc_binding.is_some());
         Ok(CompiledRoute {
-            executor,
+            target,
             plugins,
-            direct_target: preparse_direct_target(route),
-            service_slot,
             timeout_slot,
             retry_policy: route.retry.as_ref().map(CompiledRetryPolicy::from_config),
-            static_target,
-            grpc_binding,
             metrics,
             definition_fingerprint,
         })
@@ -588,12 +396,11 @@ fn collect_incremental_route_diff(
         let unchanged = prev_reg.get_entry(def.id.as_str()).is_some_and(|old| {
             let static_ref_valid = old
                 .payload
-                .static_target
-                .as_ref()
+                .static_target()
                 .is_none_or(|target| static_sites.contains_key(target.site_id.as_ref()));
             // 若该路由对应新编译的 gRPC 绑定，比较 Arc 指针确保描述符/限制参数热更新必然重绑定。
             let grpc_binding_same = match (
-                old.payload.grpc_binding.as_ref(),
+                old.payload.grpc_binding(),
                 grpc_bindings.get(def.id.as_str()),
             ) {
                 (Some(prev_b), Some(next_b)) => Arc::ptr_eq(&prev_b.binding, &next_b.binding),
@@ -781,14 +588,14 @@ pub(crate) fn build_dynamic_routes(
             Arc::new(RouteEntry {
                 route: route.clone(),
                 payload: CompiledRoute {
-                    executor: RouteExecutor::Http,
+                    target: CompiledTarget::Http(CompiledUpstream::LoadBalance {
+                        service_slot,
+                        is_tls: tls,
+                        protocol,
+                    }),
                     plugins: global_plugin_chain.clone(),
-                    direct_target: preparse_direct_target(&route),
-                    service_slot,
                     timeout_slot: None,
                     retry_policy: None,
-                    static_target: None,
-                    grpc_binding: None,
                     metrics,
                     definition_fingerprint: route_fingerprint_from_route(&route),
                 },

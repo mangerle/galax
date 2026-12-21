@@ -32,20 +32,12 @@ pub(crate) enum ProxyErrorCode {
     McpUpstreamMustBeLbService,
     /// MCP 上游禁止递归指向 `mcp://`
     McpUpstreamCannotBeMcpScheme,
-    /// MCP 路由禁止走普通 HTTP 直连代理路径
-    McpRouteDirectProxyForbidden,
     /// 插件 `upstream_peer_filter` 按 Fail-Closed 中止选点
     PluginUpstreamPeerFilterError,
     /// 静态资源路由不应进入上游选点流程
     StaticRouteNoUpstream,
     /// 上游响应命中状态码重试规则（内部触发 `error_while_proxy` 重试信号）
     RetryOnStatus,
-    /// gRPC 转码请求体超过单请求大小上限（413）
-    GrpcRequestBodyTooLarge,
-    /// gRPC 转码请求体触发全局内存预算耗尽（503）
-    GrpcBodyBudgetExhausted,
-    /// gRPC 转码请求体编码失败（400）
-    GrpcRequestEncodeFailed,
 }
 
 impl ProxyErrorCode {
@@ -63,13 +55,9 @@ impl ProxyErrorCode {
             Self::McpUpstreamMissing => "McpUpstreamMissing",
             Self::McpUpstreamMustBeLbService => "McpUpstreamMustBeLbService",
             Self::McpUpstreamCannotBeMcpScheme => "McpUpstreamCannotBeMcpScheme",
-            Self::McpRouteDirectProxyForbidden => "McpRouteDirectProxyForbidden",
             Self::PluginUpstreamPeerFilterError => "PluginUpstreamPeerFilterError",
             Self::StaticRouteNoUpstream => "StaticRouteNoUpstream",
             Self::RetryOnStatus => "RetryOnStatus",
-            Self::GrpcRequestBodyTooLarge => "GrpcRequestBodyTooLarge",
-            Self::GrpcBodyBudgetExhausted => "GrpcBodyBudgetExhausted",
-            Self::GrpcRequestEncodeFailed => "GrpcRequestEncodeFailed",
         }
     }
 
@@ -90,27 +78,9 @@ impl ProxyErrorCode {
             "McpUpstreamMissing" => Some(Self::McpUpstreamMissing),
             "McpUpstreamMustBeLbService" => Some(Self::McpUpstreamMustBeLbService),
             "McpUpstreamCannotBeMcpScheme" => Some(Self::McpUpstreamCannotBeMcpScheme),
-            "McpRouteDirectProxyForbidden" => Some(Self::McpRouteDirectProxyForbidden),
             "PluginUpstreamPeerFilterError" => Some(Self::PluginUpstreamPeerFilterError),
             "StaticRouteNoUpstream" => Some(Self::StaticRouteNoUpstream),
             "RetryOnStatus" => Some(Self::RetryOnStatus),
-            "GrpcRequestBodyTooLarge" => Some(Self::GrpcRequestBodyTooLarge),
-            "GrpcBodyBudgetExhausted" => Some(Self::GrpcBodyBudgetExhausted),
-            "GrpcRequestEncodeFailed" => Some(Self::GrpcRequestEncodeFailed),
-            _ => None,
-        }
-    }
-
-    /// 返回本地请求/配额短路错误的统一指标来源标签（单源驱动 `error_handler` 与 `logging`）。
-    ///
-    /// 返回 `Some(source)` 表示属于客户端请求校验或网关本地配额范畴，非上游故障，
-    /// 不应计入 `upstream_error` 或触发熔断器 `on_proxy_error`。
-    #[inline]
-    pub(crate) const fn local_short_circuit_source(self) -> Option<&'static str> {
-        match self {
-            Self::GrpcRequestBodyTooLarge
-            | Self::GrpcBodyBudgetExhausted
-            | Self::GrpcRequestEncodeFailed => Some("grpc_transcode"),
             _ => None,
         }
     }
@@ -138,13 +108,8 @@ impl ProxyErrorCode {
             | Self::InvalidIpv6Literal
             | Self::McpUpstreamMissing
             | Self::McpUpstreamMustBeLbService
-            | Self::McpUpstreamCannotBeMcpScheme
-            | Self::McpRouteDirectProxyForbidden => true,
-            Self::StaticRouteNoUpstream
-            | Self::RetryOnStatus
-            | Self::GrpcRequestBodyTooLarge
-            | Self::GrpcBodyBudgetExhausted
-            | Self::GrpcRequestEncodeFailed => false,
+            | Self::McpUpstreamCannotBeMcpScheme => true,
+            Self::StaticRouteNoUpstream | Self::RetryOnStatus => false,
         }
     }
 
@@ -176,8 +141,7 @@ impl ProxyErrorCode {
             ),
             Self::McpUpstreamMissing
             | Self::McpUpstreamMustBeLbService
-            | Self::McpUpstreamCannotBeMcpScheme
-            | Self::McpRouteDirectProxyForbidden => (
+            | Self::McpUpstreamCannotBeMcpScheme => (
                 503,
                 "MCP_UPSTREAM_MISSING",
                 format!(
@@ -188,21 +152,6 @@ impl ProxyErrorCode {
                 502,
                 "UPSTREAM_RETRY_EXHAUSTED",
                 format!("上游服务 [{target_service}] 返回可重试异常状态且无法继续重试"),
-            ),
-            Self::GrpcRequestBodyTooLarge => (
-                413,
-                "PAYLOAD_TOO_LARGE",
-                format!("gRPC 转码服务 [{target_service}] 请求体大小超过允许上限"),
-            ),
-            Self::GrpcBodyBudgetExhausted => (
-                503,
-                "BODY_BUDGET_EXHAUSTED",
-                format!("gRPC 转码服务 [{target_service}] 触发全局 Body 内存配额上限，请稍后重试"),
-            ),
-            Self::GrpcRequestEncodeFailed => (
-                400,
-                "GRPC_TRANSCODE_ENCODE_FAILED",
-                format!("gRPC 转码服务 [{target_service}] 请求参数或 JSON 体编码失败"),
             ),
             Self::RouteMissing | Self::StaticRouteNoUpstream => (
                 500,
@@ -230,13 +179,9 @@ mod tests {
             ProxyErrorCode::McpUpstreamMissing,
             ProxyErrorCode::McpUpstreamMustBeLbService,
             ProxyErrorCode::McpUpstreamCannotBeMcpScheme,
-            ProxyErrorCode::McpRouteDirectProxyForbidden,
             ProxyErrorCode::PluginUpstreamPeerFilterError,
             ProxyErrorCode::StaticRouteNoUpstream,
             ProxyErrorCode::RetryOnStatus,
-            ProxyErrorCode::GrpcRequestBodyTooLarge,
-            ProxyErrorCode::GrpcBodyBudgetExhausted,
-            ProxyErrorCode::GrpcRequestEncodeFailed,
         ];
         for code in all {
             let err = code.into_pingora_error();
@@ -246,34 +191,5 @@ mod tests {
             assert!(!err_code.is_empty());
             assert!(msg.contains("orders"));
         }
-
-        assert_eq!(
-            ProxyErrorCode::GrpcRequestBodyTooLarge.local_short_circuit_source(),
-            Some("grpc_transcode")
-        );
-        assert_eq!(
-            ProxyErrorCode::GrpcBodyBudgetExhausted.local_short_circuit_source(),
-            Some("grpc_transcode")
-        );
-        assert_eq!(
-            ProxyErrorCode::GrpcRequestEncodeFailed.local_short_circuit_source(),
-            Some("grpc_transcode")
-        );
-        assert_eq!(
-            ProxyErrorCode::NoAvailableInstance.local_short_circuit_source(),
-            None
-        );
-        assert_eq!(
-            ProxyErrorCode::LoadBalancerError.local_short_circuit_source(),
-            None
-        );
-        assert_eq!(
-            ProxyErrorCode::DnsResolveFailed.local_short_circuit_source(),
-            None
-        );
-        assert_eq!(
-            ProxyErrorCode::RetryOnStatus.local_short_circuit_source(),
-            None
-        );
     }
 }

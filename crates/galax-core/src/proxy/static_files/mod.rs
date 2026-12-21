@@ -80,7 +80,7 @@ pub(crate) async fn handle_static_request(
         let alias_segments = ctx
             .matched_entry
             .as_ref()
-            .and_then(|entry| entry.payload.static_target.as_ref())
+            .and_then(|entry| entry.payload.static_target())
             .and_then(|target| target.alias_segments);
         let route = ctx.route();
         let strip_prefix = route.and_then(|r| r.strip_prefix);
@@ -110,7 +110,7 @@ fn resolve_matched_site(ctx: &ProxyCtx) -> pingora::Result<Arc<StaticSiteRuntime
     let site_id = ctx
         .matched_entry
         .as_ref()
-        .and_then(|entry| entry.payload.static_target.as_ref())
+        .and_then(|entry| entry.payload.static_target())
         .map(|target| target.site_id.as_ref())
         .ok_or_else(|| ProxyErrorCode::RouteMissing.into_pingora_error())?;
     ctx.generation()

@@ -93,74 +93,48 @@ const DNS_CACHE_TTL: Duration = Duration::from_secs(30);
 /// 故障期间每个请求都挂满 5s 解析超时——请求风暴放大为长连接堆积。
 const DNS_NEGATIVE_TTL: Duration = Duration::from_secs(5);
 
-impl ProxyEngine {
-    /// 使用编译期预解析的 `CompiledDirectTarget` 构建直连上游目标（热路径零解析、零 `format!`）。
-    pub(crate) async fn resolve_direct_peer_compiled(
-        &self,
-        target: &CompiledDirectTarget,
-        is_tls: bool,
-        protocol: UpstreamProtocol,
-    ) -> pingora::Result<(SocketAddr, String, UpstreamProtocol)> {
-        match target {
-            CompiledDirectTarget::SocketAddr { addr, tls_sni } => {
-                let sni = if is_tls {
-                    tls_sni.to_string()
-                } else {
-                    String::new()
-                };
-                Ok((*addr, sni, protocol))
-            }
-            CompiledDirectTarget::Domain {
-                domain,
-                port,
-                cache_key,
-            } => {
-                let resolved = self
-                    .resolve_and_cache_dns_keyed(domain, cache_key.clone(), *port)
-                    .await?;
-                let sni = if is_tls {
-                    domain.to_string()
-                } else {
-                    String::new()
-                };
-                Ok((resolved, sni, protocol))
-            }
-            CompiledDirectTarget::Invalid(err_code) => Err(pingora::Error::new_str(err_code)),
+/// 网关实例级共享异步 DNS 解析器（供 L7 HTTP 与 L4 TCP/SNI 代理复用）。
+///
+/// # 设计原理（Why）
+/// 内置有界 TTL 缓存（含失败负缓存）与 SingleFlight 在途合并表，防止缓存过期瞬间并发
+/// 击穿系统 resolver；抽取为独立可共享组件后，L4 代理无需绕过缓存直调系统 DNS。
+pub(crate) struct DnsResolver {
+    cache: mini_moka::sync::Cache<Arc<str>, DnsCacheEntry>,
+    inflight: Arc<DashMap<Arc<str>, Arc<Notify>>>,
+}
+
+impl Default for DnsResolver {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DnsResolver {
+    pub(crate) fn new() -> Self {
+        let cache = mini_moka::sync::Cache::builder()
+            .max_capacity(1024)
+            .time_to_live(DNS_CACHE_TTL)
+            .build();
+        Self {
+            cache,
+            inflight: Arc::new(DashMap::new()),
         }
     }
 
-    pub(crate) async fn resolve_direct_peer(
-        &self,
-        host: &str,
-        is_tls: bool,
-        protocol: UpstreamProtocol,
-    ) -> pingora::Result<(SocketAddr, String, UpstreamProtocol)> {
-        match parse_direct_target(host, is_tls) {
-            CompiledDirectTarget::SocketAddr { addr, tls_sni } => {
-                Ok((addr, tls_sni.to_string(), protocol))
-            }
-            CompiledDirectTarget::Domain {
-                domain,
-                port,
-                cache_key,
-            } => {
-                let resolved = self
-                    .resolve_and_cache_dns_keyed(&domain, cache_key, port)
-                    .await?;
-                Ok((resolved, domain.to_string(), protocol))
-            }
-            CompiledDirectTarget::Invalid(err_code) => Err(pingora::Error::new_str(err_code)),
-        }
+    #[cfg(test)]
+    pub(crate) fn get_cached(&self, key: &Arc<str>) -> Option<DnsCacheEntry> {
+        self.cache.get(key)
     }
 
-    async fn resolve_and_cache_dns_keyed(
+    /// 使用预构造 `cache_key`（格式 `domain:port`）执行带缓存与 SingleFlight 的异步 DNS 解析。
+    pub(crate) async fn resolve_keyed(
         &self,
         domain: &str,
         cache_key: Arc<str>,
         port: u16,
     ) -> pingora::Result<SocketAddr> {
         let now = Instant::now();
-        if let Some(entry) = self.dns_cache.get(&cache_key)
+        if let Some(entry) = self.cache.get(&cache_key)
             && entry.expires_at > now
         {
             return pick_resolved_addr(&entry.addrs)
@@ -168,7 +142,7 @@ impl ProxyEngine {
         }
 
         // SingleFlight：过期瞬间同一域名只放行一个 Leader 执行系统 DNS 查询，其余 Follower 等待复用缓存
-        let leader_notify = match self.dns_inflight.entry(cache_key.clone()) {
+        let leader_notify = match self.inflight.entry(cache_key.clone()) {
             Entry::Occupied(entry) => {
                 let notify = entry.get().clone();
                 drop(entry);
@@ -176,14 +150,14 @@ impl ProxyEngine {
                 // “缓存未命中”与 awaited future 注册之间完成，notify_waiters
                 // 的唤醒会永久丢失，使 Follower 无谓等待到超时。
                 let notified = notify.notified();
-                if let Some(fresh) = self.dns_cache.get(&cache_key)
+                if let Some(fresh) = self.cache.get(&cache_key)
                     && fresh.expires_at > Instant::now()
                 {
                     return pick_resolved_addr(&fresh.addrs)
                         .ok_or_else(|| ProxyErrorCode::DnsResolveFailed.into_pingora_error());
                 }
                 let _ = tokio::time::timeout(Duration::from_secs(6), notified).await;
-                if let Some(fresh) = self.dns_cache.get(&cache_key)
+                if let Some(fresh) = self.cache.get(&cache_key)
                     && fresh.expires_at > Instant::now()
                 {
                     return pick_resolved_addr(&fresh.addrs)
@@ -211,7 +185,7 @@ impl ProxyEngine {
             }
         }
         let _inflight_guard = DnsInflightGuard {
-            inflight: self.dns_inflight.clone(),
+            inflight: self.inflight.clone(),
             key: cache_key.clone(),
             notify: leader_notify,
         };
@@ -241,7 +215,7 @@ impl ProxyEngine {
         } else {
             DNS_CACHE_TTL
         };
-        self.dns_cache.insert(
+        self.cache.insert(
             cache_key,
             DnsCacheEntry {
                 addrs: Arc::clone(&addrs),
@@ -254,5 +228,53 @@ impl ProxyEngine {
         }
         pick_resolved_addr(&addrs)
             .ok_or_else(|| ProxyErrorCode::DnsResolveFailed.into_pingora_error())
+    }
+
+    /// 解析任意 `(domain, port)`（供动态发现的域名实例复用同一缓存与 SingleFlight）。
+    pub(crate) async fn resolve_host_port(
+        &self,
+        domain: &str,
+        port: u16,
+    ) -> pingora::Result<SocketAddr> {
+        let cache_key: Arc<str> = Arc::from(format!("{domain}:{port}"));
+        self.resolve_keyed(domain, cache_key, port).await
+    }
+}
+
+impl ProxyEngine {
+    /// 使用编译期预解析的 `CompiledDirectTarget` 构建直连上游目标（热路径零解析、零 `format!`）。
+    pub(crate) async fn resolve_direct_peer_compiled(
+        &self,
+        target: &CompiledDirectTarget,
+        is_tls: bool,
+        protocol: UpstreamProtocol,
+    ) -> pingora::Result<(SocketAddr, String, UpstreamProtocol)> {
+        match target {
+            CompiledDirectTarget::SocketAddr { addr, tls_sni } => {
+                let sni = if is_tls {
+                    tls_sni.to_string()
+                } else {
+                    String::new()
+                };
+                Ok((*addr, sni, protocol))
+            }
+            CompiledDirectTarget::Domain {
+                domain,
+                port,
+                cache_key,
+            } => {
+                let resolved = self
+                    .dns
+                    .resolve_keyed(domain, cache_key.clone(), *port)
+                    .await?;
+                let sni = if is_tls {
+                    domain.to_string()
+                } else {
+                    String::new()
+                };
+                Ok((resolved, sni, protocol))
+            }
+            CompiledDirectTarget::Invalid(err_code) => Err(pingora::Error::new_str(err_code)),
+        }
     }
 }

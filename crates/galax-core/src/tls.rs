@@ -29,8 +29,6 @@ pub struct TlsCertificateManager {
     default_cert_paths: Option<(String, String)>,
     // 默认证书的 SslContext，作为客户端未提供 SNI 或 SNI 匹配失败时的兜底证书
     pub default_context: Option<SslContext>,
-    // ACME HTTP-01 临时挑战令牌映射（token -> key_authorization）
-    acme_challenges: HashMap<String, String>,
 }
 
 impl TlsCertificateManager {
@@ -42,6 +40,46 @@ impl TlsCertificateManager {
         default_cert_paths: Option<(&str, &str)>,
     ) -> Result<Self> {
         Self::build_with_prev(certificates, domains, default_cert_paths, None)
+    }
+
+    /// 快速判断当前证书管理器的证书与域名绑定是否与目标配置完全一致。
+    ///
+    /// 用于在仅 ACME HTTP-01 挑战令牌轮换时跳过 `rebuild_incremental`，避免无谓重建证书表。
+    pub fn matches_config(
+        &self,
+        certificates: &[CertificateConfig],
+        domains: &[DomainConfig],
+    ) -> bool {
+        if self.cert_configs.len() != certificates.len() {
+            return false;
+        }
+        for c in certificates {
+            match self.cert_configs.get(&c.id) {
+                Some((cert, key)) if *cert == c.cert && *key == c.key => {}
+                _ => return false,
+            }
+        }
+        let mut expected_exact = 0usize;
+        let mut expected_wildcard = 0usize;
+        for d in domains {
+            let Some(cert_id) = &d.certificate_id else {
+                continue;
+            };
+            let host = d.host.trim().to_ascii_lowercase();
+            if host.contains('*') {
+                if self.wildcard_cert_by_pattern.get(&host) != Some(cert_id) {
+                    return false;
+                }
+                expected_wildcard += 1;
+            } else {
+                if self.exact_cert_by_lower_domain.get(&host) != Some(cert_id) {
+                    return false;
+                }
+                expected_exact += 1;
+            }
+        }
+        expected_exact == self.exact_cert_by_lower_domain.len()
+            && expected_wildcard == self.wildcard_cert_by_pattern.len()
     }
 
     /// 增量重建证书管理器：仅对新增或 `cert`/`key` 内容变更的证书执行 OpenSSL 解析，
@@ -179,35 +217,7 @@ impl TlsCertificateManager {
             cert_configs,
             default_cert_paths: owned_default_paths,
             default_context,
-            acme_challenges: HashMap::new(),
         })
-    }
-
-    /// 绑定当前代际的 ACME HTTP-01 临时挑战令牌映射。
-    pub fn with_acme_challenges(
-        mut self,
-        challenges: &std::collections::BTreeMap<String, String>,
-    ) -> Self {
-        self.acme_challenges = challenges
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        self
-    }
-
-    /// 是否存在活跃的 ACME HTTP-01 挑战记录（供热路径 O(1) 空表快逃逸）。
-    #[inline]
-    pub fn has_acme_challenges(&self) -> bool {
-        !self.acme_challenges.is_empty()
-    }
-
-    /// 查找指定 ACME HTTP-01 挑战令牌对应的 `key_authorization`。
-    #[inline]
-    pub fn acme_http_challenge(&self, token: &str) -> Option<&str> {
-        if self.acme_challenges.is_empty() {
-            return None;
-        }
-        self.acme_challenges.get(token).map(String::as_str)
     }
 
     /// 根据请求的 SNI 域名动态查找匹配的 SslContext，支持精确域名与通配符域名匹配。

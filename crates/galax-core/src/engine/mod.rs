@@ -1,12 +1,9 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{Context, Result};
 use arc_swap::ArcSwap;
-use dashmap::DashMap;
 use prometheus::proto::MetricFamily;
-use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use galax_discovery::{CompositeDiscoveryClient, DiscoveryClient};
@@ -19,7 +16,9 @@ use coordinator::{ControlPlaneCoordinator, LockedCommitOutcome};
 
 use crate::control::ManagedBackgroundTask;
 use crate::control::health_probe::PingoraHealthProbeFactory;
+use crate::l4::L4Snapshot;
 use crate::otlp_exporter::TracingRuntime;
+use crate::proxy::dns::DnsResolver;
 use crate::proxy::timeout::GlobalTimeouts;
 use crate::resources::GatewayResources;
 
@@ -41,8 +40,8 @@ pub(crate) use builder::{
     try_build_state, try_rebuild_state_selective,
 };
 pub use generation::{
-    CompiledDirectTarget, CompiledLbBinding, CompiledRoute, CompiledStaticTarget, RouteExecutor,
-    RouteTimeoutSlot, ServiceSlot,
+    CompiledDirectTarget, CompiledLbBinding, CompiledRoute, CompiledStaticTarget, CompiledTarget,
+    CompiledUpstream, RouteExecutor, RouteTimeoutSlot, ServiceSlot,
 };
 pub(crate) use generation::{
     ControlConfigSnapshot, DefaultPeerPolicies, GatewayGeneration, GatewayGenerationRuntime,
@@ -74,11 +73,14 @@ impl ServiceEndpointResolver for LbMirrorResolver {
 #[derive(Clone)]
 pub struct ProxyEngine {
     pub(crate) state: Arc<ArcSwap<GatewayGeneration>>,
+    /// 原生 L4 路由独立无锁快照通道（解耦 L4 代理对 L7 `GatewayGeneration` 的依赖）。
+    pub(crate) l4_snapshot: Arc<ArcSwap<L4Snapshot>>,
+    /// ACME HTTP-01 临时挑战独立无锁表（与 TLS 证书与 L7 路由解耦）。
+    pub(crate) acme_challenges: Arc<ArcSwap<HashMap<String, String>>>,
     /// 当前网关实例独有的预算、缓存与后续指标资源。
     pub(crate) resources: Arc<GatewayResources>,
-    pub(crate) dns_cache: mini_moka::sync::Cache<Arc<str>, crate::proxy::dns::DnsCacheEntry>,
-    /// Direct DNS 解析 SingleFlight 在途表，防止缓存过期瞬间并发击穿系统 resolver
-    pub(crate) dns_inflight: Arc<DashMap<Arc<str>, Arc<Notify>>>,
+    /// L7/L4 共享的异步 DNS 解析器（带 TTL、负缓存与 SingleFlight）。
+    pub(crate) dns: Arc<DnsResolver>,
     /// 分布式链路追踪运行时（关闭时零额外分配与网络开销）。
     pub(crate) tracing: Arc<TracingRuntime>,
     pub(crate) lifecycle: lifecycle::Lifecycle,
@@ -209,16 +211,14 @@ impl Gateway {
         resources.metrics.routes_count.set(route_count as i64);
         resources.metrics.set_applied_local_revision(0);
 
-        let dns_cache = mini_moka::sync::Cache::builder()
-            .max_capacity(1024)
-            .time_to_live(Duration::from_secs(30))
-            .build();
-
+        let l4_snapshot = Arc::new(ArcSwap::from(Arc::clone(state.l4_snapshot())));
+        let acme_challenges = Arc::new(ArcSwap::from(Arc::clone(state.acme_challenges())));
         let engine = ProxyEngine {
             state: Arc::new(ArcSwap::new(Arc::new(state))),
+            l4_snapshot,
+            acme_challenges,
             resources,
-            dns_cache,
-            dns_inflight: Arc::new(DashMap::new()),
+            dns: Arc::new(DnsResolver::new()),
             tracing,
             lifecycle: lifecycle::Lifecycle::new(),
         };
@@ -284,7 +284,12 @@ impl Gateway {
             let outcome = self
                 .control
                 .commit_if_base_current(&self.engine.state, &current, |base| {
-                    self.engine.state.store(Arc::new(base.derive(patch)));
+                    let next_l4 =
+                        Arc::new(base.l4_snapshot().with_connect_timeout(new_global.connect));
+                    let next_state =
+                        Arc::new(base.derive(patch.with_l4_snapshot(Arc::clone(&next_l4))));
+                    self.engine.l4_snapshot.store(next_l4);
+                    self.engine.state.store(next_state);
                     LockedCommitOutcome::Committed(())
                 })
                 .await;
@@ -336,13 +341,14 @@ impl Gateway {
         self.engine.resources.tap.subscribe()
     }
 
-    /// 构造绑定到指定监听端口的原生 L4 TCP / TLS SNI 透传代理应用（直读单一 `GatewayGeneration` 真理源）。
+    /// 构造绑定到指定监听端口的原生 L4 TCP / TLS SNI 透传代理应用（直读独立无锁 `ArcSwap<L4Snapshot>`）。
     pub fn l4_proxy_app(&self, listen_port: u16) -> crate::L4ProxyApp {
         let lb_registry = Arc::clone(&self.engine.state.load().runtime().lb_registry);
-        crate::L4ProxyApp::from_generation_state(
+        crate::L4ProxyApp::with_shared_runtime(
             listen_port,
-            Arc::clone(&self.engine.state),
+            Arc::clone(&self.engine.l4_snapshot),
             lb_registry,
+            Arc::clone(&self.engine.dns),
         )
     }
 

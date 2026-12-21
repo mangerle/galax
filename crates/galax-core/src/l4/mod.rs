@@ -23,7 +23,8 @@ use pingora::server::ShutdownWatch;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 
-use crate::engine::GatewayGeneration;
+use crate::engine::CompiledDirectTarget;
+use crate::proxy::dns::DnsResolver;
 
 pub mod snapshot;
 pub mod sni;
@@ -36,28 +37,8 @@ use sni::{SniParseResult, extract_sni_from_client_hello};
 const MAX_SNI_PEEK_BYTES: usize = 16 * 1024;
 /// TLS ClientHello 预读超时（防止慢速空连接占满文件描述符）。
 const SNI_PEEK_TIMEOUT: Duration = Duration::from_secs(3);
-/// L4 上游 TCP 建连超时。
-const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// L4 收到停机信号后等待活跃双向转发自然排水的宽限期。
 const L4_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// L4 快照来源：生产路径直读单一不可变 [`GatewayGeneration`]，单测支持独立 [`L4Snapshot`]。
-enum L4SnapshotSource {
-    Generation(Arc<ArcSwap<GatewayGeneration>>),
-    #[cfg(test)]
-    Standalone(Arc<ArcSwap<L4Snapshot>>),
-}
-
-impl L4SnapshotSource {
-    #[inline]
-    fn load(&self) -> Arc<L4Snapshot> {
-        match self {
-            Self::Generation(state) => Arc::clone(state.load().l4_snapshot()),
-            #[cfg(test)]
-            Self::Standalone(snap) => snap.load_full(),
-        }
-    }
-}
 
 /// 单次 L4 建连成功后的上游连接及被动健康上报句柄。
 struct ConnectedUpstream {
@@ -65,24 +46,27 @@ struct ConnectedUpstream {
     _in_flight_guard: Option<InFlightGuard>,
 }
 
-/// 绑定到单个静态监听端口的 Pingora L4 代理应用。
+/// 绑定到单个静态监听端口的 Pingora L4 代理应用（直读独立 `ArcSwap<L4Snapshot>`，与 L7 代际解耦）。
 pub struct L4ProxyApp {
     listen_port: u16,
-    snapshot_source: L4SnapshotSource,
+    snapshot: Arc<ArcSwap<L4Snapshot>>,
     lb_registry: Arc<LoadBalancerRegistry>,
+    dns: Arc<DnsResolver>,
 }
 
 impl L4ProxyApp {
-    /// 构造直读单一不可变 [`GatewayGeneration`] 真理源的 L4 代理应用。
-    pub(crate) fn from_generation_state(
+    /// 构造直读独立 `ArcSwap<L4Snapshot>` 与共享 `DnsResolver` 的 L4 代理应用。
+    pub(crate) fn with_shared_runtime(
         listen_port: u16,
-        state: Arc<ArcSwap<GatewayGeneration>>,
+        snapshot: Arc<ArcSwap<L4Snapshot>>,
         lb_registry: Arc<LoadBalancerRegistry>,
+        dns: Arc<DnsResolver>,
     ) -> Self {
         Self {
             listen_port,
-            snapshot_source: L4SnapshotSource::Generation(state),
+            snapshot,
             lb_registry,
+            dns,
         }
     }
 
@@ -95,17 +79,47 @@ impl L4ProxyApp {
     ) -> Self {
         Self {
             listen_port,
-            snapshot_source: L4SnapshotSource::Standalone(snapshot),
+            snapshot,
             lb_registry,
+            dns: Arc::new(DnsResolver::new()),
         }
     }
 
-    /// 拨号连接 L4 上游：负载均衡目标支持最多 2 次建连重试，并向 LB 上报被动健康结果。
-    async fn dial_upstream(&self, route: &CompiledL4Route) -> Option<ConnectedUpstream> {
+    /// 拨号连接 L4 上游：直连域名与 LB 域名实例统一复用共享 [`DnsResolver`]，
+    /// 负载均衡目标优先走代际预绑定 LB 零查表路径，并支持最多 2 次建连重试与被动健康上报。
+    async fn dial_upstream(
+        &self,
+        route: &CompiledL4Route,
+        connect_timeout: Duration,
+    ) -> Option<ConnectedUpstream> {
         match &route.upstream {
-            CompiledL4Upstream::Direct(addr) => {
-                match tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(addr)).await
-                {
+            CompiledL4Upstream::Direct(target) => {
+                let addr = match target {
+                    CompiledDirectTarget::SocketAddr { addr, .. } => *addr,
+                    CompiledDirectTarget::Domain {
+                        domain,
+                        port,
+                        cache_key,
+                    } => match self
+                        .dns
+                        .resolve_keyed(domain, cache_key.clone(), *port)
+                        .await
+                    {
+                        Ok(addr) => addr,
+                        Err(err) => {
+                            log::warn!(
+                                "L4 路由 [{}] 解析直连上游域名 [{cache_key}] 失败: {err}",
+                                route.id
+                            );
+                            return None;
+                        }
+                    },
+                    CompiledDirectTarget::Invalid(code) => {
+                        log::warn!("L4 路由 [{}] 直连上游地址配置非法: {code}", route.id);
+                        return None;
+                    }
+                };
+                match tokio::time::timeout(connect_timeout, TcpStream::connect(addr)).await {
                     Ok(Ok(stream)) => {
                         let _ = stream.set_nodelay(true);
                         Some(ConnectedUpstream {
@@ -123,13 +137,22 @@ impl L4ProxyApp {
                     }
                 }
             }
-            CompiledL4Upstream::LoadBalanced(service) => {
+            CompiledL4Upstream::LoadBalanced { service, lb: cell } => {
+                if let Some(prebound) = cell.get()
+                    && !prebound.is_watch_closed()
+                {
+                    return self
+                        .dial_lb_with_retry(&route.id, prebound, connect_timeout)
+                        .await;
+                }
                 let lb = self
                     .lb_registry
                     .get_or_create_load_balancer(service)
                     .await
                     .ok()?;
-                self.dial_lb_with_retry(&route.id, lb).await
+                let _ = cell.get_or_init(|| Arc::clone(&lb));
+                self.dial_lb_with_retry(&route.id, &lb, connect_timeout)
+                    .await
             }
         }
     }
@@ -137,29 +160,41 @@ impl L4ProxyApp {
     async fn dial_lb_with_retry(
         &self,
         route_id: &str,
-        lb: Arc<ServiceLoadBalancer>,
+        lb: &ServiceLoadBalancer,
+        connect_timeout: Duration,
     ) -> Option<ConnectedUpstream> {
         const MAX_CONNECT_ATTEMPTS: usize = 2;
         let mut failed_id: Option<String> = None;
 
         for attempt in 0..MAX_CONNECT_ATTEMPTS {
-            let Some((node, track_conns)) = pick_l4_candidate(&lb, failed_id.as_deref()) else {
+            let Some((node, track_conns)) = pick_l4_candidate(lb, failed_id.as_deref()) else {
                 break;
             };
 
             let inst_id = node.instance.instance_id.clone();
             let guard = track_conns.then(|| LbNode::acquire_in_flight_owned(Arc::clone(&node)));
-            let connect_res = match node.instance.ip.parse::<IpAddr>() {
-                Ok(ip) => {
-                    let addr = SocketAddr::new(ip, node.instance.port);
-                    tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(addr)).await
-                }
-                Err(_) => {
-                    let host_port = format!("{}:{}", node.instance.ip, node.instance.port);
-                    tokio::time::timeout(UPSTREAM_CONNECT_TIMEOUT, TcpStream::connect(&host_port))
-                        .await
-                }
+            let addr = match node.instance.ip.parse::<IpAddr>() {
+                Ok(ip) => SocketAddr::new(ip, node.instance.port),
+                Err(_) => match self
+                    .dns
+                    .resolve_host_port(&node.instance.ip, node.instance.port)
+                    .await
+                {
+                    Ok(addr) => addr,
+                    Err(err) => {
+                        lb.record_passive_outcome(&inst_id, false);
+                        log::warn!(
+                            "L4 路由 [{route_id}] 第 {} 次解析上游域名 [{}:{}] 失败: {err}",
+                            attempt + 1,
+                            node.instance.ip,
+                            node.instance.port
+                        );
+                        failed_id = Some(inst_id);
+                        continue;
+                    }
+                },
             };
+            let connect_res = tokio::time::timeout(connect_timeout, TcpStream::connect(addr)).await;
 
             match connect_res {
                 Ok(Ok(stream)) => {
@@ -200,7 +235,7 @@ impl L4ProxyApp {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
     {
-        let snap = self.snapshot_source.load();
+        let snap = self.snapshot.load_full();
         let mut peek_buf = Vec::new();
         let mut detected_sni: Option<String> = None;
 
@@ -246,7 +281,7 @@ impl L4ProxyApp {
             return;
         };
 
-        let Some(mut connected) = self.dial_upstream(&route).await else {
+        let Some(mut connected) = self.dial_upstream(&route, snap.connect_timeout()).await else {
             return;
         };
 

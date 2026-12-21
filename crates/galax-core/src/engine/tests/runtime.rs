@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use super::*;
 #[tokio::test]
 async fn test_direct_dns_failure_populates_negative_cache() {
@@ -5,13 +7,13 @@ async fn test_direct_dns_failure_populates_negative_cache() {
         .expect("创建 Gateway 实例失败");
 
     // 触发必然失败的域名解析（.invalid 为 RFC 6761 保留无效顶级域）
+    let compiled = crate::proxy::dns::parse_direct_target(
+        "nonexistent-galax-negative-cache-test.invalid:8080",
+        false,
+    );
     let err = gateway
         .proxy_engine()
-        .resolve_direct_peer(
-            "nonexistent-galax-negative-cache-test.invalid:8080",
-            false,
-            UpstreamProtocol::Http,
-        )
+        .resolve_direct_peer_compiled(&compiled, false, UpstreamProtocol::Http)
         .await
         .expect_err("无效域名解析应返回错误");
     assert!(
@@ -23,8 +25,8 @@ async fn test_direct_dns_failure_populates_negative_cache() {
     let cache_key: Arc<str> = Arc::from("nonexistent-galax-negative-cache-test.invalid:8080");
     let entry = gateway
         .engine
-        .dns_cache
-        .get(&cache_key)
+        .dns
+        .get_cached(&cache_key)
         .expect("DNS 解析失败后应立即写入负缓存条目");
     assert!(entry.addrs.is_empty(), "负缓存条目地址列表应为空");
     assert!(

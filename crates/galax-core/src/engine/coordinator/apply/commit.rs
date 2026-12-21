@@ -167,6 +167,16 @@ impl Gateway {
             .metrics
             .set_applied_local_revision(new_state.applied_local_revision());
         self.engine.state.store(new_state.clone());
+        if !Arc::ptr_eq(base.l4_snapshot(), new_state.l4_snapshot()) {
+            self.engine
+                .l4_snapshot
+                .store(Arc::clone(new_state.l4_snapshot()));
+        }
+        if !Arc::ptr_eq(base.acme_challenges(), new_state.acme_challenges()) {
+            self.engine
+                .acme_challenges
+                .store(Arc::clone(new_state.acme_challenges()));
+        }
         if routes_changed {
             self.refresh_route_metrics_liveness(&new_state);
         }

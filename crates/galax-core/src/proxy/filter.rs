@@ -3,6 +3,7 @@
 //! 负责请求入口埋点、路径规范化安全检查、单次代际快照路由匹配、内置 URI 前缀改写
 //! 以及插件链与下游/上游流式钩子编排；短路写回与指标记账已拆分至 [`super::short_circuit`]。
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -20,8 +21,9 @@ use std::borrow::Cow;
 use super::path::{rebuild_uri_with_path, rewrite_path};
 use super::plugin_runner::{RequestPluginOutcome, run_request_filters};
 use crate::ProxyCtx;
-use crate::engine::{CompiledRoute, LifecycleState, ProxyEngine, RouteExecutor};
+use crate::engine::{CompiledRoute, CompiledTarget, LifecycleState, ProxyEngine, RouteExecutor};
 use crate::error::{GatewayErrorResponse, respond_short_circuit};
+use crate::grpc_transcode::GrpcTranscodeHandler;
 use crate::tracing_ctx::{TRACEPARENT_HEADER, TRACESTATE_HEADER, TraceContext};
 
 /// 基于 Pingora [`RequestHeader`] 的只读路由头查询视图，
@@ -148,14 +150,15 @@ impl ProxyEngine {
         if self.reject_ambiguous_host_header(session, ctx).await? {
             return Ok(true);
         }
-        let state = self.state.load();
-        if state.tls_cert_manager().has_acme_challenges()
+        let acme = self.acme_challenges.load();
+        if !acme.is_empty()
             && self
-                .try_handle_acme_http01_challenge(session, ctx, &state)
+                .try_handle_acme_http01_challenge(session, ctx, &acme)
                 .await?
         {
             return Ok(true);
         }
+        let state = self.state.load();
         let match_t0 = ctx.tap_start_route_match();
         let Some(entry) = self.match_route_and_anchor_generation(session, ctx, &state) else {
             return self.respond_route_not_found(session, ctx).await;
@@ -170,7 +173,8 @@ impl ProxyEngine {
 
         // 静态路由的 alias 裁剪与 strip_prefix/strip_index 仅影响磁盘文件路径映射，
         // 留在静态执行器内部零拷贝处理，不篡改 Session URI，保证插件与访问日志读取真实客户端路径。
-        if !matches!(entry.payload.executor, RouteExecutor::Static)
+        let executor = entry.payload.executor();
+        if !matches!(executor, RouteExecutor::Static)
             && (route.strip_prefix.is_some() || route.strip_index.is_some())
         {
             Self::apply_route_path_rewrite(
@@ -181,7 +185,7 @@ impl ProxyEngine {
             )?;
         }
 
-        ctx.begin_executor(entry.payload.executor);
+        ctx.begin_executor(executor);
         ctx.matched_entry = Some(entry);
         if self.run_request_plugins(session, ctx).await? {
             return Ok(true);
@@ -195,13 +199,13 @@ impl ProxyEngine {
 
     /// 拦截并直接短路响应 ACME HTTP-01 挑战请求（`GET /.well-known/acme-challenge/{token}`）。
     ///
-    /// 调用方已通过 `tls_cert_manager().has_acme_challenges()` 完成 O(1) 空表快逃逸，
-    /// 正常无续签窗口期完全不执行路径前缀匹配。
+    /// 调用方已通过独立 `acme_challenges` 表完成 O(1) 空表快逃逸，
+    /// 正常无续签窗口期完全不执行路径前缀匹配，且不触碰 L7 路由代际。
     async fn try_handle_acme_http01_challenge(
         &self,
         session: &mut Session,
         ctx: &mut ProxyCtx,
-        state: &crate::engine::GatewayGeneration,
+        challenges: &HashMap<String, String>,
     ) -> pingora::Result<bool> {
         const ACME_PREFIX: &str = "/.well-known/acme-challenge/";
         let req = session.req_header();
@@ -215,7 +219,7 @@ impl ProxyEngine {
             return Ok(false);
         }
 
-        let Some(key_auth) = state.tls_cert_manager().acme_http_challenge(token) else {
+        let Some(key_auth) = challenges.get(token) else {
             return Ok(false);
         };
 
@@ -354,21 +358,20 @@ impl ProxyEngine {
             .route_registry()
             .match_route_fast_entry(path, method, req_header.uri.query(), &headers)
         {
-            let mcp_hint = if matches!(entry.payload.executor, RouteExecutor::Mcp) {
-                Some((state.mcp().clone(), state.mcp().match_endpoint(path)))
-            } else {
-                None
-            };
-            let grpc_hint = if matches!(entry.payload.executor, RouteExecutor::GrpcTranscode) {
-                let compiled = entry.payload.grpc_binding.as_ref()?;
-                crate::grpc_transcode::GrpcTranscodeHandler::from_compiled_binding(
-                    compiled,
-                    req_header,
-                    self.resources.body_budget.clone(),
-                )?
-                .into()
-            } else {
-                None
+            let (mcp_hint, grpc_hint) = match &entry.payload.target {
+                CompiledTarget::Mcp => (
+                    Some((state.mcp().clone(), state.mcp().match_endpoint(path))),
+                    None,
+                ),
+                CompiledTarget::GrpcTranscode { binding, .. } => {
+                    let grpc_ctx = GrpcTranscodeHandler::from_compiled_binding(
+                        binding,
+                        req_header,
+                        self.resources.body_budget.clone(),
+                    )?;
+                    (None, Some(grpc_ctx))
+                }
+                CompiledTarget::Http(_) | CompiledTarget::Static(_) => (None, None),
             };
             (entry.clone(), mcp_hint, grpc_hint)
         } else if !state.dynamic_routes().is_empty()
@@ -381,7 +384,11 @@ impl ProxyEngine {
             (entry, Some((state.mcp().clone(), endpoint)), None)
         };
 
-        ctx.set_generation(Arc::clone(state));
+        // 仅在后续钩子需要按槽位读取同代际服务策略/路由超时或解析静态站点表时才锚定
+        // `GatewayGeneration`，免去直连无槽位路由每请求对全局代际 Arc 的原子引用计数争抢。
+        if entry.payload.needs_generation_anchor() {
+            ctx.set_generation(Arc::clone(state));
+        }
         if let Some((mcp_snapshot, endpoint)) = mcp_dispatch {
             ctx.set_mcp_dispatch(mcp_snapshot, endpoint);
         }

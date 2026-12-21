@@ -105,28 +105,33 @@ async fn test_resolve_direct_peer_ipv6_bracket_syntax() {
     let base = RuntimeConfig::default();
     let gateway = Gateway::new(base, TimeoutConfig::default(), None).unwrap();
 
+    use crate::proxy::dns::parse_direct_target;
+
     let engine = gateway.proxy_engine();
 
     // 1. 标准带端口 SocketAddr: "[::1]:8080"
+    let compiled = parse_direct_target("[::1]:8080", false);
     let (addr, sni, _) = engine
-        .resolve_direct_peer("[::1]:8080", false, UpstreamProtocol::Http)
+        .resolve_direct_peer_compiled(&compiled, false, UpstreamProtocol::Http)
         .await
         .unwrap();
     assert_eq!(addr.ip().to_string(), "::1");
     assert_eq!(addr.port(), 8080);
-    assert_eq!(sni, "::1");
+    assert_eq!(sni, "");
 
     // 2. 带方括号无端口: "[::1]" -> 默认端口 80 (TLS 为 443)
+    let compiled = parse_direct_target("[::1]", false);
     let (addr, sni, _) = engine
-        .resolve_direct_peer("[::1]", false, UpstreamProtocol::Http)
+        .resolve_direct_peer_compiled(&compiled, false, UpstreamProtocol::Http)
         .await
         .unwrap();
     assert_eq!(addr.ip().to_string(), "::1");
     assert_eq!(addr.port(), 80);
-    assert_eq!(sni, "::1");
+    assert_eq!(sni, "");
 
+    let compiled = parse_direct_target("[::1]", true);
     let (addr, sni, _) = engine
-        .resolve_direct_peer("[::1]", true, UpstreamProtocol::Http)
+        .resolve_direct_peer_compiled(&compiled, true, UpstreamProtocol::Http)
         .await
         .unwrap();
     assert_eq!(addr.ip().to_string(), "::1");
@@ -134,8 +139,9 @@ async fn test_resolve_direct_peer_ipv6_bracket_syntax() {
     assert_eq!(sni, "::1");
 
     // 3. 裸 IPv6 字面量拒绝
+    let compiled = parse_direct_target("::1", false);
     let err = engine
-        .resolve_direct_peer("::1", false, UpstreamProtocol::Http)
+        .resolve_direct_peer_compiled(&compiled, false, UpstreamProtocol::Http)
         .await;
     assert!(err.is_err());
 }

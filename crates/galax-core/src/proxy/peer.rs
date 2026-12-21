@@ -12,7 +12,9 @@ use galax_plugin::{PeerCandidateSelection, PeerCandidates, PluginPhase};
 use super::ProxyCtx;
 
 use super::ProxyErrorCode;
-use crate::engine::{GatewayGeneration, ProxyEngine, RouteTimeoutSlot, ServiceSlot};
+use crate::engine::{
+    CompiledUpstream, GatewayGeneration, ProxyEngine, RouteTimeoutSlot, ServiceSlot,
+};
 
 /// 上游 [`HttpPeer`] 统一装配规格（供 HTTP/WebSocket 与 MCP 数据面共享）。
 ///
@@ -77,6 +79,73 @@ impl ProxyEngine {
         {
             tokio::time::sleep(backoff).await;
         }
+    }
+
+    /// 统一驱动已编译网络上游目标（HTTP/WS 与 gRPC 转码共享）的选点/解析与 [`HttpPeer`] 装配。
+    ///
+    /// # 设计原理（Why）
+    /// 将 `CompiledUpstream::LoadBalance` / `Direct` 的选点、解析与 `assemble_http_peer` 收敛为
+    /// 单一管线，避免 HTTP 代理与 gRPC 转码各自复制一份几乎相同的分支逻辑；
+    /// `protocol_override` 允许 gRPC 转码强制覆盖为 `UpstreamProtocol::Http2`。
+    pub(crate) async fn resolve_compiled_upstream_peer(
+        &self,
+        session: &mut Session,
+        ctx: &mut ProxyCtx,
+        protocol_override: Option<UpstreamProtocol>,
+        is_ws: bool,
+    ) -> pingora::Result<Box<HttpPeer>> {
+        let (upstream, timeout_slot) = {
+            let matched = ctx
+                .matched_entry
+                .as_ref()
+                .ok_or_else(|| ProxyErrorCode::RouteMissing.into_pingora_error())?;
+            let upstream = matched
+                .payload
+                .target
+                .upstream()
+                .cloned()
+                .ok_or_else(|| ProxyErrorCode::RouteMissing.into_pingora_error())?;
+            (upstream, matched.payload.timeout_slot)
+        };
+
+        let (socket_addr, sni_domain, is_tls, protocol, service_slot) = match upstream {
+            CompiledUpstream::LoadBalance {
+                service_slot,
+                is_tls,
+                protocol,
+            } => {
+                let effective_proto = protocol_override.unwrap_or(protocol);
+                let (addr, sni, proto) = self
+                    .select_matched_lb_peer(session, ctx, is_tls, effective_proto)
+                    .await?;
+                (addr, sni, is_tls, proto, service_slot)
+            }
+            CompiledUpstream::Direct {
+                target,
+                is_tls,
+                protocol,
+            } => {
+                let effective_proto = protocol_override.unwrap_or(protocol);
+                let (addr, sni, proto) = self
+                    .resolve_direct_peer_compiled(&target, is_tls, effective_proto)
+                    .await?;
+                (addr, sni, is_tls, proto, None)
+            }
+        };
+
+        Ok(self.assemble_http_peer(
+            ctx,
+            PeerBuildSpec {
+                socket_addr,
+                sni_domain,
+                is_tls,
+                is_ws,
+                protocol,
+                timeout_slot,
+                service_slot,
+                service_name: None,
+            },
+        ))
     }
 
     /// 统一装配 [`HttpPeer`]：应用四级预计算超时、服务级上游 mTLS 凭据及请求级读超时收紧。
@@ -317,7 +386,7 @@ impl ProxyEngine {
         let service_slot = ctx
             .matched_entry
             .as_ref()
-            .and_then(|entry| entry.payload.service_slot);
+            .and_then(|entry| entry.payload.service_slot());
         let need_prebound = ctx.resolved_lb().is_none_or(|lb| lb.is_watch_closed());
         let (prebound_lb, policy) = {
             let fallback_guard;

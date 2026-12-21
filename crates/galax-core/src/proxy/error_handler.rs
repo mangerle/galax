@@ -4,8 +4,6 @@
 //! 将 Pingora `fail_to_proxy` 阶段的错误分类、上游错误指标记账、熔断器 `on_proxy_error` 回调
 //! 与协议错误响应写回从 `logging.rs` 中剥离，使错误处理与请求收尾日志职责边界清晰。
 
-use std::borrow::Cow;
-
 use galax_plugin::PluginPhase;
 use pingora::proxy::{FailToProxy, Session};
 
@@ -55,24 +53,11 @@ impl ProxyEngine {
         let (status_code, err_code, err_msg) = Self::classify_proxy_error(e, target_service);
 
         // 捕获「响应头是否已到达」:
-        // - 若上游从未响应(responded=false) 且属本地请求/配额错误，走统一短路记账通道；
-        // - 若上游从未响应(responded=false) 且非本地错误，记录上游错误指标并置 upstream_status；
+        // - 若上游从未响应(responded=false)，记录上游错误指标并置 upstream_status；
         // - 若响应头已成功到达(responded=true)，保留上游真实状态码，避免因下游断开被错误覆写为 502。
         let responded = ctx.upstream_status().is_some();
-        let local_short_circuit_source = ProxyErrorCode::from_error_type(e.etype())
-            .and_then(ProxyErrorCode::local_short_circuit_source);
-        let is_local_req_err = local_short_circuit_source.is_some();
 
-        if let (false, Some(source)) = (responded, local_short_circuit_source) {
-            ctx.mark_short_circuit(status_code, source, Some(Cow::Borrowed(err_code)));
-            super::short_circuit::record_short_circuit(
-                &self.resources.metrics,
-                ctx,
-                session,
-                source,
-                status_code,
-            );
-        } else if !responded {
+        if !responded {
             let error_type = match status_code {
                 502 => "connect_upstream_failed",
                 503 => "no_available_instance",
@@ -99,11 +84,8 @@ impl ProxyEngine {
             );
         }
 
-        // fail_to_proxy 回调：仅在「上游从未响应、非本地请求校验/配额错误且错误源非下游侧」时通知熔断器等插件计入失败统计。
-        if !responded
-            && !is_local_req_err
-            && !matches!(e.esource(), pingora::ErrorSource::Downstream)
-        {
+        // fail_to_proxy 回调：仅在「上游从未响应且错误源非下游侧」时通知熔断器等插件计入失败统计。
+        if !responded && !matches!(e.esource(), pingora::ErrorSource::Downstream) {
             ctx.with_plugin_ctx(|plugins, plugin_ctx| {
                 for (slot, plugin) in plugins.phase_plugins(PluginPhase::OnProxyError) {
                     plugin_ctx.set_active_slot(slot);
