@@ -2,7 +2,9 @@ use super::common::*;
 use axum::extract::{Path as AxumPath, State};
 use std::sync::Arc;
 
-use crate::application::CertificateSummary;
+use crate::application::{
+    AcmeIssueRequest, AcmeIssueResult, CertificateRenewalStatus, CertificateSummary,
+};
 use crate::server::AppState;
 use galax_model::CertificateConfig;
 
@@ -62,4 +64,24 @@ pub async fn delete_tls_certificate(
 ) -> ApiResult<()> {
     state.certificate_app().delete(&id).await?;
     ok_json(())
+}
+
+/// 查询全部 TLS 证书距到期剩余天数与 30 天续签窗口状态（仅管理员）。
+pub async fn get_tls_acme_renewal_status(
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<Vec<CertificateRenewalStatus>> {
+    ok_json(state.certificate_app().renewal_status())
+}
+
+/// 触发独立 ACME 证书签发或续签（支持 HTTP-01 与 DNS-01 Webhook，仅管理员）。
+pub async fn issue_tls_acme_certificate(
+    State(state): State<Arc<AppState>>,
+    ApiJson(payload): ApiJson<AcmeIssueRequest>,
+) -> ApiResult<AcmeIssueResult> {
+    let result = state
+        .certificate_app()
+        .issue_acme(&payload)
+        .await
+        .map_err(|e| ApiError::bad_request(format!("ACME 证书签发失败: {e}")))?;
+    ok_json(result)
 }

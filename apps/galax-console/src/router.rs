@@ -79,6 +79,14 @@ pub fn build_app_router(state: Arc<AppState>) -> Router {
             put(update_tls_certificate).delete(delete_tls_certificate),
         )
         .route(
+            "/tls-certificates/acme/renewal-status",
+            get(get_tls_acme_renewal_status),
+        )
+        .route(
+            "/tls-certificates/acme/issue",
+            post(issue_tls_acme_certificate),
+        )
+        .route(
             "/discovery-sources",
             get(list_discovery_sources).post(create_discovery_source),
         )

@@ -29,6 +29,8 @@ pub struct TlsCertificateManager {
     default_cert_paths: Option<(String, String)>,
     // 默认证书的 SslContext，作为客户端未提供 SNI 或 SNI 匹配失败时的兜底证书
     pub default_context: Option<SslContext>,
+    // ACME HTTP-01 临时挑战令牌映射（token -> key_authorization）
+    acme_challenges: HashMap<String, String>,
 }
 
 impl TlsCertificateManager {
@@ -177,7 +179,29 @@ impl TlsCertificateManager {
             cert_configs,
             default_cert_paths: owned_default_paths,
             default_context,
+            acme_challenges: HashMap::new(),
         })
+    }
+
+    /// 绑定当前代际的 ACME HTTP-01 临时挑战令牌映射。
+    pub fn with_acme_challenges(
+        mut self,
+        challenges: &std::collections::BTreeMap<String, String>,
+    ) -> Self {
+        self.acme_challenges = challenges
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        self
+    }
+
+    /// 查找指定 ACME HTTP-01 挑战令牌对应的 `key_authorization`。
+    #[inline]
+    pub fn acme_http_challenge(&self, token: &str) -> Option<&str> {
+        if self.acme_challenges.is_empty() {
+            return None;
+        }
+        self.acme_challenges.get(token).map(String::as_str)
     }
 
     /// 根据请求的 SNI 域名动态查找匹配的 SslContext，支持精确域名与通配符域名匹配。

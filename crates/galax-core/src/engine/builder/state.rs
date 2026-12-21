@@ -101,7 +101,8 @@ pub(crate) fn try_build_state(
         &base.domains,
         default_cert_paths,
     )
-    .map_err(BuildError::generic)?;
+    .map_err(BuildError::generic)?
+    .with_acme_challenges(&base.acme_http_challenges);
 
     let route_lb_services = collect_explicit_lb_services(&route_registry);
     let routes = RouteSnapshot::new(RouteSnapshotParts {
@@ -276,7 +277,8 @@ pub(crate) fn try_rebuild_state_selective(
         Arc::new(
             prev.tls_cert_manager()
                 .rebuild_incremental(&base.certificates, &base.domains, default_cert_paths)
-                .map_err(BuildError::generic)?,
+                .map_err(BuildError::generic)?
+                .with_acme_challenges(&base.acme_http_challenges),
         )
     } else {
         prev.tls_cert_manager().clone()

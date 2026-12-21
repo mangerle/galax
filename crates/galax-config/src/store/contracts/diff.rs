@@ -30,7 +30,10 @@ pub fn diff_configs(prev: &DynamicConfig, new: &DynamicConfig) -> (ChangeMask, D
     if prev.static_sites != new.static_sites {
         mask |= ChangeMask::STATIC_SITES;
     }
-    if prev.certificates != new.certificates || prev.domains != new.domains {
+    if prev.certificates != new.certificates
+        || prev.domains != new.domains
+        || prev.acme_http_challenges != new.acme_http_challenges
+    {
         mask |= ChangeMask::TLS;
     }
     let (discovery_mask, discovery) =

@@ -32,7 +32,10 @@ pub(crate) use plugin::PluginApplication;
 pub(crate) use route::RouteApplication;
 pub(crate) use service::ServiceApplication;
 pub(crate) use static_site::StaticSiteApplication;
-pub(crate) use tls::{CertificateApplication, CertificateSummary};
+pub(crate) use tls::{
+    AcmeIssueRequest, AcmeIssueResult, CertificateApplication, CertificateRenewalStatus,
+    CertificateSummary,
+};
 pub(crate) use user::UserApplication;
 
 /// 读取配置仓库维护的权威共享快照（零拷贝）。

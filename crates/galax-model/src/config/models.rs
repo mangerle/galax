@@ -83,6 +83,9 @@ pub struct RuntimeConfig {
     /// 静态资源站点列表，路由通过 `static://<site-id>` 引用，详见 docs/static_site_design.md。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub static_sites: Vec<StaticSiteConfig>,
+    /// ACME HTTP-01 临时挑战令牌映射（`token -> key_authorization`），由控制面签发/续签期间下发。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub acme_http_challenges: BTreeMap<String, String>,
 }
 
 /// 动态配置文档聚合。

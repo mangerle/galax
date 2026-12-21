@@ -145,6 +145,9 @@ impl ProxyEngine {
         if self.reject_ambiguous_host_header(session, ctx).await? {
             return Ok(true);
         }
+        if self.try_handle_acme_http01_challenge(session, ctx).await? {
+            return Ok(true);
+        }
         let Some(entry) = self.match_route_and_anchor_generation(session, ctx) else {
             return self.respond_route_not_found(session, ctx).await;
         };
@@ -177,6 +180,43 @@ impl ProxyEngine {
         ctx.route_executor()
             .post_request_filter(self, session, ctx)
             .await
+    }
+
+    /// 拦截并直接短路响应 ACME HTTP-01 挑战请求（`GET /.well-known/acme-challenge/{token}`）。
+    async fn try_handle_acme_http01_challenge(
+        &self,
+        session: &mut Session,
+        ctx: &mut ProxyCtx,
+    ) -> pingora::Result<bool> {
+        const ACME_PREFIX: &str = "/.well-known/acme-challenge/";
+        let req = session.req_header();
+        if req.method != http::Method::GET {
+            return Ok(false);
+        }
+        let Some(token) = req.uri.path().strip_prefix(ACME_PREFIX) else {
+            return Ok(false);
+        };
+        if token.is_empty() || token.contains('/') {
+            return Ok(false);
+        }
+
+        let state = self.state.load();
+        let Some(key_auth) = state.tls_cert_manager().acme_http_challenge(token) else {
+            return Ok(false);
+        };
+
+        let body = bytes::Bytes::copy_from_slice(key_auth.as_bytes());
+        let mut resp = ResponseHeader::build(200, Some(2))?;
+        resp.insert_header("content-type", "text/plain; charset=utf-8")?;
+        resp.insert_header("content-length", body.len().to_string())?;
+        session.write_response_header(Box::new(resp), false).await?;
+        session.write_response_body(Some(body), true).await?;
+        ctx.mark_short_circuit(
+            200,
+            "acme_http01",
+            Some(Cow::Borrowed("ACME HTTP-01 挑战响应")),
+        );
+        Ok(true)
     }
 
     /// 拒绝携带多个 Host 头的请求，避免 Host 谓词 OR 匹配语义被歧义 Host 绕过。

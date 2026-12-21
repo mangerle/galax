@@ -9,8 +9,13 @@ use super::load_config_snapshot;
 use galax_config::{ChangeMask, ConfigRuntime, ConfigStoreResult, StoreError};
 use galax_model::{CertificateConfig, validate_certificate_entity};
 
+mod acme;
 mod pem;
 
+pub(crate) use acme::{
+    AcmeIssueRequest, AcmeIssueResult, CertificateRenewalStatus, DEFAULT_RENEWAL_BEFORE_DAYS,
+    evaluate_certificate_renewals, issue_or_renew_certificate,
+};
 use pem::{resolve_certificate_validities, verify_certificate_pem};
 
 /// 证书展示数据（不含私钥，统一采用 camelCase 字段命名）。
@@ -45,6 +50,20 @@ impl CertificateApplication {
             .collect();
         names.sort();
         Ok(names)
+    }
+
+    /// 评估全部证书距到期剩余天数及是否进入 30 天自动续签窗口。
+    pub(crate) fn renewal_status(&self) -> Vec<CertificateRenewalStatus> {
+        let config = load_config_snapshot(self.store.as_ref());
+        evaluate_certificate_renewals(&config.certificates, DEFAULT_RENEWAL_BEFORE_DAYS)
+    }
+
+    /// 通过独立 ACME 引擎签发或续签指定证书（HTTP-01 / DNS-01 Webhook）并热推送全集群。
+    pub(crate) async fn issue_acme(
+        &self,
+        request: &AcmeIssueRequest,
+    ) -> anyhow::Result<AcmeIssueResult> {
+        issue_or_renew_certificate(&self.store, request).await
     }
 
     pub(crate) async fn list(&self) -> anyhow::Result<Vec<CertificateSummary>> {
