@@ -7,11 +7,35 @@ use super::chain::RouteChain;
 use super::fallback::FallbackEntry;
 use super::path::non_empty_segments;
 
-const SEG1_SHARDS: u16 = 256;
-const SEG2_SHARDS: u16 = 1024;
+pub(crate) const SEG1_SHARDS: usize = 256;
+pub(crate) const SEG2_SHARDS: usize = 1024;
 const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x100000001b3;
 const FNV_SEGMENT_SEPARATOR: u64 = 0xff;
+
+/// 紧凑定长分片索引表：以 FNV-1a 取模后的 `0..SEG*_SHARDS` 直接数组下标访问，
+/// 彻底消除 `Sharded` 模式热路径的 SipHash `HashMap` 探针开销。
+pub(crate) type ShardTable<T> = Box<[Option<Arc<LeafBucket<T>>>]>;
+
+/// 构造指定槽数的空分片表。
+pub(crate) fn new_shard_table<T>(len: usize) -> ShardTable<T> {
+    (0..len)
+        .map(|_| None)
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
+}
+
+/// 判断分片表是否所有槽位均为空。
+pub(crate) fn shard_table_is_empty<T>(table: &[Option<Arc<LeafBucket<T>>>]) -> bool {
+    table.iter().all(Option::is_none)
+}
+
+/// 迭代分片表内所有非空叶子分片。
+pub(crate) fn iter_shard_leaves<T>(
+    table: &[Option<Arc<LeafBucket<T>>>],
+) -> impl Iterator<Item = &Arc<LeafBucket<T>>> {
+    table.iter().filter_map(Option::as_ref)
+}
 
 /// 叶子分片内路径模式到候选路由链的索引映射。
 pub(crate) type PathEntriesMap<T> = HashMap<Arc<str>, RouteChain<T>>;
@@ -59,8 +83,8 @@ pub(crate) enum HostBucket<T = ()> {
     },
     Sharded {
         unprefixed: Option<Arc<LeafBucket<T>>>,
-        seg1_shards: HashMap<u16, Arc<LeafBucket<T>>>,
-        seg2_shards: HashMap<u16, Arc<LeafBucket<T>>>,
+        seg1_shards: ShardTable<T>,
+        seg2_shards: ShardTable<T>,
         min_order: i32,
     },
 }
@@ -84,7 +108,11 @@ impl<T> HostBucket<T> {
                 seg1_shards,
                 seg2_shards,
                 ..
-            } => unprefixed.is_none() && seg1_shards.is_empty() && seg2_shards.is_empty(),
+            } => {
+                unprefixed.is_none()
+                    && shard_table_is_empty(seg1_shards)
+                    && shard_table_is_empty(seg2_shards)
+            }
         }
     }
 
@@ -99,8 +127,12 @@ impl<T> HostBucket<T> {
                 ..
             } => match shard_key {
                 BucketShardKey::Unprefixed => unprefixed.as_deref(),
-                BucketShardKey::Prefix1(idx) => seg1_shards.get(&idx).map(Arc::as_ref),
-                BucketShardKey::Prefix2(idx) => seg2_shards.get(&idx).map(Arc::as_ref),
+                BucketShardKey::Prefix1(idx) => {
+                    seg1_shards.get(usize::from(idx)).and_then(Option::as_deref)
+                }
+                BucketShardKey::Prefix2(idx) => {
+                    seg2_shards.get(usize::from(idx)).and_then(Option::as_deref)
+                }
             },
             _ => None,
         }
@@ -120,8 +152,8 @@ impl<T> HostBucket<T> {
                 unprefixed
                     .as_deref()
                     .into_iter()
-                    .chain(seg1_shards.values().map(Arc::as_ref))
-                    .chain(seg2_shards.values().map(Arc::as_ref)),
+                    .chain(iter_shard_leaves(seg1_shards).map(Arc::as_ref))
+                    .chain(iter_shard_leaves(seg2_shards).map(Arc::as_ref)),
             ),
         }
     }
@@ -147,8 +179,8 @@ fn fnv1a_second_segment(first_hash: u64, s2: &str) -> u64 {
 }
 
 #[inline]
-fn shard_index(hash: u64, shard_count: u16) -> u16 {
-    (hash as u16) % shard_count
+fn shard_index(hash: u64, shard_count: usize) -> u16 {
+    (hash as usize % shard_count) as u16
 }
 
 /// 判断路径段是否为字面静态段（不包含参数花括号或通配星号）。

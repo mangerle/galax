@@ -2,8 +2,9 @@ use std::sync::Arc;
 
 use http::header::HOST;
 
+use crate::host::normalize_host;
 use crate::registry::HeaderLookup;
-use crate::route::{MethodMask, Route, normalize_host};
+use crate::route::{MethodMask, Route};
 
 use super::bucket::{HostBucket, LeafBucket, request_lookup_shards};
 use super::fallback::match_fallback_path;
@@ -255,89 +256,6 @@ where
     }
 }
 
-#[cfg(test)]
-mod expr_tests {
-    use crate::RouteRegistry;
-    use galax_model::{ExprSpec, Predicates, RouteDefinition};
-    use http::{HeaderMap, HeaderValue};
-
-    #[test]
-    fn route_predicates_expr_matches_complex_header_or_query_logic() {
-        let mut canary_def = RouteDefinition::new("r-canary", "lb://order-canary");
-        canary_def.order = 0;
-        canary_def.predicates = Predicates {
-            path: Some(vec!["/api/**".to_string()]),
-            expr: Some(
-                ExprSpec::new(
-                    r#"request.header["X-Env"] == "canary" || request.query["beta"] == "1""#,
-                )
-                .expect("合法路由表达式"),
-            ),
-            ..Default::default()
-        };
-
-        let mut stable_def = RouteDefinition::new("r-stable", "lb://order-stable");
-        stable_def.order = 10;
-        stable_def.predicates = Predicates {
-            path: Some(vec!["/api/**".to_string()]),
-            ..Default::default()
-        };
-
-        let reg = RouteRegistry::new(vec![canary_def, stable_def]).expect("构建路由表");
-
-        // 1. 携带 beta=1 命中灰度路由
-        let empty_headers = HeaderMap::new();
-        let m1 = reg
-            .match_route("/api/orders", "GET", Some("beta=1"), |name| {
-                empty_headers.get(name).and_then(|v| v.to_str().ok())
-            })
-            .expect("应命中路由");
-        assert_eq!(m1.0.id.as_ref(), "r-canary");
-
-        // 2. 携带 X-Env: canary 命中灰度路由
-        let mut canary_headers = HeaderMap::new();
-        canary_headers.insert("x-env", HeaderValue::from_static("canary"));
-        let m2 = reg
-            .match_route("/api/orders", "GET", None, |name| {
-                canary_headers.get(name).and_then(|v| v.to_str().ok())
-            })
-            .expect("应命中路由");
-        assert_eq!(m2.0.id.as_ref(), "r-canary");
-
-        // 3. 普通请求落入稳定路由
-        let m3 = reg
-            .match_route("/api/orders", "GET", None, |name| {
-                empty_headers.get(name).and_then(|v| v.to_str().ok())
-            })
-            .expect("应命中路由");
-        assert_eq!(m3.0.id.as_ref(), "r-stable");
-    }
-
-    #[test]
-    fn route_predicates_expr_supports_dynamic_header_to_header_comparison() {
-        let mut def = RouteDefinition::new("r-same-tenant", "lb://tenant-svc");
-        def.predicates = Predicates {
-            path: Some(vec!["/t/**".to_string()]),
-            expr: Some(
-                ExprSpec::new(r#"request.header["X-Tenant"] == request.header["X-Target-Tenant"]"#)
-                    .expect("双动态头比较表达式合法"),
-            ),
-            ..Default::default()
-        };
-        let reg = RouteRegistry::new(vec![def]).expect("构建路由表");
-
-        let mut headers = HeaderMap::new();
-        headers.insert("x-tenant", HeaderValue::from_static("acme"));
-        headers.insert("x-target-tenant", HeaderValue::from_static("acme"));
-        assert!(
-            reg.match_route("/t/1", "GET", None, |name| {
-                headers.get(name).and_then(|v| v.to_str().ok())
-            })
-            .is_some()
-        );
-    }
-}
-
 /// 将 `matchit` 路径参数迭代器转换为拥有的参数对列表。
 fn collect_params<'k, 'v, I>(params: I, need_params: bool) -> Vec<(String, String)>
 where
@@ -524,4 +442,87 @@ where
     }
     matcher.search_global();
     matcher.best
+}
+
+#[cfg(test)]
+mod expr_tests {
+    use crate::RouteRegistry;
+    use galax_model::{ExprSpec, Predicates, RouteDefinition};
+    use http::{HeaderMap, HeaderValue};
+
+    #[test]
+    fn route_predicates_expr_matches_complex_header_or_query_logic() {
+        let mut canary_def = RouteDefinition::new("r-canary", "lb://order-canary");
+        canary_def.order = 0;
+        canary_def.predicates = Predicates {
+            path: Some(vec!["/api/**".to_string()]),
+            expr: Some(
+                ExprSpec::new(
+                    r#"request.header["X-Env"] == "canary" || request.query["beta"] == "1""#,
+                )
+                .expect("合法路由表达式"),
+            ),
+            ..Default::default()
+        };
+
+        let mut stable_def = RouteDefinition::new("r-stable", "lb://order-stable");
+        stable_def.order = 10;
+        stable_def.predicates = Predicates {
+            path: Some(vec!["/api/**".to_string()]),
+            ..Default::default()
+        };
+
+        let reg = RouteRegistry::new(vec![canary_def, stable_def]).expect("构建路由表");
+
+        // 1. 携带 beta=1 命中灰度路由
+        let empty_headers = HeaderMap::new();
+        let m1 = reg
+            .match_route("/api/orders", "GET", Some("beta=1"), |name| {
+                empty_headers.get(name).and_then(|v| v.to_str().ok())
+            })
+            .expect("应命中路由");
+        assert_eq!(m1.0.id.as_ref(), "r-canary");
+
+        // 2. 携带 X-Env: canary 命中灰度路由
+        let mut canary_headers = HeaderMap::new();
+        canary_headers.insert("x-env", HeaderValue::from_static("canary"));
+        let m2 = reg
+            .match_route("/api/orders", "GET", None, |name| {
+                canary_headers.get(name).and_then(|v| v.to_str().ok())
+            })
+            .expect("应命中路由");
+        assert_eq!(m2.0.id.as_ref(), "r-canary");
+
+        // 3. 普通请求落入稳定路由
+        let m3 = reg
+            .match_route("/api/orders", "GET", None, |name| {
+                empty_headers.get(name).and_then(|v| v.to_str().ok())
+            })
+            .expect("应命中路由");
+        assert_eq!(m3.0.id.as_ref(), "r-stable");
+    }
+
+    #[test]
+    fn route_predicates_expr_supports_dynamic_header_to_header_comparison() {
+        let mut def = RouteDefinition::new("r-same-tenant", "lb://tenant-svc");
+        def.predicates = Predicates {
+            path: Some(vec!["/t/**".to_string()]),
+            expr: Some(
+                ExprSpec::new(r#"request.header["X-Tenant"] == request.header["X-Target-Tenant"]"#)
+                    .expect("双动态头比较表达式合法"),
+            ),
+            ..Default::default()
+        };
+        let reg = RouteRegistry::new(vec![def]).expect("构建路由表");
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-tenant", HeaderValue::from_static("acme"));
+        headers.insert("x-target-tenant", HeaderValue::from_static("acme"));
+        assert!(
+            reg.match_route("/t/1", "GET", None, |name| {
+                headers.get(name).and_then(|v| v.to_str().ok())
+            })
+            .is_some()
+        );
+    }
 }

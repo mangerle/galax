@@ -6,7 +6,7 @@ use matchit::Router as MatchitRouter;
 use super::super::RouteEntry;
 use super::super::bucket::{
     BucketShardKey, COMPACT_BUCKET_PATH_THRESHOLD, HostBucket, LeafBucket, PathEntriesMap,
-    shard_key_for_segments,
+    SEG1_SHARDS, SEG2_SHARDS, new_shard_table, shard_key_for_segments,
 };
 use super::super::chain::RouteChain;
 use super::super::fallback::FallbackEntry;
@@ -209,22 +209,22 @@ fn build_sharded_bucket<T>(groups: ShardGroups<T>) -> HostBucket<T> {
         min_order = min_order.min(leaf.min_order);
         leaf
     });
-    let seg1_shards = seg1_maps
-        .into_iter()
-        .map(|(k, map)| {
-            let leaf = Arc::new(build_leaf_bucket(map));
-            min_order = min_order.min(leaf.min_order);
-            (k, leaf)
-        })
-        .collect();
-    let seg2_shards = seg2_maps
-        .into_iter()
-        .map(|(k, map)| {
-            let leaf = Arc::new(build_leaf_bucket(map));
-            min_order = min_order.min(leaf.min_order);
-            (k, leaf)
-        })
-        .collect();
+    let mut seg1_shards = new_shard_table(SEG1_SHARDS);
+    for (k, map) in seg1_maps {
+        let leaf = Arc::new(build_leaf_bucket(map));
+        min_order = min_order.min(leaf.min_order);
+        if let Some(slot) = seg1_shards.get_mut(usize::from(k)) {
+            *slot = Some(leaf);
+        }
+    }
+    let mut seg2_shards = new_shard_table(SEG2_SHARDS);
+    for (k, map) in seg2_maps {
+        let leaf = Arc::new(build_leaf_bucket(map));
+        min_order = min_order.min(leaf.min_order);
+        if let Some(slot) = seg2_shards.get_mut(usize::from(k)) {
+            *slot = Some(leaf);
+        }
+    }
 
     HostBucket::Sharded {
         unprefixed,

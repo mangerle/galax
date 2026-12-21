@@ -2,6 +2,7 @@
 //! 它定义了路由定义、运行时路由、断言类型，并利用 `matchit` 实现了高性能的路由匹配。
 
 mod error;
+mod host;
 mod registry;
 mod route;
 

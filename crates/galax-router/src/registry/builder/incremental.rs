@@ -11,7 +11,8 @@ use super::{
 use crate::RouteRegistryError;
 use crate::registry::RouteEntry;
 use crate::registry::bucket::{
-    BucketShardKey, COMPACT_BUCKET_PATH_THRESHOLD, HostBucket, LeafBucket, shard_key_for_segments,
+    BucketShardKey, COMPACT_BUCKET_PATH_THRESHOLD, HostBucket, LeafBucket, ShardTable,
+    iter_shard_leaves, shard_key_for_segments, shard_table_is_empty,
 };
 use crate::registry::entries::RouteEntries;
 use crate::route::Route;
@@ -55,13 +56,20 @@ impl<T> Clone for PatternDelta<T> {
 type ShardDeltaMap<T> = HashMap<BucketShardKey, Vec<PatternDelta<T>>>;
 type HostShardDeltaMap<T> = HashMap<String, ShardDeltaMap<T>>;
 
+/// 增量构建结果：同时返回局部重建后的桶索引与变更路由 URI 差集，供引用计数表 O(Delta) 维护。
+pub(crate) struct IncrementalBuilt<T> {
+    pub(crate) buckets: BuiltBuckets<T>,
+    pub(crate) removed_uris: Vec<Arc<str>>,
+    pub(crate) inserted_uris: Vec<Arc<str>>,
+}
+
 /// 仅对受变更路由命中的 `(HostBucket, BucketShardKey)` 叶子分片执行局部重建，
 /// 未命中分片直接通过 `Arc::clone` 复用；条目表按分片结构共享仅复制受影响分片，
 /// 桶映射表仍需浅拷贝（O(Host) 指针拷贝）。
 pub(crate) fn apply_incremental_bucket_changes<T, F>(
     params: IncrementalReindexParams<'_, T>,
     mut build_payload: F,
-) -> Result<BuiltBuckets<T>, RouteRegistryError>
+) -> Result<IncrementalBuilt<T>, RouteRegistryError>
 where
     F: FnMut(&Arc<Route>) -> Result<T, Box<dyn std::error::Error + Send + Sync>>,
 {
@@ -109,8 +117,11 @@ where
     }
     let entries = base_entries.apply_patch(removals, inserted_pairs);
 
+    let mut removed_uris: Vec<Arc<str>> = Vec::with_capacity(removed_entries.len());
+    let mut inserted_uris: Vec<Arc<str>> = Vec::with_capacity(inserted_entries.len());
     let mut deltas = DeltaTables::<T>::new();
     for old_entry in &removed_entries {
+        removed_uris.push(Arc::clone(&old_entry.route.uri));
         let targets = collect_route_bucket_targets(&old_entry.route);
         for pattern in extract_formatted_patterns(&old_entry.route)? {
             let delta = PatternDelta::Remove {
@@ -121,6 +132,7 @@ where
         }
     }
     for (entry, patterns) in &inserted_entries {
+        inserted_uris.push(Arc::clone(&entry.route.uri));
         let targets = collect_route_bucket_targets(&entry.route);
         for pattern in patterns {
             let delta = PatternDelta::Insert {
@@ -140,11 +152,15 @@ where
     let exact_buckets = rebuild_host_bucket_map(base_exact, exact_deltas);
     let wildcard_buckets = rebuild_host_bucket_map(base_wildcard, wildcard_deltas);
 
-    Ok(BuiltBuckets {
-        entries,
-        exact_buckets,
-        wildcard_buckets,
-        global_bucket,
+    Ok(IncrementalBuilt {
+        buckets: BuiltBuckets {
+            entries,
+            exact_buckets,
+            wildcard_buckets,
+            global_bucket,
+        },
+        removed_uris,
+        inserted_uris,
     })
 }
 
@@ -212,17 +228,17 @@ fn apply_ops_to_paths<T>(paths: &mut PathBuilderMap<T>, ops: Vec<PatternDelta<T>
 
 fn recompute_sharded_min_order<T>(
     unprefixed: Option<&Arc<LeafBucket<T>>>,
-    seg1_shards: &HashMap<u16, Arc<LeafBucket<T>>>,
-    seg2_shards: &HashMap<u16, Arc<LeafBucket<T>>>,
+    seg1_shards: &[Option<Arc<LeafBucket<T>>>],
+    seg2_shards: &[Option<Arc<LeafBucket<T>>>],
 ) -> i32 {
     let mut min_order = i32::MAX;
     if let Some(leaf) = unprefixed {
         min_order = min_order.min(leaf.min_order);
     }
-    for leaf in seg1_shards.values() {
+    for leaf in iter_shard_leaves(seg1_shards) {
         min_order = min_order.min(leaf.min_order);
     }
-    for leaf in seg2_shards.values() {
+    for leaf in iter_shard_leaves(seg2_shards) {
         min_order = min_order.min(leaf.min_order);
     }
     min_order
@@ -235,16 +251,14 @@ fn copy_leaf_paths<T>(leaf: &LeafBucket<T>, out: &mut PathBuilderMap<T>) {
     }
 }
 
-/// 向分片表写入或删除单个分片叶子。
+/// 向定长分片表写入或删除单个分片叶子。
 fn set_shard<T>(
-    shards: &mut HashMap<u16, Arc<LeafBucket<T>>>,
+    shards: &mut [Option<Arc<LeafBucket<T>>>],
     idx: u16,
     leaf: Option<Arc<LeafBucket<T>>>,
 ) {
-    if let Some(leaf) = leaf {
-        shards.insert(idx, leaf);
-    } else {
-        shards.remove(&idx);
+    if let Some(slot) = shards.get_mut(usize::from(idx)) {
+        *slot = leaf;
     }
 }
 
@@ -275,8 +289,8 @@ fn apply_deltas_to_compact_bucket<T>(
 /// 分片桶增量：仅重建命中的 `(前缀层级, 分片)` 叶子，其余分片通过 `Arc::clone` 复用。
 fn apply_deltas_to_sharded_bucket<T>(
     base_unprefixed: &Option<Arc<LeafBucket<T>>>,
-    base_seg1: &HashMap<u16, Arc<LeafBucket<T>>>,
-    base_seg2: &HashMap<u16, Arc<LeafBucket<T>>>,
+    base_seg1: &ShardTable<T>,
+    base_seg2: &ShardTable<T>,
     deltas: ShardDeltaMap<T>,
 ) -> Arc<HostBucket<T>> {
     let mut unprefixed = base_unprefixed.clone();
@@ -286,8 +300,12 @@ fn apply_deltas_to_sharded_bucket<T>(
     for (shard_key, ops) in deltas {
         let existing_leaf = match shard_key {
             BucketShardKey::Unprefixed => base_unprefixed.as_ref(),
-            BucketShardKey::Prefix1(idx) => base_seg1.get(&idx),
-            BucketShardKey::Prefix2(idx) => base_seg2.get(&idx),
+            BucketShardKey::Prefix1(idx) => {
+                base_seg1.get(usize::from(idx)).and_then(Option::as_ref)
+            }
+            BucketShardKey::Prefix2(idx) => {
+                base_seg2.get(usize::from(idx)).and_then(Option::as_ref)
+            }
         };
         let mut paths: PathBuilderMap<T> =
             HashMap::with_capacity(existing_leaf.map_or(0, |leaf| leaf.path_entries.len()));
@@ -305,19 +323,20 @@ fn apply_deltas_to_sharded_bucket<T>(
         }
     }
 
-    if unprefixed.is_none() && seg1_shards.is_empty() && seg2_shards.is_empty() {
+    if unprefixed.is_none()
+        && shard_table_is_empty(&seg1_shards)
+        && shard_table_is_empty(&seg2_shards)
+    {
         return Arc::new(HostBucket::Empty);
     }
 
     let total_paths = unprefixed
         .as_ref()
         .map_or(0, |leaf| leaf.path_entries.len())
-        + seg1_shards
-            .values()
+        + iter_shard_leaves(&seg1_shards)
             .map(|leaf| leaf.path_entries.len())
             .sum::<usize>()
-        + seg2_shards
-            .values()
+        + iter_shard_leaves(&seg2_shards)
             .map(|leaf| leaf.path_entries.len())
             .sum::<usize>();
     if total_paths <= COMPACT_BUCKET_PATH_THRESHOLD {
@@ -325,10 +344,10 @@ fn apply_deltas_to_sharded_bucket<T>(
         if let Some(leaf) = unprefixed.as_ref() {
             copy_leaf_paths(leaf, &mut paths);
         }
-        for leaf in seg1_shards.values() {
+        for leaf in iter_shard_leaves(&seg1_shards) {
             copy_leaf_paths(leaf, &mut paths);
         }
-        for leaf in seg2_shards.values() {
+        for leaf in iter_shard_leaves(&seg2_shards) {
             copy_leaf_paths(leaf, &mut paths);
         }
         return Arc::new(build_host_bucket(paths));

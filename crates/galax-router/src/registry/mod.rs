@@ -39,8 +39,8 @@ pub type RouteMatch<'a> = (&'a Arc<Route>, Vec<(String, String)>);
 /// 多级 Host 分桶 + Radix Tree 泛型路由注册中心。
 pub struct RouteRegistry<T = ()> {
     entries: RouteEntries<T>,
-    /// 显式路由 URI 索引：供动态兜底路由去重与冲突检测 O(1) 查询，避免每次服务发现全量扫描路由表。
-    route_uris: std::collections::HashSet<Arc<str>>,
+    /// 显式路由 URI 引用计数索引：供动态兜底路由去重 O(1) 查询，且增量变更时按差集维护而非全表 O(N) 重建。
+    route_uris: HashMap<Arc<str>, usize>,
     pub(super) exact_buckets: HashMap<String, Arc<HostBucket<T>>>,
     /// 通配符 Host 桶（以去掉 `*.` 前缀后的域名后缀为键，O(1) 查找）
     pub(super) wildcard_buckets: HashMap<String, Arc<HostBucket<T>>>,
@@ -112,11 +112,10 @@ impl<T> RouteRegistry<T> {
         F: FnMut(&Arc<Route>) -> Result<T, Box<dyn std::error::Error + Send + Sync>>,
     {
         let built = build_registry_buckets_from_iter(definitions, build_payload)?;
-        let route_uris = built
-            .entries
-            .values()
-            .map(|entry| Arc::clone(&entry.route.uri))
-            .collect();
+        let mut route_uris: HashMap<Arc<str>, usize> = HashMap::with_capacity(built.entries.len());
+        for entry in built.entries.values() {
+            *route_uris.entry(Arc::clone(&entry.route.uri)).or_insert(0) += 1;
+        }
         Ok(Self {
             entries: built.entries,
             route_uris,
@@ -141,7 +140,7 @@ impl<T> RouteRegistry<T> {
     where
         F: FnMut(&Arc<Route>) -> Result<T, Box<dyn std::error::Error + Send + Sync>>,
     {
-        let built = apply_incremental_bucket_changes(
+        let incremental = apply_incremental_bucket_changes(
             IncrementalReindexParams {
                 entries: &self.entries,
                 exact_buckets: &self.exact_buckets,
@@ -152,11 +151,20 @@ impl<T> RouteRegistry<T> {
             },
             build_payload,
         )?;
-        let route_uris = built
-            .entries
-            .values()
-            .map(|entry| Arc::clone(&entry.route.uri))
-            .collect();
+        let mut route_uris = self.route_uris.clone();
+        for uri in incremental.removed_uris {
+            if let Some(count) = route_uris.get_mut(uri.as_ref()) {
+                if *count <= 1 {
+                    route_uris.remove(uri.as_ref());
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+        for uri in incremental.inserted_uris {
+            *route_uris.entry(uri).or_insert(0) += 1;
+        }
+        let built = incremental.buckets;
         Ok(Self {
             entries: built.entries,
             route_uris,
@@ -349,7 +357,7 @@ impl<T> RouteRegistry<T> {
 
     /// 判断是否已存在指定目标 URI 的显式路由（O(1) 索引查询）。
     pub fn contains_uri(&self, uri: &str) -> bool {
-        self.route_uris.contains(uri)
+        self.route_uris.contains_key(uri)
     }
 
     /// 获取已注册路由条数。

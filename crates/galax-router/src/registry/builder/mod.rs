@@ -5,11 +5,12 @@ use galax_model::RouteDefinition;
 use galax_model::route::is_valid_wildcard_placement;
 
 use crate::RouteRegistryError;
+use crate::host::CompiledHostPattern;
 use crate::registry::RouteEntry;
 use crate::registry::bucket::HostBucket;
 use crate::registry::entries::RouteEntries;
 use crate::registry::pattern::format_matchit_path;
-use crate::route::{CompiledHostPattern, Route, StringInterner};
+use crate::route::{Route, StringInterner};
 
 mod host_bucket;
 mod incremental;
