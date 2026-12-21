@@ -45,6 +45,25 @@ export const pluginApi = {
   listGlobal: () => http.get<PluginViewItem[]>('/global-plugins'),
   updateGlobal: (name: string, payload: PluginConfigPayload) =>
     http.put(`/global-plugins/${encodeURIComponent(name)}`, payload),
+  testRuleExpr: (payload: {
+    expression: string
+    mode: 'bool' | 'value'
+    phase: 'route_match' | 'request' | 'response'
+    method: string
+    path: string
+    host: string
+    clientIp: string
+    headers: Record<string, string>
+    query: Record<string, string>
+    responseStatus: string
+    responseHeaders: Record<string, string>
+  }) =>
+    http.post<{
+      compiled: boolean
+      compileError?: string | null
+      matched?: boolean | null
+      evaluatedValue?: string | null
+    }>('/plugins/rule-expr/test', payload),
 };
 
 /** 服务管理 API */

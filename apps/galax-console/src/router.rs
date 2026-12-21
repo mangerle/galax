@@ -127,6 +127,7 @@ pub fn build_app_router(state: Arc<AppState>) -> Router {
         .route("/services/{name}/config", delete(delete_service_config))
         .route("/global-plugins", get(get_global_plugins))
         .route("/global-plugins/{name}", put(update_global_plugin))
+        .route("/plugins/rule-expr/test", post(test_rule_expr_sandbox))
         .route("/domains", get(get_domains).post(create_domain))
         .route("/domains/{name}", put(update_domain).delete(delete_domain))
         .route("/tls-certificates/names", get(get_tls_certificate_names))

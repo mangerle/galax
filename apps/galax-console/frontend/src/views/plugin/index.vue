@@ -1,6 +1,10 @@
 <template>
   <div class="plugin-page-container">
-    <PageHeader title="插件配置" description="管理网关全局生效的认证、安全防护与流量治理策略插件" />
+    <PageHeader title="插件配置" description="管理网关全局生效的认证、安全防护与流量治理策略插件">
+      <template #extra>
+        <a-button @click="sandboxVisible = true">表达式沙箱</a-button>
+      </template>
+    </PageHeader>
     <FilterBar
       :show-search="false"
       :refresh-loading="loading"
@@ -117,6 +121,8 @@
       @close="closeConfigDrawer"
       @submit="handleConfigSubmit"
     />
+
+    <RuleExprSandboxDrawer :open="sandboxVisible" @close="sandboxVisible = false" />
   </div>
 </template>
 
@@ -131,6 +137,7 @@ import { useMutationFeedback } from '../../composables/useMutationFeedback';
 import { useResourceList } from '../../composables/useResourceList';
 import { useSyncedListFilter } from '../../composables/useSyncedListFilter';
 import PluginConfigDrawer from '../../components/PluginConfigDrawer.vue';
+import RuleExprSandboxDrawer from './components/RuleExprSandboxDrawer.vue';
 import PageHeader from '../../components/PageHeader.vue';
 import FilterBar from '../../components/FilterBar.vue';
 import ListSummaryBar from '../../components/ListSummaryBar.vue';
@@ -181,6 +188,7 @@ const {
 });
 
 const drawerVisible = ref(false);
+const sandboxVisible = ref(false);
 const selectedPlugin = ref<PluginViewItem | null>(null);
 
 const {
