@@ -1,5 +1,6 @@
 mod compiler;
 mod compiler_filters;
+mod compiler_matching;
 mod model;
 mod reference_grant;
 mod status;

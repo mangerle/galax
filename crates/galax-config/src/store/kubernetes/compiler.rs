@@ -1,31 +1,38 @@
-//! Kubernetes Gateway API (`Gateway` + `HTTPRoute`) 到 Galax [`DynamicConfig`] 的纯函数编译器。
+//! Kubernetes Gateway API (`Gateway` + `HTTPRoute` / `GRPCRoute` / `TLSRoute`) 到 Galax [`DynamicConfig`] 的纯函数编译器。
 //!
 //! # 设计原理（Why）
-//! 将 K8s CRD 翻译隔离为无网络 I/O 的纯函数，带来两点核心优势：
+//! 将 K8s CRD 翻译隔离为无网络 I/O 的纯函数，并按资源域拆分为独立编译阶段：
 //! 1. 路由 ID 与排序完全确定性，相同 K8s 资源集合编译出的 [`DynamicConfig`] 严格相等，
 //!    防止无实质变更时触发数据面路由树重建。
 //! 2. 所有边界场景（Host 交集、PathPrefix/Exact、Header/Query 正则、过滤器转换、权重主上游选择）
 //!    均可由纯单元测试全覆盖。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use galax_model::{
-    DiscoveryConfig, DynamicConfig, HeaderMatch, L4Protocol, L4RouteDefinition, Predicates,
-    RegexSpec, RouteDefinition, RuntimeConfig, SecretString,
+    DiscoveryConfig, DynamicConfig, L4Protocol, L4RouteDefinition, Predicates, RouteDefinition,
+    RuntimeConfig, SecretString,
 };
 
 use super::compiler_filters::{compile_filters_to_plugins, detect_replace_prefix_root};
-use super::model::{
-    GatewayClassResource, GatewayResource, GrpcRouteResource, HttpBackendRef, HttpPathMatch,
-    HttpRouteMatch, HttpRouteResource, ParentReference, ReferenceGrantResource, SecretResource,
-    TlsRouteResource,
+use super::compiler_matching::{
+    BackendSelectOutcome, EffectiveHosts, MatchedGateway, RouteStatusParams, build_route_status,
+    compile_grpc_path, compile_kv_matches, compile_path_match, compile_predicates,
+    increment_attached_counts, index_target_gateways, match_parent_gateways_detailed,
+    resolve_effective_hosts, select_primary_backend_uri_checked,
 };
-use super::reference_grant::{CrossNamespaceRef, REASON_REF_NOT_PERMITTED, ReferenceGrantIndex};
+use super::model::{
+    GatewayClassResource, GatewayResource, GrpcRouteMatch, GrpcRouteResource, HttpRouteMatch,
+    HttpRouteResource, ReferenceGrantResource, SecretResource, TlsRouteResource,
+};
+use super::reference_grant::{REASON_REF_NOT_PERMITTED, ReferenceGrantIndex};
 use super::status::{
     GALAX_CONTROLLER_NAME, GatewayApiStatusPlan, GatewayClassStatusUpdate, GatewayStatusUpdate,
-    ListenerStatusUpdate, RouteParentStatusUpdate, RouteResourceKind, RouteStatusUpdate,
+    ListenerStatusUpdate, RouteResourceKind, RouteStatusUpdate,
 };
-use super::tls_compile::compile_gateway_tls_resources;
+use super::tls_compile::{ListenerTlsDiagnostic, compile_gateway_tls_resources};
+
+pub(super) use super::compiler_matching::{effective_namespace, format_lb_backend_uri};
 
 /// Gateway API 编译选项。
 pub(super) struct CompileOptions {
@@ -37,26 +44,6 @@ pub(super) struct CompileOptions {
     pub ca_cert_path: Option<String>,
     pub insecure_skip_tls_verify: bool,
     pub auto_register_discovery: bool,
-}
-
-/// 匹配到的目标 Gateway 索引条目。
-struct MatchedGateway {
-    /// listener 级别域名列表（若某 listener 未限定 hostname 则为 None，表示通配）。
-    listener_hosts: HashMap<String, Option<String>>,
-    /// listener 名称到实际监听端口的映射（供 `TLSRoute` 绑定真实端口，杜绝硬编码 8443）。
-    listener_ports: HashMap<String, u16>,
-    all_hosts: Vec<String>,
-    has_wildcard_listener: bool,
-}
-
-/// Gateway 与 HTTPRoute 域名约束求交后的显式状态（非法状态不可表示）。
-enum EffectiveHosts {
-    /// 不限制 Host（通配）。
-    Wildcard,
-    /// 仅允许命中集合内的域名。
-    Restricted(Vec<String>),
-    /// 双方域名无交集：按 Gateway API 规范该 HTTPRoute 不得绑定。
-    EmptyIntersection,
 }
 
 /// 全量 Kubernetes Gateway API 资源快照（纯函数编译输入）。
@@ -75,6 +62,27 @@ pub(super) struct GatewayApiSnapshot<'a> {
 pub(super) struct CompiledGatewayApi {
     pub config: DynamicConfig,
     pub status_plan: GatewayApiStatusPlan,
+}
+
+/// 多资源路由编译阶段共享的可变产出累积器。
+struct RouteCompileAccum {
+    routes: Vec<RouteDefinition>,
+    l4_routes: Vec<L4RouteDefinition>,
+    route_statuses: Vec<RouteStatusUpdate>,
+    attached_counts: HashMap<(String, String, String), i32>,
+    order_seq: i32,
+}
+
+impl RouteCompileAccum {
+    fn new() -> Self {
+        Self {
+            routes: Vec::new(),
+            l4_routes: Vec::new(),
+            route_statuses: Vec::new(),
+            attached_counts: HashMap::new(),
+            order_seq: 0,
+        }
+    }
 }
 
 /// 将 K8s `Gateway` 与 `HTTPRoute` 列表编译为标准 Galax [`DynamicConfig`]（保留兼容入口）。
@@ -114,18 +122,47 @@ pub(super) fn compile_gateway_api_snapshot(
 
     // 1. 编译 Gateway Listener TLS Secret（强制校验跨命名空间 ReferenceGrant）
     let compiled_tls = compile_gateway_tls_resources(&target_gateway_objs, snap.secrets, &grants);
-    let certificates = compiled_tls.certificates;
-    let domains = compiled_tls.domains;
-    let listener_tls_diags = compiled_tls.diagnostics;
 
-    let mut routes = Vec::new();
-    let mut l4_routes = Vec::new();
-    let mut route_statuses = Vec::new();
-    let mut attached_counts: HashMap<(String, String, String), i32> = HashMap::new();
-    let mut order_seq = 0i32;
+    // 2-4. 按确定性顺序依次编译 HTTPRoute、GRPCRoute、TLSRoute
+    let mut accum = RouteCompileAccum::new();
+    compile_http_routes(snap.httproutes, &matched_gateways, &grants, &mut accum);
+    compile_grpc_routes(snap.grpcroutes, &matched_gateways, &grants, &mut accum);
+    compile_tls_routes(snap.tlsroutes, &matched_gateways, &grants, &mut accum);
 
-    // 2. 编译 HTTPRoute（确定性排序）
-    let mut sorted_http: Vec<&HttpRouteResource> = snap.httproutes.iter().collect();
+    // 5. 组装 GatewayClass / Gateway Status 回写计划与自动服务发现配置
+    let gateway_class_statuses = build_gateway_class_statuses(snap.gateway_classes, opts);
+    let gateway_statuses = build_gateway_statuses(
+        &target_gateway_objs,
+        &accum.attached_counts,
+        &compiled_tls.diagnostics,
+    );
+    let discovery_sources = build_auto_discovery_sources(opts);
+
+    CompiledGatewayApi {
+        config: DynamicConfig::from_runtime(RuntimeConfig {
+            routes: accum.routes,
+            l4_routes: accum.l4_routes,
+            domains: compiled_tls.domains,
+            certificates: compiled_tls.certificates,
+            discovery_sources,
+            ..RuntimeConfig::default()
+        }),
+        status_plan: GatewayApiStatusPlan {
+            gateway_classes: gateway_class_statuses,
+            gateways: gateway_statuses,
+            routes: accum.route_statuses,
+        },
+    }
+}
+
+/// 编译所有 `HTTPRoute` 资源并累积路由定义、Listener 挂载计数与状态回写条目。
+fn compile_http_routes(
+    httproutes: &[HttpRouteResource],
+    matched_gateways: &HashMap<(String, String), MatchedGateway>,
+    grants: &ReferenceGrantIndex<'_>,
+    accum: &mut RouteCompileAccum,
+) {
+    let mut sorted_http: Vec<&HttpRouteResource> = httproutes.iter().collect();
     sorted_http.sort_by(|a, b| {
         a.metadata
             .namespace
@@ -136,7 +173,7 @@ pub(super) fn compile_gateway_api_snapshot(
     for hr in sorted_http {
         let hr_ns = effective_namespace(&hr.metadata.namespace);
         let match_res =
-            match_parent_gateways_detailed(&hr.spec.parent_refs, hr_ns, &matched_gateways);
+            match_parent_gateways_detailed(&hr.spec.parent_refs, hr_ns, matched_gateways);
         let Some(gateway_hosts) = match_res.gateway_hosts else {
             continue;
         };
@@ -145,18 +182,20 @@ pub(super) fn compile_gateway_api_snapshot(
             EffectiveHosts::Wildcard => None,
             EffectiveHosts::Restricted(hosts) => Some(hosts),
             EffectiveHosts::EmptyIntersection => {
-                route_statuses.push(build_route_status(
-                    RouteResourceKind::Http,
-                    hr_ns,
-                    &hr.metadata,
-                    &match_res.matched_parents,
-                    false,
-                    "NoMatchingListenerHostname",
-                    "HTTPRoute 与父 Gateway Listener 域名交集为空",
-                    true,
-                    "ResolvedRefs",
-                    "未进入后端解析",
-                ));
+                accum
+                    .route_statuses
+                    .push(build_route_status(RouteStatusParams {
+                        kind: RouteResourceKind::Http,
+                        route_ns: hr_ns,
+                        meta: &hr.metadata,
+                        parents: &match_res.matched_parents,
+                        accepted: false,
+                        accepted_reason: "NoMatchingListenerHostname",
+                        accepted_message: "HTTPRoute 与父 Gateway Listener 域名交集为空",
+                        resolved_refs_ok: true,
+                        resolved_refs_reason: "ResolvedRefs",
+                        resolved_refs_message: "未进入后端解析",
+                    }));
                 continue;
             }
         };
@@ -166,16 +205,15 @@ pub(super) fn compile_gateway_api_snapshot(
         let mut produced_any_route = false;
 
         for (rule_idx, rule) in hr.spec.rules.iter().enumerate() {
-            let backend_outcome = select_primary_backend_uri_checked(
+            let (uri, partial_denied) = match select_primary_backend_uri_checked(
                 "HTTPRoute",
                 hr_ns,
                 &hr.metadata.name,
                 rule_idx,
                 &rule.backend_refs,
-                &grants,
+                grants,
                 "lb",
-            );
-            let (uri, partial_denied) = match backend_outcome {
+            ) {
                 BackendSelectOutcome::Selected { uri, denied_msg } => (uri, denied_msg),
                 BackendSelectOutcome::RefNotPermitted(msg) => {
                     any_ref_not_permitted = true;
@@ -194,7 +232,7 @@ pub(super) fn compile_gateway_api_snapshot(
                 &hr.metadata.name,
                 rule_idx,
                 &rule.filters,
-                &grants,
+                grants,
             );
             if let Some(msg) = filter_outcome.ref_not_permitted_msg {
                 any_ref_not_permitted = true;
@@ -219,10 +257,10 @@ pub(super) fn compile_gateway_api_snapshot(
                 };
 
                 let route_id = format!("k8s-{hr_ns}-{}-r{rule_idx}-m{match_idx}", hr.metadata.name);
-                routes.push(RouteDefinition {
+                accum.routes.push(RouteDefinition {
                     id: route_id,
                     uri: uri.clone(),
-                    order: order_seq,
+                    order: accum.order_seq,
                     predicates,
                     plugins: plugins.clone(),
                     strip_prefix,
@@ -232,47 +270,57 @@ pub(super) fn compile_gateway_api_snapshot(
                     retry: None,
                 });
                 produced_any_route = true;
-                order_seq = order_seq.saturating_add(1);
+                accum.order_seq = accum.order_seq.saturating_add(1);
             }
         }
 
         if produced_any_route {
-            increment_attached_counts(&match_res.matched_listeners, &mut attached_counts);
+            increment_attached_counts(&match_res.matched_listeners, &mut accum.attached_counts);
         }
-        route_statuses.push(build_route_status(
-            RouteResourceKind::Http,
-            hr_ns,
-            &hr.metadata,
-            &match_res.matched_parents,
-            true,
-            "Accepted",
-            "HTTPRoute 已被 Galax 接受",
-            !any_ref_not_permitted,
-            if any_ref_not_permitted {
-                REASON_REF_NOT_PERMITTED
-            } else {
-                "ResolvedRefs"
-            },
-            if any_ref_not_permitted {
-                &ref_error_msg
-            } else {
-                "所有后端引用已解析"
-            },
-        ));
+        accum
+            .route_statuses
+            .push(build_route_status(RouteStatusParams {
+                kind: RouteResourceKind::Http,
+                route_ns: hr_ns,
+                meta: &hr.metadata,
+                parents: &match_res.matched_parents,
+                accepted: true,
+                accepted_reason: "Accepted",
+                accepted_message: "HTTPRoute 已被 Galax 接受",
+                resolved_refs_ok: !any_ref_not_permitted,
+                resolved_refs_reason: if any_ref_not_permitted {
+                    REASON_REF_NOT_PERMITTED
+                } else {
+                    "ResolvedRefs"
+                },
+                resolved_refs_message: if any_ref_not_permitted {
+                    &ref_error_msg
+                } else {
+                    "所有后端引用已解析"
+                },
+            }));
     }
+}
 
-    // 3. 编译 GRPCRoute（映射为 POST /{service}/{method}）
-    let mut sorted_grpc: Vec<&GrpcRouteResource> = snap.grpcroutes.iter().collect();
+/// 编译所有 `GRPCRoute` 资源（映射为 `POST /{service}/{method}`）。
+fn compile_grpc_routes(
+    grpcroutes: &[GrpcRouteResource],
+    matched_gateways: &HashMap<(String, String), MatchedGateway>,
+    grants: &ReferenceGrantIndex<'_>,
+    accum: &mut RouteCompileAccum,
+) {
+    let mut sorted_grpc: Vec<&GrpcRouteResource> = grpcroutes.iter().collect();
     sorted_grpc.sort_by(|a, b| {
         a.metadata
             .namespace
             .cmp(&b.metadata.namespace)
             .then_with(|| a.metadata.name.cmp(&b.metadata.name))
     });
+
     for gr in sorted_grpc {
         let gr_ns = effective_namespace(&gr.metadata.namespace);
         let match_res =
-            match_parent_gateways_detailed(&gr.spec.parent_refs, gr_ns, &matched_gateways);
+            match_parent_gateways_detailed(&gr.spec.parent_refs, gr_ns, matched_gateways);
         let Some(gateway_hosts) = match_res.gateway_hosts else {
             continue;
         };
@@ -280,18 +328,20 @@ pub(super) fn compile_gateway_api_snapshot(
             EffectiveHosts::Wildcard => None,
             EffectiveHosts::Restricted(hosts) => Some(hosts),
             EffectiveHosts::EmptyIntersection => {
-                route_statuses.push(build_route_status(
-                    RouteResourceKind::Grpc,
-                    gr_ns,
-                    &gr.metadata,
-                    &match_res.matched_parents,
-                    false,
-                    "NoMatchingListenerHostname",
-                    "GRPCRoute 与父 Gateway Listener 域名交集为空",
-                    true,
-                    "ResolvedRefs",
-                    "未进入后端解析",
-                ));
+                accum
+                    .route_statuses
+                    .push(build_route_status(RouteStatusParams {
+                        kind: RouteResourceKind::Grpc,
+                        route_ns: gr_ns,
+                        meta: &gr.metadata,
+                        parents: &match_res.matched_parents,
+                        accepted: false,
+                        accepted_reason: "NoMatchingListenerHostname",
+                        accepted_message: "GRPCRoute 与父 Gateway Listener 域名交集为空",
+                        resolved_refs_ok: true,
+                        resolved_refs_reason: "ResolvedRefs",
+                        resolved_refs_message: "未进入后端解析",
+                    }));
                 continue;
             }
         };
@@ -306,7 +356,7 @@ pub(super) fn compile_gateway_api_snapshot(
                 &gr.metadata.name,
                 rule_idx,
                 &rule.backend_refs,
-                &grants,
+                grants,
                 "lb",
             ) {
                 BackendSelectOutcome::Selected { uri, denied_msg } => (uri, denied_msg),
@@ -322,7 +372,7 @@ pub(super) fn compile_gateway_api_snapshot(
                 ref_error_msg = msg;
             }
 
-            let default_matches = [super::model::GrpcRouteMatch::default()];
+            let default_matches = [GrpcRouteMatch::default()];
             let matches = if rule.matches.is_empty() {
                 &default_matches[..]
             } else {
@@ -335,13 +385,13 @@ pub(super) fn compile_gateway_api_snapshot(
                         .iter()
                         .map(|h| (h.name.as_str(), h.match_type.as_deref(), h.value.as_str())),
                 );
-                routes.push(RouteDefinition {
+                accum.routes.push(RouteDefinition {
                     id: format!(
                         "k8s-grpc-{gr_ns}-{}-r{rule_idx}-m{match_idx}",
                         gr.metadata.name
                     ),
                     uri: uri.clone(),
-                    order: order_seq,
+                    order: accum.order_seq,
                     predicates: Predicates {
                         path: Some(vec![path_pattern]),
                         method: Some(vec!["POST".to_string()]),
@@ -358,46 +408,56 @@ pub(super) fn compile_gateway_api_snapshot(
                     retry: None,
                 });
                 produced_any = true;
-                order_seq = order_seq.saturating_add(1);
+                accum.order_seq = accum.order_seq.saturating_add(1);
             }
         }
         if produced_any {
-            increment_attached_counts(&match_res.matched_listeners, &mut attached_counts);
+            increment_attached_counts(&match_res.matched_listeners, &mut accum.attached_counts);
         }
-        route_statuses.push(build_route_status(
-            RouteResourceKind::Grpc,
-            gr_ns,
-            &gr.metadata,
-            &match_res.matched_parents,
-            true,
-            "Accepted",
-            "GRPCRoute 已被 Galax 接受",
-            !any_ref_not_permitted,
-            if any_ref_not_permitted {
-                REASON_REF_NOT_PERMITTED
-            } else {
-                "ResolvedRefs"
-            },
-            if any_ref_not_permitted {
-                &ref_error_msg
-            } else {
-                "所有后端引用已解析"
-            },
-        ));
+        accum
+            .route_statuses
+            .push(build_route_status(RouteStatusParams {
+                kind: RouteResourceKind::Grpc,
+                route_ns: gr_ns,
+                meta: &gr.metadata,
+                parents: &match_res.matched_parents,
+                accepted: true,
+                accepted_reason: "Accepted",
+                accepted_message: "GRPCRoute 已被 Galax 接受",
+                resolved_refs_ok: !any_ref_not_permitted,
+                resolved_refs_reason: if any_ref_not_permitted {
+                    REASON_REF_NOT_PERMITTED
+                } else {
+                    "ResolvedRefs"
+                },
+                resolved_refs_message: if any_ref_not_permitted {
+                    &ref_error_msg
+                } else {
+                    "所有后端引用已解析"
+                },
+            }));
     }
+}
 
-    // 4. 编译 TLSRoute（升级为原生 L4 不终结 TLS SNI 透传路由）
-    let mut sorted_tls: Vec<&TlsRouteResource> = snap.tlsroutes.iter().collect();
+/// 编译所有 `TLSRoute` 资源（映射为原生 L4 不终结 TLS SNI 透传路由）。
+fn compile_tls_routes(
+    tlsroutes: &[TlsRouteResource],
+    matched_gateways: &HashMap<(String, String), MatchedGateway>,
+    grants: &ReferenceGrantIndex<'_>,
+    accum: &mut RouteCompileAccum,
+) {
+    let mut sorted_tls: Vec<&TlsRouteResource> = tlsroutes.iter().collect();
     sorted_tls.sort_by(|a, b| {
         a.metadata
             .namespace
             .cmp(&b.metadata.namespace)
             .then_with(|| a.metadata.name.cmp(&b.metadata.name))
     });
+
     for tr in sorted_tls {
         let tr_ns = effective_namespace(&tr.metadata.namespace);
         let match_res =
-            match_parent_gateways_detailed(&tr.spec.parent_refs, tr_ns, &matched_gateways);
+            match_parent_gateways_detailed(&tr.spec.parent_refs, tr_ns, matched_gateways);
         let Some(gateway_hosts) = match_res.gateway_hosts else {
             continue;
         };
@@ -405,18 +465,20 @@ pub(super) fn compile_gateway_api_snapshot(
             EffectiveHosts::Wildcard => Vec::new(),
             EffectiveHosts::Restricted(hosts) => hosts,
             EffectiveHosts::EmptyIntersection => {
-                route_statuses.push(build_route_status(
-                    RouteResourceKind::Tls,
-                    tr_ns,
-                    &tr.metadata,
-                    &match_res.matched_parents,
-                    false,
-                    "NoMatchingListenerHostname",
-                    "TLSRoute 与父 Gateway Listener 域名交集为空",
-                    true,
-                    "ResolvedRefs",
-                    "未进入后端解析",
-                ));
+                accum
+                    .route_statuses
+                    .push(build_route_status(RouteStatusParams {
+                        kind: RouteResourceKind::Tls,
+                        route_ns: tr_ns,
+                        meta: &tr.metadata,
+                        parents: &match_res.matched_parents,
+                        accepted: false,
+                        accepted_reason: "NoMatchingListenerHostname",
+                        accepted_message: "TLSRoute 与父 Gateway Listener 域名交集为空",
+                        resolved_refs_ok: true,
+                        resolved_refs_reason: "ResolvedRefs",
+                        resolved_refs_message: "未进入后端解析",
+                    }));
                 continue;
             }
         };
@@ -431,18 +493,20 @@ pub(super) fn compile_gateway_api_snapshot(
         listen_ports.sort_unstable();
         listen_ports.dedup();
         if listen_ports.is_empty() {
-            route_statuses.push(build_route_status(
-                RouteResourceKind::Tls,
-                tr_ns,
-                &tr.metadata,
-                &match_res.matched_parents,
-                false,
-                "NoMatchingParent",
-                "TLSRoute 匹配的父 Gateway Listener 未声明有效监听端口",
-                true,
-                "ResolvedRefs",
-                "未进入后端解析",
-            ));
+            accum
+                .route_statuses
+                .push(build_route_status(RouteStatusParams {
+                    kind: RouteResourceKind::Tls,
+                    route_ns: tr_ns,
+                    meta: &tr.metadata,
+                    parents: &match_res.matched_parents,
+                    accepted: false,
+                    accepted_reason: "NoMatchingParent",
+                    accepted_message: "TLSRoute 匹配的父 Gateway Listener 未声明有效监听端口",
+                    resolved_refs_ok: true,
+                    resolved_refs_reason: "ResolvedRefs",
+                    resolved_refs_message: "未进入后端解析",
+                }));
             continue;
         }
 
@@ -456,7 +520,7 @@ pub(super) fn compile_gateway_api_snapshot(
                 &tr.metadata.name,
                 rule_idx,
                 &rule.backend_refs,
-                &grants,
+                grants,
                 "lb",
             ) {
                 BackendSelectOutcome::Selected { uri, denied_msg } => (uri, denied_msg),
@@ -480,7 +544,7 @@ pub(super) fn compile_gateway_api_snapshot(
                         tr.metadata.name
                     )
                 };
-                l4_routes.push(L4RouteDefinition {
+                accum.l4_routes.push(L4RouteDefinition {
                     id,
                     listen_port,
                     protocol: L4Protocol::TlsPassthrough,
@@ -492,33 +556,38 @@ pub(super) fn compile_gateway_api_snapshot(
             produced_any = true;
         }
         if produced_any {
-            increment_attached_counts(&match_res.matched_listeners, &mut attached_counts);
+            increment_attached_counts(&match_res.matched_listeners, &mut accum.attached_counts);
         }
-        route_statuses.push(build_route_status(
-            RouteResourceKind::Tls,
-            tr_ns,
-            &tr.metadata,
-            &match_res.matched_parents,
-            true,
-            "Accepted",
-            "TLSRoute 已被 Galax 接受",
-            !any_ref_not_permitted,
-            if any_ref_not_permitted {
-                REASON_REF_NOT_PERMITTED
-            } else {
-                "ResolvedRefs"
-            },
-            if any_ref_not_permitted {
-                &ref_error_msg
-            } else {
-                "所有后端引用已解析"
-            },
-        ));
+        accum
+            .route_statuses
+            .push(build_route_status(RouteStatusParams {
+                kind: RouteResourceKind::Tls,
+                route_ns: tr_ns,
+                meta: &tr.metadata,
+                parents: &match_res.matched_parents,
+                accepted: true,
+                accepted_reason: "Accepted",
+                accepted_message: "TLSRoute 已被 Galax 接受",
+                resolved_refs_ok: !any_ref_not_permitted,
+                resolved_refs_reason: if any_ref_not_permitted {
+                    REASON_REF_NOT_PERMITTED
+                } else {
+                    "ResolvedRefs"
+                },
+                resolved_refs_message: if any_ref_not_permitted {
+                    &ref_error_msg
+                } else {
+                    "所有后端引用已解析"
+                },
+            }));
     }
+}
 
-    // 5. 组装 GatewayClass 与 Gateway Status 回写计划
-    let gateway_class_statuses: Vec<GatewayClassStatusUpdate> = snap
-        .gateway_classes
+fn build_gateway_class_statuses(
+    gateway_classes: &[GatewayClassResource],
+    opts: &CompileOptions,
+) -> Vec<GatewayClassStatusUpdate> {
+    gateway_classes
         .iter()
         .filter(|gc| {
             gc.metadata.name == opts.gateway_class_name
@@ -531,9 +600,15 @@ pub(super) fn compile_gateway_api_snapshot(
             reason: "Accepted".to_string(),
             message: "GatewayClass 已被 Galax 控制器接受".to_string(),
         })
-        .collect();
+        .collect()
+}
 
-    let gateway_statuses: Vec<GatewayStatusUpdate> = target_gateway_objs
+fn build_gateway_statuses(
+    target_gateway_objs: &[GatewayResource],
+    attached_counts: &HashMap<(String, String, String), i32>,
+    listener_tls_diags: &HashMap<(String, String, String), ListenerTlsDiagnostic>,
+) -> Vec<GatewayStatusUpdate> {
+    target_gateway_objs
         .iter()
         .map(|gw| {
             let gw_ns = effective_namespace(&gw.metadata.namespace).to_string();
@@ -567,502 +642,23 @@ pub(super) fn compile_gateway_api_snapshot(
                 listeners,
             }
         })
-        .collect();
-
-    let mut discovery_sources = Vec::new();
-    if opts.auto_register_discovery {
-        let ns_label = opts.namespace.as_deref().unwrap_or("all");
-        discovery_sources.push(DiscoveryConfig::Kubernetes {
-            id: format!("k8s-gateway-auto-{ns_label}"),
-            enabled: true,
-            namespace: opts.namespace.clone(),
-            label_selector: None,
-            api_server: opts.api_server.clone(),
-            bearer_token: opts.bearer_token.clone(),
-            ca_cert_path: opts.ca_cert_path.clone(),
-            insecure_skip_tls_verify: opts.insecure_skip_tls_verify,
-            refresh_interval_secs: 5,
-        });
-    }
-
-    CompiledGatewayApi {
-        config: DynamicConfig::from_runtime(RuntimeConfig {
-            routes,
-            l4_routes,
-            domains,
-            certificates,
-            discovery_sources,
-            ..RuntimeConfig::default()
-        }),
-        status_plan: GatewayApiStatusPlan {
-            gateway_classes: gateway_class_statuses,
-            gateways: gateway_statuses,
-            routes: route_statuses,
-        },
-    }
+        .collect()
 }
 
-struct ParentMatchOutcome {
-    gateway_hosts: Option<Option<Vec<String>>>,
-    matched_parents: Vec<(String, String, Option<String>)>,
-    matched_listeners: Vec<(String, String, String)>,
-    matched_listener_ports: Vec<u16>,
-}
-
-fn match_parent_gateways_detailed(
-    parent_refs: &[ParentReference],
-    route_ns: &str,
-    gateways: &HashMap<(String, String), MatchedGateway>,
-) -> ParentMatchOutcome {
-    let mut matched_any = false;
-    let mut wildcard = false;
-    let mut collected = Vec::new();
-    let mut matched_parents = Vec::new();
-    let mut matched_listeners = Vec::new();
-    let mut matched_listener_ports = Vec::new();
-
-    for parent in parent_refs {
-        let parent_ns = parent
-            .namespace
-            .as_deref()
-            .map(effective_namespace)
-            .unwrap_or(route_ns);
-        let Some(gw) = gateways.get(&(parent_ns.to_string(), parent.name.clone())) else {
-            continue;
-        };
-        if let Some(section) = parent.section_name.as_deref().filter(|s| !s.is_empty()) {
-            match gw.listener_hosts.get(section) {
-                Some(Some(h)) => {
-                    matched_any = true;
-                    if !collected.contains(h) {
-                        collected.push(h.clone());
-                    }
-                    matched_parents.push((
-                        parent_ns.to_string(),
-                        parent.name.clone(),
-                        Some(section.to_string()),
-                    ));
-                    matched_listeners.push((
-                        parent_ns.to_string(),
-                        parent.name.clone(),
-                        section.to_string(),
-                    ));
-                    if let Some(&port) = gw.listener_ports.get(section) {
-                        matched_listener_ports.push(port);
-                    }
-                }
-                Some(None) => {
-                    matched_any = true;
-                    wildcard = true;
-                    matched_parents.push((
-                        parent_ns.to_string(),
-                        parent.name.clone(),
-                        Some(section.to_string()),
-                    ));
-                    matched_listeners.push((
-                        parent_ns.to_string(),
-                        parent.name.clone(),
-                        section.to_string(),
-                    ));
-                    if let Some(&port) = gw.listener_ports.get(section) {
-                        matched_listener_ports.push(port);
-                    }
-                }
-                None => continue,
-            }
-        } else {
-            matched_any = true;
-            matched_parents.push((parent_ns.to_string(), parent.name.clone(), None));
-            for listener_name in gw.listener_hosts.keys() {
-                matched_listeners.push((
-                    parent_ns.to_string(),
-                    parent.name.clone(),
-                    listener_name.clone(),
-                ));
-                if let Some(&port) = gw.listener_ports.get(listener_name) {
-                    matched_listener_ports.push(port);
-                }
-            }
-            if gw.has_wildcard_listener {
-                wildcard = true;
-            } else {
-                for h in &gw.all_hosts {
-                    if !collected.contains(h) {
-                        collected.push(h.clone());
-                    }
-                }
-            }
-        }
+fn build_auto_discovery_sources(opts: &CompileOptions) -> Vec<DiscoveryConfig> {
+    if !opts.auto_register_discovery {
+        return Vec::new();
     }
-
-    let gateway_hosts = if !matched_any {
-        None
-    } else if wildcard || collected.is_empty() {
-        Some(None)
-    } else {
-        Some(Some(collected))
-    };
-
-    ParentMatchOutcome {
-        gateway_hosts,
-        matched_parents,
-        matched_listeners,
-        matched_listener_ports,
-    }
-}
-
-fn increment_attached_counts(
-    listeners: &[(String, String, String)],
-    counts: &mut HashMap<(String, String, String), i32>,
-) {
-    let mut dedup = HashSet::with_capacity(listeners.len());
-    for key in listeners {
-        if dedup.insert(key) {
-            let entry = counts.entry(key.clone()).or_insert(0);
-            *entry = entry.saturating_add(1);
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_route_status(
-    kind: RouteResourceKind,
-    route_ns: &str,
-    meta: &super::model::ObjectMeta,
-    parents: &[(String, String, Option<String>)],
-    accepted: bool,
-    accepted_reason: &str,
-    accepted_message: &str,
-    resolved_refs_ok: bool,
-    resolved_refs_reason: &str,
-    resolved_refs_message: &str,
-) -> RouteStatusUpdate {
-    RouteStatusUpdate {
-        kind,
-        namespace: route_ns.to_string(),
-        name: meta.name.clone(),
-        observed_generation: meta.generation.unwrap_or(1),
-        parents: parents
-            .iter()
-            .map(|(p_ns, p_name, sec)| RouteParentStatusUpdate {
-                parent_namespace: p_ns.clone(),
-                parent_name: p_name.clone(),
-                section_name: sec.clone(),
-                accepted,
-                accepted_reason: accepted_reason.to_string(),
-                accepted_message: accepted_message.to_string(),
-                resolved_refs_ok,
-                resolved_refs_reason: resolved_refs_reason.to_string(),
-                resolved_refs_message: resolved_refs_message.to_string(),
-            })
-            .collect(),
-    }
-}
-
-enum BackendSelectOutcome {
-    Selected {
-        uri: String,
-        /// 同规则下存在其他被 `ReferenceGrant` 拒绝的后端时保留诊断文案，如实回写 `ResolvedRefs=False`。
-        denied_msg: Option<String>,
-    },
-    RefNotPermitted(String),
-    NoneValid,
-}
-
-fn select_primary_backend_uri_checked(
-    from_kind: &str,
-    route_ns: &str,
-    route_name: &str,
-    rule_idx: usize,
-    backends: &[HttpBackendRef],
-    grants: &ReferenceGrantIndex<'_>,
-    scheme: &str,
-) -> BackendSelectOutcome {
-    let mut permitted_backends = Vec::new();
-    let mut denied_msg: Option<String> = None;
-
-    for b in backends {
-        if b.name.trim().is_empty() || b.weight.unwrap_or(1) <= 0 {
-            continue;
-        }
-        let target_ns = b
-            .namespace
-            .as_deref()
-            .map(effective_namespace)
-            .unwrap_or(route_ns);
-        let to_group = b.group.as_deref().unwrap_or("");
-        let to_kind = b.kind.as_deref().unwrap_or("Service");
-
-        let ok = grants.is_permitted(&CrossNamespaceRef {
-            from_group: "gateway.networking.k8s.io",
-            from_kind,
-            from_namespace: route_ns,
-            to_group,
-            to_kind,
-            to_namespace: target_ns,
-            to_name: b.name.trim(),
-        });
-        if ok {
-            permitted_backends.push(b);
-        } else {
-            let msg = format!(
-                "{from_kind} [{route_ns}/{route_name}] 第 {rule_idx} 条规则跨命名空间引用 {to_kind} [{target_ns}/{}] 缺少合法 ReferenceGrant ({REASON_REF_NOT_PERMITTED})",
-                b.name.trim()
-            );
-            log::warn!("{msg}");
-            denied_msg = Some(msg);
-        }
-    }
-
-    let Some(chosen) = permitted_backends
-        .iter()
-        .copied()
-        .max_by_key(|b| b.weight.unwrap_or(1))
-    else {
-        return match denied_msg {
-            Some(msg) => BackendSelectOutcome::RefNotPermitted(msg),
-            None => BackendSelectOutcome::NoneValid,
-        };
-    };
-
-    let ns = chosen
-        .namespace
-        .as_deref()
-        .map(effective_namespace)
-        .unwrap_or(route_ns);
-    let uri = match chosen.port {
-        Some(p) if p > 0 => format!("{scheme}://{ns}/{}:{p}", chosen.name.trim()),
-        _ => format!("{scheme}://{ns}/{}", chosen.name.trim()),
-    };
-    BackendSelectOutcome::Selected { uri, denied_msg }
-}
-
-fn compile_grpc_path(method: Option<&super::model::GrpcMethodMatch>) -> String {
-    let Some(m) = method else {
-        return "/**".to_string();
-    };
-    let svc = m
-        .service
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let meth = m.method.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    match (svc, meth) {
-        (Some(s), Some(me)) => format!("/{s}/{me}"),
-        (Some(s), None) => format!("/{s}/**"),
-        _ => "/**".to_string(),
-    }
-}
-
-pub(super) fn effective_namespace(ns: &str) -> &str {
-    if ns.trim().is_empty() {
-        "default"
-    } else {
-        ns.trim()
-    }
-}
-
-fn index_target_gateways(
-    gateways: &[GatewayResource],
-    opts: &CompileOptions,
-) -> HashMap<(String, String), MatchedGateway> {
-    let mut index = HashMap::new();
-    for gw in gateways {
-        if gw.spec.gateway_class_name != opts.gateway_class_name {
-            continue;
-        }
-        if let Some(target_name) = opts.gateway_name.as_deref()
-            && gw.metadata.name != target_name
-        {
-            continue;
-        }
-        let ns = effective_namespace(&gw.metadata.namespace).to_string();
-        let mut listener_hosts = HashMap::new();
-        let mut listener_ports = HashMap::new();
-        let mut all_hosts = Vec::new();
-        let mut has_wildcard_listener = gw.spec.listeners.is_empty();
-
-        for listener in &gw.spec.listeners {
-            let host = listener
-                .hostname
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty() && *s != "*")
-                .map(ToString::to_string);
-            if let Some(ref h) = host {
-                if !all_hosts.contains(h) {
-                    all_hosts.push(h.clone());
-                }
-            } else {
-                has_wildcard_listener = true;
-            }
-            if !listener.name.is_empty() {
-                listener_hosts.insert(listener.name.clone(), host);
-                if listener.port > 0 {
-                    listener_ports.insert(listener.name.clone(), listener.port);
-                }
-            }
-        }
-
-        index.insert(
-            (ns, gw.metadata.name.clone()),
-            MatchedGateway {
-                listener_hosts,
-                listener_ports,
-                all_hosts,
-                has_wildcard_listener,
-            },
-        );
-    }
-    index
-}
-
-fn resolve_effective_hosts(
-    route_hosts: &[String],
-    gateway_hosts: &Option<Vec<String>>,
-) -> EffectiveHosts {
-    let cleaned_route: Vec<String> = route_hosts
-        .iter()
-        .map(|h| h.trim().to_string())
-        .filter(|h| !h.is_empty() && h != "*")
-        .collect();
-
-    match (cleaned_route.is_empty(), gateway_hosts) {
-        (true, None) => EffectiveHosts::Wildcard,
-        (true, Some(gw)) => EffectiveHosts::Restricted(gw.clone()),
-        (false, None) => EffectiveHosts::Restricted(cleaned_route),
-        (false, Some(gw)) => {
-            let gw_set: HashSet<&str> = gw.iter().map(String::as_str).collect();
-            let mut intersected = Vec::new();
-            // 1. 保留被 Gateway 域名精确匹配或通配覆盖的 Route 域名
-            for h in &cleaned_route {
-                if (gw_set.contains(h.as_str())
-                    || gw
-                        .iter()
-                        .any(|pattern| galax_model::matches_wildcard_suffix(pattern, h)))
-                    && !intersected.contains(h)
-                {
-                    intersected.push(h.clone());
-                }
-            }
-            // 2. 反向通配：当 Route 声明 *.example.com 而 Gateway 声明更精确的 api.example.com 时保留后者
-            for g in gw {
-                if cleaned_route
-                    .iter()
-                    .any(|pattern| galax_model::matches_wildcard_suffix(pattern, g))
-                    && !intersected.contains(g)
-                {
-                    intersected.push(g.clone());
-                }
-            }
-            if intersected.is_empty() {
-                EffectiveHosts::EmptyIntersection
-            } else {
-                EffectiveHosts::Restricted(intersected)
-            }
-        }
-    }
-}
-
-/// 将 K8s Service 坐标格式化为 Galax EndpointSlice 服务发现 `lb://` URI。
-pub(super) fn format_lb_backend_uri(
-    namespace: &str,
-    service_name: &str,
-    port: Option<u16>,
-) -> String {
-    match port {
-        Some(p) if p > 0 => format!("lb://{namespace}/{service_name}:{p}"),
-        _ => format!("lb://{namespace}/{service_name}"),
-    }
-}
-
-/// 将 Gateway API `PathMatch` 翻译为 Galax 路由路径模式，并返回前缀段数（供 `ReplacePrefixMatch` 裁剪）。
-fn compile_path_match(path: Option<&HttpPathMatch>) -> (String, usize) {
-    let Some(path) = path else {
-        return ("/**".to_string(), 0);
-    };
-    let raw = path.value.as_deref().unwrap_or("/").trim();
-    let normalized = if raw.is_empty() || raw == "/" {
-        "/".to_string()
-    } else if raw.starts_with('/') {
-        raw.trim_end_matches('/').to_string()
-    } else {
-        format!("/{}", raw.trim_end_matches('/'))
-    };
-
-    let segments = normalized.split('/').filter(|s| !s.is_empty()).count();
-
-    let match_type = path.match_type.as_deref().unwrap_or("PathPrefix");
-    if match_type.eq_ignore_ascii_case("Exact") {
-        (normalized, segments)
-    } else if normalized == "/" {
-        ("/**".to_string(), 0)
-    } else {
-        (format!("{normalized}/**"), segments)
-    }
-}
-
-fn compile_predicates(
-    m: &HttpRouteMatch,
-    hosts: &Option<Vec<String>>,
-    path_pattern: String,
-) -> Predicates {
-    let method = m
-        .method
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| vec![s.to_ascii_uppercase()]);
-
-    let header = compile_kv_matches(
-        m.headers
-            .iter()
-            .map(|h| (h.name.as_str(), h.match_type.as_deref(), h.value.as_str())),
-    );
-    let query = compile_kv_matches(
-        m.query_params
-            .iter()
-            .map(|q| (q.name.as_str(), q.match_type.as_deref(), q.value.as_str())),
-    );
-
-    Predicates {
-        path: Some(vec![path_pattern]),
-        method,
-        header,
-        host: hosts.clone(),
-        query,
-        expr: None,
-    }
-}
-
-fn compile_kv_matches<'a>(
-    items: impl ExactSizeIterator<Item = (&'a str, Option<&'a str>, &'a str)>,
-) -> Option<HashMap<String, HeaderMatch>> {
-    if items.len() == 0 {
-        return None;
-    }
-    let mut map = HashMap::with_capacity(items.len());
-    for (raw_name, match_type, value) in items {
-        let name = raw_name.trim();
-        if name.is_empty() {
-            continue;
-        }
-        let matcher = build_value_matcher(name, match_type, value);
-        map.insert(name.to_string(), matcher);
-    }
-    (!map.is_empty()).then_some(map)
-}
-
-fn build_value_matcher(name: &str, match_type: Option<&str>, value: &str) -> HeaderMatch {
-    if match_type.is_some_and(|t| t.eq_ignore_ascii_case("RegularExpression")) {
-        match RegexSpec::new(value) {
-            Ok(spec) => return HeaderMatch::Regex(spec),
-            Err(err) => {
-                log::warn!(
-                    "Gateway API 匹配项 [{name}] 的正则表达式 [{value}] 编译失败，已降级为精确匹配: {err}"
-                );
-            }
-        }
-    }
-    HeaderMatch::Exact(value.to_string())
+    let ns_label = opts.namespace.as_deref().unwrap_or("all");
+    vec![DiscoveryConfig::Kubernetes {
+        id: format!("k8s-gateway-auto-{ns_label}"),
+        enabled: true,
+        namespace: opts.namespace.clone(),
+        label_selector: None,
+        api_server: opts.api_server.clone(),
+        bearer_token: opts.bearer_token.clone(),
+        ca_cert_path: opts.ca_cert_path.clone(),
+        insecure_skip_tls_verify: opts.insecure_skip_tls_verify,
+        refresh_interval_secs: 5,
+    }]
 }
