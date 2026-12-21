@@ -6,15 +6,21 @@
 //! - 支持 K8s 1.21+ Bound ServiceAccount Token 磁盘文件自动热刷新（60s TTL + 401 强制失效重试一次），
 //!   彻底解决网关运行 1 小时后因静态缓存旧 Token 导致永久 401 的生产故障；
 //! - 全程使用 `tokio::fs` 异步读取证书与 Token，杜绝在异步工作线程中阻塞磁盘 I/O；
-//! - 提供统一的查询参数编码与 `continue` 分页 URL 拼接辅助，供 EndpointSlice 与 Gateway API 共用。
+//! - 按 `error` / `token` / `watch` 拆分职责，支持持续消费长连接 Watch 流并保证 HTTP 410 连接复用。
 
-use std::path::PathBuf;
-use std::time::{Duration, Instant};
+mod error;
+mod token;
+mod watch;
 
-use parking_lot::Mutex;
+use std::time::Duration;
+
 use reqwest::{Method, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+
+pub use error::K8sHttpError;
+pub use token::K8sTokenProvider;
+pub use watch::K8sWatchOutcome;
 
 /// K8s In-Cluster 默认 ServiceAccount Token 文件路径。
 pub const IN_CLUSTER_TOKEN_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/token";
@@ -22,8 +28,6 @@ pub const IN_CLUSTER_TOKEN_PATH: &str = "/var/run/secrets/kubernetes.io/servicea
 pub const IN_CLUSTER_CA_PATH: &str = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
 /// 单次 K8s API HTTP 请求超时时间。
 pub const K8S_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-/// In-Cluster Token 内存缓存 TTL（远小于默认 1 小时有效期，避免高频读盘又及时感知 kubelet 轮换）。
-const IN_CLUSTER_TOKEN_TTL: Duration = Duration::from_secs(60);
 /// K8s 列表接口最大分页次数上限，防止异常 API Server 返回循环 `continue` 令牌导致死循环。
 pub const MAX_K8S_LIST_PAGES: usize = 200;
 
@@ -33,180 +37,6 @@ pub struct K8sClientParams<'a> {
     pub bearer_token: Option<&'a str>,
     pub ca_cert_path: Option<&'a str>,
     pub insecure_skip_tls_verify: bool,
-}
-
-/// K8s HTTP 请求错误分类，供上层精准映射为配置存储或服务发现领域错误。
-#[derive(Debug)]
-pub enum K8sHttpError {
-    /// 请求超时。
-    Timeout { operation: String, timeout_ms: u64 },
-    /// API Server 返回非 2xx HTTP 状态码（保留精确状态码供 404/409/410 分支处理）。
-    HttpStatus { status: u16, message: String },
-    /// 配置或凭据初始化/网络/反序列化异常。
-    Other(String),
-}
-
-impl K8sHttpError {
-    /// 若错误来自非 2xx HTTP 响应，返回对应状态码。
-    #[inline]
-    pub fn status_code(&self) -> Option<u16> {
-        match self {
-            Self::HttpStatus { status, .. } => Some(*status),
-            _ => None,
-        }
-    }
-
-    #[inline]
-    pub fn is_not_found(&self) -> bool {
-        self.status_code() == Some(404)
-    }
-
-    #[inline]
-    pub fn is_conflict(&self) -> bool {
-        self.status_code() == Some(409)
-    }
-
-    #[inline]
-    pub fn is_gone(&self) -> bool {
-        self.status_code() == Some(410)
-    }
-}
-
-impl std::fmt::Display for K8sHttpError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Timeout {
-                operation,
-                timeout_ms,
-            } => write!(f, "{operation} 超时（{timeout_ms}ms）"),
-            Self::HttpStatus { message, .. } => f.write_str(message),
-            Self::Other(msg) => f.write_str(msg),
-        }
-    }
-}
-
-/// 单次 K8s Watch 流消费结果。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum K8sWatchOutcome {
-    /// 收到 ADDED / MODIFIED / DELETED 变更事件，附带最新 resourceVersion。
-    Changed { resource_version: Option<String> },
-    /// 仅收到 BOOKMARK 心跳或正常超时结束，无资源内容变更。
-    Idle { resource_version: Option<String> },
-    /// resourceVersion 已过期（HTTP 410 或 ERROR 410），调用方须重新 List。
-    Expired,
-}
-
-impl std::error::Error for K8sHttpError {}
-
-struct CachedFileToken {
-    value: String,
-    loaded_at: Instant,
-}
-
-enum TokenSource {
-    /// 显式配置的静态 Bearer Token。
-    Static(String),
-    /// 从磁盘文件周期性异步刷新并在 401 时强制重载的 In-Cluster Token。
-    File {
-        path: PathBuf,
-        cache: Mutex<Option<CachedFileToken>>,
-    },
-    /// 无鉴权凭据（如本地测试 Mock Server）。
-    None,
-}
-
-/// 支持显式静态 Token 与 In-Cluster 磁盘自动轮换的凭据提供器。
-pub struct K8sTokenProvider(TokenSource);
-
-impl K8sTokenProvider {
-    /// 根据显式配置或默认 In-Cluster Token 文件路径初始化提供器。
-    pub async fn resolve(configured: Option<&str>) -> Self {
-        if let Some(token) = configured.map(str::trim).filter(|s| !s.is_empty()) {
-            return Self(TokenSource::Static(token.to_string()));
-        }
-        Self::from_file_if_exists(PathBuf::from(IN_CLUSTER_TOKEN_PATH)).await
-    }
-
-    /// 指定文件路径构造文件轮换型 Token 提供器（便于单元测试覆盖轮换场景）。
-    pub async fn from_file_if_exists(path: PathBuf) -> Self {
-        match tokio::fs::read_to_string(&path).await {
-            Ok(raw) => {
-                let trimmed = raw.trim();
-                let initial = (!trimmed.is_empty()).then(|| CachedFileToken {
-                    value: trimmed.to_string(),
-                    loaded_at: Instant::now(),
-                });
-                Self(TokenSource::File {
-                    path,
-                    cache: Mutex::new(initial),
-                })
-            }
-            Err(err) => {
-                if err.kind() != std::io::ErrorKind::NotFound {
-                    log::warn!(
-                        "读取 Kubernetes ServiceAccount Token 文件 ({}) 失败: {err}",
-                        path.display()
-                    );
-                }
-                Self(TokenSource::None)
-            }
-        }
-    }
-
-    /// 获取当前有效的 Bearer Token（文件模式超过 TTL 时异步重读磁盘）。
-    pub async fn current_token(&self) -> Option<String> {
-        match &self.0 {
-            TokenSource::Static(token) => Some(token.clone()),
-            TokenSource::None => None,
-            TokenSource::File { path, cache } => {
-                {
-                    let guard = cache.lock();
-                    if let Some(ref cached) = *guard
-                        && cached.loaded_at.elapsed() < IN_CLUSTER_TOKEN_TTL
-                    {
-                        return Some(cached.value.clone());
-                    }
-                }
-                match tokio::fs::read_to_string(path).await {
-                    Ok(raw) => {
-                        let trimmed = raw.trim();
-                        if trimmed.is_empty() {
-                            log::warn!(
-                                "Kubernetes ServiceAccount Token 文件 ({}) 暂时为空（可能正在原子轮换），沿用旧缓存",
-                                path.display()
-                            );
-                            return cache.lock().as_ref().map(|c| c.value.clone());
-                        }
-                        let token = trimmed.to_string();
-                        *cache.lock() = Some(CachedFileToken {
-                            value: token.clone(),
-                            loaded_at: Instant::now(),
-                        });
-                        Some(token)
-                    }
-                    Err(err) => {
-                        log::warn!(
-                            "刷新 Kubernetes ServiceAccount Token 文件 ({}) 失败，继续回退旧缓存: {}",
-                            path.display(),
-                            err
-                        );
-                        cache.lock().as_ref().map(|c| c.value.clone())
-                    }
-                }
-            }
-        }
-    }
-
-    /// 强制失效缓存（在收到 401 Unauthorized 后立即触发重读磁盘 Token）；返回 `true` 表示支持刷新重试。
-    pub fn invalidate(&self) -> bool {
-        match &self.0 {
-            TokenSource::File { cache, .. } => {
-                *cache.lock() = None;
-                true
-            }
-            TokenSource::Static(_) | TokenSource::None => false,
-        }
-    }
 }
 
 /// 统一的 Kubernetes API 异步 HTTP 客户端（复用单连接池与自动轮换凭据）。
@@ -398,15 +228,13 @@ impl K8sHttpClient {
         )))
     }
 
-    /// 发起一次 Kubernetes 流式 Watch 请求（`?watch=true&resourceVersion=...`），
-    /// 收到首个有效变更事件立即返回 [`K8sWatchOutcome::Changed`]，遇到 410 返回 [`K8sWatchOutcome::Expired`]。
-    pub async fn watch_once(
+    async fn open_watch_response(
         &self,
         list_url: &str,
         resource_version: &str,
         timeout_secs: u64,
         resource_label: &str,
-    ) -> Result<K8sWatchOutcome, K8sHttpError> {
+    ) -> Result<Option<reqwest::Response>, K8sHttpError> {
         let mut watch_url = append_query_param(list_url, "watch", "true");
         if !resource_version.is_empty() {
             watch_url = append_query_param(&watch_url, "resourceVersion", resource_version);
@@ -425,7 +253,7 @@ impl K8sHttpClient {
                 req = req.bearer_auth(token);
             }
 
-            let mut resp = req.send().await.map_err(|err| {
+            let resp = req.send().await.map_err(|err| {
                 if err.is_timeout() {
                     K8sHttpError::Timeout {
                         operation: format!("Watch Kubernetes {resource_label}"),
@@ -447,7 +275,9 @@ impl K8sHttpClient {
                 continue;
             }
             if status == StatusCode::GONE {
-                return Ok(K8sWatchOutcome::Expired);
+                // 消费 410 响应体，保证 HTTP/1.1 底层连接可回到连接池复用
+                let _ = resp.bytes().await;
+                return Ok(None);
             }
             if !status.is_success() {
                 let body_text = resp.text().await.unwrap_or_default();
@@ -460,113 +290,52 @@ impl K8sHttpClient {
                 });
             }
 
-            return consume_watch_stream(&mut resp, resource_label).await;
+            return Ok(Some(resp));
         }
         Err(K8sHttpError::Other(format!(
             "Watch Kubernetes {resource_label} 鉴权重试失败"
         )))
     }
-}
 
-/// 单行 Watch JSON 事件最大字节上限（4 MiB，防异常大对象触发内存放大）。
-const MAX_WATCH_LINE_BYTES: usize = 4 * 1024 * 1024;
-
-async fn consume_watch_stream(
-    resp: &mut reqwest::Response,
-    resource_label: &str,
-) -> Result<K8sWatchOutcome, K8sHttpError> {
-    let mut line_buf: Vec<u8> = Vec::with_capacity(1024);
-    let mut latest_rv: Option<String> = None;
-
-    while let Some(chunk) = resp.chunk().await.map_err(|err| {
-        K8sHttpError::Other(format!(
-            "读取 Kubernetes {resource_label} Watch 流失败: {err}"
-        ))
-    })? {
-        for &byte in &chunk {
-            if byte == b'\n' {
-                if let Some(outcome) =
-                    parse_watch_event_line(&line_buf, &mut latest_rv, resource_label)
-                {
-                    return Ok(outcome);
-                }
-                line_buf.clear();
-            } else if line_buf.len() < MAX_WATCH_LINE_BYTES {
-                line_buf.push(byte);
-            } else {
-                return Err(K8sHttpError::Other(format!(
-                    "Kubernetes {resource_label} Watch 事件单行超过 {MAX_WATCH_LINE_BYTES} 字节上限，终止当前流以触发全量重新同步"
-                )));
-            }
-        }
-    }
-
-    if !line_buf.is_empty()
-        && let Some(outcome) = parse_watch_event_line(&line_buf, &mut latest_rv, resource_label)
+    /// 发起一次持续消费的 Kubernetes 流式 Watch 请求：
+    /// 每次收到 `ADDED`/`MODIFIED`/`DELETED` 事件立即调用 `on_change` 回调而不断流，
+    /// 直至服务端自然超时结束或返回 410 过期。
+    pub async fn watch_stream<F>(
+        &self,
+        list_url: &str,
+        resource_version: &str,
+        timeout_secs: u64,
+        resource_label: &str,
+        on_change: F,
+    ) -> Result<K8sWatchOutcome, K8sHttpError>
+    where
+        F: FnMut(Option<&str>),
     {
-        return Ok(outcome);
+        let Some(mut resp) = self
+            .open_watch_response(list_url, resource_version, timeout_secs, resource_label)
+            .await?
+        else {
+            return Ok(K8sWatchOutcome::Expired);
+        };
+        watch::consume_watch_stream_continuous(&mut resp, resource_label, on_change).await
     }
 
-    Ok(K8sWatchOutcome::Idle {
-        resource_version: latest_rv,
-    })
-}
-
-fn parse_watch_event_line(
-    line: &[u8],
-    latest_rv: &mut Option<String>,
-    resource_label: &str,
-) -> Option<K8sWatchOutcome> {
-    let Ok(text) = std::str::from_utf8(line) else {
-        log::warn!("Kubernetes {resource_label} Watch 流包含非法 UTF-8 行，已跳过");
-        return None;
-    };
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let val = match serde_json::from_str::<serde_json::Value>(trimmed) {
-        Ok(v) => v,
-        Err(err) => {
-            log::warn!("解析 Kubernetes {resource_label} Watch 事件 JSON 失败: {err}");
-            return None;
-        }
-    };
-    let event_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    if let Some(rv) = val
-        .get("object")
-        .and_then(|o| o.get("metadata"))
-        .and_then(|m| m.get("resourceVersion"))
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-    {
-        *latest_rv = Some(rv.to_string());
-    }
-
-    match event_type {
-        "ADDED" | "MODIFIED" | "DELETED" => Some(K8sWatchOutcome::Changed {
-            resource_version: latest_rv.clone(),
-        }),
-        "ERROR" => {
-            let code = val
-                .get("object")
-                .and_then(|o| o.get("code"))
-                .and_then(|c| c.as_u64());
-            if code == Some(410) {
-                Some(K8sWatchOutcome::Expired)
-            } else {
-                let msg = val
-                    .get("object")
-                    .and_then(|o| o.get("message"))
-                    .and_then(|m| m.as_str())
-                    .unwrap_or("未知错误");
-                log::warn!(
-                    "Kubernetes {resource_label} Watch 流返回 ERROR 事件 (code={code:?}): {msg}"
-                );
-                None
-            }
-        }
-        _ => None,
+    /// 发起一次 Kubernetes 流式 Watch 请求（`?watch=true&resourceVersion=...`），
+    /// 收到首个有效变更事件立即返回 [`K8sWatchOutcome::Changed`]，遇到 410 返回 [`K8sWatchOutcome::Expired`]。
+    pub async fn watch_once(
+        &self,
+        list_url: &str,
+        resource_version: &str,
+        timeout_secs: u64,
+        resource_label: &str,
+    ) -> Result<K8sWatchOutcome, K8sHttpError> {
+        let Some(mut resp) = self
+            .open_watch_response(list_url, resource_version, timeout_secs, resource_label)
+            .await?
+        else {
+            return Ok(K8sWatchOutcome::Expired);
+        };
+        watch::consume_watch_stream_once(&mut resp, resource_label).await
     }
 }
 
@@ -659,26 +428,6 @@ pub fn append_query_param(base_url: &str, key: &str, value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[tokio::test]
-    async fn file_token_provider_reloads_rotated_token_after_invalidation() {
-        let path =
-            std::env::temp_dir().join(format!("galax-k8s-token-test-{}.txt", std::process::id()));
-        tokio::fs::write(&path, "token-v1\n")
-            .await
-            .expect("写入初始测试 Token 失败");
-
-        let provider = K8sTokenProvider::from_file_if_exists(path.clone()).await;
-        assert_eq!(provider.current_token().await.as_deref(), Some("token-v1"));
-
-        tokio::fs::write(&path, "token-v2\n")
-            .await
-            .expect("写入轮换测试 Token 失败");
-        assert!(provider.invalidate(), "文件模式应支持失效刷新");
-        assert_eq!(provider.current_token().await.as_deref(), Some("token-v2"));
-
-        let _ = tokio::fs::remove_file(&path).await;
-    }
 
     #[test]
     fn append_query_param_handles_existing_query_string() {
