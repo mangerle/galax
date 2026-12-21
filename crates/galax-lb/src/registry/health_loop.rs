@@ -23,23 +23,28 @@ impl LoadBalancerRegistry {
         // store 后配置稳定，循环外 load 一次复用，避免每轮重复 load
         let new_configs = self.health_check_configs.load();
 
-        // 遍历所有已懒加载的 cells，对变更的服务原位更新健康检查器
-        let mut updated = 0usize;
-        for entry in self.inner.cells.iter() {
-            let svc = entry.key();
-            if let Some(Ok((lb, _))) = entry.value().get() {
+        // 先收集待更新项再释放 DashMap 分片读 Guard，防止在读守卫内获取 lb 写锁。
+        let pending_updates: Vec<(Arc<ServiceLoadBalancer>, Option<HealthCheckConfig>)> = self
+            .inner
+            .cells
+            .iter()
+            .filter_map(|entry| {
+                let svc = entry.key();
+                let Some(Ok((lb, _))) = entry.value().get() else {
+                    return None;
+                };
                 if lb.is_watch_closed() {
-                    continue;
+                    return None;
                 }
                 let old_cfg = old.get(svc).and_then(|c| c.as_ref());
-                let new_cfg = new_configs.get(svc).and_then(|c| c.as_ref()).cloned();
+                let new_cfg = new_configs.get(svc).and_then(|c| c.as_ref());
+                (old_cfg != new_cfg).then(|| (Arc::clone(lb), new_cfg.cloned()))
+            })
+            .collect();
 
-                // 浅比较：None vs Some 或 字段值变化 均触发原位更新
-                if old_cfg != new_cfg.as_ref() {
-                    lb.reconfigure_health_check(new_cfg.as_ref());
-                    updated += 1;
-                }
-            }
+        let updated = pending_updates.len();
+        for (lb, new_cfg) in pending_updates {
+            lb.reconfigure_health_check(new_cfg.as_ref());
         }
 
         if updated > 0 {

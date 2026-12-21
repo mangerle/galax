@@ -205,7 +205,8 @@ impl ServiceLoadBalancer {
             let Some(guard) = self.write_lock.try_lock() else {
                 return;
             };
-            if !self.passive_refresh_dirty.swap(false, Ordering::AcqRel) {
+            let expired = self.passive_outlier.expire_due_now();
+            if !self.passive_refresh_dirty.swap(false, Ordering::AcqRel) && !expired {
                 return;
             }
             let latest = self.all_nodes.load();
@@ -269,10 +270,10 @@ impl ServiceLoadBalancer {
         }
     }
 
-    /// 是否存在等待后台消费的被动健康快照脏标记。
+    /// 是否存在等待后台消费的被动健康快照脏标记或已到期的摘除恢复任务。
     #[inline]
     pub(crate) fn has_pending_passive_refresh(&self) -> bool {
-        self.passive_refresh_dirty.load(Ordering::Acquire)
+        self.passive_refresh_dirty.load(Ordering::Acquire) || self.passive_outlier.has_due_expiry()
     }
 
     /// 记录一次上游请求的被动健康检查结果（Outlier Detection）。

@@ -201,27 +201,45 @@ impl PassiveOutlierTracker {
         }
     }
 
-    /// 清理所有已到期摘除状态，返回是否发生过状态恢复。
+    /// O(1) 判断是否存在已到期的被动摘除实例（无异常时仅 1 次 Relaxed 原子读，零时钟查询）。
+    #[inline]
+    pub(super) fn has_due_expiry(&self) -> bool {
+        let next_expiry = self.next_expiry_ms.load(Ordering::Acquire);
+        next_expiry != 0 && monotonic_now_ms() >= next_expiry
+    }
+
+    /// 若存在已到期摘除实例，立即执行恢复并清理失败计数；返回是否发生状态变化。
+    pub(super) fn expire_due_now(&self) -> bool {
+        let next_expiry = self.next_expiry_ms.load(Ordering::Acquire);
+        if next_expiry == 0 {
+            return false;
+        }
+        let now_ms = monotonic_now_ms();
+        if now_ms < next_expiry {
+            return false;
+        }
+        self.expire_due(now_ms)
+    }
+
+    /// 清理所有已到期摘除状态并清零历史失败计数，返回是否发生过状态恢复。
     fn expire_due(&self, now_ms: u64) -> bool {
         let mut cleared = false;
         let mut remove_keys: Vec<String> = Vec::with_capacity(self.states.len());
         for entry in self.states.iter() {
             let raw = entry.value().state.load(Ordering::Relaxed);
-            let (expiry_ms, failures) = decode_state(raw);
+            let (expiry_ms, _failures) = decode_state(raw);
             if expiry_ms == 0 || expiry_ms > now_ms {
                 continue;
             }
-            let next_raw = pack_state(0, failures);
+            // 到期恢复时同步清零历史失败计数，防止实例刚恢复即因 1 次偶发失败被再次摘除。
             if entry
                 .value()
                 .state
-                .compare_exchange(raw, next_raw, Ordering::AcqRel, Ordering::Relaxed)
+                .compare_exchange(raw, 0, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
                 cleared = true;
-                if failures == 0 {
-                    remove_keys.push(entry.key().clone());
-                }
+                remove_keys.push(entry.key().clone());
             }
         }
         // 迭代结束后再移除零状态条目，避免遍历同一 DashMap 时重入写锁。
@@ -532,19 +550,11 @@ mod tests {
             !tracker.states.contains_key("expired-zero"),
             "零失败到期条目应被移除"
         );
-        {
-            let kept = tracker
-                .states
-                .get("expired-failures")
-                .expect("携带失败计数的条目应保留");
-            assert_eq!(
-                decode_state(kept.state.load(Ordering::Acquire)),
-                (0, 2),
-                "过期清理必须保留连续失败计数"
-            );
-        }
-        assert_eq!(tracker.states.len(), 1);
-        assert!(tracker.states.contains_key("expired-failures"));
+        assert!(
+            !tracker.states.contains_key("expired-failures"),
+            "到期恢复应同步清零历史失败计数并移出追踪表，防止恢复后 1 次失败即刻二次摘除"
+        );
+        assert!(tracker.states.is_empty());
         assert_eq!(
             tracker.next_expiry_ms.load(Ordering::Acquire),
             0,
