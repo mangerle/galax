@@ -9,24 +9,55 @@
 //!   DNS-01 挑战通过 [`DnsChallengeProvider`] 抽象支持通配符证书与通用 Webhook 对接云厂商 DNS；
 //! - 签发成功后原子更新 `CertificateConfig` 并借助 `ChangeMask::TLS` 毫秒级热推送给全集群数据面。
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use galax_common::{OutboundUrlPolicy, validate_outbound_url};
+use async_trait::async_trait;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use openssl::bn::{BigNum, BigNumContext};
+use openssl::ec::{EcGroup, EcKey};
+use openssl::ecdsa::EcdsaSig;
+use openssl::hash::MessageDigest;
+use openssl::nid::Nid;
+use openssl::pkey::PKey;
+use openssl::stack::Stack;
+use openssl::x509::extension::SubjectAlternativeName;
+use openssl::x509::{X509, X509NameBuilder, X509ReqBuilder};
 use parking_lot::Mutex;
 use reqwest::Client;
 use reqwest::redirect::Policy;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use super::pem::asn1_time_to_unix_secs;
+use galax_common::{OutboundUrlPolicy, validate_outbound_url};
+use galax_config::{ChangeMask, ConfigRuntime, StoreError};
+use galax_model::{CertificateConfig, SecretString};
 
 /// 单次 DNS-01 传播等待上限（秒），防恶意参数长期挂起请求。
 const MAX_PROPAGATION_WAIT_SECS: u64 = 300;
 /// X.509 CN 字段标准最大长度（RFC 5280）。
 const MAX_X509_CN_BYTES: usize = 64;
+/// HTTP-01 挑战 token 最大存活时长，防止异常中断后残留永久条目。
+const HTTP01_CHALLENGE_TTL: Duration = Duration::from_secs(15 * 60);
+/// RFC 8555 `badNonce` 错误自动重试次数上限。
+const MAX_BAD_NONCE_RETRIES: usize = 2;
+/// RFC 8555 `badNonce` 标准错误类型标识。
+const ACME_BAD_NONCE_TYPE: &str = "urn:ietf:params:acme:error:badNonce";
 
 /// 进程级按 `certificate_id` 的签发互斥集合（RAII 守卫 Drop 自动释放）。
 fn inflight_cert_issues() -> &'static Mutex<HashSet<String>> {
     static SET: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     SET.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+/// 记录活跃 HTTP-01 挑战 token 的过期时间，便于后续清扫历史残留条目。
+fn http01_challenge_deadlines() -> &'static Mutex<HashMap<String, SystemTime>> {
+    static MAP: OnceLock<Mutex<HashMap<String, SystemTime>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 struct CertIssueGuard(String);
@@ -62,26 +93,6 @@ async fn validate_acme_url(raw: &str, label: &str) -> anyhow::Result<()> {
     .map(|_| ())
     .map_err(|msg| anyhow::anyhow!(msg))
 }
-
-use async_trait::async_trait;
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use openssl::asn1::Asn1Time;
-use openssl::bn::BigNumContext;
-use openssl::ec::{EcGroup, EcKey};
-use openssl::ecdsa::EcdsaSig;
-use openssl::hash::MessageDigest;
-use openssl::nid::Nid;
-use openssl::pkey::{PKey, Private};
-use openssl::stack::Stack;
-use openssl::x509::extension::SubjectAlternativeName;
-use openssl::x509::{X509, X509NameBuilder, X509ReqBuilder};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
-
-use galax_config::{ChangeMask, ConfigRuntime, StoreError};
-use galax_model::{CertificateConfig, SecretString};
 
 /// 默认提前续签天数阈值（距过期 <= 30 天进入续签窗口）。
 pub const DEFAULT_RENEWAL_BEFORE_DAYS: i64 = 30;
@@ -242,13 +253,10 @@ impl DnsChallengeProvider for WebhookDnsProvider {
 }
 
 /// 计算单张 PEM 证书距离过期的剩余天数（负数表示已过期）。
+/// 复用 `pem::asn1_time_to_unix_secs`，消除重复的 ASN.1 时间换算实现。
 pub fn certificate_days_until_expiry(cert_pem: &str) -> Option<i64> {
     let x509 = X509::from_pem(cert_pem.as_bytes()).ok()?;
-    let epoch = Asn1Time::from_unix(0).ok()?;
-    let diff = epoch.diff(x509.not_after()).ok()?;
-    let expire_secs = i64::from(diff.days)
-        .saturating_mul(86_400)
-        .saturating_add(i64::from(diff.secs));
+    let expire_secs = asn1_time_to_unix_secs(x509.not_after())?;
     let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs() as i64;
     Some(expire_secs.saturating_sub(now_secs) / 86_400)
 }
@@ -280,6 +288,7 @@ pub async fn issue_or_renew_certificate(
 ) -> anyhow::Result<AcmeIssueResult> {
     validate_issue_request(req).await?;
     let _issue_guard = CertIssueGuard::acquire(req.certificate_id.trim())?;
+    prune_expired_http01_challenges(store).await;
     let directory_url = req
         .directory_url
         .as_deref()
@@ -310,28 +319,29 @@ pub async fn issue_or_renew_certificate(
     let acct = tokio::task::spawn_blocking(AcmeAccountKey::generate)
         .await
         .map_err(|err| anyhow::anyhow!("ACME 账户密钥生成任务异常: {err}"))??;
-    let mut nonce = fetch_nonce(client, &new_nonce_url).await?;
+    let nonce = fetch_nonce(client, &new_nonce_url).await?;
+    let mut session = AcmeJwsSession {
+        client,
+        acct: &acct,
+        new_nonce_url: &new_nonce_url,
+        kid: None,
+        nonce,
+    };
 
     // 2. 注册/复用 ACME 账户
     let acct_payload = json!({
         "termsOfServiceAgreed": true,
         "contact": [format!("mailto:{}", req.email.trim())]
     });
-    let (acct_headers, _acct_body, next_nonce) = post_jws(
-        client,
-        &new_account_url,
-        &acct,
-        None,
-        &nonce,
-        Some(&acct_payload),
-    )
-    .await?;
-    nonce = next_nonce.unwrap_or(nonce);
+    let (acct_headers, _acct_body) = session
+        .post_jws(&new_account_url, Some(&acct_payload))
+        .await?;
     let kid = acct_headers
         .get("location")
         .and_then(|v| v.to_str().ok())
         .ok_or_else(|| anyhow::anyhow!("ACME newAccount 响应缺少 Location (KID) 头"))?
         .to_string();
+    session.kid = Some(kid);
 
     // 3. 创建证书订单
     let identifiers: Vec<Value> = req
@@ -340,16 +350,9 @@ pub async fn issue_or_renew_certificate(
         .map(|d| json!({ "type": "dns", "value": d.trim() }))
         .collect();
     let order_payload = json!({ "identifiers": identifiers });
-    let (order_headers, order_body, next_nonce) = post_jws(
-        client,
-        &new_order_url,
-        &acct,
-        Some(&kid),
-        &nonce,
-        Some(&order_payload),
-    )
-    .await?;
-    nonce = next_nonce.unwrap_or(nonce);
+    let (order_headers, order_body) = session
+        .post_jws(&new_order_url, Some(&order_payload))
+        .await?;
     let order_url = order_headers
         .get("location")
         .and_then(|v| v.to_str().ok())
@@ -378,9 +381,7 @@ pub async fn issue_or_renew_certificate(
 
     // 4. 逐域名完成 HTTP-01 或 DNS-01 挑战校验
     for authz_url in &authz_urls {
-        let (_h, authz, next_nonce) =
-            post_jws(client, authz_url, &acct, Some(&kid), &nonce, None).await?;
-        nonce = next_nonce.unwrap_or(nonce);
+        let (_h, authz) = session.post_jws(authz_url, None).await?;
         if authz.get("status").and_then(|v| v.as_str()) == Some("valid") {
             continue;
         }
@@ -418,11 +419,12 @@ pub async fn issue_or_renew_certificate(
         match &req.challenge {
             AcmeChallengeMethod::Http01 => {
                 set_http01_challenge(store, &token, Some(&key_auth)).await?;
-                let res = trigger_and_poll_challenge(
-                    client, &acct, &kid, &mut nonce, &chal_url, authz_url,
-                )
-                .await;
-                let _ = set_http01_challenge(store, &token, None).await;
+                let res = trigger_and_poll_challenge(&mut session, &chal_url, authz_url).await;
+                if let Err(err) = set_http01_challenge(store, &token, None).await {
+                    log::warn!(
+                        "清理 ACME HTTP-01 挑战 token [{token}] 失败（将由 TTL 清扫）: {err}"
+                    );
+                }
                 res?;
             }
             AcmeChallengeMethod::Dns01Webhook {
@@ -436,10 +438,7 @@ pub async fn issue_or_renew_certificate(
                 if *propagation_wait_secs > 0 {
                     tokio::time::sleep(Duration::from_secs(*propagation_wait_secs)).await;
                 }
-                let res = trigger_and_poll_challenge(
-                    client, &acct, &kid, &mut nonce, &chal_url, authz_url,
-                )
-                .await;
+                let res = trigger_and_poll_challenge(&mut session, &chal_url, authz_url).await;
                 let _ = provider.cleanup_txt(&domain, &txt_value).await;
                 res?;
             }
@@ -453,16 +452,9 @@ pub async fn issue_or_renew_certificate(
             .await
             .map_err(|err| anyhow::anyhow!("ACME CSR 生成任务异常: {err}"))??;
     let finalize_payload = json!({ "csr": URL_SAFE_NO_PAD.encode(&csr_der) });
-    let (_h, mut final_order, next_nonce) = post_jws(
-        client,
-        &finalize_url,
-        &acct,
-        Some(&kid),
-        &nonce,
-        Some(&finalize_payload),
-    )
-    .await?;
-    nonce = next_nonce.unwrap_or(nonce);
+    let (_h, mut final_order) = session
+        .post_jws(&finalize_url, Some(&finalize_payload))
+        .await?;
 
     // 轮询等待订单状态变为 valid 并获取 certificate 下载地址（invalid 立即早退）
     for _ in 0..MAX_CHALLENGE_POLL_ATTEMPTS {
@@ -480,9 +472,7 @@ pub async fn issue_or_renew_certificate(
             break;
         };
         tokio::time::sleep(CHALLENGE_POLL_INTERVAL).await;
-        let (_h, polled, next_nonce) =
-            post_jws(client, o_url, &acct, Some(&kid), &nonce, None).await?;
-        nonce = next_nonce.unwrap_or(nonce);
+        let (_h, polled) = session.post_jws(o_url, None).await?;
         final_order = polled;
     }
 
@@ -491,7 +481,7 @@ pub async fn issue_or_renew_certificate(
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("ACME 订单签发完成但未返回 certificate 下载地址"))?;
     validate_acme_url(cert_url, "ACME certificate").await?;
-    let cert_pem = download_certificate_pem(client, cert_url, &acct, &kid, &nonce).await?;
+    let cert_pem = session.download_certificate_pem(cert_url).await?;
 
     // 6. 原子写入/更新 CertificateConfig，借助 ChangeMask::TLS 毫秒级热推送全集群数据面
     let cert_id = req.certificate_id.trim().to_string();
@@ -562,6 +552,17 @@ async fn set_http01_challenge(
 ) -> anyhow::Result<()> {
     let token_owned = token.to_string();
     let val_owned = key_auth.map(ToString::to_string);
+    {
+        let mut deadlines = http01_challenge_deadlines().lock();
+        if val_owned.is_some() {
+            deadlines.insert(
+                token_owned.clone(),
+                SystemTime::now() + HTTP01_CHALLENGE_TTL,
+            );
+        } else {
+            deadlines.remove(&token_owned);
+        }
+    }
     store
         .modify_all_with_mask(
             ChangeMask::TLS,
@@ -583,27 +584,50 @@ async fn set_http01_challenge(
     Ok(())
 }
 
+/// 清扫已超过 [`HTTP01_CHALLENGE_TTL`] 的历史残留 HTTP-01 挑战 token；无过期项时不触发配置写入。
+async fn prune_expired_http01_challenges(store: &Arc<dyn ConfigRuntime>) {
+    let now = SystemTime::now();
+    let expired: Vec<String> = {
+        let mut deadlines = http01_challenge_deadlines().lock();
+        let expired: Vec<String> = deadlines
+            .iter()
+            .filter(|(_, exp)| **exp <= now)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for token in &expired {
+            deadlines.remove(token);
+        }
+        expired
+    };
+    if expired.is_empty() {
+        return;
+    }
+    if let Err(err) = store
+        .modify_all_with_mask(
+            ChangeMask::TLS,
+            Box::new(move |cfg| {
+                for token in &expired {
+                    cfg.acme_http_challenges.remove(token);
+                }
+                Ok(())
+            }),
+        )
+        .await
+    {
+        log::warn!("清扫过期 ACME HTTP-01 挑战 token 失败: {err}");
+    }
+}
+
 async fn trigger_and_poll_challenge(
-    client: &Client,
-    acct: &AcmeAccountKey,
-    kid: &str,
-    nonce: &mut String,
+    session: &mut AcmeJwsSession<'_>,
     chal_url: &str,
     authz_url: &str,
 ) -> anyhow::Result<()> {
     let empty_obj = json!({});
-    let (_h, _body, next_nonce) =
-        post_jws(client, chal_url, acct, Some(kid), nonce, Some(&empty_obj)).await?;
-    if let Some(n) = next_nonce {
-        *nonce = n;
-    }
+    let _ = session.post_jws(chal_url, Some(&empty_obj)).await?;
 
     for _ in 0..MAX_CHALLENGE_POLL_ATTEMPTS {
-        let (_h, authz, next_nonce) =
-            post_jws(client, authz_url, acct, Some(kid), nonce, None).await?;
-        if let Some(n) = next_nonce {
-            *nonce = n;
-        }
+        let (_h, authz) = session.post_jws(authz_url, None).await?;
         match authz.get("status").and_then(|v| v.as_str()) {
             Some("valid") => return Ok(()),
             Some("invalid") => {
@@ -651,7 +675,7 @@ async fn fetch_nonce(client: &Client, new_nonce_url: &str) -> anyhow::Result<Str
 }
 
 struct AcmeAccountKey {
-    ec_key: EcKey<Private>,
+    ec_key: EcKey<openssl::pkey::Private>,
     jwk: Value,
     jwk_thumbprint: String,
 }
@@ -664,8 +688,8 @@ impl AcmeAccountKey {
             .map_err(|err| anyhow::anyhow!("生成 ACME 账户密钥失败: {err}"))?;
         let mut ctx = BigNumContext::new()
             .map_err(|err| anyhow::anyhow!("创建 BigNumContext 失败: {err}"))?;
-        let mut x = openssl::bn::BigNum::new()?;
-        let mut y = openssl::bn::BigNum::new()?;
+        let mut x = BigNum::new()?;
+        let mut y = BigNum::new()?;
         ec_key
             .public_key()
             .affine_coordinates_gfp(&group, &mut x, &mut y, &mut ctx)?;
@@ -724,75 +748,98 @@ fn build_jws_body(
     }))
 }
 
-async fn post_jws(
-    client: &Client,
-    url: &str,
-    acct: &AcmeAccountKey,
-    kid: Option<&str>,
-    nonce: &str,
-    payload: Option<&Value>,
-) -> anyhow::Result<(http::HeaderMap, Value, Option<String>)> {
-    let jws = build_jws_body(url, acct, kid, nonce, payload)?;
-    let resp = tokio::time::timeout(
-        ACME_HTTP_TIMEOUT,
-        client
-            .post(url)
-            .header("content-type", "application/jose+json")
-            .json(&jws)
-            .send(),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("ACME JWS 请求超时 [{url}]"))?
-    .map_err(|err| anyhow::anyhow!("ACME JWS 请求失败 [{url}]: {err}"))?;
-
-    let next_nonce = resp
-        .headers()
-        .get("replay-nonce")
-        .and_then(|v| v.to_str().ok())
-        .map(ToString::to_string);
-    let headers = resp.headers().clone();
-    let status = resp.status();
-    let text = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        anyhow::bail!("ACME 接口 [{url}] 返回异常状态码 {status}: {text}");
-    }
-    let body: Value = if text.trim().is_empty() {
-        Value::Null
-    } else {
-        serde_json::from_str(&text)
-            .map_err(|err| anyhow::anyhow!("解析 ACME 响应 JSON 失败 [{url}]: {err}"))?
-    };
-    Ok((headers, body, next_nonce))
+/// 收敛单次 ACME 签发流程中的 JWS 签名与 Replay-Nonce 上下文，并统一处理 `badNonce` 自动重试。
+struct AcmeJwsSession<'a> {
+    client: &'a Client,
+    acct: &'a AcmeAccountKey,
+    new_nonce_url: &'a str,
+    kid: Option<String>,
+    nonce: String,
 }
 
-async fn download_certificate_pem(
-    client: &Client,
-    cert_url: &str,
-    acct: &AcmeAccountKey,
-    kid: &str,
-    nonce: &str,
-) -> anyhow::Result<String> {
-    let jws = build_jws_body(cert_url, acct, Some(kid), nonce, None)?;
-    let resp = tokio::time::timeout(
-        ACME_HTTP_TIMEOUT,
-        client
-            .post(cert_url)
-            .header("content-type", "application/jose+json")
-            .header("accept", "application/pem-certificate-chain")
-            .json(&jws)
-            .send(),
-    )
-    .await
-    .map_err(|_| anyhow::anyhow!("下载 ACME 证书链超时"))?
-    .map_err(|err| anyhow::anyhow!("下载 ACME 证书链失败: {err}"))?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        anyhow::bail!("下载 ACME 证书链返回异常状态码 {status}: {text}");
+impl AcmeJwsSession<'_> {
+    async fn send_jws_raw(
+        &mut self,
+        url: &str,
+        payload: Option<&Value>,
+        accept: Option<&str>,
+    ) -> anyhow::Result<(http::HeaderMap, String)> {
+        for attempt in 0..=MAX_BAD_NONCE_RETRIES {
+            let jws = build_jws_body(url, self.acct, self.kid.as_deref(), &self.nonce, payload)?;
+            let mut req = self
+                .client
+                .post(url)
+                .header("content-type", "application/jose+json")
+                .json(&jws);
+            if let Some(accept_val) = accept {
+                req = req.header("accept", accept_val);
+            }
+            let resp = tokio::time::timeout(ACME_HTTP_TIMEOUT, req.send())
+                .await
+                .map_err(|_| anyhow::anyhow!("ACME JWS 请求超时 [{url}]"))?
+                .map_err(|err| anyhow::anyhow!("ACME JWS 请求失败 [{url}]: {err}"))?;
+
+            let next_nonce = resp
+                .headers()
+                .get("replay-nonce")
+                .and_then(|v| v.to_str().ok())
+                .map(ToString::to_string);
+            if let Some(ref n) = next_nonce {
+                self.nonce = n.clone();
+            }
+            let headers = resp.headers().clone();
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            if status.is_success() {
+                return Ok((headers, text));
+            }
+            if is_bad_nonce_response(&text) && attempt < MAX_BAD_NONCE_RETRIES {
+                if next_nonce.is_none() {
+                    self.nonce = fetch_nonce(self.client, self.new_nonce_url).await?;
+                }
+                log::warn!(
+                    "ACME 请求 [{url}] 触发 badNonce，刷新 nonce 后第 {} 次重试",
+                    attempt.saturating_add(1)
+                );
+                continue;
+            }
+            anyhow::bail!("ACME 接口 [{url}] 返回异常状态码 {status}: {text}");
+        }
+        anyhow::bail!("ACME 接口 [{url}] 连续触发 badNonce 超出重试上限")
     }
-    resp.text()
-        .await
-        .map_err(|err| anyhow::anyhow!("读取 ACME 证书链文本失败: {err}"))
+
+    async fn post_jws(
+        &mut self,
+        url: &str,
+        payload: Option<&Value>,
+    ) -> anyhow::Result<(http::HeaderMap, Value)> {
+        let (headers, text) = self.send_jws_raw(url, payload, None).await?;
+        let body: Value = if text.trim().is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_str(&text)
+                .map_err(|err| anyhow::anyhow!("解析 ACME 响应 JSON 失败 [{url}]: {err}"))?
+        };
+        Ok((headers, body))
+    }
+
+    async fn download_certificate_pem(&mut self, cert_url: &str) -> anyhow::Result<String> {
+        let (_headers, pem) = self
+            .send_jws_raw(cert_url, None, Some("application/pem-certificate-chain"))
+            .await?;
+        Ok(pem)
+    }
+}
+
+fn is_bad_nonce_response(body: &str) -> bool {
+    serde_json::from_str::<Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.get("type")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+        })
+        .is_some_and(|err_type| err_type == ACME_BAD_NONCE_TYPE)
 }
 
 /// 生成 ECDSA P-256 域名私钥 PEM 与包含全部 SAN 域名的 DER CSR。
@@ -869,5 +916,14 @@ mod tests {
             ..req
         };
         assert!(validate_issue_request(&dns_req).await.is_ok());
+    }
+
+    #[test]
+    fn detects_rfc8555_bad_nonce_error_type() {
+        let bad = r#"{"type":"urn:ietf:params:acme:error:badNonce","detail":"JWS has an invalid anti-replay nonce"}"#;
+        let other = r#"{"type":"urn:ietf:params:acme:error:rateLimited","detail":"too many"}"#;
+        assert!(is_bad_nonce_response(bad));
+        assert!(!is_bad_nonce_response(other));
+        assert!(!is_bad_nonce_response("not json"));
     }
 }

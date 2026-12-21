@@ -69,16 +69,22 @@ pub(super) async fn resolve_certificate_validities(
         .collect())
 }
 
-fn format_asn1_iso8601(time: &Asn1TimeRef) -> String {
-    if let Ok(epoch) = Asn1Time::from_unix(0)
-        && let Ok(diff) = epoch.diff(time)
-    {
-        let total_secs = i64::from(diff.days)
+/// 将 OpenSSL `Asn1TimeRef` 换算为 Unix 秒级时间戳。
+pub(super) fn asn1_time_to_unix_secs(time: &Asn1TimeRef) -> Option<i64> {
+    let epoch = Asn1Time::from_unix(0).ok()?;
+    let diff = epoch.diff(time).ok()?;
+    Some(
+        i64::from(diff.days)
             .saturating_mul(86_400)
-            .saturating_add(i64::from(diff.secs));
-        if let Ok(ts) = Timestamp::from_second(total_secs) {
-            return ts.to_string();
-        }
+            .saturating_add(i64::from(diff.secs)),
+    )
+}
+
+fn format_asn1_iso8601(time: &Asn1TimeRef) -> String {
+    if let Some(total_secs) = asn1_time_to_unix_secs(time)
+        && let Ok(ts) = Timestamp::from_second(total_secs)
+    {
+        return ts.to_string();
     }
     time.to_string()
 }
