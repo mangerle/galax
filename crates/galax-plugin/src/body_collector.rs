@@ -259,8 +259,12 @@ impl BodyBufferCollector {
                 limit: self.max_size,
             };
         }
-        // 单块结束且内部缓冲为空时直接零拷贝复用 Bytes 切片，跳过 Vec 拷贝
+        // 单块结束且内部缓冲为空时直接零拷贝复用 Bytes 切片，跳过 Vec 拷贝；
+        // 同时释放预分配但未使用的 buffer 堆内存并将全局预算租约收缩至真实载荷长度。
         if end_of_stream && self.buffer.is_empty() {
+            if self.buffer.capacity() > 0 {
+                self.buffer = Vec::new();
+            }
             return match chunk {
                 Some(c) if c.len() > self.max_size => {
                     self.exceeded = true;
@@ -278,9 +282,13 @@ impl BodyBufferCollector {
                         self.reservation.clear();
                         return BufferResult::BudgetExhausted;
                     }
+                    self.reservation.shrink_to(c.len());
                     BufferResult::Completed(c.clone())
                 }
-                None => BufferResult::Completed(Bytes::new()),
+                None => {
+                    self.reservation.clear();
+                    BufferResult::Completed(Bytes::new())
+                }
             };
         }
         self.push_slice_inner(chunk.map(Bytes::as_ref), end_of_stream)
@@ -340,14 +348,12 @@ impl BodyBufferCollector {
     /// 统一驱动单次分块收集，并将预算耗尽/超限直接转换为标准 `PluginAction` 短路响应。
     pub fn drive_or_reject(
         &mut self,
-        plugin_name: &str,
         body: &mut Option<Bytes>,
         end_of_stream: bool,
     ) -> BodyCollectStep {
         match self.collect_chunk(body, end_of_stream) {
             BufferResult::Buffering => BodyCollectStep::Buffering,
             BufferResult::BudgetExhausted => {
-                let _ = plugin_name;
                 BodyCollectStep::ShortCircuit(budget_exhausted_action())
             }
             BufferResult::Exceeded {
@@ -396,7 +402,6 @@ impl SharedRequestBody {
     /// 驱动当前插件对共享请求体的一次分块/完结读取。
     pub fn drive_or_reject(
         &mut self,
-        plugin_name: &str,
         max_size: usize,
         body: &mut Option<Bytes>,
         end_of_stream: bool,
@@ -423,10 +428,7 @@ impl SharedRequestBody {
         }
 
         self.collector.tighten_limit(max_size);
-        match self
-            .collector
-            .drive_or_reject(plugin_name, body, end_of_stream)
-        {
+        match self.collector.drive_or_reject(body, end_of_stream) {
             BodyCollectStep::Completed(full_bytes) => {
                 self.completed = Some(full_bytes.clone());
                 BodyCollectStep::Completed(full_bytes)
@@ -661,5 +663,34 @@ mod budget_tests {
         collector.reserve_hint(1024 * 1024);
         assert_eq!(collector.buffer.capacity(), 100);
         assert_eq!(budget.used_bytes(), 100);
+    }
+
+    #[test]
+    fn single_chunk_fast_path_releases_preallocated_buffer_and_shrinks_budget() {
+        let budget = BodyMemoryBudget::new(128 * 1024);
+        let mut collector = BodyBufferCollector::with_budget_and_capacity(
+            128 * 1024,
+            budget.clone(),
+            MAX_PREALLOCATED_CAPACITY,
+        );
+        assert_eq!(collector.buffer.capacity(), MAX_PREALLOCATED_CAPACITY);
+        assert_eq!(budget.used_bytes(), MAX_PREALLOCATED_CAPACITY);
+
+        let mut single = Some(Bytes::from_static(b"tiny-body"));
+        let res = collector.collect_chunk(&mut single, true);
+        assert_eq!(
+            res,
+            BufferResult::Completed(Bytes::from_static(b"tiny-body"))
+        );
+        assert_eq!(
+            collector.buffer.capacity(),
+            0,
+            "单块直通路径必须释放预分配但未使用的 Vec 堆内存"
+        );
+        assert_eq!(
+            budget.used_bytes(),
+            9,
+            "单块直通路径必须将全局内存预算收缩至真实载荷长度"
+        );
     }
 }

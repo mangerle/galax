@@ -156,7 +156,6 @@ impl WafLitePlugin {
 
         let full_bytes = match drive_shared_request_body(
             ctx,
-            "WafLite",
             self.body_limit,
             self.body_budget.get(),
             body,

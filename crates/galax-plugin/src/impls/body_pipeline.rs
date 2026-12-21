@@ -27,7 +27,6 @@ pub(crate) fn hint_request_body_capacity(ctx: &mut PluginCtx, hint: usize) {
 /// 驱动请求级共享完整 Body 收集器；跨插件复用同一份底层缓冲与全局内存配额。
 pub(crate) fn drive_shared_request_body(
     ctx: &mut PluginCtx,
-    plugin_name: &str,
     max_size: usize,
     budget: BodyMemoryBudget,
     body: &mut Option<Bytes>,
@@ -38,7 +37,7 @@ pub(crate) fn drive_shared_request_body(
     let shared = state
         .shared_request_body
         .get_or_insert_with(|| SharedRequestBody::new(max_size, budget, hint));
-    shared.drive_or_reject(plugin_name, max_size, body, end_of_stream)
+    shared.drive_or_reject(max_size, body, end_of_stream)
 }
 
 /// 用转换后的新请求体刷新共享快照并释放原收集器租约，防止解压等场景双重计入全局预算。
@@ -158,14 +157,8 @@ pub(super) fn drive_shared_body_chunk(
     body: &mut Option<Bytes>,
     end_of_stream: bool,
 ) -> SharedBodyChunkOutcome {
-    match drive_shared_request_body(
-        ctx,
-        plugin_name,
-        max_body_size,
-        budget.get(),
-        body,
-        end_of_stream,
-    ) {
+    let _ = plugin_name;
+    match drive_shared_request_body(ctx, max_body_size, budget.get(), body, end_of_stream) {
         BodyCollectStep::Buffering => SharedBodyChunkOutcome::Buffering,
         BodyCollectStep::ShortCircuit(action) => SharedBodyChunkOutcome::ShortCircuit(action),
         BodyCollectStep::Completed(bytes) if bytes.is_empty() => SharedBodyChunkOutcome::Empty,

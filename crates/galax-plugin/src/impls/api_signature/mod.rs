@@ -428,7 +428,6 @@ impl GatewayPlugin for ApiSignaturePlugin {
             }
             let collected = match super::body_pipeline::drive_shared_request_body(
                 ctx,
-                "ApiSignature",
                 self.body_buffer_limit,
                 self.body_budget.get(),
                 body,
