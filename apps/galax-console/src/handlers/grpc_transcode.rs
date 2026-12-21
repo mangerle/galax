@@ -93,6 +93,7 @@ pub async fn inspect_grpc_transcode_descriptor(
             &payload.services,
             &payload.custom_bindings,
         )
+        .await
         .map_err(|err| ApiError::bad_request(err.to_string()))?;
     ok_json(result)
 }
