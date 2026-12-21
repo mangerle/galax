@@ -434,6 +434,13 @@ impl SharedRequestBody {
             step => step,
         }
     }
+
+    /// 当转换插件（如解压）用新 `Bytes` 替换请求体并独立持有新租约时，
+    /// 立即释放原收集器的缓冲与内存预算租约，并刷新共享快照，杜绝双重计费。
+    pub fn replace_completed_and_release_reservation(&mut self, updated: Bytes) {
+        self.collector.reset();
+        self.completed = Some(updated);
+    }
 }
 
 #[cfg(test)]

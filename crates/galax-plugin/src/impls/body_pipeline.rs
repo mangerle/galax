@@ -41,6 +41,18 @@ pub(crate) fn drive_shared_request_body(
     shared.drive_or_reject(plugin_name, max_size, body, end_of_stream)
 }
 
+/// 用转换后的新请求体刷新共享快照并释放原收集器租约，防止解压等场景双重计入全局预算。
+pub(crate) fn replace_shared_request_body_and_release_reservation(
+    ctx: &mut PluginCtx,
+    updated: Bytes,
+) {
+    if let Some(state) = ctx.extension_mut::<SharedBodyPipelineState>()
+        && let Some(shared) = state.shared_request_body.as_mut()
+    {
+        shared.replace_completed_and_release_reservation(updated);
+    }
+}
+
 /// 缓存当前请求体对应的已解析 JSON DOM，供后续插件免重复反序列化复用。
 pub(crate) fn set_cached_request_json(ctx: &mut PluginCtx, raw: Bytes, value: serde_json::Value) {
     let state = ctx.extension_or_insert_with(SharedBodyPipelineState::default);

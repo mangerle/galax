@@ -1,6 +1,6 @@
 use super::body_pipeline::{
     hint_request_body_capacity, mark_strip_upstream_content_encoding,
-    mark_strip_upstream_content_length,
+    mark_strip_upstream_content_length, replace_shared_request_body_and_release_reservation,
 };
 use crate::context::PluginCtx;
 use crate::runtime::{BodyBudgetCell, BodyMemoryBudget, BodyMemoryReservation, PluginBuildContext};
@@ -122,7 +122,10 @@ fn apply_decompressed_result(
                 compressed_len,
                 decompressed.len()
             );
-            *body = Some(Bytes::from(decompressed));
+            let bytes = Bytes::from(decompressed);
+            // 解压后新 Bytes 租约已由 RequestDecompressState 接管，立即释放原压缩体租约防双重计费。
+            replace_shared_request_body_and_release_reservation(ctx, bytes.clone());
+            *body = Some(bytes);
             PluginAction::Continue
         }
         Err(err) => {
@@ -492,10 +495,10 @@ mod tests {
                 .unwrap();
             assert_eq!(action, PluginAction::Continue);
             assert_eq!(chunk.as_ref().map(Bytes::len), Some(raw_payload.len()));
-            assert!(
-                budget.used_bytes() >= raw_payload.len(),
-                "解压后膨胀增量在请求结束前不得被提前释放，实际占用: {}",
-                budget.used_bytes()
+            assert_eq!(
+                budget.used_bytes(),
+                raw_payload.len(),
+                "解压后原压缩体租约应已释放，全局预算应精确等于解压后字节数"
             );
         }
         assert_eq!(budget.used_bytes(), 0, "请求上下文析构后配额必须完整归还");
