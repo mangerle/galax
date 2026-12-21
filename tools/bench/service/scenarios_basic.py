@@ -388,7 +388,7 @@ def scenario_correctness(workdir: Path, tmp_upstream_port: int = 18099) -> dict[
 
     upstream_log = open(case_dir / "tmp-upstream.log", "wb")
     tmp_upstream = subprocess.Popen(
-        [str(UPSTREAM_BIN), str(tmp_upstream_port)],
+        [str(UPSTREAM_BIN), "--bind", "0.0.0.0", str(tmp_upstream_port)],
         stdout=upstream_log,
         stderr=subprocess.STDOUT,
         start_new_session=True,

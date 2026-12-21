@@ -21,7 +21,7 @@ import yaml
 SERVICE_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SERVICE_DIR.parents[2]
 GALAX_BIN = REPO_ROOT / "target" / "bench-release" / "galax"
-UPSTREAM_BIN = SERVICE_DIR / "upstream" / "target" / "release" / "galax-bench-upstream"
+UPSTREAM_BIN = SERVICE_DIR.parent / "echo-server" / "target" / "release" / "echo-server"
 RESULTS_ROOT = SERVICE_DIR / "results"
 NACOS_HOME = Path("/home/wangle/.cache/galax-bench-nacos/server/nacos")
 NACOS_JAVA_HOME = "/usr/lib/jvm/java-8-openjdk-amd64"
@@ -173,7 +173,7 @@ class Upstream:
     def start(self) -> "Upstream":
         log_file = open(self.log_path, "wb")
         self.proc = subprocess.Popen(
-            [str(UPSTREAM_BIN), *[str(p) for p in UPSTREAM_PORTS]],
+            [str(UPSTREAM_BIN), "--bind", "0.0.0.0", *[str(p) for p in UPSTREAM_PORTS]],
             stdout=log_file,
             stderr=subprocess.STDOUT,
             start_new_session=True,

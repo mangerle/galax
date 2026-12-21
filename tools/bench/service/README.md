@@ -29,9 +29,9 @@ tools/bench/service/
   ```bash
   cargo build --profile bench-release --package galax
   ```
-- 多端口回显上游：
+- 多端口回显上游（与 `galax-bench` 共用 `echo-server`）：
   ```bash
-  (cd tools/bench/service/upstream && cargo build --release)
+  (cd tools/bench/echo-server && cargo build --release)
   ```
 - 本机 Nacos 2.4.3 发行包（默认路径 `/home/wangle/.cache/galax-bench-nacos/server/nacos`，如需修改调整 `common.py` 中 `NACOS_HOME` / `NACOS_JAVA_HOME`），并要求 OpenJDK 8 可用。
 - 系统工具：`wrk`、`perf`（火焰图可选，需 `perf_event_paranoid <= 1` 或免密 sudo）。
