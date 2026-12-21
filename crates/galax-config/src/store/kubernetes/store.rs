@@ -254,11 +254,13 @@ impl KubernetesGatewayStore {
             }
             all.extend(items);
             if meta.continue_token.is_empty() {
-                break;
+                return Ok((resource_version, all));
             }
             continue_token = meta.continue_token;
         }
-        Ok((resource_version, all))
+        Err(StoreError::Backend(format!(
+            "拉取 Kubernetes [{label}] 达到最大分页上限 ({MAX_K8S_LIST_PAGES} 页) 仍有剩余数据，拒绝截断覆盖旧配置"
+        )))
     }
 
     /// 拉取可选扩展 CRD 或受限资源：若集群未安装该 CRD（404）或 RBAC 禁止（403），安全降级为空列表。
@@ -284,7 +286,7 @@ impl KubernetesGatewayStore {
                     }
                     all.extend(items);
                     if meta.continue_token.is_empty() {
-                        break;
+                        return (resource_version, all);
                     }
                     continue_token = meta.continue_token;
                 }
@@ -300,6 +302,9 @@ impl KubernetesGatewayStore {
                 }
             }
         }
+        log::warn!(
+            "拉取 Kubernetes 可选资源 [{label}] 达到最大分页上限 ({MAX_K8S_LIST_PAGES} 页) 仍有剩余数据，本轮列表已截断"
+        );
         (resource_version, all)
     }
 

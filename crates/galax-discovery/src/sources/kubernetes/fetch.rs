@@ -96,18 +96,24 @@ pub(super) async fn fetch_endpointslices(
             .map_err(|err| map_k8s_error(source_id, "拉取 Kubernetes EndpointSlice", err))?;
         all_slices.extend(page.items);
         if page.metadata.continue_token.is_empty() {
-            break;
+            return parse_endpointslice_list(
+                &EndpointSliceList {
+                    metadata: Default::default(),
+                    items: all_slices,
+                },
+                conn.single_namespace,
+            );
         }
         continue_token = page.metadata.continue_token;
     }
 
-    parse_endpointslice_list(
-        &EndpointSliceList {
-            metadata: Default::default(),
-            items: all_slices,
-        },
-        conn.single_namespace,
-    )
+    Err(DiscoveryError::unavailable(
+        source_id.to_string(),
+        "拉取 Kubernetes EndpointSlice",
+        format!(
+            "达到最大分页上限 ({MAX_K8S_LIST_PAGES} 页) 仍有剩余数据，拒绝截断覆盖服务发现快照"
+        ),
+    ))
 }
 
 fn map_k8s_error(source_id: &str, operation: &str, err: K8sHttpError) -> DiscoveryError {

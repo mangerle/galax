@@ -8,7 +8,7 @@
 //! - 全程使用 `tokio::fs` 异步读取证书与 Token，杜绝在异步工作线程中阻塞磁盘 I/O；
 //! - 提供统一的查询参数编码与 `continue` 分页 URL 拼接辅助，供 EndpointSlice 与 Gateway API 共用。
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
@@ -141,7 +141,15 @@ impl K8sTokenProvider {
                     cache: Mutex::new(initial),
                 })
             }
-            Err(_) => Self(TokenSource::None),
+            Err(err) => {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    log::warn!(
+                        "读取 Kubernetes ServiceAccount Token 文件 ({}) 失败: {err}",
+                        path.display()
+                    );
+                }
+                Self(TokenSource::None)
+            }
         }
     }
 
@@ -163,7 +171,11 @@ impl K8sTokenProvider {
                     Ok(raw) => {
                         let trimmed = raw.trim();
                         if trimmed.is_empty() {
-                            return None;
+                            log::warn!(
+                                "Kubernetes ServiceAccount Token 文件 ({}) 暂时为空（可能正在原子轮换），沿用旧缓存",
+                                path.display()
+                            );
+                            return cache.lock().as_ref().map(|c| c.value.clone());
                         }
                         let token = trimmed.to_string();
                         *cache.lock() = Some(CachedFileToken {
@@ -200,7 +212,6 @@ impl K8sTokenProvider {
 /// 统一的 Kubernetes API 异步 HTTP 客户端（复用单连接池与自动轮换凭据）。
 pub struct K8sHttpClient {
     client: reqwest::Client,
-    watch_client: reqwest::Client,
     base_url: String,
     token_provider: K8sTokenProvider,
 }
@@ -213,17 +224,15 @@ impl K8sHttpClient {
     pub async fn new(params: K8sClientParams<'_>) -> Result<Self, K8sHttpError> {
         let base_url = resolve_api_server(params.api_server)?;
         let token_provider = K8sTokenProvider::resolve(params.bearer_token).await;
+        // 复用单一连接池，普通请求与长连接 Watch 均通过每请求 `.timeout(...)` 独立设限。
         let client = build_http_client(
             params.ca_cert_path,
             params.insecure_skip_tls_verify,
             Some(K8S_REQUEST_TIMEOUT),
         )
         .await?;
-        let watch_client =
-            build_http_client(params.ca_cert_path, params.insecure_skip_tls_verify, None).await?;
         Ok(Self {
             client,
-            watch_client,
             base_url: base_url.trim_end_matches('/').to_string(),
             token_provider,
         })
@@ -408,7 +417,7 @@ impl K8sHttpClient {
         let req_timeout = Duration::from_secs(timeout_secs.saturating_add(15));
         for attempt in 0..2 {
             let mut req = self
-                .watch_client
+                .client
                 .get(&watch_url)
                 .timeout(req_timeout)
                 .header(reqwest::header::ACCEPT, "application/json");
@@ -476,18 +485,24 @@ async fn consume_watch_stream(
     })? {
         for &byte in &chunk {
             if byte == b'\n' {
-                if let Some(outcome) = parse_watch_event_line(&line_buf, &mut latest_rv) {
+                if let Some(outcome) =
+                    parse_watch_event_line(&line_buf, &mut latest_rv, resource_label)
+                {
                     return Ok(outcome);
                 }
                 line_buf.clear();
             } else if line_buf.len() < MAX_WATCH_LINE_BYTES {
                 line_buf.push(byte);
+            } else {
+                return Err(K8sHttpError::Other(format!(
+                    "Kubernetes {resource_label} Watch 事件单行超过 {MAX_WATCH_LINE_BYTES} 字节上限，终止当前流以触发全量重新同步"
+                )));
             }
         }
     }
 
     if !line_buf.is_empty()
-        && let Some(outcome) = parse_watch_event_line(&line_buf, &mut latest_rv)
+        && let Some(outcome) = parse_watch_event_line(&line_buf, &mut latest_rv, resource_label)
     {
         return Ok(outcome);
     }
@@ -497,16 +512,25 @@ async fn consume_watch_stream(
     })
 }
 
-fn parse_watch_event_line(line: &[u8], latest_rv: &mut Option<String>) -> Option<K8sWatchOutcome> {
+fn parse_watch_event_line(
+    line: &[u8],
+    latest_rv: &mut Option<String>,
+    resource_label: &str,
+) -> Option<K8sWatchOutcome> {
     let Ok(text) = std::str::from_utf8(line) else {
+        log::warn!("Kubernetes {resource_label} Watch 流包含非法 UTF-8 行，已跳过");
         return None;
     };
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return None;
     }
-    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-        return None;
+    let val = match serde_json::from_str::<serde_json::Value>(trimmed) {
+        Ok(v) => v,
+        Err(err) => {
+            log::warn!("解析 Kubernetes {resource_label} Watch 事件 JSON 失败: {err}");
+            return None;
+        }
     };
     let event_type = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
     if let Some(rv) = val
@@ -531,6 +555,14 @@ fn parse_watch_event_line(line: &[u8], latest_rv: &mut Option<String>) -> Option
             if code == Some(410) {
                 Some(K8sWatchOutcome::Expired)
             } else {
+                let msg = val
+                    .get("object")
+                    .and_then(|o| o.get("message"))
+                    .and_then(|m| m.as_str())
+                    .unwrap_or("未知错误");
+                log::warn!(
+                    "Kubernetes {resource_label} Watch 流返回 ERROR 事件 (code={code:?}): {msg}"
+                );
                 None
             }
         }
@@ -568,25 +600,36 @@ async fn build_http_client(
         builder = builder.timeout(t);
     }
 
-    let effective_ca = ca_cert_path
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            Path::new(IN_CLUSTER_CA_PATH)
-                .exists()
-                .then_some(IN_CLUSTER_CA_PATH)
-        });
+    let explicit_ca = ca_cert_path.map(str::trim).filter(|s| !s.is_empty());
+    let effective_ca = if let Some(path) = explicit_ca {
+        Some(path)
+    } else if tokio::fs::try_exists(IN_CLUSTER_CA_PATH)
+        .await
+        .unwrap_or(false)
+    {
+        Some(IN_CLUSTER_CA_PATH)
+    } else {
+        None
+    };
 
     if let Some(path) = effective_ca {
         let pem = tokio::fs::read(path).await.map_err(|err| {
             K8sHttpError::Other(format!("读取 Kubernetes CA 根证书失败 ({path}): {err}"))
         })?;
-        let cert = reqwest::Certificate::from_pem(&pem).map_err(|err| {
+        // 使用 from_pem_bundle 支持 K8s CA 轮换期间的多张根证书共存。
+        let certs = reqwest::Certificate::from_pem_bundle(&pem).map_err(|err| {
             K8sHttpError::Other(format!(
-                "解析 Kubernetes CA 根证书 PEM 失败 ({path}): {err}"
+                "解析 Kubernetes CA 根证书 PEM Bundle 失败 ({path}): {err}"
             ))
         })?;
-        builder = builder.add_root_certificate(cert);
+        if certs.is_empty() {
+            return Err(K8sHttpError::Other(format!(
+                "Kubernetes CA 根证书文件不含任何有效证书 ({path})"
+            )));
+        }
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
     }
 
     builder
