@@ -1,13 +1,13 @@
-# Galax 服务侧压测工具
+# Galax 控制面压测工具
 
-本目录用于测试 Galax 网关「服务发现 / 负载均衡 / 动态路由 / 服务上下线」子系统的性能与正确性，覆盖大量直连服务、Nacos 大量服务与实例、频繁上下线、长稳压测、故障恢复与 CPU 火焰图。
+本目录用于测试 Galax 网关「服务发现 / 配置中心热更新 / 负载均衡 / 主动健康检查 / 动态路由 / 实例上下线」控制面子系统的性能与正确性，覆盖大量直连服务、Nacos 大量服务与实例、频繁上下线、长稳压测、故障恢复与 CPU 火焰图。
 
 完整测试结果与结论见 [REPORT.md](./REPORT.md)。
 
 ## 目录结构
 
 ```
-tools/bench/service/
+tools/bench/control-plane/
 ├── README.md                 本文档
 ├── REPORT.md                 本轮压测完整报告
 ├── common.py                 进程管理、Nacos OpenAPI 客户端、/proc 采样、wrk 解析、配置生成
@@ -19,7 +19,6 @@ tools/bench/service/
 ├── scenarios_config_extra.py 配置中心补充源（MySQL 轮询 / etcd Watch）
 ├── scenarios_sources.py      主动健康检查、Eureka 轮询源、DNS 周期解析
 ├── run_bench.py              统一入口
-├── upstream/                 多端口回显上游（0.0.0.0:18080-18084，供回环多 IP 实例复用）
 └── results/<时间戳>/         每次运行的 summary.json、日志、perf 产物与火焰图
 ```
 
@@ -40,7 +39,7 @@ tools/bench/service/
 ## 运行方式
 
 ```bash
-cd tools/bench/service
+cd tools/bench/control-plane
 
 # 按场景运行
 python3 run_bench.py --scenario direct       # 直连路由 1k/10k/50k
