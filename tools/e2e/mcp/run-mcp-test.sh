@@ -2,8 +2,8 @@
 # Galax 网关 MCP 协议集成测试脚本。
 #
 # 用法：
-#   bash tools/bench/mcp/run-mcp-test.sh             # 使用 debug 二进制进行测试（默认）
-#   bash tools/bench/mcp/run-mcp-test.sh --release   # 使用 release 二进制进行测试
+#   bash tools/e2e/mcp/run-mcp-test.sh             # 使用 debug 二进制进行测试（默认）
+#   bash tools/e2e/mcp/run-mcp-test.sh --release   # 使用 release 二进制进行测试
 
 set -euo pipefail
 
@@ -12,8 +12,8 @@ BUILD_TYPE="debug"
 
 # ===== 路径常量 =====
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BENCH_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-ROOT="$(cd "$BENCH_DIR/../.." && pwd)"
+ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
+BENCH_DIR="$ROOT/tools/bench"
 MCP_DIR="$SCRIPT_DIR"
 
 # ===== 解析命令行参数 =====
@@ -134,7 +134,7 @@ echo "=========================================="
 echo "3. 执行 MCP 协议集成测试"
 echo "=========================================="
 if ! node "$MCP_DIR/mcp-client.js"; then
-  echo "❌ MCP 测试执行失败！输出后台日志以供排查："
+  echo "[FAIL] MCP 测试执行失败！输出后台日志以供排查："
   echo "=== Galax MCP 日志 ==="
   cat "$MCP_DIR/logs/galax-mcp.log" || true
   echo "=== Echo-Server 18080 日志 ==="
@@ -143,5 +143,5 @@ if ! node "$MCP_DIR/mcp-client.js"; then
 fi
 
 echo "=========================================="
-echo "🎉 MCP 集成测试全部顺利通过！"
+echo "[PASS] MCP 集成测试全部顺利通过！"
 echo "=========================================="
