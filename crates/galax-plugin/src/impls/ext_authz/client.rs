@@ -6,10 +6,23 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 use http::header::{HeaderName, HeaderValue};
 use reqwest::Client;
+use reqwest::redirect::Policy;
 use thiserror::Error;
+use tokio::time::Instant;
+
+use crate::traits::ShortCircuitHeaders;
 
 /// 外部鉴权 HTTP 响应最大允许头数量上限，防畸形后端响应头耗尽内存。
 const MAX_AUTHZ_HTTP1_HEADERS: usize = 256;
+/// 外部鉴权 TCP/TLS 建连超时上限，防止黑洞 IP 挂起。
+const AUTHZ_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// 外部鉴权 5xx 响应体排空上限（保持 HTTP/1.1 连接池复用）。
+const MAX_AUTHZ_DRAIN_BYTES: usize = 16 * 1024;
+
+/// 对错误日志/文案中的 URL 脱敏（剔除查询串与片段，防泄漏凭据参数）。
+fn sanitize_endpoint_for_log(endpoint: &str) -> &str {
+    endpoint.split(['?', '#']).next().unwrap_or(endpoint)
+}
 
 /// 外部鉴权调用错误（由插件顶层统一决定记录日志与降级策略，遵循禁止双重记录原则）。
 #[derive(Debug, Error)]
@@ -40,20 +53,22 @@ pub(super) enum AuthzDecision {
     Allow {
         inject_headers: Vec<(HeaderName, HeaderValue)>,
     },
-    /// 鉴权拒绝：携带状态码、允许透传给客户端的响应头与有界响应体。
+    /// 鉴权拒绝：携带状态码、已预构建的透传响应头切片与有界响应体（缓存命中零分配）。
     Deny {
         status: u16,
-        headers: Vec<(HeaderName, HeaderValue)>,
+        headers: Option<ShortCircuitHeaders>,
         body: Bytes,
     },
 }
 
-/// 全局共享 HTTP 客户端（复用 TCP 连接池与 DNS 缓存，避免每插件实例各自建池）。
+/// 全局共享 HTTP 客户端（复用 TCP 连接池、禁用重定向防 SSRF 与认证头泄露）。
 fn shared_http_client() -> Result<&'static Client, AuthzCallError> {
     static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
             Client::builder()
+                .redirect(Policy::none())
+                .connect_timeout(AUTHZ_CONNECT_TIMEOUT)
                 .pool_max_idle_per_host(128)
                 .http1_max_headers(MAX_AUTHZ_HTTP1_HEADERS)
                 .build()
@@ -88,22 +103,26 @@ pub(super) async fn invoke_http_authz(
         req = req.header("x-forwarded-for", snapshot.client_ip.as_str());
     }
 
+    let safe_endpoint = sanitize_endpoint_for_log(endpoint);
     let timeout = Duration::from_millis(timeout_ms);
-    let mut resp = tokio::time::timeout(timeout, req.send())
+    // 统一单次总预算 deadline，确保 send + 响应体读取合计绝不超过配置的 timeout_ms。
+    let deadline = Instant::now() + timeout;
+    let mut resp = tokio::time::timeout_at(deadline, req.send())
         .await
         .map_err(|_| AuthzCallError::Timeout {
-            endpoint: endpoint.to_string(),
+            endpoint: safe_endpoint.to_string(),
             timeout_ms,
         })?
         .map_err(|err| AuthzCallError::HttpTransport {
-            endpoint: endpoint.to_string(),
+            endpoint: safe_endpoint.to_string(),
             reason: err.to_string(),
         })?;
 
     let status = resp.status().as_u16();
     if status >= 500 {
+        drain_bounded_body(&mut resp, deadline).await;
         return Err(AuthzCallError::UpstreamServerError {
-            endpoint: endpoint.to_string(),
+            endpoint: safe_endpoint.to_string(),
             status,
         });
     }
@@ -113,12 +132,13 @@ pub(super) async fn invoke_http_authz(
         return Ok(AuthzDecision::Allow { inject_headers });
     }
 
-    let headers = filter_http_headers(resp.headers(), allowed_client_headers_on_deny);
+    let raw_headers = filter_http_headers(resp.headers(), allowed_client_headers_on_deny);
+    let headers = (!raw_headers.is_empty()).then(|| ShortCircuitHeaders::from(raw_headers));
     let body = read_bounded_body(
         &mut resp,
-        timeout,
+        deadline,
         max_response_body_bytes,
-        endpoint,
+        safe_endpoint,
         timeout_ms,
     )
     .await?;
@@ -129,12 +149,25 @@ pub(super) async fn invoke_http_authz(
     })
 }
 
-/// 分块流式读取外部拒绝响应体，严格受 `max_bytes` 限制，防止大响应体引发 OOM。
+async fn drain_bounded_body(resp: &mut reqwest::Response, deadline: Instant) {
+    let mut consumed = 0usize;
+    let _ = tokio::time::timeout_at(deadline, async {
+        while consumed < MAX_AUTHZ_DRAIN_BYTES {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => consumed = consumed.saturating_add(chunk.len()),
+                Ok(None) | Err(_) => break,
+            }
+        }
+    })
+    .await;
+}
+
+/// 分块流式读取外部拒绝响应体，严格受 `max_bytes` 与统一 `deadline` 限制。
 async fn read_bounded_body(
     resp: &mut reqwest::Response,
-    timeout: Duration,
+    deadline: Instant,
     max_bytes: usize,
-    endpoint: &str,
+    safe_endpoint: &str,
     timeout_ms: u64,
 ) -> Result<Bytes, AuthzCallError> {
     let mut buf = BytesMut::with_capacity(max_bytes.min(4096));
@@ -152,7 +185,7 @@ async fn read_bounded_body(
                 Ok(None) => break,
                 Err(err) => {
                     return Err(AuthzCallError::HttpTransport {
-                        endpoint: endpoint.to_string(),
+                        endpoint: safe_endpoint.to_string(),
                         reason: err.to_string(),
                     });
                 }
@@ -160,10 +193,10 @@ async fn read_bounded_body(
         }
         Ok(buf.freeze())
     };
-    tokio::time::timeout(timeout, read_fut)
+    tokio::time::timeout_at(deadline, read_fut)
         .await
         .map_err(|_| AuthzCallError::Timeout {
-            endpoint: endpoint.to_string(),
+            endpoint: safe_endpoint.to_string(),
             timeout_ms,
         })?
 }

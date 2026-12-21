@@ -16,6 +16,7 @@ pub const META: PluginMeta = PluginMeta {
 
 /// ExtAuthz 插件顶层配置。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct ExtAuthzConfig {
     /// 外部鉴权服务地址（必须为合法的 `http://` 或 `https://` URL）。
     pub endpoint: String,

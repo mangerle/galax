@@ -16,10 +16,9 @@ use pingora::proxy::Session;
 use sha2::{Digest, Sha256};
 
 use crate::context::{PluginCtx, RequestInfo};
-use crate::impls::{inject_header_safely, mark_custom_auth_credentials};
+use crate::impls::{mark_custom_auth_credentials, remove_all_req_headers};
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
-    ShortCircuitHeaders,
 };
 
 pub use galax_plugin_schema::ext_authz::*;
@@ -129,14 +128,27 @@ impl ExtAuthzPlugin {
         out
     }
 
-    /// 计算缓存键 SHA-256 摘要（使用分隔符避免不同字段拼接碰撞，不在内存中明文存凭据）。
+    /// 计算缓存键 SHA-256 摘要（纳入 Host、方法、路径与查询串防跨租户/跨资源误命中放行）。
     fn compute_cache_key(&self, session: &Session) -> [u8; 32] {
         let req = session.req_header();
         let mut hasher = Sha256::new();
         if self.spec.cache_include_method_path {
+            if let Some(host) = req
+                .headers
+                .get(http::header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .or_else(|| req.uri.authority().map(|a| a.as_str()))
+            {
+                hasher.update(host.to_ascii_lowercase().as_bytes());
+            }
+            hasher.update([0u8]);
             hasher.update(req.method.as_str().as_bytes());
             hasher.update([0u8]);
             hasher.update(req.uri.path().as_bytes());
+            hasher.update([0u8]);
+            if let Some(query) = req.uri.query() {
+                hasher.update(query.as_bytes());
+            }
             hasher.update([0u8]);
         }
         for header_name in &self.spec.cache_key_headers {
@@ -150,7 +162,7 @@ impl ExtAuthzPlugin {
         hasher.finalize().into()
     }
 
-    /// 将鉴权决策应用到当前会话（放行注入白名单头 / 拒绝短路返回）。
+    /// 将鉴权决策应用到当前会话（放行直接注入已校验 HeaderValue，拒绝零分配复用透传头切片）。
     fn apply_decision(
         &self,
         session: &mut Session,
@@ -160,10 +172,10 @@ impl ExtAuthzPlugin {
         match decision {
             AuthzDecision::Allow { inject_headers } => {
                 mark_custom_auth_credentials(ctx);
+                let req = session.req_header_mut();
                 for (name, val) in inject_headers {
-                    if let Ok(val_str) = val.to_str() {
-                        inject_header_safely(session, name, val_str, META.name);
-                    }
+                    remove_all_req_headers(req, name);
+                    let _ = req.insert_header(name.clone(), val.clone());
                 }
                 PluginAction::Continue
             }
@@ -172,11 +184,6 @@ impl ExtAuthzPlugin {
                 headers,
                 body,
             } => {
-                let sc_headers: Option<ShortCircuitHeaders> = if headers.is_empty() {
-                    None
-                } else {
-                    Some(Arc::from(headers.as_slice()))
-                };
                 let final_body = if body.is_empty() {
                     bytes::Bytes::from_static(b"Forbidden by ExtAuthz")
                 } else {
@@ -185,7 +192,7 @@ impl ExtAuthzPlugin {
                 PluginAction::ShortCircuit {
                     status: *status,
                     body: final_body,
-                    headers: sc_headers,
+                    headers: headers.clone(),
                     reason: Some(Cow::Borrowed("外部鉴权服务拒绝访问")),
                 }
             }

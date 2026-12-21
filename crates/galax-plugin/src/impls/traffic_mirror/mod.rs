@@ -8,6 +8,7 @@ use bytes::Bytes;
 pub use galax_plugin_schema::traffic_mirror::*;
 use http::HeaderMap;
 use reqwest::Client;
+use reqwest::redirect::Policy;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use thiserror::Error;
@@ -30,6 +31,7 @@ fn shared_mirror_client() -> std::result::Result<&'static Client, MirrorHttpClie
     CLIENT
         .get_or_init(|| {
             Client::builder()
+                .redirect(Policy::none())
                 .pool_max_idle_per_host(100)
                 .http1_max_headers(MAX_MIRROR_HTTP1_HEADERS)
                 .build()
