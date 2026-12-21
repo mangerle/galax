@@ -1,6 +1,6 @@
-//! 实时流量透视（`galaxctl tap`）共享事件模型与过滤契约。
+//! 实时流量透视（Tap）共享事件模型与过滤契约。
 //!
-//! 放置在无 Pingora 依赖的 `galax-common` 中，使数据面、运维 SSE 接口与独立 CLI
+//! 放置在无 Pingora 依赖的 `galax-common` 中，使数据面、运维 SSE 接口与管理端控制台
 //! 共享完全一致的序列化契约。
 
 use serde::{Deserialize, Serialize};
@@ -112,10 +112,85 @@ pub fn is_tap_sensitive_header(lower_name: &str) -> bool {
         lower_name,
         "authorization"
             | "proxy-authorization"
+            | "proxy-authenticate"
+            | "www-authenticate"
             | "cookie"
             | "set-cookie"
             | "x-api-key"
             | "x-auth-token"
+            | "x-access-token"
+            | "x-csrf-token"
+            | "x-xsrf-token"
+            | "x-session-id"
             | "x-galax-node-token"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tap_event_serializes_flat_camel_case_contract() {
+        let ev = TapEvent {
+            timestamp_ms: 1_700_000_000_000,
+            request_id: "req-1".to_string(),
+            method: "GET".to_string(),
+            uri: "/api/orders".to_string(),
+            host: "api.local".to_string(),
+            client_ip: "127.0.0.1".to_string(),
+            route_id: "r1".to_string(),
+            upstream_service: "orders".to_string(),
+            upstream_peer: Some("10.0.0.1:8080".to_string()),
+            status: 200,
+            short_circuit_plugin: None,
+            route_match_us: 12,
+            plugins: vec![TapPluginTiming {
+                name: "Jwt".to_string(),
+                phase: "request_filter".to_string(),
+                duration_us: 45,
+            }],
+            upstream_connect_us: Some(300),
+            upstream_ttfb_us: Some(1200),
+            total_us: 1600,
+            request_headers: vec![("authorization".to_string(), "<redacted>".to_string())],
+        };
+        let value = serde_json::to_value(&ev).expect("TapEvent 序列化应成功");
+        assert_eq!(value["timestampMs"], 1_700_000_000_000u64);
+        assert_eq!(value["requestId"], "req-1");
+        assert_eq!(value["uri"], "/api/orders");
+        assert_eq!(value["routeId"], "r1");
+        assert_eq!(value["upstreamService"], "orders");
+        assert_eq!(value["upstreamPeer"], "10.0.0.1:8080");
+        assert_eq!(value["routeMatchUs"], 12);
+        assert_eq!(value["plugins"][0]["durationUs"], 45);
+        assert_eq!(value["plugins"][0]["phase"], "request_filter");
+        assert_eq!(value["upstreamConnectUs"], 300);
+        assert_eq!(value["upstreamTtfbUs"], 1200);
+        assert_eq!(value["totalUs"], 1600);
+        assert!(value.get("waterfall").is_none());
+        assert!(value.get("shortCircuitPlugin").is_none());
+    }
+
+    #[test]
+    fn sensitive_header_list_covers_common_auth_and_csrf_headers() {
+        for name in [
+            "authorization",
+            "proxy-authorization",
+            "proxy-authenticate",
+            "www-authenticate",
+            "cookie",
+            "set-cookie",
+            "x-api-key",
+            "x-auth-token",
+            "x-access-token",
+            "x-csrf-token",
+            "x-xsrf-token",
+            "x-session-id",
+            "x-galax-node-token",
+        ] {
+            assert!(is_tap_sensitive_header(name), "应识别敏感头: {name}");
+        }
+        assert!(!is_tap_sensitive_header("content-type"));
+    }
 }

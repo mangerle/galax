@@ -66,6 +66,20 @@ request.interceptors.request.use((config) => {
   return config;
 });
 
+/** 统一处理 401 未授权响应：清除本地令牌并触发登出跳转（供 axios 与 fetch SSE 共用）。 */
+export function handleUnauthorizedResponse(): void {
+  localStorage.removeItem('token');
+  // 登录页的 401 是密码错误，不跳转，让 error 传递给调用方显示提示
+  if (!window.location.pathname.includes('/login') && !redirectingToLogin) {
+    redirectingToLogin = true;
+    if (unauthorizedHandler) {
+      unauthorizedHandler();
+    } else {
+      window.location.href = '/login';
+    }
+  }
+}
+
 request.interceptors.response.use(
   (response) => {
     const { status, data } = response;
@@ -85,16 +99,7 @@ request.interceptors.response.use(
         error.message = data.message;
       }
       if (status === 401) {
-        localStorage.removeItem('token');
-        // 登录页的 401 是密码错误，不跳转，让 error 传递给调用方显示提示
-        if (!window.location.pathname.includes('/login') && !redirectingToLogin) {
-          redirectingToLogin = true;
-          if (unauthorizedHandler) {
-            unauthorizedHandler();
-          } else {
-            window.location.href = '/login';
-          }
-        }
+        handleUnauthorizedResponse();
         return Promise.reject(error);
       }
     }

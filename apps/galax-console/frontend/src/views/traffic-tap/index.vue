@@ -93,37 +93,37 @@
       >
         <template #bodyCell="{ column, record }">
           <template v-if="column.key === 'timestamp'">
-            <span class="mono">{{ formatTime(record.timestamp_ms) }}</span>
+            <span class="mono">{{ formatTime(record.timestampMs) }}</span>
           </template>
           <template v-else-if="column.key === 'status'">
             <a-tag :color="statusColor(record.status)">{{ record.status }}</a-tag>
           </template>
           <template v-else-if="column.key === 'request'">
             <a-tag color="blue">{{ record.method }}</a-tag>
-            <span class="mono">{{ record.path }}</span>
+            <span class="mono">{{ record.uri }}</span>
           </template>
           <template v-else-if="column.key === 'route'">
-            <span>{{ record.route_id || '-' }}</span>
+            <span>{{ record.routeId || '-' }}</span>
           </template>
-          <template v-else-if="column.key === 'total_us'">
-            <span class="mono">{{ formatUs(record.waterfall.total_us) }}</span>
+          <template v-else-if="column.key === 'totalUs'">
+            <span class="mono">{{ formatUs(record.totalUs) }}</span>
           </template>
           <template v-else-if="column.key === 'waterfall'">
             <div class="mini-waterfall">
               <div
                 class="wf-seg wf-route"
-                :style="{ width: segPct(record.waterfall.route_match_us, record.waterfall.total_us) }"
-                :title="`路由匹配: ${formatUs(record.waterfall.route_match_us)}`"
+                :style="{ width: segPct(record.routeMatchUs, record.totalUs) }"
+                :title="`路由匹配: ${formatUs(record.routeMatchUs)}`"
               />
               <div
                 class="wf-seg wf-plugin"
-                :style="{ width: segPct(sumPluginsUs(record.waterfall.plugins), record.waterfall.total_us) }"
-                :title="`插件总计: ${formatUs(sumPluginsUs(record.waterfall.plugins))}`"
+                :style="{ width: segPct(sumPluginsUs(record.plugins), record.totalUs) }"
+                :title="`插件总计: ${formatUs(sumPluginsUs(record.plugins))}`"
               />
               <div
                 class="wf-seg wf-upstream"
-                :style="{ width: segPct(record.waterfall.upstream_connect_us + record.waterfall.upstream_ttfb_us, record.waterfall.total_us) }"
-                :title="`上游建连+TTFB: ${formatUs(record.waterfall.upstream_connect_us + record.waterfall.upstream_ttfb_us)}`"
+                :style="{ width: segPct((record.upstreamConnectUs ?? 0) + (record.upstreamTtfbUs ?? 0), record.totalUs) }"
+                :title="`上游建连+TTFB: ${formatUs((record.upstreamConnectUs ?? 0) + (record.upstreamTtfbUs ?? 0))}`"
               />
             </div>
           </template>
@@ -140,18 +140,20 @@
         <a-descriptions :column="2" bordered size="small">
           <a-descriptions-item label="方法与路径" :span="2">
             <a-tag color="blue">{{ activeEvent.method }}</a-tag>
-            <span class="mono">{{ activeEvent.path }}</span>
+            <span class="mono">{{ activeEvent.uri }}</span>
           </a-descriptions-item>
           <a-descriptions-item label="状态码">
             <a-tag :color="statusColor(activeEvent.status)">{{ activeEvent.status }}</a-tag>
           </a-descriptions-item>
           <a-descriptions-item label="总耗时">
-            <span class="mono">{{ formatUs(activeEvent.waterfall.total_us) }}</span>
+            <span class="mono">{{ formatUs(activeEvent.totalUs) }}</span>
           </a-descriptions-item>
-          <a-descriptions-item label="命中路由">{{ activeEvent.route_id || '-' }}</a-descriptions-item>
-          <a-descriptions-item label="客户端 IP">{{ activeEvent.client_ip || '-' }}</a-descriptions-item>
+          <a-descriptions-item label="命中路由">{{ activeEvent.routeId || '-' }}</a-descriptions-item>
+          <a-descriptions-item label="客户端 IP">{{ activeEvent.clientIp || '-' }}</a-descriptions-item>
+          <a-descriptions-item label="上游服务">{{ activeEvent.upstreamService || '-' }}</a-descriptions-item>
+          <a-descriptions-item label="短路插件">{{ activeEvent.shortCircuitPlugin || '-' }}</a-descriptions-item>
           <a-descriptions-item label="目标上游" :span="2">
-            <span class="mono">{{ activeEvent.upstream_addr || '-' }}</span>
+            <span class="mono">{{ activeEvent.upstreamPeer || '-' }}</span>
           </a-descriptions-item>
         </a-descriptions>
 
@@ -162,25 +164,25 @@
             <div class="wf-bar-wrap">
               <div
                 class="wf-bar wf-route"
-                :style="{ width: segPct(activeEvent.waterfall.route_match_us, activeEvent.waterfall.total_us) }"
+                :style="{ width: segPct(activeEvent.routeMatchUs, activeEvent.totalUs) }"
               />
             </div>
-            <span class="wf-val mono">{{ formatUs(activeEvent.waterfall.route_match_us) }}</span>
+            <span class="wf-val mono">{{ formatUs(activeEvent.routeMatchUs) }}</span>
           </div>
 
           <div
-            v-for="(p, idx) in activeEvent.waterfall.plugins"
-            :key="`${p.name}-${idx}`"
+            v-for="(p, idx) in activeEvent.plugins"
+            :key="`${p.name}-${p.phase}-${idx}`"
             class="wf-row"
           >
-            <span class="wf-label">插件: {{ p.name }}</span>
+            <span class="wf-label" :title="`${p.name} (${p.phase})`">插件: {{ p.name }}</span>
             <div class="wf-bar-wrap">
               <div
                 class="wf-bar wf-plugin"
-                :style="{ width: segPct(p.duration_us, activeEvent.waterfall.total_us) }"
+                :style="{ width: segPct(p.durationUs, activeEvent.totalUs) }"
               />
             </div>
-            <span class="wf-val mono">{{ formatUs(p.duration_us) }}</span>
+            <span class="wf-val mono">{{ formatUs(p.durationUs) }}</span>
           </div>
 
           <div class="wf-row">
@@ -188,10 +190,10 @@
             <div class="wf-bar-wrap">
               <div
                 class="wf-bar wf-connect"
-                :style="{ width: segPct(activeEvent.waterfall.upstream_connect_us, activeEvent.waterfall.total_us) }"
+                :style="{ width: segPct(activeEvent.upstreamConnectUs ?? 0, activeEvent.totalUs) }"
               />
             </div>
-            <span class="wf-val mono">{{ formatUs(activeEvent.waterfall.upstream_connect_us) }}</span>
+            <span class="wf-val mono">{{ formatUs(activeEvent.upstreamConnectUs ?? 0) }}</span>
           </div>
 
           <div class="wf-row">
@@ -199,16 +201,16 @@
             <div class="wf-bar-wrap">
               <div
                 class="wf-bar wf-upstream"
-                :style="{ width: segPct(activeEvent.waterfall.upstream_ttfb_us, activeEvent.waterfall.total_us) }"
+                :style="{ width: segPct(activeEvent.upstreamTtfbUs ?? 0, activeEvent.totalUs) }"
               />
             </div>
-            <span class="wf-val mono">{{ formatUs(activeEvent.waterfall.upstream_ttfb_us) }}</span>
+            <span class="wf-val mono">{{ formatUs(activeEvent.upstreamTtfbUs ?? 0) }}</span>
           </div>
         </div>
 
         <h4 class="section-title">脱敏请求头明细</h4>
         <a-table
-          :data-source="activeEvent.request_headers"
+          :data-source="activeEvent.requestHeaders"
           :columns="headerColumns"
           :pagination="false"
           size="small"
@@ -227,34 +229,36 @@
 <script lang="ts" setup>
 import { computed, onUnmounted, reactive, ref } from 'vue';
 import { message } from 'ant-design-vue';
-import { useNodeStore } from '../../stores/node';
+import { isConcreteNodeId, useNodeStore } from '../../stores/node';
+import { handleUnauthorizedResponse } from '../../utils/request';
 
+/** 与后端 `galax_common::tap::TapPluginTiming`（camelCase 扁平契约）严格对齐。 */
 interface TapPluginTiming {
   name: string;
-  duration_us: number;
+  phase: string;
+  durationUs: number;
 }
 
-interface TapWaterfall {
-  route_match_us: number;
-  plugins: TapPluginTiming[];
-  upstream_connect_us: number;
-  upstream_ttfb_us: number;
-  total_us: number;
-}
-
+/** 与后端 `galax_common::tap::TapEvent`（camelCase 扁平契约）严格对齐。 */
 interface TapEventItem {
   _uid: number;
-  timestamp_ms: number;
-  request_id: string;
-  client_ip: string;
-  host: string;
+  timestampMs: number;
+  requestId: string;
   method: string;
-  path: string;
-  route_id?: string | null;
-  upstream_addr?: string | null;
+  uri: string;
+  host: string;
+  clientIp: string;
+  routeId: string;
+  upstreamService: string;
+  upstreamPeer?: string;
   status: number;
-  request_headers: [string, string][];
-  waterfall: TapWaterfall;
+  shortCircuitPlugin?: string;
+  routeMatchUs: number;
+  plugins: TapPluginTiming[];
+  upstreamConnectUs?: number;
+  upstreamTtfbUs?: number;
+  totalUs: number;
+  requestHeaders: [string, string][];
 }
 
 const MAX_EVENTS = 300;
@@ -263,9 +267,7 @@ const methods = ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS', 'HEAD'];
 const nodeStore = useNodeStore();
 const onlineNodes = computed(() => nodeStore.nodes.filter((n) => n.online));
 const selectedNodeId = ref<string | undefined>(
-  nodeStore.selectedNodeId && nodeStore.selectedNodeId !== '__cluster__'
-    ? nodeStore.selectedNodeId
-    : undefined
+  isConcreteNodeId(nodeStore.selectedNodeId) ? nodeStore.selectedNodeId : undefined
 );
 
 const filters = reactive<{
@@ -295,7 +297,7 @@ const columns = [
   { title: '状态', key: 'status', width: 75 },
   { title: '请求', key: 'request', ellipsis: true },
   { title: '路由', key: 'route', width: 150, ellipsis: true },
-  { title: '总耗时', key: 'total_us', width: 95 },
+  { title: '总耗时', key: 'totalUs', width: 95 },
   { title: '耗时分布（路由 / 插件 / 上游）', key: 'waterfall', width: 200 },
 ];
 
@@ -327,7 +329,7 @@ function formatUs(us: number): string {
 }
 
 function sumPluginsUs(plugins: TapPluginTiming[]): number {
-  return plugins.reduce((acc, item) => acc + (item.duration_us || 0), 0);
+  return plugins.reduce((acc, item) => acc + (item.durationUs || 0), 0);
 }
 
 function segPct(part: number, total: number): string {
@@ -387,6 +389,10 @@ async function startTap(): Promise<void> {
       },
       signal: abortController.signal,
     });
+    if (resp.status === 401) {
+      handleUnauthorizedResponse();
+      throw new Error('登录状态已失效，请重新登录');
+    }
     if (!resp.ok || !resp.body) {
       const text = await resp.text().catch(() => '');
       throw new Error(text || `HTTP ${resp.status}`);
