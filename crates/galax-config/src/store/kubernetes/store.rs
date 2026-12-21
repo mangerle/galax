@@ -17,14 +17,16 @@ use galax_k8s_client::{
 use galax_model::SecretString;
 use parking_lot::Mutex;
 use serde::de::DeserializeOwned;
+use tokio::sync::Notify;
 
 use super::compiler::{CompileOptions, GatewayApiSnapshot, compile_gateway_api_snapshot};
+use super::lease::K8sLeaseElector;
 use super::model::{
     GatewayClassList, GatewayClassResource, GatewayList, GatewayResource, GrpcRouteList,
     GrpcRouteResource, HttpRouteList, HttpRouteResource, ListMeta, ReferenceGrantList,
     ReferenceGrantResource, SecretList, SecretResource, TlsRouteList, TlsRouteResource,
 };
-use super::status::{GatewayApiStatusPlan, K8sLeaseElector, reconcile_gateway_api_status};
+use super::status::{GatewayApiStatusPlan, reconcile_gateway_api_status};
 use crate::store::change::RevisionedBackend;
 use crate::store::contracts::{
     ConfigBackend, ConfigModify, ConfigStoreResult, StoreError, VersionedConfig,
@@ -146,6 +148,7 @@ pub struct KubernetesGatewayStore {
     lease_elector: K8sLeaseElector,
     is_leader: Arc<AtomicBool>,
     pending_status_plan: Mutex<Option<GatewayApiStatusPlan>>,
+    status_notify: Notify,
     revision_seq: AtomicU64,
     last_rv_fingerprint: Mutex<Option<u64>>,
     rv_cache: Mutex<[String; 7]>,
@@ -221,6 +224,7 @@ impl KubernetesGatewayStore {
             lease_elector: K8sLeaseElector::new(lease_ns, lease_name, holder_id),
             is_leader: Arc::new(AtomicBool::new(false)),
             pending_status_plan: Mutex::new(None),
+            status_notify: Notify::new(),
             revision_seq: AtomicU64::new(0),
             last_rv_fingerprint: Mutex::new(None),
             rv_cache: Mutex::new(Default::default()),
@@ -249,39 +253,58 @@ impl KubernetesGatewayStore {
         }
     }
 
-    pub(super) async fn watch_resource(
+    pub(super) async fn watch_resource_stream<F>(
         &self,
         res: WatchedResource,
         rv: &str,
         timeout_secs: u64,
-    ) -> Result<K8sWatchOutcome, K8sHttpError> {
+        on_change: F,
+    ) -> Result<K8sWatchOutcome, K8sHttpError>
+    where
+        F: FnMut(Option<&str>),
+    {
         self.k8s
-            .watch_once(self.resource_url(res), rv, timeout_secs, res.label())
+            .watch_stream(
+                self.resource_url(res),
+                rv,
+                timeout_secs,
+                res.label(),
+                on_change,
+            )
             .await
     }
 
-    /// 独立周期续约 Lease，并在持有 Leader 租约时异步刷新待回写的 Status 计划。
-    pub(super) async fn renew_lease_and_flush_status(&self) {
+    /// 独立周期续约 Lease（绝不执行 Status HTTP 回写，防止慢回写饿死 15s 租约引发脑裂）。
+    ///
+    /// 若当前副本持有 Leader 租约且存在待回写 Status 计划，仅非阻塞唤醒独立 Status 回写协程。
+    pub(super) async fn renew_lease_only(&self) {
         let leader = self.lease_elector.try_acquire_or_renew(&self.k8s).await;
         self.is_leader.store(leader, Ordering::Release);
-        if !leader {
-            return;
+        if leader && self.pending_status_plan.lock().is_some() {
+            self.status_notify.notify_one();
         }
-        let Some(plan) = self.pending_status_plan.lock().take() else {
-            return;
-        };
-        reconcile_gateway_api_status(&self.k8s, &plan).await;
     }
 
-    /// 若当前副本已是 Leader，立即异步刷出最新待回写 Status 计划（脱离 `load_config` 关键路径）。
-    pub(super) async fn flush_pending_status_if_leader(&self) {
-        if !self.is_leader.load(Ordering::Acquire) {
-            return;
+    /// 非阻塞通知独立 Status 回写协程刷新最新快照（供主 Watch 对账循环调用，绝不阻塞路由下发）。
+    pub(super) fn notify_status_worker(&self) {
+        if self.is_leader.load(Ordering::Acquire) {
+            self.status_notify.notify_one();
         }
-        let Some(plan) = self.pending_status_plan.lock().take() else {
-            return;
-        };
-        reconcile_gateway_api_status(&self.k8s, &plan).await;
+    }
+
+    /// 等待新的 Status 回写触发信号。
+    pub(super) async fn wait_status_notify(&self) {
+        self.status_notify.notified().await;
+    }
+
+    /// 若当前副本已是 Leader，循环排空最新待回写 Status 快照（多轮合并仅回写最新状态）。
+    pub(super) async fn drain_pending_status_if_leader(&self) {
+        while self.is_leader.load(Ordering::Acquire) {
+            let Some(plan) = self.pending_status_plan.lock().take() else {
+                break;
+            };
+            reconcile_gateway_api_status(&self.k8s, &plan).await;
+        }
     }
 
     /// 返回当前最后一次加载的资源版本指纹，供 Watch 协调器抑制无实质变化的重复推送。

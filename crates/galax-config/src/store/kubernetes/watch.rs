@@ -67,7 +67,13 @@ async fn run_resource_watch_loop(
         let outcome = tokio::select! {
             biased;
             () = shutdown.cancelled() => break,
-            res = store.watch_resource(resource, &rv, WATCH_TIMEOUT_SECS) => res,
+            res = store.watch_resource_stream(resource, &rv, WATCH_TIMEOUT_SECS, |new_rv| {
+                if let Some(next_rv) = new_rv {
+                    store.update_rv(resource, next_rv.to_string());
+                }
+                log::debug!("Kubernetes {label} Watch 收到变更事件，已入队防抖对账");
+                let _ = notify_tx.try_send(resource);
+            }) => res,
         };
 
         match outcome {
@@ -76,9 +82,9 @@ async fn run_resource_watch_loop(
                 if let Some(new_rv) = resource_version {
                     store.update_rv(resource, new_rv.clone());
                     rv = new_rv;
+                } else {
+                    rv = store.latest_rv(resource);
                 }
-                log::debug!("Kubernetes {label} Watch 收到变更事件，已入队防抖对账");
-                let _ = notify_tx.try_send(resource);
             }
             Ok(K8sWatchOutcome::Expired) => {
                 backoff.reset();
@@ -132,11 +138,8 @@ async fn run_resource_watch_loop(
     }
 }
 
-/// 独立的 Leader Lease 续约与异步 Status 回写循环。
-async fn run_lease_and_status_loop(
-    store: Arc<KubernetesGatewayStore>,
-    shutdown: CancellationToken,
-) {
+/// 独立的 Leader Lease 续约循环（严禁在其中执行 Status 回写，保障 5s 续约周期稳定）。
+async fn run_lease_renew_loop(store: Arc<KubernetesGatewayStore>, shutdown: CancellationToken) {
     let mut ticker = tokio::time::interval(LEASE_RENEW_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -144,7 +147,23 @@ async fn run_lease_and_status_loop(
             biased;
             () = shutdown.cancelled() => break,
             _ = ticker.tick() => {
-                store.renew_lease_and_flush_status().await;
+                store.renew_lease_only().await;
+            }
+        }
+    }
+}
+
+/// 独立的 Gateway API Status 有限并发回写循环（与 Lease 续约和主 Watch 对账彻底解耦）。
+async fn run_status_reconcile_loop(
+    store: Arc<KubernetesGatewayStore>,
+    shutdown: CancellationToken,
+) {
+    loop {
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => break,
+            () = store.wait_status_notify() => {
+                store.drain_pending_status_if_leader().await;
             }
         }
     }
@@ -171,7 +190,11 @@ impl ConfigChangeSource for KubernetesWatchSource {
                     task_shutdown.clone(),
                 ));
             }
-            workers.spawn(run_lease_and_status_loop(
+            workers.spawn(run_lease_renew_loop(
+                Arc::clone(&store),
+                task_shutdown.clone(),
+            ));
+            workers.spawn(run_status_reconcile_loop(
                 Arc::clone(&store),
                 task_shutdown.clone(),
             ));
@@ -198,7 +221,7 @@ impl ConfigChangeSource for KubernetesWatchSource {
                     Ok(versioned) => {
                         if store.last_fingerprint() != prev_fp {
                             emitter.emit_versioned(versioned);
-                            store.flush_pending_status_if_leader().await;
+                            store.notify_status_worker();
                         }
                     }
                     Err(err) => {
