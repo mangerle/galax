@@ -3,6 +3,7 @@
 //! 在配置加载期完成全部表达式 AST 与 HTTP 头名/头值预编译，请求与响应热路径执行微秒级求值。
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -19,10 +20,12 @@ pub use galax_plugin_schema::rule_expr::*;
 
 /// 基于 Pingora `Session`、可选 `ResponseHeader` 与 `PluginCtx` 的零拷贝 [`ExprContext`] 视图，
 /// 供 `RuleExprPlugin` 与 `RateLimitPlugin` 共享复用。
+/// 内置懒解析的 query 参数缓存，避免同一表达式内多处引用 query 时重复拆分与百分号解码。
 pub(crate) struct SessionExprCtx<'a> {
     session: &'a Session,
     ctx: &'a PluginCtx<'a>,
     response: Option<&'a ResponseHeader>,
+    query_cache: OnceCell<Vec<(Cow<'a, str>, Cow<'a, str>)>>,
 }
 
 impl<'a> SessionExprCtx<'a> {
@@ -31,6 +34,7 @@ impl<'a> SessionExprCtx<'a> {
             session,
             ctx,
             response: None,
+            query_cache: OnceCell::new(),
         }
     }
 
@@ -43,6 +47,7 @@ impl<'a> SessionExprCtx<'a> {
             session,
             ctx,
             response: Some(response),
+            query_cache: OnceCell::new(),
         }
     }
 }
@@ -81,24 +86,33 @@ impl ExprContext for SessionExprCtx<'_> {
     }
 
     fn query(&self, name: &str) -> Cow<'_, str> {
-        if let Some(query) = self.session.req_header().uri.query() {
-            for pair in query.split('&') {
-                if let Some((k, v)) = pair.split_once('=') {
-                    let key_matches = if !k.contains('%') && !k.contains('+') {
-                        k == name
+        let pairs = self.query_cache.get_or_init(|| {
+            let Some(query) = self.session.req_header().uri.query() else {
+                return Vec::new();
+            };
+            query
+                .split('&')
+                .filter_map(|pair| {
+                    let (k, v) = pair.split_once('=')?;
+                    let key = if !k.contains('%') && !k.contains('+') {
+                        Cow::Borrowed(k)
                     } else {
-                        galax_model::url_util::percent_decode(k) == name
+                        Cow::Owned(galax_model::url_util::percent_decode(k))
                     };
-                    if key_matches {
-                        if !v.contains('%') && !v.contains('+') {
-                            return Cow::Borrowed(v);
-                        }
-                        return Cow::Owned(galax_model::url_util::percent_decode(v));
-                    }
-                }
-            }
-        }
-        Cow::Borrowed("")
+                    let val = if !v.contains('%') && !v.contains('+') {
+                        Cow::Borrowed(v)
+                    } else {
+                        Cow::Owned(galax_model::url_util::percent_decode(v))
+                    };
+                    Some((key, val))
+                })
+                .collect()
+        });
+        pairs
+            .iter()
+            .find(|(k, _)| k.as_ref() == name)
+            .map(|(_, v)| Cow::Borrowed(v.as_ref()))
+            .unwrap_or(Cow::Borrowed(""))
     }
 
     fn response_status(&self) -> Cow<'_, str> {
