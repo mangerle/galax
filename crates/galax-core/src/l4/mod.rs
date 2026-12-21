@@ -10,7 +10,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -256,17 +256,15 @@ impl L4ProxyApp {
         }
 
         let mut shutdown_rx = shutdown.clone();
-        let origin = Instant::now();
-        let last_activity_ms = AtomicU64::new(0);
+        let activity_seen = AtomicBool::new(false);
         let mut tracked_downstream = ActivityTrackedStream {
             inner: downstream,
-            origin,
-            last_activity_ms: &last_activity_ms,
+            activity_seen: &activity_seen,
         };
         let copy_fut =
             tokio::io::copy_bidirectional(&mut tracked_downstream, &mut connected.stream);
         tokio::pin!(copy_fut);
-        let idle_fut = wait_for_idle_timeout(origin, &last_activity_ms, route.idle_timeout);
+        let idle_fut = wait_for_idle_timeout(&activity_seen, route.idle_timeout);
         tokio::pin!(idle_fut);
         loop {
             tokio::select! {
@@ -289,17 +287,35 @@ impl L4ProxyApp {
 }
 
 /// 从已编译后端集合中排除指定失败实例 ID；无其他候选时返回 `None`，严禁重复拨号同一故障节点。
+/// 常见小规模后端（<= 64 个实例）直接使用栈数组，避免每次重试产生堆分配。
 fn select_excluding_id(
     set: &galax_lb::CompiledBackendSet,
     excluded_id: &str,
 ) -> Option<(Arc<LbNode>, bool)> {
-    let indices: Vec<usize> = set
-        .nodes
-        .iter()
-        .enumerate()
-        .filter(|(_, n)| n.instance.instance_id != excluded_id)
-        .map(|(i, _)| i)
-        .collect();
+    const STACK_CAP: usize = 64;
+    if set.nodes.len() <= STACK_CAP {
+        let mut stack_indices = [0usize; STACK_CAP];
+        let mut len = 0usize;
+        for (idx, node) in set.nodes.iter().enumerate() {
+            if node.instance.instance_id != excluded_id {
+                stack_indices[len] = idx;
+                len += 1;
+            }
+        }
+        if len == 0 {
+            return None;
+        }
+        return set
+            .choose_by_indices(&stack_indices[..len], None)
+            .map(|n| (n, set.track_conns));
+    }
+
+    let mut indices = Vec::with_capacity(set.nodes.len());
+    for (idx, node) in set.nodes.iter().enumerate() {
+        if node.instance.instance_id != excluded_id {
+            indices.push(idx);
+        }
+    }
     if indices.is_empty() {
         return None;
     }
@@ -319,19 +335,19 @@ fn pick_l4_candidate(
     select_excluding_id(&set, excluded)
 }
 
-/// 包装底层双向流：任一方向发生实际字节读写即以 `Relaxed` 原子写入刷新最近活跃时间戳，
-/// 避免将空闲超时误写为最大连接寿命；直接借用栈上 `AtomicU64`，零额外 `Arc` 堆分配。
+/// 包装底层双向流：任一方向发生实际字节读写即以 `Relaxed` 原子布尔标脏，
+/// 消除高频读写路径上的 `clock_gettime` 系统调用；直接借用栈上 `AtomicBool`，零额外堆分配。
 struct ActivityTrackedStream<'a, S> {
     inner: S,
-    origin: Instant,
-    last_activity_ms: &'a AtomicU64,
+    activity_seen: &'a AtomicBool,
 }
 
 impl<S> ActivityTrackedStream<'_, S> {
     #[inline]
     fn touch(&self) {
-        self.last_activity_ms
-            .store(self.origin.elapsed().as_millis() as u64, Ordering::Relaxed);
+        if !self.activity_seen.load(Ordering::Relaxed) {
+            self.activity_seen.store(true, Ordering::Relaxed);
+        }
     }
 }
 
@@ -374,21 +390,27 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ActivityTrackedStream<'_, S> {
     }
 }
 
-/// 真正基于读写活跃度的空闲超时等待器：活跃连接持续推进不会被掐断，静默超期后精准触发。
-async fn wait_for_idle_timeout(
-    origin: Instant,
-    last_activity_ms: &AtomicU64,
-    idle_timeout: Duration,
-) {
-    let timeout_ms = idle_timeout.as_millis().max(1) as u64;
+/// 基于周期检查的空闲超时等待器：将 `clock_gettime` 频率从“每次读写”降为低频检查，
+/// 活跃连接持续置位不会被掐断，连续静默达到 `idle_timeout` 后及时触发。
+async fn wait_for_idle_timeout(activity_seen: &AtomicBool, idle_timeout: Duration) {
+    let check_interval =
+        (idle_timeout / 4).clamp(Duration::from_millis(20), Duration::from_secs(1));
+    let mut last_active = Instant::now();
     loop {
-        let now_ms = origin.elapsed().as_millis() as u64;
-        let last_ms = last_activity_ms.load(Ordering::Relaxed);
-        let idle_ms = now_ms.saturating_sub(last_ms);
-        if idle_ms >= timeout_ms {
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(last_active);
+        if elapsed >= idle_timeout {
+            if activity_seen.swap(false, Ordering::Relaxed) {
+                last_active = now;
+                continue;
+            }
             return;
         }
-        tokio::time::sleep(Duration::from_millis(timeout_ms - idle_ms)).await;
+        let remain = idle_timeout.saturating_sub(elapsed);
+        tokio::time::sleep(remain.min(check_interval)).await;
+        if activity_seen.swap(false, Ordering::Relaxed) {
+            last_active = Instant::now();
+        }
     }
 }
 
@@ -486,20 +508,19 @@ mod tests {
 
     #[tokio::test]
     async fn wait_for_idle_timeout_resets_on_activity() {
-        let origin = Instant::now();
-        let last_activity_ms = Arc::new(AtomicU64::new(0));
+        let activity_seen = Arc::new(AtomicBool::new(false));
         let idle_timeout = Duration::from_millis(80);
 
-        let touch_ref = Arc::clone(&last_activity_ms);
+        let touch_ref = Arc::clone(&activity_seen);
         let writer = tokio::spawn(async move {
             for _ in 0..3 {
                 tokio::time::sleep(Duration::from_millis(40)).await;
-                touch_ref.store(origin.elapsed().as_millis() as u64, Ordering::Relaxed);
+                touch_ref.store(true, Ordering::Relaxed);
             }
         });
 
         let wait_start = Instant::now();
-        wait_for_idle_timeout(origin, &last_activity_ms, idle_timeout).await;
+        wait_for_idle_timeout(&activity_seen, idle_timeout).await;
         let elapsed = wait_start.elapsed();
         let _ = writer.await;
 
