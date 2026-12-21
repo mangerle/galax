@@ -98,11 +98,7 @@ impl L4ProxyApp {
                         domain,
                         port,
                         cache_key,
-                    } => match self
-                        .dns
-                        .resolve_keyed(domain, cache_key.clone(), *port)
-                        .await
-                    {
+                    } => match self.dns.resolve_keyed(domain, cache_key, *port).await {
                         Ok(addr) => addr,
                         Err(err) => {
                             log::warn!(

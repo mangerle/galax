@@ -127,14 +127,16 @@ impl DnsResolver {
     }
 
     /// 使用预构造 `cache_key`（格式 `domain:port`）执行带缓存与 SingleFlight 的异步 DNS 解析。
+    ///
+    /// 接收 `&Arc<str>`，缓存命中路径完全免去 `Arc::clone` 原子写，仅在未命中进入 SingleFlight 时克隆键。
     pub(crate) async fn resolve_keyed(
         &self,
         domain: &str,
-        cache_key: Arc<str>,
+        cache_key: &Arc<str>,
         port: u16,
     ) -> pingora::Result<SocketAddr> {
         let now = Instant::now();
-        if let Some(entry) = self.cache.get(&cache_key)
+        if let Some(entry) = self.cache.get(cache_key)
             && entry.expires_at > now
         {
             return pick_resolved_addr(&entry.addrs)
@@ -142,22 +144,24 @@ impl DnsResolver {
         }
 
         // SingleFlight：过期瞬间同一域名只放行一个 Leader 执行系统 DNS 查询，其余 Follower 等待复用缓存
-        let leader_notify = match self.inflight.entry(cache_key.clone()) {
+        let leader_notify = match self.inflight.entry(Arc::clone(cache_key)) {
             Entry::Occupied(entry) => {
                 let notify = entry.get().clone();
                 drop(entry);
-                // 必须先注册 waited future，再复查缓存：否则 Leader 可能恰好在
-                // “缓存未命中”与 awaited future 注册之间完成，notify_waiters
-                // 的唤醒会永久丢失，使 Follower 无谓等待到超时。
+                // 必须先 pin 并调用 enable() 完成 waiter 注册，再复查缓存：
+                // Tokio Notify::notified() 仅构造 Future，未 enable()/poll 前不会加入等待队列，
+                // 若 Leader 在二次查缓存与首次 poll 之间完成 notify_waiters()，唤醒将永久丢失。
                 let notified = notify.notified();
-                if let Some(fresh) = self.cache.get(&cache_key)
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if let Some(fresh) = self.cache.get(cache_key)
                     && fresh.expires_at > Instant::now()
                 {
                     return pick_resolved_addr(&fresh.addrs)
                         .ok_or_else(|| ProxyErrorCode::DnsResolveFailed.into_pingora_error());
                 }
                 let _ = tokio::time::timeout(Duration::from_secs(6), notified).await;
-                if let Some(fresh) = self.cache.get(&cache_key)
+                if let Some(fresh) = self.cache.get(cache_key)
                     && fresh.expires_at > Instant::now()
                 {
                     return pick_resolved_addr(&fresh.addrs)
@@ -186,7 +190,7 @@ impl DnsResolver {
         }
         let _inflight_guard = DnsInflightGuard {
             inflight: self.inflight.clone(),
-            key: cache_key.clone(),
+            key: Arc::clone(cache_key),
             notify: leader_notify,
         };
 
@@ -216,7 +220,7 @@ impl DnsResolver {
             DNS_CACHE_TTL
         };
         self.cache.insert(
-            cache_key,
+            Arc::clone(cache_key),
             DnsCacheEntry {
                 addrs: Arc::clone(&addrs),
                 expires_at: Instant::now() + ttl,
@@ -237,7 +241,7 @@ impl DnsResolver {
         port: u16,
     ) -> pingora::Result<SocketAddr> {
         let cache_key: Arc<str> = Arc::from(format!("{domain}:{port}"));
-        self.resolve_keyed(domain, cache_key, port).await
+        self.resolve_keyed(domain, &cache_key, port).await
     }
 }
 
@@ -263,10 +267,7 @@ impl ProxyEngine {
                 port,
                 cache_key,
             } => {
-                let resolved = self
-                    .dns
-                    .resolve_keyed(domain, cache_key.clone(), *port)
-                    .await?;
+                let resolved = self.dns.resolve_keyed(domain, cache_key, *port).await?;
                 let sni = if is_tls {
                     domain.to_string()
                 } else {
