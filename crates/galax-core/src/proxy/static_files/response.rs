@@ -247,7 +247,7 @@ pub(super) async fn respond_local_json(
     insert_u64_header(&mut header, header::CONTENT_LENGTH, body.len() as u64)?;
     write_static_header(session, ctx, header, false).await?;
     if let Err(error) = session.write_response_body(Some(body), true).await {
-        ctx.mark_local_response_stream_failed();
+        ctx.mark_local_response_stream_failed(&super::STATIC_STREAM_ABORT);
         return Err(error);
     }
     Ok(())

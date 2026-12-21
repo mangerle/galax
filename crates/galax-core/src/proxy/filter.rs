@@ -372,7 +372,7 @@ impl ProxyEngine {
         {
             (dyn_entry.clone(), None)
         } else {
-            let entry = crate::mcp::match_fallback_route(state, path)?;
+            let entry = state.match_fallback_route(path)?;
             (entry, None)
         };
 

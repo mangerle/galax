@@ -156,8 +156,8 @@ impl ProxyEngine {
             let status = ctx.final_status();
             metric_cache.record_request(metrics, route, method, status);
         }
-        if ctx.lifecycle.is_stream_aborted() {
-            metric_cache.record_upstream_error(metrics, route, "static_stream_error");
+        if let Some(meta) = ctx.lifecycle.stream_abort_meta() {
+            metric_cache.record_upstream_error(metrics, route, meta.metric_label);
         }
 
         // 长连接(WS/SSE GET)不记 REQUEST_DURATION，避免长连接时长扭曲直方图统计。
@@ -272,7 +272,7 @@ impl ProxyEngine {
                     "请求已短路拦截"
                 );
             }
-            RequestLifecycle::StreamAborted => {
+            RequestLifecycle::StreamAborted(meta) => {
                 tracing::warn!(
                     target: "access",
                     request_id = %req_id,
@@ -290,7 +290,8 @@ impl ProxyEngine {
                     latency_ms = latency_ms,
                     upstream_latency_ms = ?upstream_latency_ms,
                     stream_error = true,
-                    "静态响应流式传输异常中断"
+                    "{}",
+                    meta.message
                 );
             }
             _ => {

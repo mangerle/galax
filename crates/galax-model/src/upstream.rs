@@ -42,6 +42,19 @@ pub enum UpstreamTarget {
     Static { site_id: String },
 }
 
+impl UpstreamTarget {
+    /// 返回用于访问日志、指标与错误诊断的目标服务标识（零分配借用）。
+    #[inline]
+    pub fn target_label(&self) -> &str {
+        match self {
+            Self::LoadBalance { service_name, .. } => service_name.as_str(),
+            Self::Direct { host, .. } => host.as_str(),
+            Self::Mcp => "mcp",
+            Self::Static { site_id } => site_id.as_str(),
+        }
+    }
+}
+
 struct TargetScheme {
     prefix: &'static str,
     is_lb: bool,

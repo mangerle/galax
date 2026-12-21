@@ -24,6 +24,7 @@ use pingora::proxy::Session;
 
 use super::ProxyErrorCode;
 use super::RequestState;
+use super::ctx::StreamAbortMeta;
 use super::path::rewrite_static_resolve_path;
 use super::protocol::LocalRouteHandler;
 use super::static_http::{self, FileValidators, NegotiationHints, RangeDecision};
@@ -440,6 +441,12 @@ async fn negotiate_range(
     }
 }
 
+/// 静态资源流式写回异常中断的协议元信息。
+pub(super) const STATIC_STREAM_ABORT: StreamAbortMeta = StreamAbortMeta {
+    metric_label: "static_stream_error",
+    message: "静态响应流式传输异常中断",
+};
+
 /// 写出阻塞阶段已完整预读的小文件体，并在下游写失败时标记流式错误供指标/日志感知。
 async fn write_inlined_body(
     session: &mut Session,
@@ -448,7 +455,7 @@ async fn write_inlined_body(
     spec: FileWriteSpec<'_>,
 ) -> pingora::Result<()> {
     if let Err(error) = session.write_response_body(Some(body), true).await {
-        ctx.mark_local_response_stream_failed();
+        ctx.mark_local_response_stream_failed(&STATIC_STREAM_ABORT);
         warn!(
             "静态站点 [{}] 写回文件 [{}] 响应体失败: {}",
             spec.site_id,
@@ -468,7 +475,7 @@ async fn stream_with_error_log(
     spec: FileWriteSpec<'_>,
 ) -> pingora::Result<()> {
     if let Err(error) = stream_file_body(session, stream).await {
-        ctx.mark_local_response_stream_failed();
+        ctx.mark_local_response_stream_failed(&STATIC_STREAM_ABORT);
         warn!(
             "静态站点 [{}] 流式写回文件 [{}] 失败: {}",
             spec.site_id,

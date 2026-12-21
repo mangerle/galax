@@ -300,6 +300,15 @@ impl GatewayGeneration {
         &self.routes.registry
     }
 
+    /// 协议无关的兜底路由匹配入口（当主路由树与动态发现路由均未命中时调用）。
+    #[inline]
+    pub(crate) fn match_fallback_route(
+        &self,
+        req_path: &str,
+    ) -> Option<Arc<RouteEntry<CompiledRoute>>> {
+        crate::mcp::match_fallback_route(self, req_path)
+    }
+
     pub(crate) fn route_lb_services(&self) -> &Arc<HashSet<String>> {
         &self.routes.route_lb_services
     }

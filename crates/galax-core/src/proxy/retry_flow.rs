@@ -34,39 +34,7 @@ impl ProxyEngine {
             if !policy.has_status_retry() || session.as_ref().retry_buffer_truncated() {
                 return Ok(());
             }
-            let status = upstream_response.status.as_u16();
-            if let Some(backoff) = policy.decide_retry(
-                RetryTrigger::Status(status),
-                method,
-                current_retries,
-                elapsed,
-            ) {
-                Some((
-                    StatusRetryTrigger::Http(status),
-                    backoff,
-                    policy.max_retries(),
-                ))
-            } else if let Some(grpc_code) = upstream_response
-                .headers
-                .get("grpc-status")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.trim().parse::<u8>().ok())
-                && let Some(backoff) = policy.decide_retry(
-                    RetryTrigger::GrpcStatus(grpc_code),
-                    method,
-                    current_retries,
-                    elapsed,
-                )
-            {
-                // gRPC Trailers-Only 响应头携带 grpc-status（HTTP 200 但业务失败）时按 gRPC 重试策略触发
-                Some((
-                    StatusRetryTrigger::Grpc(grpc_code),
-                    backoff,
-                    policy.max_retries(),
-                ))
-            } else {
-                None
-            }
+            policy.evaluate_response_header(upstream_response, method, current_retries, elapsed)
         };
         if let Some((trigger, backoff, max_retries)) = approved {
             ctx.retry_mut()

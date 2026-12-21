@@ -2,6 +2,15 @@
 
 use std::borrow::Cow;
 
+/// 本地流式响应异常中断的协议无关元信息（通过 `'static` 引用挂入状态机，仅占 8 字节）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StreamAbortMeta {
+    /// 上游/流式异常指标标签
+    pub metric_label: &'static str,
+    /// 访问日志告警文案
+    pub message: &'static str,
+}
+
 /// 请求生命周期状态机：单源表达请求的终结方式与连接可复用性。
 ///
 /// # 设计原理（Why）
@@ -35,7 +44,7 @@ pub(crate) enum RequestLifecycle {
     /// 已被网关或前置/响应体插件短路拦截（低频冷路径装箱，避免撑大热路径 `ProxyCtx` 体积）
     ShortCircuited(Box<ShortCircuitPhase>),
     /// 本地响应头已写出后，响应体流式传输失败（读文件截断或写回异常）
-    StreamAborted,
+    StreamAborted(&'static StreamAbortMeta),
 }
 
 /// 本地流式响应的写出阶段。
@@ -140,8 +149,16 @@ impl RequestLifecycle {
     }
 
     #[inline]
+    pub(crate) fn stream_abort_meta(&self) -> Option<&'static StreamAbortMeta> {
+        match self {
+            Self::StreamAborted(meta) => Some(meta),
+            _ => None,
+        }
+    }
+
+    #[inline]
     pub(crate) fn is_stream_aborted(&self) -> bool {
-        matches!(self, Self::StreamAborted)
+        self.stream_abort_meta().is_some()
     }
 
     #[inline]

@@ -11,7 +11,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use galax_lb::{InFlightGuard, LbNode, ServiceLoadBalancer};
-use galax_model::{ServiceInstance, UpstreamTarget};
+use galax_model::ServiceInstance;
 use galax_plugin::{
     ClientIpDisplay, CompiledPluginPipeline, PluginCtx, PluginState, RequestCoreView,
 };
@@ -24,7 +24,7 @@ use crate::tap::TapProfiler;
 use crate::tracing_ctx::TraceContext;
 
 pub(crate) use core_request::{CoreRequest, RequestIdDisplay};
-pub(crate) use lifecycle::{LocalStreamPhase, RequestLifecycle};
+pub(crate) use lifecycle::{LocalStreamPhase, RequestLifecycle, StreamAbortMeta};
 
 /// 请求体插件链执行进度，防止 MCP 控制面预读与转发阶段重复执行同一链路。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -238,8 +238,8 @@ impl RequestState {
     }
 
     #[inline]
-    pub(crate) fn mark_local_response_stream_failed(&mut self) {
-        self.lifecycle = RequestLifecycle::StreamAborted;
+    pub(crate) fn mark_local_response_stream_failed(&mut self, meta: &'static StreamAbortMeta) {
+        self.lifecycle = RequestLifecycle::StreamAborted(meta);
     }
 
     /// 构造当前请求的插件只读视图（基于核心元数据、冷路径扩展与已锚定路由）。
@@ -498,12 +498,7 @@ impl RequestState {
     #[inline]
     pub(crate) fn route_target_service(&self) -> &str {
         self.route()
-            .map(|r| match &r.target {
-                UpstreamTarget::LoadBalance { service_name, .. } => service_name.as_str(),
-                UpstreamTarget::Direct { host, .. } => host.as_str(),
-                UpstreamTarget::Mcp => "mcp",
-                UpstreamTarget::Static { site_id } => site_id.as_str(),
-            })
+            .map(|r| r.target.target_label())
             .unwrap_or("未知服务")
     }
 }

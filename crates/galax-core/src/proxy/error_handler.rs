@@ -22,7 +22,7 @@ impl ProxyEngine {
         ctx: &mut ProxyCtx,
     ) -> FailToProxy {
         match ctx.lifecycle() {
-            RequestLifecycle::StreamAborted
+            RequestLifecycle::StreamAborted(_)
             | RequestLifecycle::LocalStreaming(LocalStreamPhase::Committed) => {
                 // 本地响应头已写出后失败（多为下游中断或文件截断），不能再拼装错误响应；
                 // 关闭连接防止半截流进入复用连接池造成串流。

@@ -11,6 +11,7 @@
 use std::time::Duration;
 
 use galax_model::RetryConfig;
+use pingora::http::ResponseHeader;
 
 const METHOD_GET: u16 = 1 << 0;
 const METHOD_POST: u16 = 1 << 1;
@@ -286,6 +287,46 @@ impl CompiledRetryPolicy {
             .saturating_mul(1u64 << shift)
             .min(self.max_backoff_ms);
         Duration::from_millis(delay_ms)
+    }
+
+    /// 基于上游响应头评估是否触发状态码重试（统一收口 HTTP 状态码与 gRPC Trailers-Only `grpc-status` 判定）。
+    pub(crate) fn evaluate_response_header(
+        &self,
+        upstream_response: &ResponseHeader,
+        method: &str,
+        current_retries: u8,
+        elapsed: Duration,
+    ) -> Option<(StatusRetryTrigger, Duration, u8)> {
+        let status = upstream_response.status.as_u16();
+        if let Some(backoff) = self.decide_retry(
+            RetryTrigger::Status(status),
+            method,
+            current_retries,
+            elapsed,
+        ) {
+            return Some((StatusRetryTrigger::Http(status), backoff, self.max_retries));
+        }
+        // gRPC Trailers-Only 响应头携带 grpc-status（HTTP 200 但业务失败）时按 gRPC 重试策略触发
+        if self.on_grpc_status_mask != 0
+            && let Some(grpc_code) = upstream_response
+                .headers
+                .get("grpc-status")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u8>().ok())
+            && let Some(backoff) = self.decide_retry(
+                RetryTrigger::GrpcStatus(grpc_code),
+                method,
+                current_retries,
+                elapsed,
+            )
+        {
+            return Some((
+                StatusRetryTrigger::Grpc(grpc_code),
+                backoff,
+                self.max_retries,
+            ));
+        }
+        None
     }
 
     /// 评估当前错误是否允许执行下一次重试；允许时返回需要等待的退避时长。
