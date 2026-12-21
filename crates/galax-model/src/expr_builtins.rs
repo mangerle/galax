@@ -15,9 +15,11 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_S
 use hmac::{Hmac, KeyInit, Mac};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
-use regex::Regex;
+use regex::{Regex, RegexBuilder};
 use serde_json::Value;
 use sha2::Sha256;
+
+use crate::predicates::REGEX_SIZE_LIMIT;
 
 /// `base64_decode` 与 `jwt_claim` 单个输入片段的最大字节数限制（防超大请求头 DoS）。
 const MAX_DECODE_INPUT_BYTES: usize = 64 * 1024;
@@ -57,7 +59,11 @@ impl CompiledExprRegex {
                 MAX_REGEX_PATTERN_LEN
             ));
         }
-        let regex = Regex::new(pattern)
+        // 与 RegexSpec 统一使用 RegexBuilder 施加 NFA/DFA 状态机内存上限，防恶意模式编译 OOM。
+        let regex = RegexBuilder::new(pattern)
+            .size_limit(REGEX_SIZE_LIMIT)
+            .dfa_size_limit(2 * REGEX_SIZE_LIMIT)
+            .build()
             .map_err(|err| format!("regex_match 正则表达式 [{pattern}] 编译失败: {err}"))?;
         Ok(Self {
             pattern: pattern.to_string(),
