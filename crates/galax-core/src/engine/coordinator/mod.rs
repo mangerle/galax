@@ -24,6 +24,8 @@ mod apply;
 mod discovery;
 mod plan;
 
+pub(crate) use plan::RebuildPlan;
+
 /// 控制面乐观更新的最大尝试次数（含首次编译）。
 ///
 /// 编译在状态锁外执行；若提交时发现基础快照或待重试脏维度被并发更新，

@@ -12,14 +12,14 @@ pub(super) type LbConfigMaps = (
 
 /// 各维度的选择性重建开关计划（由 `ChangeMask` 一次性推导，贯穿编译、提交与日志收尾）。
 #[derive(Clone, Copy)]
-pub(super) struct RebuildPlan {
-    pub(super) need_route: bool,
-    pub(super) need_lb: bool,
-    pub(super) need_tls: bool,
-    pub(super) need_mcp: bool,
-    pub(super) need_l4: bool,
-    pub(super) need_grpc_transcode: bool,
-    pub(super) global_plugins_unchanged: bool,
+pub(crate) struct RebuildPlan {
+    pub(crate) need_route: bool,
+    pub(crate) need_lb: bool,
+    pub(crate) need_tls: bool,
+    pub(crate) need_mcp: bool,
+    pub(crate) need_l4: bool,
+    pub(crate) need_grpc_transcode: bool,
+    pub(crate) global_plugins_unchanged: bool,
 }
 
 impl RebuildPlan {
