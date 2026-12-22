@@ -147,3 +147,47 @@ dynamic_config:
   # key: "/galax/dynamic-config"
   # username: "root"        # 可选,与 password 必须成对配置
   # password: "password"
+
+# Redis 分布式协同后端（可选；默认关闭，零网络开销）。
+# 启用后为 RateLimit 分布式限流与 OidcAuth Redis 会话提供共享连接。
+# 底层基于 redis-rs 1.8.5；完整字段说明见 docs/redis_design.md。
+# redis:
+#   enabled: true
+#   key_prefix: "galax:"
+#   # username: null              # 可选 Redis 6+ ACL 用户名
+#   # password: null              # 可选认证密码
+#   topology:
+#     # 单机模式示例（与下方 cluster 互斥）：
+#     mode: standalone
+#     host: "127.0.0.1"
+#     port: 6379
+#     database: 0
+#     # 集群模式示例：
+#     # mode: cluster
+#     # nodes:
+#     #   - "127.0.0.1:7001"
+#     #   - "127.0.0.1:7002"
+#     #   - "127.0.0.1:7003"
+#     # health_probe_interval_secs: 30  # 定期 CLUSTER SLOTS 探活；槽位刷新由 MOVED/ASK 自动触发
+#     # max_redirections: 5
+#   tls:
+#     enabled: false
+#     # ca_cert: /etc/ssl/redis-ca.pem
+#     # client_cert: /etc/ssl/client.crt
+#     # client_key: /etc/ssl/client.key
+#   pool:
+#     size: 4
+#     max_command_buffer_len: 1024
+#     connect_timeout_ms: 5000
+#     command_timeout_ms: 200
+#     max_command_attempts: 3
+#     fail_fast: false
+#   reconnect:
+#     max_attempts: 0
+#     min_delay_ms: 100
+#     max_delay_ms: 10000
+#     base: 2
+#   tcp:
+#     nodelay: true
+#     keepalive_secs: 30
+#     # linger_ms: 1000

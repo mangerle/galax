@@ -250,6 +250,30 @@ tls:
 
 ---
 
+## 6.5 域名级 SNI mTLS（双向客户端证书认证）
+
+除监听器全局 mTLS 外，动态配置中的域名条目支持通过 `client_auth` 字段按 SNI 粒度独立启用客户端双向认证（支持热重载）：
+
+```yaml
+domains:
+  - host: "mtls.example.com"
+    https_mode: "force"
+    certificate_id: "srv-cert"
+    client_auth:
+      mode: "required"            # none | optional | required
+      ca_cert: "/etc/ssl/client-ca.pem"  # 磁盘路径或内联 PEM 证书链
+      verify_depth: 2             # 可选，范围 1..=16
+      forward_headers: true       # 是否向上游透传 X-SSL-Client-* 身份头
+```
+
+**安全与热重载实现要点**：
+- **单次读盘 `reconcile`**：证书热重载时通过 `TlsCertificateManager::reconcile` 一次性读取证书、私钥与 CA PEM 字节并比对内容 SHA-256 指纹；无变化返回 `Ok(None)`，有变化直接复用内存字节重建 `SslContext`，消除双倍磁盘 IO 与 TOCTOU 窗口。
+- **防伪造透传头**：启用 `forward_headers: true` 后，数据面在注入前先循环移除客户端可能伪造的全部 `X-SSL-Client-Verify`、`X-SSL-Client-DN`、`X-SSL-Client-Issuer`、`X-SSL-Client-Serial`、`X-SSL-Client-Fingerprint`、`X-SSL-Client-SAN` 头，再写入经 OpenSSL 验签提取的真实证书摘要。
+- **域前置拦截**：`apply_downstream_mtls_identity` 同时比对 TLS `SNI` 与 HTTP `Host`（`:authority`）所属的 mTLS 策略域；二者不一致时直接返回 `421 Misdirected Request`，防止普通 SNI 建连 + 伪造 mTLS `Host` 绕过头剥离。
+- **热路径优化**：普通单向 HTTPS 连接（未启用透传且无对端证书/校验错误）直接跳过完整 X.509 解析与 `ColdCtx` 分配。
+
+---
+
 ## 7. 边界与后续
 
 **已实现能力**:
@@ -258,8 +282,8 @@ tls:
 - 动态兜底路由上游协议(服务级 `protocol` + `tls: true`);
 - HTTP→HTTPS 重定向(域名级 `https_mode: force`);
 - 多 SNI 动态证书热加载(`TlsSettings::with_callbacks(gateway.tls_acceptor())`);
-- 下游 HTTP/2(ALPN `settings.enable_h2()`).
+- 域名级 SNI mTLS 客户端双向认证、防伪造 `X-SSL-Client-*` 头透传与域前置 `421` 拦截;
+- 下游 HTTP/2(ALPN `settings.enable_h2()`)。
 
 **暂不纳入(留作后续)**:
-- 客户端 mTLS(`set_client_cert_verifier`);
 - 管理端口 TLS。

@@ -38,7 +38,7 @@
 | 插件名称 | 执行阶段 | 一句话作用 |
 | :--- | :--- | :--- |
 | `Header` | request_filter / response_filter | 统一请求头与响应头增删改(整合原 Add/Set/Remove 头操作) |
-| `RateLimit` | request_filter | 单机限流(令牌桶 / 滑动窗口) |
+| `RateLimit` | request_filter | 单机与 Redis 分布式限流(令牌桶 / 滑动窗口 / WarmUp / 匀速排队 / 批量预支) |
 | `ConcurrencyLimit` | request_filter / logging | 并发限制(全局 / 客户端 IP 维度) |
 | `AdaptiveConcurrency` | request_filter / logging | 自适应并发限流(基于 CPU 水位与延迟梯度动态调窗) |
 | `CircuitBreaker` | request_filter / response_filter / on_proxy_error / logging | 熔断降级(失败率 / 慢调用率) |
@@ -59,6 +59,7 @@
 | `Jwt` | request_filter | JWT 鉴权(签名/声明校验 + claims 注入) |
 | `ApiKey` | request_filter | API Key 鉴权(支持多 Header/Query 提取与 Client ID 注入) |
 | `BasicAuth` | request_filter | Basic Auth 账密鉴权(支持 WWW-Authenticate 401 提示与用户名注入) |
+| `OidcAuth` | request_filter | OIDC/OAuth2 授权码单点登录(PKCE + JWKS + 加密 Cookie / Redis 有状态会话) |
 | `ExtAuthz` | request_filter | 外部 HTTP 鉴权回调(支持 Fail-Closed/Fail-Open、白名单头注入与 TTL 缓存) |
 | `RuleExpr` | request_filter / response_filter | 基于 `galax-expr` 预编译安全表达式的动态拦截与请求/响应头改写 |
 | `RequestValidator` | request_filter / request_body_filter | 请求体 JSON Schema 规范校验 |
@@ -121,9 +122,9 @@
 
 ## 5. 流量治理插件
 
-### 5.1 RateLimit(单机限流)
+### 5.1 RateLimit(单机与 Redis 分布式限流)
 
-**作用**:在 `request_filter` 阶段对请求进行单机限流,超限则短路返回 `429` 并附带 `Retry-After` 响应头。
+**作用**:在 `request_filter` 阶段对请求进行限流,支持**单机内存**与 **Redis 分布式集群**两种计数存储,以及快速失败(`reject`)、冷启动预热(`warm_up`)与有界匀速排队(`queueing`)三种流控效果。超限则短路返回 `429` 并附带 `Retry-After` 响应头。
 
 **执行阶段**:request_filter
 
@@ -133,6 +134,8 @@
 | :--- | :--- | :--- | :--- |
 | `algorithm` | AlgorithmSpec | 是 | 限流算法,见下表。 |
 | `key` | KeySpec | 否 | 限流 key 维度,默认 `None`(所有请求共用一个桶)。见下文。 |
+| `storage` | RateLimitStorage | 否 | 计数存储后端,默认 `{ type: "local" }`。切为 `redis` 需在 `gateway.yaml` 启用 `redis`。 |
+| `behavior` | RateLimitBehavior | 否 | 流控效果,默认 `{ type: "reject" }`。`warm_up` 与 `queueing` 仅适用于 `TokenBucket` 且不支持 Redis `batch` 模式。 |
 | `rejected_status` | u16 | 否 | 被限流时返回的状态码,默认 `429`。 |
 | `rejected_message` | String | 否 | 被限流时返回的响应体(JSON 字符串),默认为内置提示。 |
 
@@ -140,25 +143,42 @@
 
 | type | 参数 | 说明 |
 | :--- | :--- | :--- |
-| `TokenBucket` | `capacity`: u32(必填,>0)<br>`refill_rate`: u32(必填,>0) | 令牌桶。`capacity` 为桶容量(允许的瞬时突发请求数),`refill_rate` 为每秒补充的令牌数(长期平均 QPS)。 |
-| `SlidingWindow` | `window_ms`: u64(必填,>0)<br>`max_requests`: u32(必填,>0) | 滑动窗口。`window_ms` 为窗口时长(毫秒),`max_requests` 为窗口内允许的最大请求数。 |
+| `TokenBucket` | `capacity`: u32(必填,>0)<br>`refill_rate`: u32(必填,>0) | 令牌桶。`capacity` 为桶容量(允许的瞬时突发请求数),`refill_rate` 为每秒补充的令牌数(长期平均 QPS)。单机基于无锁 GCRA 实现。 |
+| `SlidingWindow` | `window_ms`: u64(必填,>0)<br>`max_requests`: u32(必填,>0) | 滑动窗口。单机采用 16 子桶精确环形窗口;Redis 分布式模式采用 O(1) 内存双窗口加权计数器近似实现,两者在突发边界与 `Retry-After` 估算上存在轻微差异。 |
+
+**`storage` 存储后端**(通过 `type` 字段区分):
+
+| type | 参数 | 说明 |
+| :--- | :--- | :--- |
+| `local` | 无 | 默认。纯单机内存有界缓存(上限 100,000 个 key,空闲 300s 自动回收),零网络开销。 |
+| `redis` | `namespace`: String(默认 `"default"`)<br>`timeout_ms`: u64(默认 `30`,范围 `1..=5000`)<br>`failure_policy`: `fallback_local`(默认) \| `fail_open` \| `fail_closed`<br>`mode`: `{ type: "exact" }`(默认) \| `{ type: "batch", batch_size: 2..=10000 }` | Redis 分布式集群协同限流。最终键格式为 `<key_prefix>rl:<namespace>:<dim>:<key>`(其中 `Header` 维度 `<dim>` 为实际小写请求头名,如 `x-user-id`,同 `namespace` 下不同请求头不会碰撞)。`batch` 模式每次向 Redis 批量预支配额并在本地原子扣减,可将高 QPS 场景 Redis 调用量降低 1~2 个数量级。 |
+
+**`behavior` 流控效果**(通过 `type` 字段区分):
+
+| type | 参数 | 说明 |
+| :--- | :--- | :--- |
+| `reject` | 无 | 默认。超限立即拒绝并返回 `Retry-After`。 |
+| `warm_up` | `warm_up_secs`: u64(1..=3600)<br>`cold_factor`: u32(2..=100,默认 `3`) | 冷启动预热(仅 `TokenBucket`)。初始按 `refill_rate / cold_factor` 起步,在 `warm_up_secs` 内线性爬升至满额速率,空闲后平滑冷却。 |
+| `queueing` | `max_wait_ms`: u64(1..=30000)<br>`max_waiting`: u32(1..=65536) | 有界匀速排队(仅 `TokenBucket`)。通过 GCRA 预留未来发包时间槽并异步等待;超出 `max_wait_ms` 或本地并发等待数达到 `max_waiting` 时立即快速失败。Redis 模式下会先原子抢占本地等待槽位再请求 Redis,防止洪峰白白锁死未来全局配额。 |
 
 **`key` 维度**(通过 `type` 字段区分,留空表示不区分请求方):
 
 | type | 参数 | 说明 |
 | :--- | :--- | :--- |
 | `Ip` | `trust_x_forwarded_for`: bool(默认 false)，`trusted_proxies`: Array<String> | 按客户端 IP 分别计数。默认仅取 TCP 直连地址；显式开启信任时必须配置非空 `trusted_proxies`，仅直连对端命中可信代理列表时按 `X-Forwarded-For` 从右向左跳过受信代理取首个非受信 IP -> `X-Real-IP` -> TCP 直连地址回落。 |
-| `Header` | `name`: String(必填) | 按指定请求头的值分别计数,如 `X-User-Id`。 |
+| `Header` | `name`: String(必填) | 按指定请求头的值分别计数,如 `X-User-Id`。超长(>256B)值折叠为 SHA-256 前缀哈希。 |
+| `Expr` | `expr`: String(必填) | 按 CEL 风格值表达式动态提取限流 Key(如 `concat(request.header["X-Tenant"], ":", request.path)`)。超长(>256B)值同样折叠为 SHA-256 前缀哈希。 |
 
 > **两个正交维度**:
 > - **作用范围**(本路由 / 整个网关)由插件**挂载位置**决定 —— 挂路由插件即本路由总量限流,挂全局插件即全网关总量限流。
 > - **限流粒度**(按什么区分请求方)由 `key` 决定。
 > - 二者独立可组合,例如「路由插件 + `key: Ip`」= 本路由内每 IP 单独限额。
+> - 多条分布式规则务必配置独立的 `storage.namespace`,避免误共享同一 Redis 桶。
 
 **配置示例**
 
 ```yaml
-# 示例 1:令牌桶 + 按 IP 限流(路由级)
+# 示例 1:单机令牌桶 + 按 IP 限流(路由级)
 - name: "RateLimit"
   args:
     algorithm:
@@ -168,30 +188,53 @@
     key:
       type: "Ip"
 
-# 示例 2:滑动窗口 + 本路由总量限流(key 省略)
-- name: "RateLimit"
-  args:
-    algorithm:
-      type: "SlidingWindow"
-      window_ms: 1000
-      max_requests: 100
-
-# 示例 3:按指定请求头分别计数
+# 示例 2:Redis 分布式令牌桶 + 有界匀速排队 + 表达式复合 Key
 - name: "RateLimit"
   args:
     algorithm:
       type: "TokenBucket"
-      capacity: 50
-      refill_rate: 5
+      capacity: 20
+      refill_rate: 10
+    key:
+      type: "Expr"
+      expr: 'concat(request.header["X-Tenant"], ":", request.path)'
+    storage:
+      type: "redis"
+      namespace: "orders-api"
+      timeout_ms: 30
+      failure_policy: "fallback_local"
+      mode:
+        type: "exact"
+    behavior:
+      type: "queueing"
+      max_wait_ms: 500
+      max_waiting: 200
+
+# 示例 3:Redis 批量预支模式(高 QPS 推荐)
+- name: "RateLimit"
+  args:
+    algorithm:
+      type: "TokenBucket"
+      capacity: 1000
+      refill_rate: 500
     key:
       type: "Header"
-      name: "X-User-Id"
+      name: "X-Api-Key"
+    storage:
+      type: "redis"
+      namespace: "public-api"
+      timeout_ms: 30
+      failure_policy: "fallback_local"
+      mode:
+        type: "batch"
+        batch_size: 20
 ```
 
 **注意事项**
 - `capacity` / `refill_rate` / `window_ms` / `max_requests` 均必须大于 0,否则插件构造失败。
-- 单机限流为纯内存实现,多实例网关各自独立计数;若需全局限流请引入外部存储(当前未实现)。
-- 当 key 数量超过 10 万时触发空闲清理,超过 5 分钟未活动的 key 将被回收,防止内存膨胀。
+- 未在 `gateway.yaml` 启用全局 `redis` 时:`failure_policy: fail_closed` 会在构建期直接报错;`fallback_local` 与 `fail_open` 仅在构建期输出一次 `warn!` 日志并静默降级,不会在热路径刷屏。
+- 单机缓存与 `FallbackLocal` 降级缓存均为有界 LRU/W-TinyLFU(上限 10 万个 key、空闲 5 分钟淘汰)。
+- Redis 限流 Lua 脚本在常规连续拒绝(`Denied`)分支不执行 `HSET`/`PEXPIRE` 写入,防止限流攻击期间产生无谓写放大。
 
 ---
 
@@ -629,6 +672,63 @@ AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n" + Path + "\n" + Q
     inject_user_header: "X-Consumer-Username"
     hide_credentials: true
 ```
+
+---
+
+### 6.8 OidcAuth(OIDC / OAuth2 单点登录)
+
+**作用**:在 `request_filter` 阶段实现完整的 OAuth2 / OIDC 授权码登录流(Discovery + PKCE `S256` + `state` + `nonce` + JWKS 验签),支持无状态 **AES-256-GCM 加密 Cookie** 与可选 **Redis 有状态会话**两种托管模式。该插件属于安全敏感插件(`category: "auth"`),受控制台 RBAC 保护。
+
+**执行阶段**:request_filter
+
+**关键配置参数**
+
+| 参数 | 类型 | 是否必填 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| `issuer` | String | 是 | - | OIDC 提供方基地址(用于发现 `/.well-known/openid-configuration` 并校验 `id_token.iss`)。 |
+| `client_id` / `client_secret` | String / SecretString | 是 | - | OAuth2 客户端凭据。 |
+| `redirect_uri` | String | 是 | - | 在 IdP 登记的完整回调 URL。 |
+| `callback_path` | String | 否 | `"/__galax/oidc/callback"` | 网关拦截授权回调的本地路径。 |
+| `logout_path` | Option<String> | 否 | `Some("/__galax/oidc/logout")` | 网关登出路径;设为 `null` 关闭。 |
+| `post_logout_redirect_uri` | Option<String> | 否 | `None` | 登出后跳转目标 URL;若配置了 `end_session_endpoint`,将自动附带 `client_id`、可选 `id_token_hint` 与 `post_logout_redirect_uri`。 |
+| `scopes` | Array<String> | 否 | `["openid", "profile", "email"]` | 必须包含 `openid`。 |
+| `session_secret` | SecretString | 是 | - | AEAD 会话与事务 Cookie 加密主密钥(至少 16 字节,建议 32+ 随机字符)。 |
+| `session_store` | Object | 否 | `{ type: "cookie" }` | `cookie`(无状态加密 Cookie,上限 3900B)或 `{ type: "redis", namespace: "default", timeout_ms: 100 }`(Cookie 仅存不透明 `session_id`,完整 Token 存 Redis,需启用全局 `redis`)。 |
+| `unauth_action` | String | 否 | `"auto"` | `auto`(浏览器 HTML 302 跳转登录 / API 与 XHR 返回 401)、`redirect` 或 `deny`。 |
+| `token_auth_method` | String | 否 | `"client_secret_basic"` | `client_secret_basic` 或 `client_secret_post`。 |
+| `pkce_enabled` | Boolean | 否 | `true` | 是否启用 PKCE `S256`。 |
+| `allow_plain_http` | Boolean | 否 | `false` | 仅开发/内网联调开启;默认仅允许 HTTPS 或回环 HTTP。 |
+| `inject_claims` | Map<String, String> | 否 | `{}` | 将 `id_token` claim 注入上游请求头(写入前先剥离客户端伪造的同名头;含非 ASCII 自动百分号编码)。 |
+| `inject_access_token_header` / `inject_id_token_header` | Option<String> | 否 | `None` | 可选将 `access_token` / `id_token` 注入上游请求头。 |
+| `exclude_paths` | Array<String> | 否 | `[]` | 免登录放行路径(支持精确路径或前缀通配如 `"/public/*"`)。 |
+
+**配置示例**
+
+```yaml
+- name: "OidcAuth"
+  args:
+    issuer: "https://idp.example.com"
+    client_id: "galax-app"
+    client_secret: "replace-with-client-secret"
+    redirect_uri: "https://app.example.com/__galax/oidc/callback"
+    session_secret: "replace-with-at-least-32-random-bytes"
+    session_store:
+      type: "redis"
+      namespace: "corp"
+      timeout_ms: 100
+    inject_claims:
+      sub: "X-User-Id"
+      email: "X-User-Email"
+    exclude_paths:
+      - "/health"
+      - "/public/*"
+```
+
+**安全边界**
+- 回调回跳 `return_to` 严格限制为单斜杠相对路径,防 Open Redirect。
+- 登出接口拦截 `Sec-Fetch-Site: cross-site`、`Sec-Fetch-Dest` 子资源(`image`/`iframe`/`script` 等)以及跨站 `Origin`/`Referer`(返回 `403`);建议前端优先使用 `POST` 发起登出。
+- JWKS 在未知 `kid` 下带 `10s` 冷却防 DoS,刷新期预解码缓存 `DecodingKey`。
+- `session_store` 设为 `redis` 但未启用全局 `redis` 时在构建期直接报错(Fail-Fast)。
 
 ---
 
