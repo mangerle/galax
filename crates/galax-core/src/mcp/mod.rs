@@ -16,7 +16,7 @@ use crate::metrics::GatewayMetrics;
 use crate::proxy::ProxyErrorCode;
 use crate::proxy::RequestState;
 use crate::proxy::peer::PeerBuildSpec;
-use crate::proxy::protocol::{HybridRouteHandler, StreamCodecSession};
+use crate::proxy::protocol::{CodecBodyOutput, HybridRouteHandler, StreamCodecSession};
 use crate::proxy::short_circuit::respond_decorated_short_circuit;
 #[cfg(test)]
 use crate::proxy::timeout::PrecomputedPeerPolicy;
@@ -168,16 +168,16 @@ impl StreamCodecSession for McpStreamCodecSession {
         Some(McpSessionHandler::on_upstream_peer(&self.state, engine, session, ctx).await)
     }
 
-    async fn on_request_body(
-        &mut self,
-        _metrics: &GatewayMetrics,
-        _session: &mut Session,
-        _ctx: &mut RequestState,
-        body: &mut Option<Bytes>,
+    fn on_request_body<'a>(
+        &'a mut self,
+        _metrics: &'a GatewayMetrics,
+        _session: &'a mut Session,
+        _ctx: &'a mut RequestState,
+        body: &'a mut Option<Bytes>,
         _end_of_stream: bool,
-    ) -> Result<()> {
+    ) -> CodecBodyOutput<'a> {
         data::McpDataPlane::handle_request_body_filter(&mut self.state, body);
-        Ok(())
+        CodecBodyOutput::Ready(Ok(()))
     }
 
     fn on_upstream_request(&mut self, upstream_request: &mut RequestHeader) {

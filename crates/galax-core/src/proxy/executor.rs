@@ -117,6 +117,7 @@ impl ProxyEngine {
                     body,
                     end_of_stream,
                 )
+                .resolve()
                 .await;
         }
         Ok(())

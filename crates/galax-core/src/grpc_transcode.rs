@@ -34,7 +34,7 @@ use crate::engine::ProxyEngine;
 use crate::error::GatewayErrorResponse;
 use crate::metrics::GatewayMetrics;
 use crate::proxy::RequestState;
-use crate::proxy::protocol::{StreamCodecFactory, StreamCodecSession};
+use crate::proxy::protocol::{CodecBodyOutput, StreamCodecFactory, StreamCodecSession};
 use crate::proxy::short_circuit::{record_short_circuit, respond_decorated_short_circuit};
 
 /// 触发 `spawn_blocking` 卸载的大请求体阈值（64 KiB），避免大 JSON 反射编码阻塞 Pingora I/O 线程。
@@ -58,6 +58,10 @@ pub(crate) struct GrpcTranscodeCtx {
     /// 响应侧帧解码缓冲共享的全局 `BodyMemoryBudget` 租约（RAII 自动归还配额）。
     resp_budget_reservation: BodyMemoryReservation,
     pub unary_json_sent: bool,
+    /// 上游原始 HTTP 状态码（用于 Unary 空体且无 `grpc-status` 头时兜底输出结构化错误 JSON）。
+    upstream_http_status: Option<u16>,
+    /// 上游响应头是否已携带 `grpc-status`（Trailers-Only 错误）。
+    saw_grpc_status_header: bool,
 }
 
 impl GrpcTranscodeCtx {
@@ -79,6 +83,8 @@ impl GrpcTranscodeCtx {
             frame_decoder: GrpcFrameDecoder::new(max_frame),
             resp_budget_reservation: BodyMemoryReservation::new(body_budget),
             unary_json_sent: false,
+            upstream_http_status: None,
+            saw_grpc_status_header: false,
         }
     }
 
@@ -158,23 +164,127 @@ impl StreamCodecSession for GrpcStreamCodecSession {
         Some(GrpcTranscodeHandler::on_upstream_peer(engine, session, ctx).await)
     }
 
-    async fn on_request_body(
-        &mut self,
-        metrics: &GatewayMetrics,
-        session: &mut Session,
-        ctx: &mut RequestState,
-        body: &mut Option<Bytes>,
+    fn on_request_body<'a>(
+        &'a mut self,
+        metrics: &'a GatewayMetrics,
+        session: &'a mut Session,
+        ctx: &'a mut RequestState,
+        body: &'a mut Option<Bytes>,
         end_of_stream: bool,
-    ) -> pingora::Result<()> {
-        GrpcTranscodeHandler::on_request_body_filter(
-            &mut self.tc,
-            metrics,
-            session,
-            ctx,
-            body,
-            end_of_stream,
-        )
-        .await
+    ) -> CodecBodyOutput<'a> {
+        if self.tc.req_body_encoded {
+            return CodecBodyOutput::Ready(Ok(()));
+        }
+        let collected = match self
+            .tc
+            .req_body_collector
+            .collect_chunk(body, end_of_stream)
+        {
+            BufferResult::Buffering => return CodecBodyOutput::Ready(Ok(())),
+            BufferResult::Exceeded { current_len, limit } => {
+                let full_method = self.tc.matched.binding.full_method.clone();
+                log::warn!(
+                    "gRPC 转码请求体超过上限 [method={full_method}, size={current_len}, limit={limit}]"
+                );
+                let target_svc = self.tc.matched.binding.service_id.clone();
+                return CodecBodyOutput::Pending(Box::pin(
+                    GrpcTranscodeHandler::short_circuit_request_error(
+                        metrics,
+                        session,
+                        ctx,
+                        body,
+                        413,
+                        "PAYLOAD_TOO_LARGE",
+                        format!("gRPC 转码服务 [{target_svc}] 请求体大小超过允许上限"),
+                    ),
+                ));
+            }
+            BufferResult::BudgetExhausted => {
+                let full_method = self.tc.matched.binding.full_method.clone();
+                log::warn!(
+                    "gRPC 转码请求体触发全局 BodyMemoryBudget 配额上限 [method={full_method}]"
+                );
+                let target_svc = self.tc.matched.binding.service_id.clone();
+                return CodecBodyOutput::Pending(Box::pin(
+                    GrpcTranscodeHandler::short_circuit_request_error(
+                        metrics,
+                        session,
+                        ctx,
+                        body,
+                        503,
+                        "BODY_BUDGET_EXHAUSTED",
+                        format!(
+                            "gRPC 转码服务 [{target_svc}] 触发全局 Body 内存配额上限，请稍后重试"
+                        ),
+                    ),
+                ));
+            }
+            BufferResult::Completed(collected) => {
+                self.tc.req_body_encoded = true;
+                collected
+            }
+        };
+
+        if collected.len() < GRPC_ENCODE_BLOCKING_THRESHOLD_BYTES {
+            return match encode_http_request_to_grpc_frame(
+                &self.tc.matched.binding,
+                &self.tc.matched.path_params,
+                &self.tc.query_params,
+                &collected,
+            ) {
+                Ok(frame) => {
+                    *body = Some(frame);
+                    CodecBodyOutput::Ready(Ok(()))
+                }
+                Err(err) => {
+                    log::warn!("HTTP 请求转码为 gRPC 失败: {err}");
+                    let target_svc = self.tc.matched.binding.service_id.clone();
+                    CodecBodyOutput::Pending(Box::pin(
+                        GrpcTranscodeHandler::short_circuit_request_error(
+                            metrics,
+                            session,
+                            ctx,
+                            body,
+                            400,
+                            "GRPC_TRANSCODE_ENCODE_FAILED",
+                            format!("gRPC 转码服务 [{target_svc}] 请求参数或 JSON 体编码失败"),
+                        ),
+                    ))
+                }
+            };
+        }
+
+        let binding = Arc::clone(&self.tc.matched.binding);
+        let path_params = self.tc.matched.path_params.clone();
+        let query_params = self.tc.query_params.clone();
+        let target_svc = self.tc.matched.binding.service_id.clone();
+        CodecBodyOutput::Pending(Box::pin(async move {
+            let encode_result = tokio::task::spawn_blocking(move || {
+                encode_http_request_to_grpc_frame(&binding, &path_params, &query_params, &collected)
+            })
+            .await
+            .map_err(|err| format!("gRPC 请求体编码阻塞任务异常退出: {err}"))
+            .and_then(|res| res.map_err(|err| err.to_string()));
+            match encode_result {
+                Ok(frame) => {
+                    *body = Some(frame);
+                    Ok(())
+                }
+                Err(err) => {
+                    log::warn!("HTTP 请求转码为 gRPC 失败: {err}");
+                    GrpcTranscodeHandler::short_circuit_request_error(
+                        metrics,
+                        session,
+                        ctx,
+                        body,
+                        400,
+                        "GRPC_TRANSCODE_ENCODE_FAILED",
+                        format!("gRPC 转码服务 [{target_svc}] 请求参数或 JSON 体编码失败"),
+                    )
+                    .await
+                }
+            }
+        }))
     }
 
     fn on_upstream_request(&mut self, upstream_request: &mut RequestHeader) {
@@ -186,7 +296,7 @@ impl StreamCodecSession for GrpcStreamCodecSession {
         ctx: &mut RequestState,
         upstream_response: &mut ResponseHeader,
     ) {
-        GrpcTranscodeHandler::on_response_filter(&self.tc, ctx, upstream_response);
+        GrpcTranscodeHandler::on_response_filter(&mut self.tc, ctx, upstream_response);
     }
 
     fn on_response_body(
@@ -252,106 +362,6 @@ impl GrpcTranscodeHandler {
             .await
     }
 
-    /// 经全局 `BodyMemoryBudget` 收集有界 HTTP 请求体并转码为 5 字节帧头 + Protobuf 二进制请求帧。
-    ///
-    /// 超限、配额耗尽或编码失败直接在当前异步阶段写出短路响应并记账，
-    /// 大于 64 KiB 的请求体自动卸载至 `spawn_blocking` 执行反射编码。
-    pub(crate) async fn on_request_body_filter(
-        tc: &mut GrpcTranscodeCtx,
-        metrics: &GatewayMetrics,
-        session: &mut Session,
-        ctx: &mut RequestState,
-        body: &mut Option<Bytes>,
-        end_of_stream: bool,
-    ) -> pingora::Result<()> {
-        if tc.req_body_encoded {
-            return Ok(());
-        }
-
-        let collected = match tc.req_body_collector.collect_chunk(body, end_of_stream) {
-            BufferResult::Buffering => return Ok(()),
-            BufferResult::Exceeded { current_len, limit } => {
-                let full_method = tc.matched.binding.full_method.clone();
-                log::warn!(
-                    "gRPC 转码请求体超过上限 [method={full_method}, size={current_len}, limit={limit}]"
-                );
-                let target_svc = tc.matched.binding.service_id.as_str();
-                return Self::short_circuit_request_error(
-                    metrics,
-                    session,
-                    ctx,
-                    body,
-                    413,
-                    "PAYLOAD_TOO_LARGE",
-                    format!("gRPC 转码服务 [{target_svc}] 请求体大小超过允许上限"),
-                )
-                .await;
-            }
-            BufferResult::BudgetExhausted => {
-                let full_method = tc.matched.binding.full_method.clone();
-                log::warn!(
-                    "gRPC 转码请求体触发全局 BodyMemoryBudget 配额上限 [method={full_method}]"
-                );
-                let target_svc = tc.matched.binding.service_id.as_str();
-                return Self::short_circuit_request_error(
-                    metrics,
-                    session,
-                    ctx,
-                    body,
-                    503,
-                    "BODY_BUDGET_EXHAUSTED",
-                    format!("gRPC 转码服务 [{target_svc}] 触发全局 Body 内存配额上限，请稍后重试"),
-                )
-                .await;
-            }
-            BufferResult::Completed(collected) => {
-                tc.req_body_encoded = true;
-                collected
-            }
-        };
-
-        let encode_result = if collected.len() >= GRPC_ENCODE_BLOCKING_THRESHOLD_BYTES {
-            let binding = Arc::clone(&tc.matched.binding);
-            let path_params = tc.matched.path_params.clone();
-            let query_params = tc.query_params.clone();
-            tokio::task::spawn_blocking(move || {
-                encode_http_request_to_grpc_frame(&binding, &path_params, &query_params, &collected)
-            })
-            .await
-            .map_err(|err| format!("gRPC 请求体编码阻塞任务异常退出: {err}"))
-            .and_then(|res| res.map_err(|err| err.to_string()))
-        } else {
-            encode_http_request_to_grpc_frame(
-                &tc.matched.binding,
-                &tc.matched.path_params,
-                &tc.query_params,
-                &collected,
-            )
-            .map_err(|err| err.to_string())
-        };
-
-        match encode_result {
-            Ok(frame) => {
-                *body = Some(frame);
-                Ok(())
-            }
-            Err(err) => {
-                log::warn!("HTTP 请求转码为 gRPC 失败: {err}");
-                let target_svc = tc.matched.binding.service_id.as_str();
-                Self::short_circuit_request_error(
-                    metrics,
-                    session,
-                    ctx,
-                    body,
-                    400,
-                    "GRPC_TRANSCODE_ENCODE_FAILED",
-                    format!("gRPC 转码服务 [{target_svc}] 请求参数或 JSON 体编码失败"),
-                )
-                .await
-            }
-        }
-    }
-
     /// 统一写回 gRPC 转码本地请求校验/配额短路响应，直接走 `ShortCircuited` 终态通道。
     async fn short_circuit_request_error(
         metrics: &GatewayMetrics,
@@ -388,18 +398,21 @@ impl GrpcTranscodeHandler {
     /// 改写下游响应头：映射 Trailers-Only 场景的 `grpc-status` 到 HTTP 状态码并记录协议状态；
     /// Unary 输出 JSON，Server Streaming 输出 SSE。
     pub(crate) fn on_response_filter(
-        tc: &GrpcTranscodeCtx,
+        tc: &mut GrpcTranscodeCtx,
         ctx: &mut RequestState,
         upstream_response: &mut ResponseHeader,
     ) {
         let is_streaming = tc.matched.binding.is_server_streaming;
+        tc.upstream_http_status = Some(upstream_response.status.as_u16());
 
         if let Some(code) = parse_grpc_status(&upstream_response.headers) {
+            tc.saw_grpc_status_header = true;
             let grpc_msg = parse_grpc_message(&upstream_response.headers);
             ctx.plugin.set_protocol_status(code.max(0) as u32, grpc_msg);
             let http_status = grpc_status_to_http_status(code);
             let _ = upstream_response.set_status(http_status);
             ctx.set_upstream_status(http_status);
+            tc.upstream_http_status = Some(http_status);
         }
 
         let _ = upstream_response.remove_header(&CONTENT_LENGTH);
@@ -499,7 +512,20 @@ impl GrpcTranscodeHandler {
                 } else {
                     tc.reconcile_response_budget();
                     if end_of_stream && !tc.unary_json_sent {
-                        // 空帧结束：先交由 HTTP/2 Trailer 钩子判定是否携带非 0 grpc-status 错误。
+                        // 若上游返回非标准 HTTP 错误（状态 >= 400）、空响应体且无 grpc-status 响应头，
+                        // HTTP/2 Trailers 不会再触发业务错误输出，需在此兜底结构化 JSON，避免 JSON 头配空体。
+                        if let Some(status) = tc.upstream_http_status
+                            && status >= 400
+                            && !tc.saw_grpc_status_header
+                        {
+                            tc.abort_response_decoder();
+                            tc.unary_json_sent = true;
+                            *body = Some(Bytes::from(encode_error_json(
+                                None,
+                                Some(status),
+                                &format!("gRPC 上游返回异常 HTTP 状态码 {status} 且无响应体"),
+                            )));
+                        }
                     }
                 }
             }

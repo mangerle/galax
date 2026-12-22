@@ -15,6 +15,8 @@
 //! 与 `ProxyCtx::stream_codec` 字段天然分片并行借用，彻底消灭 `take / restore` 异步取消隐患。
 
 use std::any::Any;
+use std::future::Future;
+use std::pin::Pin;
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -94,6 +96,26 @@ pub(crate) trait StreamCodecFactory: Send + Sync {
     ) -> Option<Box<dyn StreamCodecSession>>;
 }
 
+/// 流式协议请求体分块钩子的同步优先返回值。
+///
+/// # 设计原理（Why）
+/// 多数中间分块缓冲（gRPC `Buffering`）与全同步协议变换（MCP）无需挂起 `.await`；
+/// 采用与插件框架一致的 `Ready / Pending` 枚举后，同步分块路径彻底消除每块 `Box::pin` 堆分配。
+pub(crate) enum CodecBodyOutput<'a> {
+    Ready(pingora::Result<()>),
+    Pending(Pin<Box<dyn Future<Output = pingora::Result<()>> + Send + 'a>>),
+}
+
+impl CodecBodyOutput<'_> {
+    #[inline]
+    pub(crate) async fn resolve(self) -> pingora::Result<()> {
+        match self {
+            Self::Ready(res) => res,
+            Self::Pending(fut) => fut.await,
+        }
+    }
+}
+
 /// 单笔流式代理请求的协议编解码会话（挂在 `ProxyCtx::stream_codec`，与 `RequestState` 分片并行借用）。
 #[async_trait]
 pub(crate) trait StreamCodecSession: Send + Sync {
@@ -112,16 +134,16 @@ pub(crate) trait StreamCodecSession: Send + Sync {
         None
     }
 
-    /// 下游请求体流式变换（在通用 `run_request_body_stage` 之后执行）。
-    async fn on_request_body(
-        &mut self,
-        _metrics: &GatewayMetrics,
-        _session: &mut Session,
-        _ctx: &mut RequestState,
-        _body: &mut Option<Bytes>,
+    /// 下游请求体流式变换（在通用 `run_request_body_stage` 之后执行，同步优先零装箱）。
+    fn on_request_body<'a>(
+        &'a mut self,
+        _metrics: &'a GatewayMetrics,
+        _session: &'a mut Session,
+        _ctx: &'a mut RequestState,
+        _body: &'a mut Option<Bytes>,
         _end_of_stream: bool,
-    ) -> pingora::Result<()> {
-        Ok(())
+    ) -> CodecBodyOutput<'a> {
+        CodecBodyOutput::Ready(Ok(()))
     }
 
     /// 发往上游前的请求头改写。
