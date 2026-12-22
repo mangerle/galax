@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 
-use galax_grpc_transcode::{CompiledTranscodeBinding, GrpcTranscodeRegistry, to_router_pattern};
+use galax_grpc_transcode::GrpcTranscodeRegistry;
 use galax_model::{
     PluginDefinition, Predicates, RouteDefinition, RuntimeConfig, ServiceConfig, ServiceName,
     StaticMountMode, UpstreamTarget, static_alias_prefix_segments,
@@ -13,13 +13,13 @@ use galax_model::{
 use galax_plugin::{CompiledPluginPipeline, GatewayPlugin, PluginPipelineLayout};
 use galax_router::{Route, RouteEntry, RouteRegistry};
 
-use super::super::generation::GRPC_ROUTE_ID_PREFIX;
-use super::super::{CompiledRoute, CompiledTarget, CompiledUpstream, MCP_ROUTE_ID, ServiceSlot};
+use super::super::{CompiledRoute, CompiledTarget, CompiledUpstream, ServiceSlot};
 use super::plugin_cache::{
     PluginCacheGcPlan, PluginCacheStaged, PluginChain, PluginInstanceCache,
     resolve_global_plugin_list,
 };
 use super::policy_slots::PolicySlotTable;
+use super::protocol_routes::{build_grpc_transcode_routes, build_mcp_catchall_route};
 use super::route_fingerprint::{
     plugin_defs_fingerprint, route_definition_fingerprint, route_fingerprint_from_route,
 };
@@ -92,80 +92,6 @@ fn compile_network_upstream(
         }),
         UpstreamTarget::Mcp | UpstreamTarget::Static { .. } => None,
     }
-}
-
-/// 将已编译的 gRPC 转码绑定展开为标准 `RouteDefinition` 与预编译绑定映射，
-/// 使用稳定语义键（服务名 + HTTP 方法 + 路径模板）作为合成路由 ID，避免增删中间条目导致全体 ID 漂移。
-fn build_grpc_transcode_routes(
-    registry: Option<&GrpcTranscodeRegistry>,
-) -> (
-    Vec<RouteDefinition>,
-    HashMap<String, CompiledTranscodeBinding>,
-) {
-    let Some(reg) = registry else {
-        return (Vec::new(), HashMap::new());
-    };
-    if reg.is_empty() {
-        return (Vec::new(), HashMap::new());
-    }
-    let mut defs = Vec::with_capacity(reg.len());
-    let mut bindings = HashMap::with_capacity(reg.len());
-    for compiled in reg.iter_compiled() {
-        let b = compiled.binding.as_ref();
-        let id = format!(
-            "{GRPC_ROUTE_ID_PREFIX}{}:{}:{}",
-            b.service_id, b.http_method, b.path_template
-        );
-        defs.push(RouteDefinition {
-            id: id.clone(),
-            uri: b.upstream.clone(),
-            order: 0,
-            predicates: Predicates {
-                method: Some(vec![b.http_method.clone()]),
-                path: Some(vec![to_router_pattern(&b.path_template)]),
-                ..Default::default()
-            },
-            plugins: Vec::new(),
-            strip_prefix: None,
-            strip_index: None,
-            timeout: None,
-            retry: None,
-            static_mount: None,
-        });
-        bindings.insert(id, compiled.clone());
-    }
-    (defs, bindings)
-}
-
-/// 构造唯一的一条 MCP catch-all 路由定义（仅当启用了至少一个 `mcp_services` 时）。
-pub(crate) fn build_mcp_catchall_route(base: &RuntimeConfig) -> Option<RouteDefinition> {
-    if base.mcp_services.is_empty() {
-        return None;
-    }
-    let mut paths = vec![format!("{}/**", base.mcp.path_prefix)];
-    for svc in &base.mcp_services {
-        if let Some(ref bp) = svc.base_path {
-            let bp_trimmed = bp.trim_end_matches('/');
-            if !bp_trimmed.is_empty() {
-                paths.push(format!("{}/**", bp_trimmed));
-            }
-        }
-    }
-    Some(RouteDefinition {
-        id: MCP_ROUTE_ID.to_string(),
-        uri: "mcp://".to_string(),
-        order: 0,
-        predicates: Predicates {
-            path: Some(paths),
-            ..Default::default()
-        },
-        plugins: base.mcp.plugins.clone(),
-        strip_prefix: None,
-        strip_index: None,
-        timeout: None,
-        retry: None,
-        static_mount: None,
-    })
 }
 
 /// 惰性初始化全局插件列表，避免在路由编译闭包中使用 `expect`。

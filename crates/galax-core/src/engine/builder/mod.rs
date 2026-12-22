@@ -1,10 +1,12 @@
 //! 引擎代际快照构建与编译子系统。
 //!
 //! 按职责拆分为策略槽位表（[`policy_slots`]）、插件实例缓存（[`plugin_cache`]）、
-//! 路由表编译器（[`route_compiler`]）与快照构建编排器（[`state`]）。
+//! 协议合成路由生成器（[`protocol_routes`]）、路由表编译器（[`route_compiler`]）
+//! 与快照构建编排器（[`state`]）。
 
 mod plugin_cache;
 mod policy_slots;
+mod protocol_routes;
 mod route_compiler;
 mod route_fingerprint;
 mod state;
@@ -20,7 +22,7 @@ pub(crate) use plugin_cache::{
 };
 pub(crate) use policy_slots::PolicySlotTable;
 #[cfg(test)]
-pub(crate) use route_compiler::build_mcp_catchall_route;
+pub(crate) use protocol_routes::build_mcp_catchall_route;
 pub(crate) use route_compiler::{
     DynamicRoutesParams, RouteBuildContext, build_compiled_route_registry, build_dynamic_routes,
     collect_explicit_lb_services,
