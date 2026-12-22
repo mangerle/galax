@@ -606,6 +606,37 @@ fn encode_error_json(code: Option<i32>, http_status: Option<u16>, message: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use galax_grpc_transcode::GrpcTranscodeRegistry;
+    use galax_model::{GrpcHttpBindingOverride, GrpcTranscodeServiceConfig, ProtoDescriptorSource};
+
+    /// 最小 `FileDescriptorSet` Base64：`echo.proto`（`syntax="proto3"; package test; message Empty {} service Echo { rpc Ping(Empty) returns (Empty); }`）。
+    const ECHO_FDS_B64: &str = "Ck0KCmVjaG8ucHJvdG8SBHRlc3QiBwoFRW1wdHkyKAoERWNobxIgCgRQaW5nEgsudGVzdC5FbXB0eRoLLnRlc3QuRW1wdHliBnByb3RvMw==";
+
+    fn build_unary_test_ctx() -> GrpcTranscodeCtx {
+        let cfg = GrpcTranscodeServiceConfig {
+            id: "echo".to_string(),
+            enabled: true,
+            upstream: "lb://echo-grpc".to_string(),
+            descriptor: ProtoDescriptorSource::InlineBase64 {
+                content: ECHO_FDS_B64.to_string(),
+            },
+            services: vec![],
+            custom_bindings: vec![GrpcHttpBindingOverride {
+                full_method: "test.Echo/Ping".to_string(),
+                http_method: "POST".to_string(),
+                path: "/v1/ping".to_string(),
+                body: Some("*".to_string()),
+                response_body: None,
+            }],
+            max_request_body_bytes: 64 * 1024,
+            max_response_frame_bytes: 64 * 1024,
+        };
+        let registry = GrpcTranscodeRegistry::compile(&[cfg]).expect("编译最小转码注册表应成功");
+        let matched = registry
+            .match_request("POST", "/v1/ping")
+            .expect("应匹配 Unary 测试路由");
+        GrpcTranscodeCtx::new(matched, vec![], BodyMemoryBudget::new(1024 * 1024))
+    }
 
     #[test]
     fn encode_error_json_escapes_newlines_and_control_chars() {
@@ -619,5 +650,59 @@ mod tests {
         assert_eq!(parsed["code"], 3);
         assert_eq!(parsed["http_status"], 400);
         assert_eq!(parsed["error"], "bad\nline\r\n\"quote\"\t\x01");
+    }
+
+    #[test]
+    fn unary_empty_http_error_without_grpc_status_emits_fallback_json() {
+        let mut tc = build_unary_test_ctx();
+        let mut req_ctx = RequestState::new();
+        let mut resp = ResponseHeader::build(502, None).expect("构造 502 响应头应成功");
+        GrpcTranscodeHandler::on_response_filter(&mut tc, &mut req_ctx, &mut resp);
+
+        let mut body = None;
+        GrpcTranscodeHandler::on_response_body_filter(&mut tc, &mut body, true);
+
+        let payload = body.expect("非 200 空体且无 grpc-status 时应输出兜底 JSON");
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&payload).expect("兜底响应体必须为合法 JSON");
+        assert_eq!(parsed["http_status"], 502);
+        assert!(
+            parsed["error"].as_str().is_some_and(|s| s.contains("502")),
+            "错误信息应包含异常 HTTP 状态码"
+        );
+        assert!(tc.unary_json_sent);
+    }
+
+    #[test]
+    fn unary_empty_response_skips_fallback_when_grpc_status_header_present() {
+        let mut tc = build_unary_test_ctx();
+        let mut req_ctx = RequestState::new();
+        let mut resp = ResponseHeader::build(200, None).expect("构造响应头应成功");
+        resp.insert_header("grpc-status", "5")
+            .expect("写入 grpc-status 头应成功");
+        GrpcTranscodeHandler::on_response_filter(&mut tc, &mut req_ctx, &mut resp);
+
+        let mut body = None;
+        GrpcTranscodeHandler::on_response_body_filter(&mut tc, &mut body, true);
+
+        assert!(
+            body.is_none(),
+            "已携带 grpc-status 头时不应触发 HTTP 空错误兜底"
+        );
+        assert!(!tc.unary_json_sent);
+    }
+
+    #[test]
+    fn unary_empty_200_response_does_not_emit_error_fallback() {
+        let mut tc = build_unary_test_ctx();
+        let mut req_ctx = RequestState::new();
+        let mut resp = ResponseHeader::build(200, None).expect("构造 200 响应头应成功");
+        GrpcTranscodeHandler::on_response_filter(&mut tc, &mut req_ctx, &mut resp);
+
+        let mut body = None;
+        GrpcTranscodeHandler::on_response_body_filter(&mut tc, &mut body, true);
+
+        assert!(body.is_none(), "200 空响应体不得误写错误 JSON");
+        assert!(!tc.unary_json_sent);
     }
 }
