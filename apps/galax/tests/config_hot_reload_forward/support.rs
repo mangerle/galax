@@ -720,6 +720,8 @@ async fn setup() -> Result<TestEnv> {
     let child = Command::new(galax_bin)
         .arg("-c")
         .arg(&gateway_yaml_path)
+        // Local OpenAPI 默认 Fail-Closed，测试显式将沙箱根目录限定在临时用例目录
+        .env("GALAX_OPENAPI_BASE_DIR", &tmp_dir)
         .stdout(Stdio::from(log_file))
         .stderr(Stdio::from(stderr))
         .spawn()
