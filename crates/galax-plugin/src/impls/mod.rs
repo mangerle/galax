@@ -158,6 +158,7 @@ pub mod header;
 pub mod ip_restriction;
 pub mod jwt;
 pub mod mock;
+pub mod oidc_auth;
 pub mod rate_limit;
 pub mod redirect;
 pub mod request_decompression;
@@ -192,6 +193,7 @@ pub use header::HeaderPlugin;
 pub use ip_restriction::IpRestrictionPlugin;
 pub use jwt::JwtPlugin;
 pub use mock::MockPlugin;
+pub use oidc_auth::OidcAuthPlugin;
 pub use rate_limit::RateLimitPlugin;
 pub use redirect::RedirectPlugin;
 pub use request_decompression::RequestDecompressionPlugin;
@@ -373,6 +375,42 @@ pub(super) fn strip_query_credentials(
             session.req_header_mut().set_uri(new_uri);
         }
     }
+}
+
+/// 将 JSON Claim 值转为可注入请求头的字符串；数组取字符串元素以逗号拼接，null 返回 `None`。
+///
+/// 统一供 `Jwt` 与 `OidcAuth` 复用，避免两处 Claim 转换语义漂移。
+pub(super) fn claim_to_header_value(value: &serde_json::Value) -> Option<String> {
+    match value {
+        serde_json::Value::String(s) => Some(s.clone()),
+        serde_json::Value::Number(n) => Some(n.to_string()),
+        serde_json::Value::Bool(b) => Some(b.to_string()),
+        serde_json::Value::Null => None,
+        serde_json::Value::Array(arr) => {
+            let parts: Vec<&str> = arr.iter().filter_map(serde_json::Value::as_str).collect();
+            (!parts.is_empty()).then(|| parts.join(","))
+        }
+        serde_json::Value::Object(_) => Some(value.to_string()),
+    }
+}
+
+/// 保证请求头取值仅含安全可见 ASCII 字符（`0x20..=0x7E`）；含非 ASCII 或控制字符时执行百分号编码。
+///
+/// 统一供 `Jwt` 与 `OidcAuth` 复用，防范 CRLF/非法字节注入并支持中文 Claim 透传。
+pub(super) fn sanitize_header_value(value: &str) -> String {
+    if value.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
+        return value.to_string();
+    }
+    use std::fmt::Write;
+    let mut encoded = String::with_capacity(value.len() * 2);
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(b as char);
+        } else {
+            let _ = write!(&mut encoded, "%{b:02X}");
+        }
+    }
+    encoded
 }
 
 /// 统一复用 schema 层的 HTTP 头名解析实现，消除插件侧重复解析与错误文案分叉。

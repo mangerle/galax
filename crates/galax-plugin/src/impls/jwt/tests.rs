@@ -107,11 +107,14 @@ fn wrong_secret_rejected() {
 }
 
 #[test]
-fn claim_to_string_conversion() {
-    assert_eq!(claim_to_string(&json!("x")), Some("x".to_string()));
-    assert_eq!(claim_to_string(&json!(42)), Some("42".to_string()));
-    assert_eq!(claim_to_string(&json!(["a", "b"])), Some("a,b".to_string()));
-    assert_eq!(claim_to_string(&json!(null)), None);
+fn claim_to_header_value_conversion() {
+    assert_eq!(claim_to_header_value(&json!("x")), Some("x".to_string()));
+    assert_eq!(claim_to_header_value(&json!(42)), Some("42".to_string()));
+    assert_eq!(
+        claim_to_header_value(&json!(["a", "b"])),
+        Some("a,b".to_string())
+    );
+    assert_eq!(claim_to_header_value(&json!(null)), None);
 }
 
 #[test]

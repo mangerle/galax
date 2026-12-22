@@ -8,7 +8,10 @@ use pingora::proxy::Session;
 use serde_json::Value;
 use std::sync::Arc;
 
-use super::{parse_header_name, query_values, strip_prefix_ignore_case, strip_query_credentials};
+use super::{
+    claim_to_header_value, parse_header_name, query_values, sanitize_header_value,
+    strip_prefix_ignore_case, strip_query_credentials,
+};
 
 pub use galax_plugin_schema::jwt::*;
 
@@ -143,31 +146,10 @@ impl JwtPlugin {
         if let VerifiedJwt::Claims(claims) = verified {
             // 注入 claims 到下游请求头(先清除客户端伪造的同名头,防下游被欺骗)
             for (claim_name, header_name) in &self.inject_claims {
-                let Some(value) = claims.get(claim_name).and_then(claim_to_string) else {
+                let Some(value) = claims.get(claim_name).and_then(claim_to_header_value) else {
                     continue;
                 };
-
-                // 检查是否全为安全可见 ASCII 字符(0x20..=0x7E)。若含非 ASCII、中文或控制字符则安全百分号编码(问题 10, 11)
-                let final_val = if value.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
-                    value
-                } else {
-                    let mut encoded = String::with_capacity(value.len() * 2);
-                    for b in value.bytes() {
-                        if b.is_ascii_alphanumeric()
-                            || b == b'-'
-                            || b == b'_'
-                            || b == b'.'
-                            || b == b'~'
-                        {
-                            encoded.push(b as char);
-                        } else {
-                            use std::fmt::Write;
-                            let _ = write!(&mut encoded, "%{:02X}", b);
-                        }
-                    }
-                    encoded
-                };
-
+                let final_val = sanitize_header_value(&value);
                 super::inject_header_safely(session, header_name, &final_val, "Jwt");
             }
         }
@@ -337,26 +319,6 @@ fn extract_token(
         candidates.push((token, TokenSource::Query));
     }
     candidates
-}
-
-/// 将 claim 值转为可注入 header 的字符串。数组取字符串元素逗号拼接(常用于 groups/roles),
-/// 对象序列化为 JSON 字符串,null 不注入。
-fn claim_to_string(v: &Value) -> Option<String> {
-    match v {
-        Value::String(s) => Some(s.clone()),
-        Value::Number(n) => Some(n.to_string()),
-        Value::Bool(b) => Some(b.to_string()),
-        Value::Null => None,
-        Value::Array(arr) => {
-            let parts: Vec<&str> = arr.iter().filter_map(|x| x.as_str()).collect();
-            if parts.is_empty() {
-                None
-            } else {
-                Some(parts.join(","))
-            }
-        }
-        Value::Object(_) => Some(v.to_string()),
-    }
 }
 
 /// 将 jsonwebtoken 的错误类型映射为面向客户端的中文静态提示,避免暴露内部细节与分配 String。

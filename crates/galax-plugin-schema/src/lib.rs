@@ -31,6 +31,7 @@ pub mod ip_pattern;
 pub mod ip_restriction;
 pub mod jwt;
 pub mod mock;
+pub mod oidc_auth;
 pub mod rate_limit;
 pub mod redirect;
 pub mod request_decompression;
