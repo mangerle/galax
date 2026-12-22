@@ -41,6 +41,7 @@ zstd = { workspace = true }
 jiff = { workspace = true }
 sysinfo = { workspace = true }
 thiserror = { workspace = true }
+aws-lc-rs = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }

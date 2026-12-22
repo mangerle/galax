@@ -26,6 +26,9 @@ pub enum AlgorithmSpec {
         refill_rate: u32,
     },
     /// 滑动窗口:在指定时间窗口内最多允许 N 个请求,无窗口边界突刺。
+    ///
+    /// 注意：单机模式采用 16 子桶精确环形窗口；Redis 分布式模式采用 O(1) 内存双窗口加权计数器近似实现。
+    /// 两者在突发边界与 `Retry-After` 估算上存在轻微差异。
     SlidingWindow {
         /// 窗口时长(毫秒)。
         window_ms: u64,
@@ -50,12 +53,108 @@ pub struct RateLimitConfig {
     /// key 维度与挂载位置正交,可组合,如「路由插件 + Ip」= 本路由内每 IP 限额。
     #[serde(default)]
     pub key: Option<KeySpec>,
+    /// 限流状态后端存储（默认单机内存 `Local`；多副本集群统一配额可切至 `Redis`）。
+    #[serde(default)]
+    pub storage: RateLimitStorage,
+    /// 流控效果（默认快速失败 `reject`；支持冷启动预热 `warm_up` 与有界匀速排队 `queueing`）。
+    #[serde(default)]
+    pub behavior: RateLimitBehavior,
     /// 被限流时返回的 HTTP 状态码,默认 429 Too Many Requests。
     #[serde(default = "default_rejected_status")]
     pub rejected_status: u16,
     /// 被限流时返回的响应体内容(JSON 字符串)。
     #[serde(default = "default_rejected_message")]
     pub rejected_message: String,
+}
+
+/// 流控效果（超限或冷启动时的流量整形策略）。
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RateLimitBehavior {
+    /// 快速失败（默认）：超限立刻返回 `rejected_status` 与 `Retry-After`。
+    #[default]
+    Reject,
+    /// 冷启动预热（仅适用于 `TokenBucket`）：从 `refill_rate / cold_factor` 速率起步，
+    /// 在 `warm_up_secs` 内平滑线性爬升至满额 `refill_rate`，保护冷启动下游。
+    WarmUp {
+        /// 预热窗口时长（秒，范围 `1..=3600`）。
+        warm_up_secs: u64,
+        /// 冷启动冷却因子（范围 `2..=100`，默认 `3` 表示初始速率为满额速率的 1/3）。
+        #[serde(default = "default_cold_factor")]
+        cold_factor: u32,
+    },
+    /// 有界匀速排队（仅适用于 `TokenBucket`）：通过 GCRA 预留未来发包时间槽并异步等待；
+    /// 等待时长超过 `max_wait_ms` 或并发等待数达到 `max_waiting` 时立即快速失败。
+    Queueing {
+        /// 单请求允许的最大排队等待时长（毫秒，范围 `1..=30000`）。
+        max_wait_ms: u64,
+        /// 单个插件实例允许的并发等待请求数硬上限（范围 `1..=65536`，防 OOM / FD 耗尽）。
+        max_waiting: u32,
+    },
+}
+
+const fn default_cold_factor() -> u32 {
+    3
+}
+
+/// 限流后端存储策略。
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RateLimitStorage {
+    /// 单机内存态（默认，零网络开销）。
+    #[default]
+    Local,
+    /// Redis 分布式集群协同限流（支持精确 Lua 与批量预支配额两种模式）。
+    Redis {
+        /// 限流规则命名空间前缀（区分不同路由/全局规则，避免键冲突；默认 `"default"`）。
+        #[serde(default = "default_redis_namespace")]
+        namespace: String,
+        /// 单次 Redis 命令超时上限（毫秒，默认 `30`，范围 `1..=5000`）。
+        #[serde(default = "default_redis_timeout_ms")]
+        timeout_ms: u64,
+        /// Redis 故障或超时时的降级策略（默认 `fallback_local`）。
+        #[serde(default)]
+        failure_policy: RedisFailurePolicy,
+        /// 分布式执行模式（默认 `exact`）。
+        #[serde(default)]
+        mode: RedisRateLimitMode,
+    },
+}
+
+/// Redis 故障或超时降级策略。
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RedisFailurePolicy {
+    /// 自动回退为当前网关节点的本地内存限流（推荐默认，兼顾可用性与防雪崩）。
+    #[default]
+    FallbackLocal,
+    /// 故障放行（优先保证业务可用）。
+    FailOpen,
+    /// 故障拒绝（强安全边界场景）。
+    FailClosed,
+}
+
+/// 分布式限流执行模式。
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum RedisRateLimitMode {
+    /// 精确模式：每次请求通过原子 Lua 脚本（`EVALSHA`）在 Redis 实时扣减。
+    #[default]
+    Exact,
+    /// 批量预支配额模式：每次向 Redis 批量申请 `batch_size` 个令牌并在本地原子扣减，
+    /// 可将高 QPS 场景的 Redis 调用量降低 1~2 个数量级。
+    Batch {
+        /// 单次向 Redis 预支的配额数量（范围 `2..=10000`）。
+        batch_size: u64,
+    },
+}
+
+fn default_redis_namespace() -> String {
+    "default".to_string()
+}
+
+const fn default_redis_timeout_ms() -> u64 {
+    30
 }
 
 /// 被限流时默认返回的 HTTP 状态码。
@@ -208,7 +307,102 @@ pub fn validate_rate_limit_config(config: &RateLimitConfig) -> anyhow::Result<()
     if let Some(key) = &config.key {
         let _ = key.compile()?;
     }
-    validate_algorithm_spec(&config.algorithm)
+    validate_storage_spec(&config.storage)?;
+    validate_algorithm_spec(&config.algorithm)?;
+    validate_behavior_spec(&config.behavior, &config.algorithm, &config.storage)
+}
+
+/// 校验流控效果参数及与算法、存储模式的组合合法性。
+///
+/// # Errors
+/// 预热/排队参数越界、与非令牌桶算法混用，或与 Redis 批量预支模式混用时返回中文错误。
+pub fn validate_behavior_spec(
+    behavior: &RateLimitBehavior,
+    algorithm: &AlgorithmSpec,
+    storage: &RateLimitStorage,
+) -> anyhow::Result<()> {
+    match behavior {
+        RateLimitBehavior::Reject => Ok(()),
+        RateLimitBehavior::WarmUp {
+            warm_up_secs,
+            cold_factor,
+        } => {
+            if !matches!(algorithm, AlgorithmSpec::TokenBucket { .. }) {
+                anyhow::bail!("WarmUp 预热流控仅支持 TokenBucket 算法");
+            }
+            if matches!(
+                storage,
+                RateLimitStorage::Redis {
+                    mode: RedisRateLimitMode::Batch { .. },
+                    ..
+                }
+            ) {
+                anyhow::bail!("WarmUp 预热流控不支持 Redis batch 批量预支模式，请改用 exact 模式");
+            }
+            if !(1..=3600).contains(warm_up_secs) {
+                anyhow::bail!("WarmUp warm_up_secs ({warm_up_secs}) 必须在 1..=3600 秒范围内");
+            }
+            if !(2..=100).contains(cold_factor) {
+                anyhow::bail!("WarmUp cold_factor ({cold_factor}) 必须在 2..=100 范围内");
+            }
+            Ok(())
+        }
+        RateLimitBehavior::Queueing {
+            max_wait_ms,
+            max_waiting,
+        } => {
+            if !matches!(algorithm, AlgorithmSpec::TokenBucket { .. }) {
+                anyhow::bail!("Queueing 匀速排队流控仅支持 TokenBucket 算法");
+            }
+            if matches!(
+                storage,
+                RateLimitStorage::Redis {
+                    mode: RedisRateLimitMode::Batch { .. },
+                    ..
+                }
+            ) {
+                anyhow::bail!(
+                    "Queueing 匀速排队流控不支持 Redis batch 批量预支模式，请改用 exact 模式"
+                );
+            }
+            if !(1..=30_000).contains(max_wait_ms) {
+                anyhow::bail!("Queueing max_wait_ms ({max_wait_ms}) 必须在 1..=30000 毫秒范围内");
+            }
+            if !(1..=65_536).contains(max_waiting) {
+                anyhow::bail!("Queueing max_waiting ({max_waiting}) 必须在 1..=65536 范围内");
+            }
+            Ok(())
+        }
+    }
+}
+
+/// 校验限流存储后端配置合法性。
+///
+/// # Errors
+/// Redis 命名空间为空或超长、超时越界或批量预支大小非法时返回中文错误。
+pub fn validate_storage_spec(storage: &RateLimitStorage) -> anyhow::Result<()> {
+    match storage {
+        RateLimitStorage::Local => Ok(()),
+        RateLimitStorage::Redis {
+            namespace,
+            timeout_ms,
+            mode,
+            ..
+        } => {
+            if namespace.trim().is_empty() || namespace.len() > 64 {
+                anyhow::bail!("Redis 限流 namespace 长度必须在 1..=64 字节范围内");
+            }
+            if *timeout_ms == 0 || *timeout_ms > 5000 {
+                anyhow::bail!("Redis 限流 timeout_ms ({timeout_ms}) 必须在 1..=5000 范围内");
+            }
+            if let RedisRateLimitMode::Batch { batch_size } = mode
+                && !(2..=10_000).contains(batch_size)
+            {
+                anyhow::bail!("Redis 批量限流 batch_size ({batch_size}) 必须在 2..=10000 范围内");
+            }
+            Ok(())
+        }
+    }
 }
 
 /// 从 JSON 参数解析并校验 RateLimit 插件配置。

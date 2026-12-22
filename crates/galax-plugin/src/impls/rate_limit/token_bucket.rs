@@ -64,28 +64,46 @@ impl TokenBucketLimiter {
 
 impl TokenBucketLimiter {
     pub(super) fn try_acquire(&self) -> RateLimitDecision {
-        self.try_acquire_at(Instant::now())
+        self.try_acquire_at(Instant::now(), None)
+    }
+
+    /// 匀速排队模式下执行无锁 GCRA 时间槽预留。
+    ///
+    /// 若理论放行时刻距当前不超过 `max_wait_ms`，则原子提交新 `tat` 并返回
+    /// `Allowed`（无需等待）或 `Wait { wait_ms }`（交由异步协程等待）；
+    /// 超出 `max_wait_ms` 时不消耗未来配额，直接返回 `Denied`。
+    pub(super) fn try_acquire_queued(&self, max_wait_ms: u64) -> RateLimitDecision {
+        self.try_acquire_at(Instant::now(), Some(max_wait_ms))
     }
 
     /// 使用显式时刻执行无锁 CAS 配额判定，供热路径注入当前时间与测试使用确定性时钟。
-    fn try_acquire_at(&self, now: Instant) -> RateLimitDecision {
+    fn try_acquire_at(&self, now: Instant, max_wait_ms: Option<u64>) -> RateLimitDecision {
         let now_ns = now
             .saturating_duration_since(self.epoch)
             .as_nanos()
             .min(u128::from(u64::MAX)) as u64;
         let interval = self.params.emission_interval_ns;
         let tolerance = self.params.burst_tolerance_ns;
+        let max_wait_ns = max_wait_ms.map(|ms| ms.saturating_mul(1_000_000));
 
         let mut tat = self.tat_ns.load(Ordering::Relaxed);
         loop {
             let new_tat = tat.max(now_ns).saturating_add(interval);
             let allow_at = new_tat.saturating_sub(tolerance);
-            if now_ns < allow_at {
-                let wait_ns = allow_at - now_ns;
-                let retry_after_ms = wait_ns.div_ceil(1_000_000).max(1);
-                return RateLimitDecision::Denied {
-                    retry_after_ms: Some(retry_after_ms),
+            let wait_ns = allow_at.saturating_sub(now_ns);
+            if wait_ns > 0 {
+                let Some(limit_ns) = max_wait_ns else {
+                    let retry_after_ms = wait_ns.div_ceil(1_000_000).max(1);
+                    return RateLimitDecision::Denied {
+                        retry_after_ms: Some(retry_after_ms),
+                    };
                 };
+                if wait_ns > limit_ns {
+                    let retry_after_ms = wait_ns.div_ceil(1_000_000).max(1);
+                    return RateLimitDecision::Denied {
+                        retry_after_ms: Some(retry_after_ms),
+                    };
+                }
             }
             match self.tat_ns.compare_exchange_weak(
                 tat,
@@ -93,7 +111,15 @@ impl TokenBucketLimiter {
                 Ordering::AcqRel,
                 Ordering::Relaxed,
             ) {
-                Ok(_) => return RateLimitDecision::Allowed,
+                Ok(_) => {
+                    return if wait_ns == 0 {
+                        RateLimitDecision::Allowed
+                    } else {
+                        RateLimitDecision::Wait {
+                            wait_ms: wait_ns.div_ceil(1_000_000).max(1),
+                        }
+                    };
+                }
                 Err(actual) => tat = actual,
             }
         }
@@ -128,10 +154,10 @@ mod tests {
         // 桶耗尽后应拒绝，且 retry_after_ms 精确等于补充 1 个令牌的理论耗时
         let now = Instant::now();
         let lb = TokenBucketLimiter::with_params_at(GcraParams::from_bucket(2, 100.0), now); // 100/s => 10ms/令牌
-        assert_eq!(lb.try_acquire_at(now), RateLimitDecision::Allowed);
-        assert_eq!(lb.try_acquire_at(now), RateLimitDecision::Allowed);
+        assert_eq!(lb.try_acquire_at(now, None), RateLimitDecision::Allowed);
+        assert_eq!(lb.try_acquire_at(now, None), RateLimitDecision::Allowed);
         assert_eq!(
-            lb.try_acquire_at(now),
+            lb.try_acquire_at(now, None),
             RateLimitDecision::Denied {
                 retry_after_ms: Some(10)
             },
@@ -144,16 +170,49 @@ mod tests {
         // 确定性推进注入时刻：等待 30ms 后容量为 1 的桶恢复放行
         let now = Instant::now();
         let lb = TokenBucketLimiter::with_params_at(GcraParams::from_bucket(1, 100.0), now); // 10ms/令牌
-        assert_eq!(lb.try_acquire_at(now), RateLimitDecision::Allowed);
+        assert_eq!(lb.try_acquire_at(now, None), RateLimitDecision::Allowed);
         assert!(matches!(
-            lb.try_acquire_at(now),
+            lb.try_acquire_at(now, None),
             RateLimitDecision::Denied { .. }
         ));
         let later = now + Duration::from_millis(30);
         assert_eq!(
-            lb.try_acquire_at(later),
+            lb.try_acquire_at(later, None),
             RateLimitDecision::Allowed,
             "等待超过单个令牌补充周期后应恢复放行"
+        );
+    }
+
+    #[test]
+    fn test_queueing_reserves_staggered_slots_and_rejects_beyond_max_wait() {
+        let now = Instant::now();
+        // 10 QPS => 100ms/令牌，容量 1 => 第 1 个立即放行，后续依次排队 100ms、200ms
+        let lb = TokenBucketLimiter::with_params_at(GcraParams::from_bucket(1, 10.0), now);
+        assert_eq!(
+            lb.try_acquire_at(now, Some(250)),
+            RateLimitDecision::Allowed
+        );
+        assert_eq!(
+            lb.try_acquire_at(now, Some(250)),
+            RateLimitDecision::Wait { wait_ms: 100 }
+        );
+        assert_eq!(
+            lb.try_acquire_at(now, Some(250)),
+            RateLimitDecision::Wait { wait_ms: 200 }
+        );
+        // 第 4 个需要等待 300ms > 250ms，必须拒绝且不推进 tat
+        assert_eq!(
+            lb.try_acquire_at(now, Some(250)),
+            RateLimitDecision::Denied {
+                retry_after_ms: Some(300)
+            }
+        );
+        assert_eq!(
+            lb.try_acquire_at(now, Some(250)),
+            RateLimitDecision::Denied {
+                retry_after_ms: Some(300)
+            },
+            "被拒绝的请求不得消耗未来排队时间槽"
         );
     }
 }
