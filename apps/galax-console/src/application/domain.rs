@@ -175,6 +175,7 @@ mod tests {
             host: "api.example.com".to_string(),
             https_mode: HttpsMode::On,
             certificate_id: Some("missing-cert".to_string()),
+            client_auth: None,
         };
         assert!(matches!(
             app.create(missing_cert).await,
@@ -198,6 +199,7 @@ mod tests {
             host: "api.example.com".to_string(),
             https_mode: HttpsMode::On,
             certificate_id: Some("cert-main".to_string()),
+            client_auth: None,
         };
         app.create(valid.clone()).await.expect("新建域名应成功");
         assert!(matches!(
@@ -210,6 +212,7 @@ mod tests {
             host: "api.example.com".to_string(),
             https_mode: HttpsMode::Force,
             certificate_id: Some("cert-main".to_string()),
+            client_auth: None,
         };
         assert!(matches!(
             app.update("other.example.com", updated.clone()).await,
@@ -222,6 +225,7 @@ mod tests {
             host: "missing.example.com".to_string(),
             https_mode: HttpsMode::Off,
             certificate_id: Some("missing-cert".to_string()),
+            client_auth: None,
         };
         assert!(
             matches!(

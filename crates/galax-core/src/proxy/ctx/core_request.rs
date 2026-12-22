@@ -144,6 +144,7 @@ impl CoreRequest {
             direct_client_ip: self.direct_client_ip,
             client_ip_addr: self.client_ip_addr,
             client_ip_raw: cold.and_then(|c| c.client_ip_raw.as_deref()),
+            client_cert: cold.and_then(|c| c.client_cert.as_ref()),
         }
     }
 }

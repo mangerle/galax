@@ -39,13 +39,14 @@ pub fn atomic_saturating_dec(atom: &AtomicUsize, order: Ordering) -> usize {
 }
 
 pub use config::{
-    CertificateConfig, CompiledStaticRules, ConfigValidationError, ConfigValidationResult,
-    DEFAULT_MCP_RESPONSE_BUFFER_LIMIT, DomainConfig, DynamicConfig, HttpsMode, McpGlobalConfig,
-    McpServiceConfig, McpToolGovernanceConfig, McpToolRateLimitRule, McpToolRbacRule,
-    OpenapiConfig, OpenapiLocation, RESERVED_STATIC_RESPONSE_HEADERS, RuntimeConfig,
-    compile_static_site_rules, validate_certificate_entity, validate_discovery_source_entity,
-    validate_discovery_sources, validate_domain_entity, validate_mcp_entity, validate_route_entity,
-    validate_service_entity, validate_services, validate_static_site_entity, validate_static_sites,
+    CertificateConfig, ClientAuthMode, CompiledStaticRules, ConfigValidationError,
+    ConfigValidationResult, DEFAULT_MCP_RESPONSE_BUFFER_LIMIT, DomainClientAuthConfig,
+    DomainConfig, DynamicConfig, HttpsMode, McpGlobalConfig, McpServiceConfig,
+    McpToolGovernanceConfig, McpToolRateLimitRule, McpToolRbacRule, OpenapiConfig, OpenapiLocation,
+    RESERVED_STATIC_RESPONSE_HEADERS, RuntimeConfig, compile_static_site_rules,
+    validate_certificate_entity, validate_discovery_source_entity, validate_discovery_sources,
+    validate_domain_entity, validate_mcp_entity, validate_route_entity, validate_service_entity,
+    validate_services, validate_static_site_entity, validate_static_sites,
 };
 pub use discovery::{DiscoveryConfig, IpVersion, ServiceInstance};
 pub use galax_expr as expr;

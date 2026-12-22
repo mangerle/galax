@@ -10,7 +10,7 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 pub use state::{PluginState, ProtocolStatusRecord, UpstreamHeaderDirectives};
-pub use view::{ClientIpDisplay, RequestCoreView, RequestIdView};
+pub use view::{ClientCertInfo, ClientIpDisplay, RequestCoreView, RequestIdView};
 
 /// 插件请求上下文（只读核心元数据视图 + 可变插件私有状态借用）。
 ///

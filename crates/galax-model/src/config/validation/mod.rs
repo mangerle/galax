@@ -10,7 +10,10 @@ mod tests;
 use std::collections::HashSet;
 
 use super::error::ConfigValidationError;
-use super::models::{CertificateConfig, DomainConfig, DynamicConfig, HttpsMode, RuntimeConfig};
+use super::models::{
+    CertificateConfig, ClientAuthMode, DomainClientAuthConfig, DomainConfig, DynamicConfig,
+    HttpsMode, RuntimeConfig,
+};
 use crate::plugin::PluginDefinition;
 
 pub use discovery::{validate_discovery_source_entity, validate_discovery_sources};
@@ -184,6 +187,41 @@ pub fn validate_domain_entity(domain: &DomainConfig) -> ConfigValidationResult<(
         return Err(validation_err(format!(
             "域名 [{}] 启用 https_mode=force 时必须绑定 certificate_id",
             domain.host
+        )));
+    }
+    if let Some(ref client_auth) = domain.client_auth {
+        validate_domain_client_auth(&domain.host, domain.certificate_id.is_some(), client_auth)?;
+    }
+    Ok(())
+}
+
+fn validate_domain_client_auth(
+    host: &str,
+    has_cert: bool,
+    client_auth: &DomainClientAuthConfig,
+) -> ConfigValidationResult<()> {
+    if client_auth.mode == ClientAuthMode::None {
+        return Ok(());
+    }
+    if !has_cert {
+        return Err(validation_err(format!(
+            "域名 [{host}] 启用 mTLS 客户端认证时必须绑定 certificate_id"
+        )));
+    }
+    let ca_non_empty = client_auth
+        .ca_cert
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    if !ca_non_empty {
+        return Err(validation_err(format!(
+            "域名 [{host}] 启用 mTLS 客户端认证时必须配置 client_auth.ca_cert"
+        )));
+    }
+    if let Some(depth) = client_auth.verify_depth
+        && !(1..=16).contains(&depth)
+    {
+        return Err(validation_err(format!(
+            "域名 [{host}] 的 client_auth.verify_depth ({depth}) 必须在 1..=16 范围内"
         )));
     }
     Ok(())

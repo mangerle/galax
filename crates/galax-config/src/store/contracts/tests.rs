@@ -117,6 +117,7 @@ fn test_diff_services_domains_certs_mcp() {
             host: "a.com".to_string(),
             certificate_id: None,
             https_mode: HttpsMode::Off,
+            client_auth: None,
         }],
         certificates: vec![CertificateConfig {
             id: "c1".to_string(),

@@ -3,7 +3,7 @@
 //! # 设计原理（Why）
 //! 原生对接 K8s `cert-manager` 等证书签发器：直接消费 `kubernetes.io/tls` Secret 中的
 //! `tls.crt` 与 `tls.key`，并强制通过 [`ReferenceGrantIndex`] 校验跨命名空间引用，
-//! 复用数据面 `TlsCertificateManager::rebuild_incremental` 实现零重启 TLS 热轮换。
+//! 复用数据面 `TlsCertificateManager::reconcile` 实现零重启 TLS 热轮换。
 
 use std::collections::{HashMap, HashSet};
 
@@ -170,6 +170,7 @@ pub(super) fn compile_gateway_tls_resources(
                         host,
                         certificate_id: Some(cert_id),
                         https_mode: HttpsMode::default(),
+                        client_auth: None,
                     });
                 }
             }

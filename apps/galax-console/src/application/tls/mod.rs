@@ -371,6 +371,7 @@ mod tests {
                     host: "tls.example.com".to_string(),
                     https_mode: HttpsMode::On,
                     certificate_id: Some("cert-a".to_string()),
+                    client_auth: None,
                 });
                 Ok(())
             }))

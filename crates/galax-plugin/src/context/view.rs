@@ -52,6 +52,23 @@ impl std::fmt::Display for ClientIpDisplay<'_> {
     }
 }
 
+/// 下游 mTLS 握手提取的客户端证书身份摘要（仅在 TLS 客户端携带证书或存在校验结果时分配于 `ColdCtx`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClientCertInfo {
+    /// 校验状态：`SUCCESS`、`NONE` 或 `FAILED:<原因>`。
+    pub verify: String,
+    /// 客户端证书 Subject DN（RFC 2253 风格）。
+    pub subject_dn: String,
+    /// 客户端证书 Issuer DN。
+    pub issuer_dn: String,
+    /// 客户端证书 SAN 列表（逗号分隔，仅提取 DNS/URI/Email/IP）。
+    pub san: String,
+    /// 客户端证书序列号（十六进制）。
+    pub serial: String,
+    /// 客户端证书 SHA-256 指纹（小写十六进制）。
+    pub fingerprint_sha256: String,
+}
+
 /// 插件钩子可见的核心请求元数据只读视图。
 ///
 /// # 设计原理（Why）
@@ -87,6 +104,8 @@ pub struct RequestCoreView<'a> {
     pub client_ip_addr: Option<IpAddr>,
     /// 非标准 IP 文本形式的客户端地址回落值。
     pub client_ip_raw: Option<&'a str>,
+    /// 下游 mTLS 客户端证书信息（仅 TLS mTLS 会话存在时填充）。
+    pub client_cert: Option<&'a ClientCertInfo>,
 }
 
 impl<'a> Default for RequestCoreView<'a> {
@@ -104,6 +123,7 @@ impl<'a> Default for RequestCoreView<'a> {
             direct_client_ip: None,
             client_ip_addr: None,
             client_ip_raw: None,
+            client_cert: None,
         }
     }
 }

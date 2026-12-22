@@ -13,7 +13,8 @@ use std::time::Instant;
 use galax_lb::{InFlightGuard, LbNode, ServiceLoadBalancer};
 use galax_model::ServiceInstance;
 use galax_plugin::{
-    ClientIpDisplay, CompiledPluginPipeline, PluginCtx, PluginState, RequestCoreView,
+    ClientCertInfo, ClientIpDisplay, CompiledPluginPipeline, PluginCtx, PluginState,
+    RequestCoreView,
 };
 use galax_router::{Route, RouteEntry};
 
@@ -48,6 +49,8 @@ pub struct ColdCtx {
     pub retry: RetryState,
     /// 仅在有活跃 `galaxctl tap` 订阅时激活的微秒级耗时瀑布采集器。
     pub(crate) tap_profiler: Option<TapProfiler>,
+    /// 下游 mTLS 握手提取的客户端证书身份摘要（仅 TLS mTLS 会话按需分配）。
+    pub(crate) client_cert: Option<ClientCertInfo>,
 }
 
 /// 网关代理请求纯状态体（不含协议编解码会话），支持与 [`ProxyCtx::stream_codec`] 分片并行借用。

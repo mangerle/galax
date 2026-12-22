@@ -35,6 +35,37 @@ pub struct CertificateConfig {
     pub key: SecretString,
 }
 
+/// 下游客户端 mTLS 校验模式。
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ClientAuthMode {
+    /// 不要求也不校验客户端证书（默认）。
+    #[default]
+    None,
+    /// 可选校验：客户端提供证书时必须通过 CA 验签，未提供也放行。
+    Optional,
+    /// 强制校验：客户端必须提供由受信 CA 签发的合法证书。
+    Required,
+}
+
+/// 域名级下游客户端 mTLS 双向认证配置（支持按 SNI 域名独立开启）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DomainClientAuthConfig {
+    /// 校验模式（默认 `none`）。
+    #[serde(default)]
+    pub mode: ClientAuthMode,
+    /// 受信客户端 CA 根证书 PEM 文件路径或内联 PEM 内容（支持多证书 Bundle）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_cert: Option<String>,
+    /// 证书链最大校验深度（可选，未配置时使用 OpenSSL 默认值）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_depth: Option<u32>,
+    /// 是否向下游请求安全注入经过验证的 `X-SSL-Client-*` 身份头（默认 `true`）。
+    #[serde(default = "default_enabled")]
+    pub forward_headers: bool,
+}
+
 /// 动态域名配置模型。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -47,6 +78,9 @@ pub struct DomainConfig {
     /// HTTPS 模式：关闭 / 开启 / 强制重定向
     #[serde(default)]
     pub https_mode: HttpsMode,
+    /// 域名级下游客户端 mTLS 认证配置（可选，按 SNI 域名粒度独立生效）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_auth: Option<DomainClientAuthConfig>,
 }
 
 /// 数据面运行时配置。

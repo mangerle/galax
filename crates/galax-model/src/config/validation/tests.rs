@@ -147,6 +147,7 @@ fn test_validate_cert_and_domain_reject_whitespace() {
         host: "api.example.com".to_string(),
         certificate_id: Some("   ".to_string()),
         https_mode: crate::HttpsMode::Off,
+        client_auth: None,
     };
     assert_validation_error(validate_domain_entity(&domain).unwrap_err());
 }
@@ -176,11 +177,13 @@ fn test_domain_uniqueness_is_ascii_case_insensitive() {
                 host: "API.Example.com".to_string(),
                 certificate_id: None,
                 https_mode: HttpsMode::Off,
+                client_auth: None,
             },
             DomainConfig {
                 host: "api.example.COM".to_string(),
                 certificate_id: None,
                 https_mode: HttpsMode::Off,
+                client_auth: None,
             },
         ],
         ..Default::default()
@@ -195,6 +198,7 @@ fn test_domain_force_https_requires_certificate_id() {
         host: "secure.example.com".to_string(),
         certificate_id: None,
         https_mode: HttpsMode::Force,
+        client_auth: None,
     };
     assert_validation_error(
         validate_domain_entity(&invalid).expect_err("强制 HTTPS 缺少证书标识必须校验失败"),
@@ -204,8 +208,53 @@ fn test_domain_force_https_requires_certificate_id() {
         host: "secure.example.com".to_string(),
         certificate_id: Some("cert-1".to_string()),
         https_mode: HttpsMode::Force,
+        client_auth: None,
     };
     validate_domain_entity(&valid).expect("绑定证书的强制 HTTPS 域名应校验通过");
+}
+
+#[test]
+fn test_domain_client_auth_validation() {
+    use crate::{ClientAuthMode, DomainClientAuthConfig};
+
+    let missing_ca = DomainConfig {
+        host: "mtls.example.com".to_string(),
+        certificate_id: Some("cert-1".to_string()),
+        https_mode: HttpsMode::On,
+        client_auth: Some(DomainClientAuthConfig {
+            mode: ClientAuthMode::Required,
+            ca_cert: None,
+            verify_depth: None,
+            forward_headers: true,
+        }),
+    };
+    assert_validation_error(validate_domain_entity(&missing_ca).unwrap_err());
+
+    let missing_cert = DomainConfig {
+        host: "mtls.example.com".to_string(),
+        certificate_id: None,
+        https_mode: HttpsMode::On,
+        client_auth: Some(DomainClientAuthConfig {
+            mode: ClientAuthMode::Optional,
+            ca_cert: Some("-----BEGIN CERTIFICATE-----\n...".to_string()),
+            verify_depth: None,
+            forward_headers: true,
+        }),
+    };
+    assert_validation_error(validate_domain_entity(&missing_cert).unwrap_err());
+
+    let valid = DomainConfig {
+        host: "mtls.example.com".to_string(),
+        certificate_id: Some("cert-1".to_string()),
+        https_mode: HttpsMode::On,
+        client_auth: Some(DomainClientAuthConfig {
+            mode: ClientAuthMode::Required,
+            ca_cert: Some("/etc/ssl/client-ca.pem".to_string()),
+            verify_depth: Some(3),
+            forward_headers: true,
+        }),
+    };
+    validate_domain_entity(&valid).expect("合法 mTLS 配置应校验通过");
 }
 
 #[test]
@@ -240,6 +289,7 @@ fn test_domain_and_route_host_pattern_validation_rejects_malformed_values() {
         host: "api.example.com".to_string(),
         certificate_id: None,
         https_mode: HttpsMode::Off,
+        client_auth: None,
     };
     for invalid in [
         " api.example.com",

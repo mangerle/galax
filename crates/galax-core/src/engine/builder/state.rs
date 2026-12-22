@@ -354,16 +354,15 @@ fn rebuild_tls_and_acme(
     let base = params.base_config.as_ref();
     let prev = params.prev;
     let need_tls = params.plan.need_tls;
-    let tls_cert_manager = if need_tls
-        && !prev
+    let tls_cert_manager = if need_tls {
+        match prev
             .tls_cert_manager()
-            .matches_config(&base.certificates, &base.domains)
-    {
-        Arc::new(
-            prev.tls_cert_manager()
-                .rebuild_incremental(&base.certificates, &base.domains, params.default_cert_paths)
-                .map_err(BuildError::generic)?,
-        )
+            .reconcile(&base.certificates, &base.domains, params.default_cert_paths)
+            .map_err(BuildError::generic)?
+        {
+            Some(rebuilt) => Arc::new(rebuilt),
+            None => prev.tls_cert_manager().clone(),
+        }
     } else {
         prev.tls_cert_manager().clone()
     };

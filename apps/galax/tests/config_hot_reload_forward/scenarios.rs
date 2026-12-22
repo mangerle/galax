@@ -356,6 +356,7 @@ async fn test_config_store_hot_reload_and_forward() -> Result<()> {
             host: "api.test".into(),
             certificate_id: None,
             https_mode: HttpsMode::Off,
+            client_auth: None,
         })
         .await?;
     wait_for(
@@ -394,6 +395,7 @@ async fn test_config_store_hot_reload_and_forward() -> Result<()> {
             host: "api.test".into(),
             certificate_id: None,
             https_mode: HttpsMode::On,
+            client_auth: None,
         })
         .await?;
     wait_for(

@@ -16,6 +16,7 @@ use galax_plugin::PluginCtx;
 use galax_plugin::headers::{X_FORWARDED_FOR, X_REQUEST_ID, X_TRACE_ID};
 use galax_router::{HeaderLookup, Route, RouteEntry};
 use http::header::{HOST, HeaderName};
+use openssl::ssl::NameType;
 use std::borrow::Cow;
 
 use super::RequestState;
@@ -24,6 +25,7 @@ use super::plugin_runner::{RequestPluginOutcome, run_request_filters};
 use crate::ProxyCtx;
 use crate::engine::{CompiledRoute, CompiledTarget, LifecycleState, ProxyEngine};
 use crate::error::{GatewayErrorResponse, respond_short_circuit};
+use crate::tls::{MTLS_HEADERS, extract_client_cert_info, has_client_cert_or_error};
 use crate::tracing_ctx::{TRACEPARENT_HEADER, TRACESTATE_HEADER, TraceContext};
 
 /// 基于 Pingora [`RequestHeader`] 的只读路由头查询视图，
@@ -159,6 +161,13 @@ impl ProxyEngine {
             return Ok(true);
         }
         let state = self.state.load();
+        // 仅在下游确实建立了 TLS 会话时校验 SNI/Host 一致性、提取客户端证书并按策略防伪造剥离/注入头。
+        if self
+            .apply_downstream_mtls_identity(session, ctx, &state)
+            .await?
+        {
+            return Ok(true);
+        }
         let match_t0 = ctx.tap_start_route_match();
         let Some(entry) = self.match_route_and_anchor_generation(session, ctx, &state) else {
             return self.respond_route_not_found(session, ctx).await;
@@ -195,6 +204,98 @@ impl ProxyEngine {
         ctx.tap_mark_upstream_connect_start();
 
         self.dispatch_post_request_filter(session, ctx).await
+    }
+
+    /// 提取下游 TLS 客户端证书信息写入 `ColdCtx`，并按 SNI/Host 双边策略防伪造剥离与注入 `X-SSL-Client-*`。
+    ///
+    /// # 安全边界（Why）
+    /// - 若客户端使用普通域名 SNI 建连却发送 mTLS 域名的 HTTP `Host`（域前置攻击），
+    ///   二者 mTLS 策略域不一致时直接返回 `421 Misdirected Request`，杜绝绕过头剥离或错误身份注入；
+    /// - 剥离伪造头与采信客户端证书分离判定，确保不会遗漏伪造头透传至上游。
+    async fn apply_downstream_mtls_identity(
+        &self,
+        session: &mut Session,
+        ctx: &mut ProxyCtx,
+        state: &crate::engine::GatewayGeneration,
+    ) -> pingora::Result<bool> {
+        let Some(ssl) = session.stream().and_then(|stream| stream.get_ssl()) else {
+            return Ok(false);
+        };
+        let tls_mgr = state.tls_cert_manager();
+        let sni_host = ssl.servername(NameType::HOST_NAME);
+        let http_host = session
+            .req_header()
+            .headers
+            .get(HOST)
+            .and_then(|v| v.to_str().ok())
+            .or_else(|| session.req_header().uri.host())
+            .unwrap_or("");
+        let host_forward = tls_mgr.should_forward_client_cert_headers(http_host);
+        let sni_forward = sni_host.map(|h| tls_mgr.should_forward_client_cert_headers(h));
+
+        if let Some(sf) = sni_forward
+            && sf != host_forward
+        {
+            let msg = "SNI 与 Host 所属 mTLS 安全策略不一致，拒绝域前置请求";
+            respond_short_circuit(
+                session,
+                421,
+                bytes::Bytes::from_static(msg.as_bytes()),
+                None,
+            )
+            .await?;
+            ctx.mark_short_circuit(421, "mtls_sni_mismatch", Some(Cow::Borrowed(msg)));
+            super::short_circuit::record_short_circuit(
+                &self.resources.metrics,
+                ctx,
+                session,
+                "mtls_sni_mismatch",
+                421,
+            );
+            return Ok(true);
+        }
+
+        let should_forward = sni_forward.unwrap_or(host_forward);
+        // 普通单向 HTTPS 请求（未开启透传且无对端证书）直接短路，避免每请求重复解析 X.509。
+        let cert_info = if should_forward || has_client_cert_or_error(ssl) {
+            extract_client_cert_info(ssl)
+        } else {
+            None
+        };
+
+        if should_forward {
+            let req = session.req_header_mut();
+            for name in MTLS_HEADERS {
+                while req.remove_header(name).is_some() {}
+            }
+            if let Some(ref info) = cert_info {
+                let pairs = [
+                    ("x-ssl-client-verify", info.verify.as_str()),
+                    ("x-ssl-client-dn", info.subject_dn.as_str()),
+                    ("x-ssl-client-issuer", info.issuer_dn.as_str()),
+                    ("x-ssl-client-serial", info.serial.as_str()),
+                    ("x-ssl-client-fingerprint", info.fingerprint_sha256.as_str()),
+                    ("x-ssl-client-san", info.san.as_str()),
+                ];
+                for (name, val) in pairs {
+                    if !val.is_empty()
+                        && let Ok(hv) = http::HeaderValue::from_str(val)
+                    {
+                        let _ = req.insert_header(name, hv);
+                    }
+                }
+            } else {
+                let _ = req.insert_header(
+                    "x-ssl-client-verify",
+                    http::HeaderValue::from_static("NONE"),
+                );
+            }
+        }
+
+        if let Some(info) = cert_info {
+            ctx.cold.get_or_insert_with(Default::default).client_cert = Some(info);
+        }
+        Ok(false)
     }
 
     /// 拦截并直接短路响应 ACME HTTP-01 挑战请求（`GET /.well-known/acme-challenge/{token}`）。
