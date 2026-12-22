@@ -53,6 +53,7 @@ const PLUGIN_ICON_MAP: Record<string, Component> = {
   IPRestriction: AimOutlined,
   Jwt: SafetyCertificateOutlined,
   Mock: ExperimentOutlined,
+  OidcAuth: SafetyCertificateOutlined,
   RateLimit: HourglassOutlined,
   Redirect: SendOutlined,
   RequestDecompression: ExpandAltOutlined,

@@ -109,11 +109,23 @@ export interface DiscoverySourceSummary {
   config: Record<string, unknown>;
 }
 
+/** 下游客户端 mTLS 校验模式 */
+export type ClientAuthMode = 'none' | 'optional' | 'required';
+
+/** 域名级下游客户端 mTLS 双向认证配置 */
+export interface DomainClientAuthConfig {
+  mode: ClientAuthMode;
+  ca_cert?: string | null;
+  verify_depth?: number | null;
+  forward_headers?: boolean;
+}
+
 /** 域名配置 */
 export interface DomainConfig {
   host: string;
   https_mode: 'off' | 'on' | 'force';
   certificate_id: string | null;
+  client_auth?: DomainClientAuthConfig | null;
 }
 
 /** 证书摘要 */

@@ -18,6 +18,7 @@ export const PLUGIN_FORM_REGISTRY: Record<string, Component> = {
   RequestId: defineAsyncComponent(() => import('./components/RequestIdForm.vue')),
   BodySizeLimit: defineAsyncComponent(() => import('./components/BodySizeLimitForm.vue')),
   Jwt: defineAsyncComponent(() => import('./components/JwtForm.vue')),
+  OidcAuth: defineAsyncComponent(() => import('./components/OidcAuthForm.vue')),
   ApiKey: defineAsyncComponent(() => import('./components/ApiKeyForm.vue')),
   BasicAuth: defineAsyncComponent(() => import('./components/BasicAuthForm.vue')),
   FaultInjection: defineAsyncComponent(() => import('./components/FaultInjectionForm.vue')),

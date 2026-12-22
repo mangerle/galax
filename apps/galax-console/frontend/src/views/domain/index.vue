@@ -92,6 +92,15 @@
             />
             <span v-else class="muted-text">-</span>
           </template>
+          <template v-else-if="column.key === 'mtls'">
+            <StatusTag v-if="record.client_auth?.mode === 'required'" tone="danger" dot>
+              强制 mTLS
+            </StatusTag>
+            <StatusTag v-else-if="record.client_auth?.mode === 'optional'" tone="warning" dot>
+              可选 mTLS
+            </StatusTag>
+            <span v-else class="muted-text">-</span>
+          </template>
           <template v-else-if="column.key === 'action'">
             <a-space size="small">
               <a-button type="link" size="small" class="action-link" @click="showEditDrawer(record)">
@@ -260,11 +269,12 @@ function handleEmptyAction(): void {
 }
 
 const columns = [
-  { title: '域名', dataIndex: 'host', key: 'host', width: '31%', ellipsis: true },
-  { title: 'HTTPS 模式', key: 'https_mode', width: '15%' },
-  { title: '证书状态', key: 'certStatus', width: '14%' },
-  { title: '关联证书', key: 'certName', width: '27%', ellipsis: true },
-  { title: '操作', key: 'action', width: '13%' },
+  { title: '域名', dataIndex: 'host', key: 'host', width: '27%', ellipsis: true },
+  { title: 'HTTPS 模式', key: 'https_mode', width: '13%' },
+  { title: '证书状态', key: 'certStatus', width: '12%' },
+  { title: '关联证书', key: 'certName', width: '23%', ellipsis: true },
+  { title: '客户端 mTLS', key: 'mtls', width: '13%' },
+  { title: '操作', key: 'action', width: '12%' },
 ];
 
 const drawerState = reactive<{
