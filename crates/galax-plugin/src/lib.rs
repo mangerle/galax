@@ -17,6 +17,7 @@ pub mod impls;
 pub mod meta;
 pub mod peer_candidates;
 pub mod plugin_error;
+pub mod redis;
 pub mod runtime;
 pub mod traits;
 
@@ -34,6 +35,7 @@ pub use impls::ResponseCachePool;
 pub use meta::{PluginDescriptor, PluginMeta, all_plugin_metas};
 pub use peer_candidates::{PeerCandidateIter, PeerCandidateSelection, PeerCandidates};
 pub use plugin_error::{PluginError, PluginResult};
+pub use redis::{RedisError, RedisFuture, RedisRateLimitReply, RedisScript, RedisService};
 pub use runtime::{
     BodyMemoryBudget, BodyMemoryReservation, PluginBuildContext, ServiceEndpointResolver,
 };

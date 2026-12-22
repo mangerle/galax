@@ -1,6 +1,6 @@
 //! 启动配置模型按职责域拆分的公开入口。
 
-use galax_model::{DiscoveryConfig, TimeoutConfig, TracingConfig};
+use galax_model::{DiscoveryConfig, RedisConfig, TimeoutConfig, TracingConfig};
 use serde::{Deserialize, Serialize};
 
 mod console;
@@ -59,6 +59,9 @@ pub struct GatewayConfig {
     pub observability: ObservabilityConfig,
     #[serde(default)]
     pub tracing: TracingConfig,
+    /// 可选 Redis 分布式协同后端（支持单机与集群、拓扑刷新与连接池）。
+    #[serde(default)]
+    pub redis: RedisConfig,
     #[serde(default)]
     pub console: NodeRegistrationConfig,
 }

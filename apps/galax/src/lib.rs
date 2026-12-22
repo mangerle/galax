@@ -207,6 +207,15 @@ fn socket_addr_string(host: std::net::IpAddr, port: u16) -> String {
     std::net::SocketAddr::new(host, port).to_string()
 }
 
+/// 由网关引擎初始化产出、交由统一控制面纳管的后台维护任务集合。
+#[derive(Default)]
+pub struct InfraBackgroundTasks {
+    /// 可选 OTLP 链路追踪批量上报任务。
+    pub tracing_export: Option<ManagedBackgroundTask>,
+    /// 可选 Redis 分布式后端生命周期与集群拓扑刷新任务。
+    pub redis_maintenance: Option<ManagedBackgroundTask>,
+}
+
 pub fn assemble_server(
     opt: Opt,
     mut config: GatewayConfig,
@@ -214,7 +223,7 @@ pub fn assemble_server(
     gateway: &Arc<Gateway>,
     lb_registry: &Arc<LoadBalancerRegistry>,
     config_view_handle: &ConfigViewHandle,
-    tracing_export_task: Option<ManagedBackgroundTask>,
+    infra_tasks: InfraBackgroundTasks,
 ) -> Result<Server> {
     // 控制台系统信息:须在下方 take 之前调用,以读取 Pingora 工作线程数。
     let (dynamic_config_type, dynamic_config_detail) = config.dynamic_config.display_info();
@@ -300,7 +309,9 @@ pub fn assemble_server(
             background_threads: config.background_threads,
             update_log_level: std::sync::Arc::new(galax_common::logging::update_log_level),
             node_heartbeat_task,
-            tracing_export_task,
+            tracing_export_task: infra_tasks.tracing_export,
+            redis_maintenance_task: infra_tasks.redis_maintenance,
+            redis_fail_fast: config.redis.enabled && config.redis.pool.fail_fast,
         },
     ));
 
@@ -355,11 +366,12 @@ pub fn run_with_opt(opt: Opt) -> Result<()> {
         None
     };
 
-    let (gateway, tracing_export_task) = Gateway::new_with_tracing(
+    let (gateway, tracing_export_task, redis_maintenance_task) = Gateway::new_with_infra(
         RuntimeConfig::default(),
         config.timeout.clone(),
         default_cert_paths,
         &config.tracing,
+        &config.redis,
     )?;
     let gateway = Arc::new(gateway);
     let lb_registry = gateway.lb_registry();
@@ -373,7 +385,10 @@ pub fn run_with_opt(opt: Opt) -> Result<()> {
         &gateway,
         &lb_registry,
         &config_view_handle,
-        tracing_export_task,
+        InfraBackgroundTasks {
+            tracing_export: tracing_export_task,
+            redis_maintenance: redis_maintenance_task,
+        },
     )?;
 
     info!("Galax 网关服务就绪");

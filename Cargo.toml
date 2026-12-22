@@ -86,7 +86,7 @@ rmcp = { version = "3.13", default-features = false }
 sysinfo = "0.40"
 url = "2.5"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream", "http2"] }
-jsonschema = { version = "0.66", default-features = false, features = ["idna"] }
+jsonschema = { version = "0.67.0", default-features = false, features = ["idna"] }
 # 时间与时区处理：统一采用 jiff 1.0；开启 tzdb-bundle-always 确保无系统 tzdata 的精简容器仍可解析 IANA 时区。
 jiff = { version = "1", features = ["tzdb-bundle-always"] }
 flate2 = "1.1"
@@ -95,6 +95,10 @@ zstd = "0.14"
 mini-moka = "0.10"
 thiserror = "2"
 tokio-util = "0.7"
+redis = { version = "1.8.5", default-features = false, features = ["acl", "script", "tokio-comp", "connection-manager", "cluster-async", "tls-rustls", "tokio-rustls-comp"] }
+rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
+rustls-native-certs = "0.8"
+aws-lc-rs = "1.19"
 proptest = "1"
 criterion = { version = "0.8", features = ["html_reports"] }
 

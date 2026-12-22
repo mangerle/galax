@@ -12,6 +12,7 @@ pub mod mcp;
 pub mod nacos;
 pub mod plugin;
 pub mod predicates;
+pub mod redis;
 pub mod retry;
 pub mod route;
 pub mod secret;
@@ -67,6 +68,10 @@ pub use mcp::{
 pub use nacos::NacosClientSpec;
 pub use plugin::PluginDefinition;
 pub use predicates::{HeaderMatch, Predicates, RegexSpec, matches_wildcard_suffix};
+pub use redis::{
+    RedisConfig, RedisPoolConfig, RedisReconnectConfig, RedisTcpConfig, RedisTlsConfig,
+    RedisTopologyConfig, parse_redis_host_port,
+};
 pub use retry::RetryConfig;
 pub use route::{RouteDefinition, static_alias_prefix_segments};
 pub use secret::SecretString;

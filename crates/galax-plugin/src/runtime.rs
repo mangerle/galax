@@ -216,6 +216,7 @@ pub struct PluginBuildContext {
     service_resolver: Option<Arc<dyn ServiceEndpointResolver>>,
     body_budget: Option<BodyMemoryBudget>,
     response_cache: Option<Arc<crate::ResponseCachePool>>,
+    redis: Option<Arc<dyn crate::RedisService>>,
 }
 
 impl PluginBuildContext {
@@ -225,6 +226,7 @@ impl PluginBuildContext {
             service_resolver,
             body_budget: None,
             response_cache: None,
+            redis: None,
         }
     }
 
@@ -240,6 +242,12 @@ impl PluginBuildContext {
         self
     }
 
+    /// 注入当前网关实例共享的 Redis 分布式后端句柄。
+    pub fn with_redis(mut self, redis: Arc<dyn crate::RedisService>) -> Self {
+        self.redis = Some(redis);
+        self
+    }
+
     /// 返回 Body 预算；未显式注入时创建仅属于该上下文的独立默认预算。
     pub fn body_budget(&self) -> BodyMemoryBudget {
         self.body_budget.clone().unwrap_or_default()
@@ -248,6 +256,11 @@ impl PluginBuildContext {
     /// 读取注入的网关实例共享响应缓存池。
     pub fn response_cache(&self) -> Option<Arc<crate::ResponseCachePool>> {
         self.response_cache.clone()
+    }
+
+    /// 读取注入的网关实例共享 Redis 分布式后端句柄。
+    pub fn redis(&self) -> Option<Arc<dyn crate::RedisService>> {
+        self.redis.clone()
     }
 
     /// 返回注入的服务端点解析器句柄。

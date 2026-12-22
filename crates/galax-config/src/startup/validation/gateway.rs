@@ -21,6 +21,7 @@ impl GatewayConfig {
         self.tracing
             .validate()
             .map_err(|msg| anyhow::anyhow!(msg))?;
+        self.validate_redis()?;
         self.ensure_no_port_conflict()?;
         self.validate_node_registration()?;
         self.validate_discovery()?;
@@ -45,6 +46,34 @@ impl GatewayConfig {
             s.ensure_id();
         }
         galax_model::validate_discovery_sources(&sources).context("discovery 段发现源校验失败")?;
+        Ok(())
+    }
+
+    fn validate_redis(&self) -> anyhow::Result<()> {
+        self.redis.validate().map_err(|msg| anyhow::anyhow!(msg))?;
+        if !self.redis.enabled || !self.redis.tls.enabled {
+            return Ok(());
+        }
+        if let Some(ca_path) = self.redis.tls.ca_cert.as_deref()
+            && !ca_path.trim().is_empty()
+        {
+            fs::metadata(ca_path)
+                .with_context(|| format!("redis.tls.ca_cert 文件不存在: {ca_path}"))?;
+        }
+        if let Some(cert_path) = self.redis.tls.client_cert.as_deref()
+            && !cert_path.trim().is_empty()
+        {
+            fs::metadata(cert_path)
+                .with_context(|| format!("redis.tls.client_cert 文件不存在: {cert_path}"))?;
+        }
+        if let Some(key) = self.redis.tls.client_key.as_ref() {
+            let key_path = key.expose_secret();
+            if !key_path.trim().is_empty() {
+                fs::metadata(key_path)
+                    .with_context(|| format!("redis.tls.client_key 文件不存在: {key_path}"))?;
+                validate_private_key_permissions(key_path, "redis.tls.client_key")?;
+            }
+        }
         Ok(())
     }
 

@@ -55,6 +55,10 @@ pub struct ControlPlaneConfig {
     pub node_heartbeat_task: Option<ManagedBackgroundTask>,
     /// 可选 OTLP 链路追踪批量上报任务（并入统一控制面 JoinSet，标记为 `Degraded`）。
     pub tracing_export_task: Option<ManagedBackgroundTask>,
+    /// 可选 Redis 分布式后端生命周期与集群拓扑刷新任务（当 `redis_fail_fast == true` 时视为 `Critical`）。
+    pub redis_maintenance_task: Option<ManagedBackgroundTask>,
+    /// 当 `redis.pool.fail_fast == true` 时，Redis 首次连接失败将触发控制面关键故障并拒绝就绪。
+    pub redis_fail_fast: bool,
 }
 
 /// 统一控制面后台服务。
@@ -84,6 +88,7 @@ enum ControlTask {
     StartupConfig,
     NodeHeartbeat,
     TracingExport,
+    RedisMaintenance,
 }
 
 /// 控制面任务的重要性。
@@ -157,9 +162,12 @@ impl ControlPlaneService {
         }
     }
 
-    /// 在统一 JoinSet 中派生全部控制面后台协程。
-    fn spawn_control_tasks(&mut self, store_init: ConfigRuntimeInit) -> JoinSet<TaskCompletion> {
-        let mut tasks = JoinSet::new();
+    /// 在统一 JoinSet 中派生全部控制面后台协程（Redis 任务已在 `start_service` 优先启动）。
+    fn spawn_control_tasks(
+        &mut self,
+        mut tasks: JoinSet<TaskCompletion>,
+        store_init: ConfigRuntimeInit,
+    ) -> JoinSet<TaskCompletion> {
         tasks.spawn(run_managed_task(
             ControlTask::ConfigRuntime,
             TaskKind::Critical,
@@ -223,6 +231,22 @@ impl ControlPlaneService {
         tasks
     }
 
+    fn spawn_redis_task(&mut self, tasks: &mut JoinSet<TaskCompletion>) {
+        if let Some(redis_factory) = self.config.redis_maintenance_task.take() {
+            let shutdown_token = self.runtime.shutdown_token();
+            let kind = if self.config.redis_fail_fast {
+                TaskKind::Critical
+            } else {
+                TaskKind::Degraded
+            };
+            tasks.spawn(run_managed_task(
+                ControlTask::RedisMaintenance,
+                kind,
+                redis_factory(shutdown_token),
+            ));
+        }
+    }
+
     /// 监控任务退出；返回 `true` 表示发生不可恢复的控制面故障。
     async fn monitor_control_tasks(
         &self,
@@ -282,10 +306,30 @@ impl Service for ControlPlaneService {
                 "gateway.yaml 的 discovery 字段已废弃，将仅在动态配置 discovery_sources 为空时写入一次迁移种子；请尽快迁移到动态配置"
             );
         }
-        let Some(store_init) = self.initialize_runtime(&mut shutdown).await else {
+        let mut tasks = JoinSet::new();
+        // 先启动 Redis 维护任务，确保 fail_fast=true 时在首份配置初始化期间也能并行尽早触发故障门禁。
+        self.spawn_redis_task(&mut tasks);
+        let init_result = if self.config.redis_fail_fast {
+            tokio::select! {
+                init = self.initialize_runtime(&mut shutdown) => init,
+                exited = tasks.join_next() => {
+                    if matches!(classify_task_exit(exited), TaskMonitorDecision::Fail) {
+                        log::error!("Redis 首次连接失败（fail_fast=true），中止控制面启动");
+                        self.runtime.fail();
+                        self.drain_control_tasks(&mut tasks).await;
+                        return;
+                    }
+                    self.initialize_runtime(&mut shutdown).await
+                }
+            }
+        } else {
+            self.initialize_runtime(&mut shutdown).await
+        };
+        let Some(store_init) = init_result else {
+            self.drain_control_tasks(&mut tasks).await;
             return;
         };
-        let mut tasks = self.spawn_control_tasks(store_init);
+        let mut tasks = self.spawn_control_tasks(tasks, store_init);
         let runtime_failure = self.monitor_control_tasks(&mut tasks, &mut shutdown).await;
 
         if runtime_failure {

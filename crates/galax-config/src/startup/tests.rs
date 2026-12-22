@@ -24,6 +24,7 @@ fn cfg_with_port(port: u16) -> GatewayConfig {
         log: LogConfig::default(),
         observability: ObservabilityConfig::default(),
         tracing: galax_model::TracingConfig::default(),
+        redis: galax_model::RedisConfig::default(),
         console: NodeRegistrationConfig::default(),
     }
 }
