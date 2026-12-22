@@ -49,7 +49,7 @@
 | `Redirect` | request_filter | 静态重定向(3xx) |
 | `IPRestriction` | request_filter | IP 黑白名单(支持 IPv4/IPv6 与 CIDR) |
 | `TimeBasedAccess` | request_filter | 时段访问控制(时间点/时间段/每周/特定日期) |
-| `WafLite` | request_filter / request_body_filter | 轻量 Web 应用防火墙(SQLi/XSS/路径穿越等) |
+| `Waf` | request_filter / request_body_filter | Web 应用防火墙(纯 Rust 词法/结构检测/CRS 来源高置信度规则子集/例外白名单/异常评分/Redis 动态封禁) |
 | `Cors` | request_filter / response_filter | 跨域资源共享(CORS) |
 | `BodySizeLimit` | request_filter / request_body_filter / response_body_filter | 请求体与响应体大小限制(支持 chunked 流式累计) |
 | `ResponseCache` | request_filter / response_filter / response_body_filter | HTTP 响应缓存(RFC 7234 兼容，降低后端压力) |
@@ -775,37 +775,105 @@ AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n" + Path + "\n" + Q
 
 ## 8. 安全防护与访问控制插件
 
-### 8.1 WafLite(轻量 Web 应用防火墙)
+### 8.1 Waf(Web 应用防火墙)
 
-**作用**: 深度扫描 URI、Query、Header 及请求体，拦截 SQL 注入、XSS 跨站脚本、路径穿越、命令注入与畸形协议违规。支持多轮 URL 递归解码以防御多重嵌套编码绕过。
+**作用**: 对路径、Query、请求头、Cookie 与请求体执行上下文感知的多轮解码归约（URL/表单/JSON 转义、HTML 实体、Unicode NFKC 归一化、SQL 注释剥离与空白压缩），结合纯 Rust SQLi/XSS 词法引擎、字节正则与请求结构检查，默认启用参考 OWASP CRS v4.31.0 语义裁剪的高置信度规则子集，覆盖 SQL 注入、XSS、路径穿越/敏感文件、命令注入、协议违规、扫描器识别、PHP/Java 与通用注入；支持自定义规则、字段级例外白名单、异常评分、`Detect` 观察模式以及基于 Redis 的高频攻击 IP 自动动态封禁。所有变换仅用于检测，不修改转发给上游的原始请求。
+
+> 内置规则为纯 Rust 自研适配实现，规则编号与部分检测语义参考 OWASP CRS v4.31.0（Apache-2.0）；不解析 `SecRule`，不加载 CRS `.conf`/数据文件，也不宣称与完整 CRS 等价。
 
 **执行阶段**: request_filter / request_body_filter(仅在 `inspect_body: true` 时参与请求体阶段)
 
-**配置参数**:
+**顶层配置参数**:
 
 | 参数 | 类型 | 是否必填 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| `rules` | Array<String> | 否 | 全部规则 | 启用的规则集,取值为 `SqlInjection`、`Xss`、`PathTraversal`、`CommandInjection`、`ProtocolViolation`(大小写敏感)。 |
-| `mode` | String | 否 | `Block` | 检测模式:`Block`(拦截)或 `Detect`(仅告警放行)。 |
-| `reject_status` | u16 | 否 | `403` | 拦截时的 HTTP 响应状态码(200..=599)。 |
-| `inspect_body` | Boolean | 否 | `true` | 是否开启请求体扫描(需缓冲 Body);默认开启，且不会因客户端声明的 `Content-Type`(如 multipart、octet-stream、图片/音视频)跳过扫描。 |
-| `body_limit` | usize | 否 | `65536` | 请求体扫描上限(字节,必须大于 0),超出部分不缓冲。 |
+| `rules` | Array<String> | 否 | 全部内置规则 | 启用内置规则分组，取值为 `SqlInjection`、`Xss`、`PathTraversal`、`CommandInjection`、`ProtocolViolation`、`ScannerDetection`、`PhpInjection`、`GenericInjection`、`JavaInjection`。 |
+| `mode` | String | 否 | `Block` | 检测模式：`Block`(拦截) 或 `Detect`(仅告警放行，禁止同时配置 `auto_ban`)。 |
+| `reject_status` | u16 | 否 | `403` | 拦截时 HTTP 状态码(200..=599)。 |
+| `inspect_body` | Boolean | 否 | `true` | 是否检查请求体；不会因客户端声明 `multipart`、`octet-stream` 等 `Content-Type` 跳过扫描。 |
+| `body_limit` | usize | 否 | `65536` | 请求体扫描上限(字节，必须大于 0)，超出由共享缓冲返回 413。 |
+| `custom_rules` | Array<Object> | 否 | `[]` | 自定义规则，最多 256 条；每条含 `id`、`pattern`(bytes 正则，Unicode 关闭)、`targets`、`score`(1..=1000)、`severity`(low/medium/high/critical)、`message`、`tags`；`id` 不得与内置分组或具体规则 ID 冲突。 |
+| `exclusions` | Array<Object> | 否 | `[]` | 误报例外白名单，最多 256 条；`rule_ids` 可填具体内置规则 ID（如 `942140`、`913100`）、分组 ID（如 `SqlInjection`，豁免整组）或自定义规则 ID；`target` 指定来源，`name` 可选指定 Query 参数/Header/Cookie/表单与 JSON 字段名；`Path` 不支持 `name`。 |
+| `anomaly_threshold` | u32 | 否 | `10` | 异常评分阈值，跨请求头与请求体阶段累计风险分；内置规则单项 10 分，同一规则 ID 在同一请求内只计分一次。 |
+| `auto_ban` | Object | 否 | 未启用 | 高频攻击 IP 自动封禁配置；启用时必须注入网关 Redis 连接池，且 `mode` 必须为 `Block`。 |
+
+**`auto_ban` 参数**:
+
+| 参数 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `namespace` | String | `"default"` | Redis 封禁键命名空间，长度 1..=64。 |
+| `timeout_ms` | u64 | `30` | Redis 单次操作超时(1..=5000 毫秒)。 |
+| `window_secs` | u64 | `60` | 攻击风险分统计窗口(1..=86400 秒)。 |
+| `trigger_score` | u32 | `30` | 窗口内累计风险分达到该值触发封禁。 |
+| `ban_secs` | u64 | `300` | 单次封禁时长(1..=2592000 秒)。 |
+| `cache_ttl_secs` | u64 | `5` | 本地封禁状态有界 TTL 缓存时长(1..=300 秒)，降低每请求 Redis 查询。 |
+| `trust_x_forwarded_for` | bool | `false` | 是否信任代理头提取真实客户端 IP。 |
+| `trusted_proxies` | Array<String> | `[]` | 可信反向代理 IP/CIDR 列表；开启代理头信任时必填非空。 |
+| `whitelist` | Array<String> | `[]` | 永不封禁的客户端 IP/CIDR 白名单。 |
+| `failure_policy` | String | `fail_open` | Redis 故障策略：`fail_open`(放行) 或 `fail_closed`(拒绝)。 |
+
+**默认内置规则分组与编号**:
+
+| 分组 | 具体规则 ID 与检测内容 |
+| :--- | :--- |
+| `SqlInjection` | `942100` 词法检测、`942140` 数据库系统表/库名、`942151` 高危数据库函数、`942160` 时间盲注函数、`942500` MySQL 可执行注释 |
+| `Xss` | `941100` 标签/属性/协议词法检测、`941180` 敏感浏览器对象/DOM 操作、`941390` 可疑 JavaScript 函数调用 |
+| `PathTraversal` | `930110` 路径穿越、`930120` 操作系统敏感文件、`930130` 受限文件访问（仅 Path） |
+| `CommandInjection` | `932130` Shell 表达式、`932250` Unix/Windows 命令、`932120` PowerShell/Windows 特征、`932160` Shellshock |
+| `ProtocolViolation` | `921110` 请求行/请求走私注入、`921120` 响应头注入、`921140` Header 换行、`921190` Path 换行、`920270` NUL 字节、`920170` GET/HEAD 携带非空请求体、`920171` GET/HEAD 携带 Transfer-Encoding、`920620` 多个 Content-Type |
+| `ScannerDetection` | `913100` 常见安全扫描器 User-Agent（仅 `User-Agent` 请求头） |
+| `PhpInjection` | `933100` PHP 开放标签、`933140` `php://` 流、`933160` 高危 PHP 函数、`933200` 危险包装器协议 |
+| `GenericInjection` | `934100` Node.js 敏感对象/函数、`934110` 云元数据 SSRF 地址、`934130` 原型污染、`934180` 服务端模板注入 |
+| `JavaInjection` | `944150` JNDI/Log4Shell、`944100` Java Runtime/ProcessBuilder |
 
 **配置示例**:
 
 ```yaml
-- name: "WafLite"
+- name: "Waf"
   args:
-    rules: ["SqlInjection", "Xss", "PathTraversal", "CommandInjection"]
+    rules: ["SqlInjection", "Xss", "PathTraversal", "CommandInjection", "ProtocolViolation", "ScannerDetection", "PhpInjection", "GenericInjection", "JavaInjection"]
     mode: "Block"
     reject_status: 403
     inspect_body: true
     body_limit: 131072
+    anomaly_threshold: 15
+    custom_rules:
+      - id: "internal-token-leak"
+        pattern: "INTERNAL-[A-Z0-9]{16}"
+        targets: ["Query", "Header", "Body"]
+        score: 8
+        severity: "high"
+        message: "疑似内部令牌泄漏"
+        tags: ["secret"]
+    exclusions:
+      - rule_ids: ["SqlInjection"]
+        target: "Query"
+        name: "search"
+      - rule_ids: ["942140"]
+        target: "Query"
+        name: "schema_report"
+      - rule_ids: ["Xss"]
+        target: "Cookie"
+        name: "preview"
+    auto_ban:
+      namespace: "edge"
+      timeout_ms: 30
+      window_secs: 60
+      trigger_score: 30
+      ban_secs: 300
+      cache_ttl_secs: 5
+      trust_x_forwarded_for: true
+      trusted_proxies: ["10.0.0.0/8"]
+      whitelist: ["127.0.0.1"]
+      failure_policy: "fail_open"
 ```
 
 **注意事项**
-- 请求体扫描依赖共享的请求体缓冲与全局 `BodyMemoryBudget`;超大请求应按 `body_limit` 与路由级 `BodySizeLimit` 协同限制。
-- 日志中的敏感请求头会脱敏,载荷片段按 UTF-8 边界截断,避免日志注入与日志膨胀。
+- 规则在配置构建/热更新代际编译，配置变更通过现有控制面插件代际机制生效，在途请求继续使用旧代际规则快照。
+- 请求体扫描依赖共享缓冲与全局 `BodyMemoryBudget`，超大请求应按 `body_limit` 与路由级 `BodySizeLimit` 协同限制；大请求体检测卸载到阻塞线程池。
+- 命中日志仅记录规则 ID、分值、来源与脱敏截断后的字段名，不输出原始载荷；动态封禁在热路径使用本地缓存并异步上报风险分，Redis 故障默认降级放行。
+- SQL/XSS 核心检测采用纯 Rust 词法状态机，其余内置规则使用线性时间 `regex::bytes` 正则与请求结构检查；自定义规则同样使用线性时间 `regex::bytes` 正则。
+- Pingora 已在请求解析层规范化/拒绝冲突的 Content-Length 等非法报文，WAF 不重复实现已被前置层处理的校验；结构化规则主要覆盖 GET/HEAD 请求体、Transfer-Encoding 与重复 Content-Type 等可解析头组合。
 
 ---
 

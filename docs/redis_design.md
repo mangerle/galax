@@ -6,10 +6,10 @@
 
 ## 1. 架构目标与驱动选型
 
-Redis 后端为多副本网关集群提供统一的分布式协同原语，目前支撑 **分布式 `RateLimit`（限流）** 与 **`OidcAuth` 有状态会话**，后续可直接复用于 WAF 动态封禁与 AI 网关 Token 限流：
+Redis 后端为多副本网关集群提供统一的分布式协同原语，目前支撑 **分布式 `RateLimit`（限流）**、**`OidcAuth` 有状态会话** 与 **`Waf` 高频攻击 IP 动态封禁**，后续可直接复用于 AI 网关 Token 限流：
 
 - **关闭即零开销**：`redis.enabled: false`（默认）时不建立任何网络连接、不启动后台维护任务，不影响本地限流与无状态加密 Cookie 会话。
-- **驱动解耦**：插件层仅依赖极薄的异步 trait `RedisService`（`get` / `set_ex` / `del` / `eval_rate_limit`），不直接依赖具体驱动 crate；底层统一采用 **`redis` (`redis-rs`) 1.8.5**（启用 `acl`、`script`、`tokio-comp`、`connection-manager`、`cluster-async`、`tls-rustls`、`tokio-rustls-comp`），直接复用工作区 `socket2 0.6` 与 `rustls 0.23`。
+- **驱动解耦**：插件层仅依赖极薄的异步 trait `RedisService`（`get` / `set_ex` / `del` / `eval_rate_limit` / `eval_i64_script`），不直接依赖具体驱动 crate；底层统一采用 **`redis` (`redis-rs`) 1.8.5**（启用 `acl`、`script`、`tokio-comp`、`connection-manager`、`cluster-async`、`tls-rustls`、`tokio-rustls-comp`），直接复用工作区 `socket2 0.6` 与 `rustls 0.23`。
 - **单机与集群按模式独立封装**：
   - 单机模式（`standalone`）：构建 `pool.size` 个 `ConnectionManager` 做无锁轮询分片，内置断线自动重连、指数退避与有界流水线背压。
   - 集群模式（`cluster`）：复用共享 `ClusterConnection`，自动处理槽位路由与 `MOVED` / `ASK` 重定向。
@@ -23,7 +23,7 @@ flowchart LR
     Loop --> Driver["RedisDriver: Standalone(Vec<ConnectionManager>) | Cluster(ClusterConnection)"]
     Loop --> Probe["首连/周期探活 (PING / CLUSTER SLOTS) 维护 is_connected()"]
     Loop --> Warm["有界 mpsc 消费集群全主节点 SCRIPT LOAD 预热 (10s 防抖)"]
-    Plugins["RateLimit / OidcAuth"] --> Trait["RedisService trait"]
+    Plugins["RateLimit / OidcAuth / Waf"] --> Trait["RedisService trait"]
     Trait --> Driver
 ```
 

@@ -65,7 +65,7 @@ const PLUGIN_ICON_MAP: Record<string, Component> = {
   TimeBasedAccess: ClockCircleOutlined,
   TrafficMirror: ForkOutlined,
   TrafficRouting: ApartmentOutlined,
-  WafLite: SecurityScanOutlined,
+  Waf: SecurityScanOutlined,
 };
 
 /** 根据插件名称解析卡片图标，未知自定义插件回退通用接口图标。 */

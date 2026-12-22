@@ -61,6 +61,15 @@ impl RedisService for InMemoryRedis {
     ) -> RedisFuture<'a, RedisRateLimitReply> {
         Box::pin(async { Ok(RedisRateLimitReply::Allowed { remaining: 10 }) })
     }
+    fn eval_i64_script<'a>(
+        &'a self,
+        _script: RedisScript<'a>,
+        _key: &'a str,
+        _args: &'a [i64],
+        _timeout: Duration,
+    ) -> RedisFuture<'a, Vec<i64>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 fn base_config() -> OidcAuthConfig {

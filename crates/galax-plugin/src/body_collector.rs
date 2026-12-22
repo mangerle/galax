@@ -373,7 +373,7 @@ fn prealloc_target(hint: usize, max_size: usize) -> usize {
 /// 请求级共享完整 Body 缓冲协调器。
 ///
 /// # 设计原理（Why）
-/// 当请求同时经过 `WafLite`、`RequestValidator`、`RequestTransform`、`ApiSignature` 等多个
+/// 当请求同时经过 `Waf`、`RequestValidator`、`RequestTransform`、`ApiSignature` 等多个
 /// 全量请求体插件时，原本每个插件各自持有独立的 `BodyBufferCollector` 并独立申请全局配额与
 /// 槽位堆状态；抽取为请求级单一缓冲器后：
 /// 1. 首个全量插件完成聚合后，将完整 `Bytes` 快照缓存于 `completed`；

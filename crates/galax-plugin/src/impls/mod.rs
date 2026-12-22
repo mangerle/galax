@@ -174,7 +174,7 @@ pub mod traffic_routing;
 pub mod transform_ops;
 mod transform_patch;
 mod validator_selective;
-pub mod waf_lite;
+pub mod waf;
 
 pub use adaptive_concurrency::AdaptiveConcurrencyPlugin;
 pub use api_key::ApiKeyPlugin;
@@ -206,7 +206,7 @@ pub use time_based_access::TimeBasedAccessPlugin;
 pub use traffic_mirror::TrafficMirrorPlugin;
 pub use traffic_routing::TrafficRoutingPlugin;
 pub use transform_ops::TransformOp;
-pub use waf_lite::WafLitePlugin;
+pub use waf::WafPlugin;
 
 /// 在栈上将正整数编码为 `HeaderValue`，避免 `Retry-After` / `Age` 等响应头编码的临时堆 `String` 分配。
 #[inline]

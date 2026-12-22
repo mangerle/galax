@@ -547,6 +547,22 @@ impl RedisService for RedisBackend {
             Ok(RedisRateLimitReply::from_lua_triple(raw[0], raw[1], raw[2]))
         })
     }
+
+    fn eval_i64_script<'a>(
+        &'a self,
+        script: RedisScript<'a>,
+        key: &'a str,
+        args: &'a [i64],
+        timeout: Duration,
+    ) -> RedisFuture<'a, Vec<i64>> {
+        let full_key = self.prefixed_key(key);
+        let timeout = self.effective_timeout(timeout);
+        let deadline = tokio::time::Instant::now() + timeout;
+        Box::pin(async move {
+            self.eval_with_noscript_fallback(script, &full_key, args, timeout, deadline)
+                .await
+        })
+    }
 }
 
 fn is_noscript_error(err: &DriverError) -> bool {

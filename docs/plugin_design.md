@@ -82,7 +82,7 @@
 | `Redirect` | request_filter | 静态 3xx 重定向，校验 Location 头合法性 |
 | `IPRestriction` | request_filter | IP / IPv4 与 IPv6 CIDR 黑白名单，可选信任代理头 |
 | `TimeBasedAccess` | request_filter | 按时段/星期/日期规则访问控制，秒级决策缓存 |
-| `WafLite` | request_filter / request_body_filter | 轻量 WAF，扫描路径/参数/请求头/请求体，多轮解码防绕过 |
+| `Waf` | request_filter / request_body_filter | 上下文解码归约、纯 Rust 词法/结构检测与 CRS 来源高置信度规则子集、细粒度例外白名单、异常评分与 Redis 动态封禁 |
 | `Cors` | request_filter / response_filter | CORS 预检短路与响应头统一注入/剥离 |
 | `BodySizeLimit` | request_filter / request_body_filter / response_body_filter | 请求与响应体大小限制，支持流式累计 |
 | `ResponseCache` | request_filter / response_filter / response_body_filter | RFC 7234 内存响应缓存，Vary/凭据隔离、条件请求 304 |

@@ -42,9 +42,15 @@ jiff = { workspace = true }
 sysinfo = { workspace = true }
 thiserror = { workspace = true }
 aws-lc-rs = { workspace = true }
+unicode-normalization = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
+criterion = { workspace = true }
+
+[[bench]]
+name = "waf_scan"
+harness = false
 
 
 

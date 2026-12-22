@@ -438,6 +438,15 @@ impl crate::redis::RedisService for MockRedis {
             }
         })
     }
+    fn eval_i64_script<'a>(
+        &'a self,
+        _script: crate::redis::RedisScript<'a>,
+        _key: &'a str,
+        _args: &'a [i64],
+        _timeout: Duration,
+    ) -> crate::redis::RedisFuture<'a, Vec<i64>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 #[tokio::test]
@@ -795,6 +804,15 @@ impl crate::redis::RedisService for ScriptCaptureRedis {
             })
         })
     }
+    fn eval_i64_script<'a>(
+        &'a self,
+        _script: crate::redis::RedisScript<'a>,
+        _key: &'a str,
+        _args: &'a [i64],
+        _timeout: Duration,
+    ) -> crate::redis::RedisFuture<'a, Vec<i64>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
 }
 
 #[tokio::test]
@@ -938,6 +956,15 @@ async fn redis_header_keys_do_not_collide_within_same_namespace() {
         ) -> crate::redis::RedisFuture<'a, crate::redis::RedisRateLimitReply> {
             self.0.lock().push(key.to_string());
             Box::pin(async { Ok(crate::redis::RedisRateLimitReply::Allowed { remaining: 9 }) })
+        }
+        fn eval_i64_script<'a>(
+            &'a self,
+            _script: crate::redis::RedisScript<'a>,
+            _key: &'a str,
+            _args: &'a [i64],
+            _timeout: Duration,
+        ) -> crate::redis::RedisFuture<'a, Vec<i64>> {
+            Box::pin(async { Ok(Vec::new()) })
         }
     }
 

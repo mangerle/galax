@@ -63,7 +63,7 @@
 | 分类 | 内置插件 |
 | :--- | :--- |
 | **身份认证与验签** | `Jwt`、`ApiKey`、`BasicAuth`、`ApiSignature`、`ExtAuthz` |
-| **安全防护与访问控制** | `WafLite`、`IPRestriction`、`BodySizeLimit`、`TimeBasedAccess`、`Cors`、`RequestValidator`、`RequestId`、`DebugHeaders`、`RuleExpr` |
+| **安全防护与访问控制** | `Waf`、`IPRestriction`、`BodySizeLimit`、`TimeBasedAccess`、`Cors`、`RequestValidator`、`RequestId`、`DebugHeaders`、`RuleExpr` |
 | **流量治理与路由** | `RateLimit`、`ConcurrencyLimit`、`AdaptiveConcurrency`、`CircuitBreaker`、`CanarySplit`、`TrafficRouting`（全链路灰度/染色/泳道）、`TrafficMirror`、`FaultInjection`、`GrpcGovernance` |
 | **协议与报文转换** | `Header`、`Redirect`、`Mock`、`ResponseCache`、`Compression`、`RequestDecompression`、`RequestTransform`、`ResponseTransform` |
 

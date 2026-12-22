@@ -168,7 +168,7 @@ pub(super) fn drive_shared_body_chunk(
 
 /// 统一处理异步 `request_body_filter` 插件的阻塞线程池卸载（`spawn_blocking`）与本地快路径执行。
 ///
-/// 收敛 `WafLite`、`RequestValidator`、`RequestTransform`、`RequestDecompression` 中重复的
+/// 收敛 `Waf`、`RequestValidator`、`RequestTransform`、`RequestDecompression` 中重复的
 /// `offload` 判定、`HookOutput::pending`、`JoinError -> PluginError` 转换与同步分支回落逻辑。
 pub(super) fn run_with_offload<'a, T, FWork, FApply>(
     plugin_name: &'static str,
@@ -219,7 +219,7 @@ mod tests {
     use crate::impls::request_transform::{RequestTransformConfig, RequestTransformPlugin};
     use crate::impls::request_validator::{RequestValidatorConfig, RequestValidatorPlugin};
     use crate::impls::transform_ops::TransformOp;
-    use crate::impls::waf_lite::{WafLiteConfig, WafLitePlugin, WafMode};
+    use crate::impls::waf::{WafConfig, WafMode, WafPlugin};
     use crate::runtime::{BodyMemoryBudget, PluginBuildContext};
     use crate::traits::{GatewayPlugin, PluginAction};
     use bytes::Bytes;
@@ -230,13 +230,14 @@ mod tests {
         let budget = BodyMemoryBudget::new(64);
         let ctx_build = PluginBuildContext::new(None).with_body_budget(budget.clone());
 
-        let waf = WafLitePlugin::with_context(
-            WafLiteConfig {
+        let waf = WafPlugin::with_context(
+            WafConfig {
                 mode: WafMode::Block,
                 rules: vec![],
                 reject_status: 403,
                 inspect_body: true,
                 body_limit: 1024,
+                ..WafConfig::default()
             },
             &ctx_build,
         )
@@ -300,7 +301,7 @@ mod tests {
         );
         assert!(pctx.upstream_header_directives().strip_content_length());
 
-        // 分块 1：由第一个插件（WafLite）收入共享缓冲器，后序插件见到占位空 Bytes 且零重复分配/扣费
+        // 分块 1：由第一个插件（Waf）收入共享缓冲器，后序插件见到占位空 Bytes 且零重复分配/扣费
         let mut body = Some(Bytes::from_static(b"{\"name\":"));
         for (slot, plugin) in [
             &waf as &dyn GatewayPlugin,
@@ -328,7 +329,7 @@ mod tests {
             "共享缓冲按 Content-Length 容量提示预分配 16 字节并计入全局预算，后续分块不重复扣费"
         );
 
-        // 分块 2（EOF）：WafLite 扫描 -> Validator 校验并缓存 DOM -> Transform 零重解析写回
+        // 分块 2（EOF）：Waf 扫描 -> Validator 校验并缓存 DOM -> Transform 零重解析写回
         body = Some(Bytes::from_static(b"\"alice\"}"));
         for (slot, plugin) in [
             &waf as &dyn GatewayPlugin,

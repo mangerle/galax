@@ -45,7 +45,8 @@ pub mod time_based_access;
 pub mod traffic_mirror;
 pub mod traffic_routing;
 pub mod transform_ops;
-pub mod waf_lite;
+pub mod waf;
+pub mod waf_builtin;
 
 /// serde 默认值辅助：布尔字段缺省为 true。
 pub fn default_true() -> bool {

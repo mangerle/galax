@@ -101,6 +101,7 @@ rustls-native-certs = "0.8"
 aws-lc-rs = "1.19"
 proptest = "1"
 criterion = { version = "0.8", features = ["html_reports"] }
+unicode-normalization = "0.1"
 
 
 [profile.release]

@@ -101,4 +101,15 @@ pub trait RedisService: Send + Sync {
         args: &'a [i64],
         timeout: Duration,
     ) -> RedisFuture<'a, RedisRateLimitReply>;
+
+    /// 执行返回整数数组的单键原子 Lua 脚本（`EVALSHA` 优先，`NOSCRIPT` 自动回退 `EVAL`）。
+    ///
+    /// 供 WAF 动态封禁等需要自定义整数返回协议的插件复用同一套脚本执行与超时契约。
+    fn eval_i64_script<'a>(
+        &'a self,
+        script: RedisScript<'a>,
+        key: &'a str,
+        args: &'a [i64],
+        timeout: Duration,
+    ) -> RedisFuture<'a, Vec<i64>>;
 }
