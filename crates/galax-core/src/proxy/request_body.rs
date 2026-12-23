@@ -62,6 +62,7 @@ pub(crate) async fn run_request_body_stage(
             end_of_stream,
             &matched.payload.plugins,
             &mut plugin_ctx,
+            metrics,
         )
         .await
     };

@@ -55,6 +55,10 @@ pub(crate) struct GatewayMetrics {
     pub(crate) mcp_active_sessions_sse: IntGauge,
     /// SSE 事件丢弃累计数。
     pub(crate) mcp_sse_dropped: IntCounter,
+    /// 插件单次执行耗时分布（按插件名、执行阶段与结果分类，严格低基数静态标签）。
+    pub(crate) plugin_execution_duration: HistogramVec,
+    /// PROXY protocol 入站拒绝计数（按协议层 `https`/`l4` 与原因分类）。
+    pub(crate) proxy_protocol_rejections: IntCounterVec,
 }
 
 impl GatewayMetrics {
@@ -129,6 +133,21 @@ impl GatewayMetrics {
             "SSE 通道积压/关闭导致被丢弃的事件累计数",
             &registry
         )?;
+        let plugin_execution_duration = register_histogram_vec_with_registry!(
+            "galax_plugin_execution_duration_seconds",
+            "插件单次执行耗时分布(秒)",
+            &["plugin", "phase", "outcome"],
+            vec![
+                0.00001, 0.00005, 0.0001, 0.0005, 0.001, 0.005, 0.01, 0.05, 0.1, 0.5
+            ],
+            &registry
+        )?;
+        let proxy_protocol_rejections = register_int_counter_vec_with_registry!(
+            "galax_proxy_protocol_rejections_total",
+            "PROXY protocol 入站连接拒绝总数",
+            &["layer", "reason"],
+            &registry
+        )?;
 
         Ok(Self {
             registry,
@@ -146,6 +165,8 @@ impl GatewayMetrics {
             mcp_tool_call_duration,
             mcp_active_sessions_sse,
             mcp_sse_dropped,
+            plugin_execution_duration,
+            proxy_protocol_rejections,
         })
     }
 
@@ -158,6 +179,32 @@ impl GatewayMetrics {
     /// 原子更新当前代际活跃路由集合并淘汰已删除路由的指标条目。
     pub(crate) fn retain_route_ids(&self, active_routes: HashSet<Arc<str>>) {
         self.route_metrics.retain_route_ids(active_routes);
+    }
+
+    /// 记录一次插件阶段执行耗时与结果（仅接受静态低基数标签）。
+    #[inline]
+    pub(crate) fn observe_plugin_execution(
+        &self,
+        plugin: &'static str,
+        phase: &'static str,
+        outcome: &'static str,
+        elapsed: Duration,
+    ) {
+        self.plugin_execution_duration
+            .with_label_values(&[plugin, phase, outcome])
+            .observe(elapsed.as_secs_f64());
+    }
+
+    /// 记录一次入站 PROXY protocol 拒绝事件。
+    #[inline]
+    pub(crate) fn record_proxy_protocol_rejection(
+        &self,
+        layer: &'static str,
+        reason: &'static str,
+    ) {
+        self.proxy_protocol_rejections
+            .with_label_values(&[layer, reason])
+            .inc();
     }
 
     /// 获取预绑定的上游连接复用/新建分片计数器，热路径零锁、零哈希、零伪共享。

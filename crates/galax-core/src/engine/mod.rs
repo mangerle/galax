@@ -373,6 +373,14 @@ impl Gateway {
         self.engine.resources.tap.subscribe()
     }
 
+    /// 记录一次入站 PROXY protocol 拒绝事件（`layer`: `https`/`l4`；`reason`: `missing_peer`/`untrusted`/`parse_error`）。
+    pub fn record_proxy_protocol_rejection(&self, layer: &'static str, reason: &'static str) {
+        self.engine
+            .resources
+            .metrics
+            .record_proxy_protocol_rejection(layer, reason);
+    }
+
     /// 构造多端口共享的原生 L4 TCP / TLS SNI 透传代理应用（直读独立无锁 `ArcSwap<L4Snapshot>`）。
     pub fn l4_proxy_app(&self) -> crate::L4ProxyApp {
         let lb_registry = Arc::clone(&self.engine.state.load().runtime().lb_registry);
@@ -380,6 +388,7 @@ impl Gateway {
             Arc::clone(&self.engine.l4_snapshot),
             lb_registry,
             Arc::clone(&self.engine.dns),
+            Arc::clone(&self.engine.resources.metrics),
         )
     }
 

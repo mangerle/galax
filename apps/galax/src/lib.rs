@@ -77,6 +77,7 @@ fn setup_gateway_proxy(
             let pre_tls = proxy_protocol::ProxyProtocolPreTls::new(
                 trusted,
                 Duration::from_millis(config.tls.proxy_protocol_timeout_ms),
+                Arc::clone(gateway),
             );
             svc.endpoints().set_pre_tls_callback(Arc::new(pre_tls));
             info!(

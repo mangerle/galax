@@ -168,6 +168,7 @@ impl ProxyEngine {
                 upstream_response,
                 plugins,
                 plugin_ctx,
+                &self.resources.metrics,
             )
         }) {
             res?;

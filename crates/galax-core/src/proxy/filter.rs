@@ -544,6 +544,7 @@ impl ProxyEngine {
                 session,
                 &matched.payload.plugins,
                 &mut plugin_ctx,
+                &self.resources.metrics,
                 tap_timings.as_mut(),
             )
             .await

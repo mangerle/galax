@@ -15,6 +15,8 @@ use galax_plugin::{
 use pingora::http::ResponseHeader;
 use pingora::proxy::Session;
 
+use crate::metrics::GatewayMetrics;
+
 /// 请求类插件抛出的短路动作。
 pub(crate) struct RequestPluginShortCircuit {
     pub index: usize,
@@ -34,11 +36,12 @@ pub(crate) enum RequestPluginOutcome {
     Failed { index: usize, error: anyhow::Error },
 }
 
-/// 执行 `request_filter` 插件链（可选采集每个插件的微秒级耗时供 `galaxctl tap` 展示）。
+/// 执行 `request_filter` 插件链（同步上报 Prometheus 耗时直方图；开启 tap 时复用同一时间戳）。
 pub(crate) async fn run_request_filters(
     session: &mut Session,
     pipeline: &CompiledPluginPipeline,
     ctx: &mut PluginCtx<'_>,
+    metrics: &GatewayMetrics,
     mut tap_timings: Option<&mut Vec<TapPluginTiming>>,
 ) -> RequestPluginOutcome {
     for (index, (slot, plugin)) in pipeline
@@ -46,12 +49,19 @@ pub(crate) async fn run_request_filters(
         .enumerate()
     {
         ctx.set_active_slot(slot);
-        let started = tap_timings.as_ref().map(|_| Instant::now());
+        let t0 = Instant::now();
         let result = match plugin.request_filter(session, ctx) {
             HookOutput::Ready(result) => result,
             HookOutput::Pending(future) => future.await,
         };
-        if let (Some(timings), Some(t0)) = (tap_timings.as_deref_mut(), started) {
+        let elapsed = t0.elapsed();
+        let outcome_label = match &result {
+            Ok(PluginAction::Continue) => "ok",
+            Ok(PluginAction::ShortCircuit { .. }) => "short_circuit",
+            Err(_) => "error",
+        };
+        metrics.observe_plugin_execution(plugin.name(), "request_filter", outcome_label, elapsed);
+        if let Some(timings) = tap_timings.as_deref_mut() {
             crate::tap::TapProfiler::record_plugin_timing(
                 timings,
                 plugin.name(),
@@ -103,16 +113,29 @@ pub(crate) async fn run_request_body_filters(
     end_of_stream: bool,
     pipeline: &CompiledPluginPipeline,
     ctx: &mut PluginCtx<'_>,
+    metrics: &GatewayMetrics,
 ) -> RequestPluginOutcome {
     for (index, (slot, plugin)) in pipeline
         .phase_plugins(PluginPhase::RequestBodyFilter)
         .enumerate()
     {
         ctx.set_active_slot(slot);
+        let t0 = Instant::now();
         let result = match plugin.request_body_filter(session, body, end_of_stream, ctx) {
             HookOutput::Ready(result) => result,
             HookOutput::Pending(future) => future.await,
         };
+        let outcome_label = match &result {
+            Ok(PluginAction::Continue) => "ok",
+            Ok(PluginAction::ShortCircuit { .. }) => "short_circuit",
+            Err(_) => "error",
+        };
+        metrics.observe_plugin_execution(
+            plugin.name(),
+            "request_body_filter",
+            outcome_label,
+            t0.elapsed(),
+        );
         match result {
             Ok(PluginAction::Continue) => {}
             Ok(PluginAction::ShortCircuit {
@@ -156,12 +179,14 @@ pub(crate) fn run_response_filters(
     upstream_response: &mut ResponseHeader,
     pipeline: &CompiledPluginPipeline,
     ctx: &mut PluginCtx<'_>,
+    metrics: &GatewayMetrics,
 ) -> pingora::Result<()> {
     run_response_filter_slots(
         session,
         upstream_response,
         pipeline.phase_plugins(PluginPhase::ResponseFilter),
         ctx,
+        Some(metrics),
     )
 }
 
@@ -177,6 +202,7 @@ pub(crate) fn run_local_response_filters(
         local_response,
         pipeline.local_response_plugins(),
         ctx,
+        None,
     )
 }
 
@@ -186,10 +212,22 @@ fn run_response_filter_slots<'a>(
     response_header: &mut ResponseHeader,
     plugins: impl Iterator<Item = (usize, &'a std::sync::Arc<dyn galax_plugin::GatewayPlugin>)>,
     ctx: &mut PluginCtx<'_>,
+    metrics: Option<&GatewayMetrics>,
 ) -> pingora::Result<()> {
     for (slot, plugin) in plugins {
         ctx.set_active_slot(slot);
-        if let Err(plugin_error) = plugin.response_filter(session, response_header, ctx) {
+        let t0 = metrics.map(|_| Instant::now());
+        let res = plugin.response_filter(session, response_header, ctx);
+        if let (Some(m), Some(start)) = (metrics, t0) {
+            let outcome_label = if res.is_ok() { "ok" } else { "error" };
+            m.observe_plugin_execution(
+                plugin.name(),
+                "response_filter",
+                outcome_label,
+                start.elapsed(),
+            );
+        }
+        if let Err(plugin_error) = res {
             if plugin
                 .error_policy(PluginPhase::ResponseFilter)
                 .should_abort()
@@ -224,13 +262,27 @@ pub(crate) fn run_response_body_filters(
     end_of_stream: bool,
     pipeline: &CompiledPluginPipeline,
     ctx: &mut PluginCtx<'_>,
+    metrics: &GatewayMetrics,
 ) -> Option<ResponseBodyFailure> {
     for (index, (slot, plugin)) in pipeline
         .phase_plugins(PluginPhase::ResponseBodyFilter)
         .enumerate()
     {
         ctx.set_active_slot(slot);
-        match plugin.response_body_filter(session, body, end_of_stream, ctx) {
+        let t0 = Instant::now();
+        let res = plugin.response_body_filter(session, body, end_of_stream, ctx);
+        let outcome_label = match &res {
+            Ok(ResponseBodyAction::Continue) => "ok",
+            Ok(ResponseBodyAction::Truncate { .. }) => "short_circuit",
+            Err(_) => "error",
+        };
+        metrics.observe_plugin_execution(
+            plugin.name(),
+            "response_body_filter",
+            outcome_label,
+            t0.elapsed(),
+        );
+        match res {
             Ok(ResponseBodyAction::Continue) => {}
             Ok(ResponseBodyAction::Truncate { reason }) => {
                 return Some(ResponseBodyFailure {

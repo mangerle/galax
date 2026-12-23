@@ -7,10 +7,12 @@
 //!   底层 TCP 物理对端地址完成白名单核验，通过后再将解析出的源地址写入 `digest.peer_addr`。
 
 use std::os::unix::io::AsRawFd;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use galax_common::proxy_protocol::{ProxyProtocolHeader, read_proxy_protocol_exact};
+use galax_core::Gateway;
 use galax_plugin_schema::ip_pattern::{IpPattern, match_ip};
 use log::{debug, warn};
 use pingora::listeners::PreTlsProcess;
@@ -23,14 +25,16 @@ use pingora::{BError, Error, ErrorType};
 pub struct ProxyProtocolPreTls {
     trusted_proxies: Vec<IpPattern>,
     timeout: Duration,
+    gateway: Arc<Gateway>,
 }
 
 impl ProxyProtocolPreTls {
     /// 创建前置处理器实例。
-    pub fn new(trusted_proxies: Vec<IpPattern>, timeout: Duration) -> Self {
+    pub fn new(trusted_proxies: Vec<IpPattern>, timeout: Duration, gateway: Arc<Gateway>) -> Self {
         Self {
             trusted_proxies,
             timeout,
+            gateway,
         }
     }
 
@@ -46,6 +50,8 @@ impl PreTlsProcess for ProxyProtocolPreTls {
         let Some(physical_peer) =
             PingoraSocketAddr::from_raw_fd(fd, true).and_then(|addr| addr.as_inet().copied())
         else {
+            self.gateway
+                .record_proxy_protocol_rejection("https", "missing_peer");
             warn!("HTTPS PROXY protocol 无法获取底层物理对端地址，拒绝连接");
             return Err(Self::reject("无法获取物理对端地址".to_string()));
         };
@@ -56,6 +62,8 @@ impl PreTlsProcess for ProxyProtocolPreTls {
             .iter()
             .any(|pattern| match_ip(&peer_ip, pattern))
         {
+            self.gateway
+                .record_proxy_protocol_rejection("https", "untrusted");
             warn!("HTTPS PROXY protocol 拒绝来自非可信代理 [{physical_peer}] 的连接");
             return Err(Self::reject(format!("非可信代理来源: {physical_peer}")));
         }
@@ -63,6 +71,8 @@ impl PreTlsProcess for ProxyProtocolPreTls {
         let header = match read_proxy_protocol_exact(stream, self.timeout).await {
             Ok(h) => h,
             Err(err) => {
+                self.gateway
+                    .record_proxy_protocol_rejection("https", "parse_error");
                 warn!("HTTPS 解析来自 [{physical_peer}] 的 PROXY protocol 失败: {err}");
                 return Err(Self::reject(format!("PROXY protocol 解析失败: {err}")));
             }

@@ -18,6 +18,7 @@ use tokio::net::TcpStream;
 use tokio::time::Instant;
 
 use super::sni::{SniParseResult, extract_sni_from_client_hello};
+use crate::metrics::GatewayMetrics;
 
 /// TLS ClientHello 预读缓冲最大字节数（16 KiB，覆盖 RFC 8446 单个 TLS Record 上限）。
 const MAX_SNI_PEEK_BYTES: usize = 16 * 1024;
@@ -54,6 +55,7 @@ pub(super) async fn resolve_inbound_proxy_protocol<R>(
     physical_peer: Option<SocketAddr>,
     physical_local: Option<SocketAddr>,
     downstream: &mut R,
+    metrics: Option<&GatewayMetrics>,
 ) -> Option<EffectiveAddrs>
 where
     R: AsyncRead + Unpin,
@@ -66,6 +68,9 @@ where
     };
 
     let Some(peer) = physical_peer else {
+        if let Some(m) = metrics {
+            m.record_proxy_protocol_rejection("l4", "missing_peer");
+        }
         log::warn!("L4 端口 [{listen_port}] 开启 PROXY protocol 但无法获取物理对端地址，已拒绝");
         return None;
     };
@@ -75,6 +80,9 @@ where
         .iter()
         .any(|pattern| match_ip(&peer_ip, pattern))
     {
+        if let Some(m) = metrics {
+            m.record_proxy_protocol_rejection("l4", "untrusted");
+        }
         log::warn!("L4 端口 [{listen_port}] 拒绝来自非可信代理 [{peer}] 的 PROXY protocol 连接");
         return None;
     }
@@ -89,6 +97,9 @@ where
             dst: physical_local,
         }),
         Err(err) => {
+            if let Some(m) = metrics {
+                m.record_proxy_protocol_rejection("l4", "parse_error");
+            }
             log::warn!("L4 端口 [{listen_port}] 解析来自 [{peer}] 的 PROXY protocol 失败: {err}");
             None
         }

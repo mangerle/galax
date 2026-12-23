@@ -25,6 +25,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 
 use crate::engine::CompiledDirectTarget;
+use crate::metrics::GatewayMetrics;
 use crate::proxy::dns::DnsResolver;
 
 pub mod handshake;
@@ -64,6 +65,7 @@ pub struct L4ProxyApp {
     snapshot: Arc<ArcSwap<L4Snapshot>>,
     lb_registry: Arc<LoadBalancerRegistry>,
     dns: Arc<DnsResolver>,
+    metrics: Option<Arc<GatewayMetrics>>,
     inbound_proxy_protocol: Arc<HashMap<u16, L4InboundProxyProtocol>>,
 }
 
@@ -73,11 +75,13 @@ impl L4ProxyApp {
         snapshot: Arc<ArcSwap<L4Snapshot>>,
         lb_registry: Arc<LoadBalancerRegistry>,
         dns: Arc<DnsResolver>,
+        metrics: Arc<GatewayMetrics>,
     ) -> Self {
         Self {
             snapshot,
             lb_registry,
             dns,
+            metrics: Some(metrics),
             inbound_proxy_protocol: Arc::new(HashMap::new()),
         }
     }
@@ -98,6 +102,7 @@ impl L4ProxyApp {
             snapshot,
             lb_registry,
             dns: Arc::new(DnsResolver::new()),
+            metrics: None,
             inbound_proxy_protocol: Arc::new(HashMap::new()),
         }
     }
@@ -255,6 +260,7 @@ impl L4ProxyApp {
             meta.peer_addr,
             meta.local_addr,
             &mut downstream,
+            self.metrics.as_deref(),
         )
         .await
         else {

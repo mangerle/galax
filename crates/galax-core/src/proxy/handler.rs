@@ -59,6 +59,7 @@ impl HttpExecutor {
                     end_of_stream,
                     plugins,
                     plugin_ctx,
+                    &engine.resources.metrics,
                 )
             })
             .flatten();
