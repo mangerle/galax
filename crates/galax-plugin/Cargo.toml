@@ -58,6 +58,10 @@ criterion = { workspace = true }
 name = "waf_scan"
 harness = false
 
+[[bench]]
+name = "gm_crypto"
+harness = false
+
 
 
 

@@ -60,5 +60,8 @@ jobs:
       - name: 全目标编译检查
         run: cargo check --all-targets
 
+      - name: 基准测试编译检查
+        run: cargo check --benches
+
       - name: 工作区回归测试
         run: cargo test --workspace

@@ -38,3 +38,10 @@ mimalloc = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
+galax-plugin = { path = "../../crates/galax-plugin" }
+base64 = { workspace = true }
+bytes = { workspace = true }
+h2 = "0.4"
+rustls = { workspace = true }
+tokio-rustls = "0.26"
+sm2 = { version = "0.14", default-features = false, features = ["dsa", "pem", "std"] }
