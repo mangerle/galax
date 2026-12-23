@@ -478,7 +478,10 @@
 
 ### 6.4 ApiSignature(API 签名验签)
 
-**作用**:在 `request_filter` 阶段对请求进行 HMAC-SHA256 签名校验,防重放与防篡改;声明 `X-Body-Sha256` 时在 `request_body_filter` 阶段校验实际请求体摘要,校验失败短路返回 401/400。
+**作用**:在 `request_filter` 阶段对请求进行 **国密 HMAC-SM3（默认）** / `HMAC-SHA256` / **国密 SM2** 签名校验,防重放与防篡改;声明对应请求体摘要头(`X-Body-Sm3` 或 `X-Body-Sha256`)时在 `request_body_filter` 阶段校验实际请求体摘要,校验失败短路返回 401/400。
+
+> **升级迁移提示（破坏性变更）**：`ApiSignature` 的默认签名算法已由 `hmac_sha256` 切换为国密 `hmac_sm3`（对应请求体摘要头 `X-Body-Sm3`）。
+> 存量未显式配置 `algorithm` 且客户端仍按 `HMAC-SHA256` + `X-Body-Sha256` 签名的接入方，升级前必须在配置中**显式添加 `algorithm: "hmac_sha256"`**，否则签名校验将返回 401。
 
 **执行阶段**:request_filter / request_body_filter
 
@@ -486,14 +489,14 @@
 
 | 请求头 | 说明 |
 | :--- | :--- |
-| `X-App-Key` | 应用标识,用于在 `app_secrets` 中查找对应密钥。 |
-| `X-Signature` | 客户端计算出的签名(十六进制小写)。 |
+| `X-App-Key` | 应用标识,用于在 `app_secrets`（对称）或 `public_keys`（SM2）中查找对应密钥。 |
+| `X-Signature` | 客户端计算出的签名：对称算法为 64 位 hex；`sm2` 支持 64 字节裸 `r||s` 或 ASN.1 DER（hex / Base64，限长防 DoS）。 |
 | `X-Timestamp` | 请求时间戳(Unix 秒)。 |
-| `X-Body-Sha256`(可选) | 请求体 SHA-256 摘要(hex 小写)。提供时纳入签名材料,网关在请求体读取完成后校验实际摘要,防请求体篡改。 |
+| `X-Body-Sm3` / `X-Body-Sha256` | 请求体摘要(hex 小写)：国密模式（`hmac_sm3` / `sm2`）**仅认** `X-Body-Sm3`；`hmac_sha256` 模式**仅认** `X-Body-Sha256`。提供时纳入签名材料并防请求体篡改。 |
 
 **签名材料拼装规则**
 
-客户端须按以下顺序拼接字符串,使用 `HMAC-SHA256` 以 AppSecret 为密钥计算,输出**十六进制小写**:
+客户端须按以下顺序拼接字符串,使用所选算法计算签名:
 
 ```
 AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n" + Path + "\n" + QueryString
@@ -503,8 +506,8 @@ AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n" + Path + "\n" + Q
 - `Host`:请求头 `Host` 值(缺失为空串)。
 - `Path`:请求路径(不含 query)。
 - `QueryString`:查询字符串,无则空串。
-- 若携带 `X-Body-Sha256`,在 QueryString 后追加 `"\n" + <X-Body-Sha256 值>`。
-- 签名比较时大小写不敏感。
+- 若携带请求体摘要头,在 QueryString 后追加 `"\n" + <摘要头值>`。
+- 对称签名比较时 hex 大小写不敏感；SM2 验签后统一按规范化 64 字节 `r||s` 计算防重放键，杜绝 DER 与裸签名编码变形重放。
 
 > 注意: 协议 v2 破坏性变更:签名材料从 `AppKey + Timestamp + Path + QueryString`
 > 扩展为含 Method/Host(及可选 Body 摘要),旧客户端需同步升级,否则签名校验将 401。
@@ -513,29 +516,48 @@ AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n" + Path + "\n" + Q
 
 | 参数 | 类型 | 是否必填 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
-| `app_secrets` | Map<String, String> | 是 | — | AppKey → AppSecret 映射表。 |
+| `algorithm` | String | 否 | `"hmac_sm3"` | 签名算法：`hmac_sm3`（默认）、`hmac_sha256`、`sm2`。 |
+| `app_secrets` | Map<String, String> | 对称必填 | `{}` | `hmac_sm3` / `hmac_sha256` 模式的 AppKey → AppSecret 映射表。 |
+| `public_keys` | Map<String, String> | `sm2` 必填 | `{}` | `sm2` 模式的 AppKey → SM2 公钥 PEM 映射表。 |
 | `clock_skew_seconds` | u64 | 否 | `300` | 允许的时间偏差窗口(秒),超出视为重放攻击。 |
-| `require_body_sha256` | bool | 否 | `true` | 开启后,任何声明或实际携带请求体的请求必须携带 `X-Body-Sha256`,否则 401 拒绝;仅存量无请求体接入方需显式配置 `false` 退出。 |
-| `max_body_buffer_bytes` | u64 | 否 | `10485760`(10MiB) | 声明 `X-Body-Sha256` 时请求体的缓冲上限(必须大于 0)。摘要校验通过前请求体整体驻留内存,按部署内存预算调小可收紧占用面。 |
+| `require_body_sha256` | bool | 否 | `true` | 开启后,任何声明或实际携带请求体的请求必须携带对应摘要头(`X-Body-Sm3` 或 `X-Body-Sha256`),否则 401 拒绝;仅存量无请求体接入方需显式配置 `false` 退出。 |
+| `max_body_buffer_bytes` | u64 | 否 | `10485760`(10MiB) | 声明摘要头时请求体的缓冲上限(必须大于 0)。摘要校验通过前请求体整体驻留内存,按部署内存预算调小可收紧占用面。 |
 
 **配置示例**
 
 ```yaml
+# 默认国密 HMAC-SM3（省略 algorithm 时等价于 hmac_sm3）
 - name: "ApiSignature"
   args:
+    algorithm: "hmac_sm3"
     clock_skew_seconds: 300
-    require_body_sha256: true   # 对写接口建议开启,强制请求体纳入签名覆盖
-    max_body_buffer_bytes: 16777216  # 按内存预算收紧到 16MiB
+    require_body_sha256: true
+    max_body_buffer_bytes: 16777216
     app_secrets:
       "app-001": "my-secret-key-001"
-      "app-002": "my-secret-key-002"
+
+# 存量 HMAC-SHA256 接入方须显式声明 algorithm
+- name: "ApiSignature"
+  args:
+    algorithm: "hmac_sha256"
+    app_secrets:
+      "legacy-app": "legacy-secret"
+
+# 国密 SM2 非对称验签
+- name: "ApiSignature"
+  args:
+    algorithm: "sm2"
+    public_keys:
+      "gov-app": |
+        -----BEGIN PUBLIC KEY-----
+        ...
+        -----END PUBLIC KEY-----
 ```
 
 **注意事项**
-- 配置预检要求 `app_secrets` 非空且每个 AppKey/AppSecret 非空白,`clock_skew_seconds` 与 `max_body_buffer_bytes` 时必须大于 0。
+- 配置预检要求 `sm2` 下 `public_keys` 非空且含完整 PEM 头尾；对称模式下 `app_secrets` 非空且无空白；`clock_skew_seconds` 与 `max_body_buffer_bytes` 必须大于 0。
 - 缺少任一必填头返回 401;`X-Timestamp` 格式无效返回 400;时间戳超窗返回 401;AppKey 未识别返回 401;签名不匹配返回 401。
-- 注意: `require_body_sha256` 默认开启，请求体必须提供 `X-Body-Sha256` 才能通过验签；若显式为 `false`，请求体不在签名覆盖范围内，可被篡改后重放且签名仍通过。
-- 防重放:同一 `(AppKey, Timestamp, X-Signature)` 在时钟偏差窗口内只放行一次,窗口内重放返回 401。客户端重试须重新生成时间戳与签名。
+- 防重放:同一签名的摘要键在时钟偏差窗口内只放行一次,窗口内重放返回 401。客户端重试须重新生成时间戳与签名。
 
 ---
 
@@ -554,6 +576,8 @@ AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n" + Path + "\n" + Q
 | ECDSA(非对称) | `ES256` / `ES384` | `public_key`(PEM) |
 | RSASSA-PSS | `PS256` / `PS384` / `PS512` | `public_key`(PEM) |
 | Ed25519 | `EdDSA` | `public_key`(PEM) |
+| 国密 HMAC-SM3(对称) | `HSM3` / `HMAC-SM3` / `HMAC_SM3` | `secret`(至少 16 字节) |
+| 国密 SM2-with-SM3(非对称) | `SM2` / `SM2SM3` / `SM2-SM3` / `SM2WITHSM3` | `public_key`(PEM) |
 
 **Token 提取**
 - 默认从请求头 `Authorization: Bearer <token>` 提取,`header_name` / `token_prefix` 可配。
@@ -700,6 +724,7 @@ AppKey + "\n" + Timestamp + "\n" + Method + "\n" + Host + "\n" + Path + "\n" + Q
 | `allow_plain_http` | Boolean | 否 | `false` | 仅开发/内网联调开启;默认仅允许 HTTPS 或回环 HTTP。 |
 | `inject_claims` | Map<String, String> | 否 | `{}` | 将 `id_token` claim 注入上游请求头(写入前先剥离客户端伪造的同名头;含非 ASCII 自动百分号编码)。 |
 | `inject_access_token_header` / `inject_id_token_header` | Option<String> | 否 | `None` | 可选将 `access_token` / `id_token` 注入上游请求头。 |
+| `sm2_public_key` | Option<String> | 否 | `None` | 可选 SM2 公钥 PEM；当政企统一认证平台签发 `alg=SM2` 的 `id_token` 时使用该公钥验签。 |
 | `exclude_paths` | Array<String> | 否 | `[]` | 免登录放行路径(支持精确路径或前缀通配如 `"/public/*"`)。 |
 
 **配置示例**
@@ -1121,7 +1146,27 @@ plugins:
 
 ### 11.2 RequestTransform & ResponseTransform(报文转换)
 
-**作用**: 动态改写 JSON 请求体或响应体，支持对字段进行 `set`、`remove`、`rename` 等声明式原子操作。
+**作用**: 动态改写 JSON 请求体或响应体，支持对字段进行 `set`、`remove`、`rename`，以及国密字段级 `sm4_encrypt` / `sm4_decrypt` 和 Header 级 `sm4_headers`（SM4-GCM / SM4-CBC，基于 RustCrypto 官方 `aes-gcm` 与 `cbc`）加解密。
+
+- 密钥支持 32 位 hex 或解码后 16 字节 Base64，构造期预编译并脱敏 `Debug`、析构 `zeroize` 清零。
+- **Fail-Closed 语义**：Header 级 SM4 加解密在请求侧失败直接返回 `400`；响应侧与 Body 转换一样遵循 `fail_strategy`（`block500` 阻断返回 `500`，`passthrough` 告警放行）。
+
+```yaml
+- name: "ResponseTransform"
+  args:
+    status_codes: [200]
+    fail_strategy: "block500"
+    operations:
+      - action: "sm4_encrypt"
+        path: "$.user.id_card"
+        mode: "gcm"
+        key: "0123456789abcdeffedcba9876543210"
+    sm4_headers:
+      - name: "X-Sensitive-Token"
+        action: "encrypt"
+        mode: "gcm"
+        key: "0123456789abcdeffedcba9876543210"
+```
 
 ---
 

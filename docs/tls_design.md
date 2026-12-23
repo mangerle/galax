@@ -284,6 +284,7 @@ domains:
 - 多 SNI 动态证书热加载(`TlsSettings::with_callbacks(gateway.tls_acceptor())`);
 - 域名级 SNI mTLS 客户端双向认证、防伪造 `X-SSL-Client-*` 头透传与域前置 `421` 拦截;
 - 下游 HTTP/2(ALPN `settings.enable_h2()`)。
+- HTTPS 入站 PROXY protocol（v1 / v2）真实源 IP 透传（`tls.proxy_protocol: true` + 必填 `tls.proxy_protocol_trusted_proxies`；通过 `PreTlsProcess` 校验底层 FD 物理对端白名单并重建 `SocketDigest` 写入真实源地址，未开启时零回调开销）。
 
 **暂不纳入(留作后续)**:
 - 管理端口 TLS。

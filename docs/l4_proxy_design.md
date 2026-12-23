@@ -146,3 +146,10 @@ l4_routes:
 1. **配置增量热更新**：控制面检测到 `ChangeMask::L4`（或全量快照重载）时，在锁外编译新的 `L4Snapshot` 并在提交阶段原子执行 `l4_snapshot.store(next_l4)`。新进连接立即可见新路由表，存量长连接继续沿用旧连接直至自然关闭。
 2. **全局超时热更新**：调整全局 `timeout.connect` 时，调用 `l4_snapshot.load().with_connect_timeout(new_connect)` 派生新快照并原子替换，无需重编译路由。
 3. **负载均衡器回收保活**：控制面在清理无引用 `ServiceLoadBalancer` 时，通过 `L4Snapshot::contains_lb_service(service)` 进行 O(1) 判定，确保仅被 L4 路由引用的服务不会被误回收。
+
+---
+
+## 7. PROXY protocol（v1 / v2）源地址透传
+
+- **入站解包（`gateway.yaml` `l4_listeners`）**：开启 `proxy_protocol: true` 时必须配置非空合法的 `trusted_proxies`（启动校验强制拦截）。`l4/handshake.rs` 在 SNI 窥探之前校验物理对端白名单并使用栈定长缓冲精确边界读取 v1/v2 头（零堆分配），高并发生产环境建议优先使用 v2（固定 2 次 syscall）。
+- **出站透传（动态配置 `l4_routes`）**：配置 `upstream_proxy_protocol: v1` 或 `v2` 后，拨号成功时先于 `ClientHello` / 业务首包向上游写入重编码后的 PROXY 头（优先使用入站解析出的真实客户端地址）。

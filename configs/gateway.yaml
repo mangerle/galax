@@ -35,6 +35,13 @@ tls:
   port: 8443                  # TLS 监听端口,启用时必须与 http.port 和管理端口不同
   cert: "./configs/certs/server.crt"  # 完整证书链 PEM 路径(叶子 + 中间证书)
   key:  "./configs/certs/server.key"  # PEM 格式私钥路径
+  # 可选：在 TLS 握手前解析 HAProxy PROXY protocol（v1 / v2）透传真实源 IP
+  # 开启后必须提供非空 proxy_protocol_trusted_proxies，且该端口不再接受未携带 PROXY 头的直连请求
+  # proxy_protocol: false
+  # proxy_protocol_trusted_proxies:
+  #   - "10.0.0.0/8"
+  #   - "192.168.1.10"
+  # proxy_protocol_timeout_ms: 3000
 
 # 是否开启「服务发现衍生的兜底路由」自动同步。
 # 该开关与 dynamic_config 相互独立:打开后,服务发现新增的服务会自动获得
@@ -191,3 +198,13 @@ dynamic_config:
 #     nodelay: true
 #     keepalive_secs: 30
 #     # linger_ms: 1000
+
+# 原生 L4 TCP / TLS SNI 透传监听配置（可选；静态端口声明，端口内路由由动态配置 l4_routes 热更新）
+# l4_listeners:
+#   - host: "0.0.0.0"
+#     port: 9443
+#     # 可选：开启入站 PROXY protocol（v1 / v2）解包（必须同时配置非空 trusted_proxies）
+#     proxy_protocol: false
+#     # trusted_proxies:
+#     #   - "10.0.0.0/8"
+#     # proxy_protocol_timeout_ms: 3000

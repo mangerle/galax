@@ -274,3 +274,10 @@ WebSocket 在 `logging` 阶段的 `elapsed` 是**连接时长**(可能数分钟�
 | `crates/galax-config/src/startup.rs` | `ObservabilityConfig` 配置定义与端口冲突校验 |
 | `apps/galax/src/observability.rs` | `ObservabilityApp: ServeHttp`,端点分发与 `spawn_blocking` 聚合 `/metrics` |
 | `apps/galax/src/lib.rs` | 管理端口 Service 装配 |
+
+### 9.1 插件耗时与 PROXY protocol 拦截维度
+
+- `galax_plugin_execution_duration_seconds{plugin, phase, outcome}`：直方图，覆盖 `request_filter`、`request_body_filter`、`response_filter`、`response_body_filter` 四个阶段与 `ok` / `short_circuit` / `error` 三种结果（严格低基数静态标签）。
+- `galax_plugin_short_circuits_total{route, source, status}`：已记录 WAF / 限流 / 国密 / 鉴权等全部插件拦截计数。
+- `galax_proxy_protocol_rejections_total{layer, reason}`：记录 HTTPS 与 L4 入站 PROXY protocol 拒绝次数（`layer`: `https` / `l4`；`reason`: `missing_peer` / `untrusted` / `parse_error`）。
+- OTLP Tracing Span 已携带 `galax.short_circuit.plugin` 属性，可直接按拦截插件定位链路。
