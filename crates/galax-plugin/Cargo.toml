@@ -43,6 +43,12 @@ sysinfo = { workspace = true }
 thiserror = { workspace = true }
 aws-lc-rs = { workspace = true }
 unicode-normalization = { workspace = true }
+aes-gcm = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
+sm2 = { version = "0.14", default-features = false, features = ["dsa", "pem", "std"] }
+sm3 = "0.5"
+sm4 = { version = "0.6", features = ["zeroize"] }
+cbc = "0.2"
+zeroize = "1"
 
 [dev-dependencies]
 proptest = { workspace = true }

@@ -12,6 +12,7 @@
 pub mod body_collector;
 pub mod context;
 pub mod factory;
+pub mod gm;
 pub mod headers;
 pub mod impls;
 pub mod meta;

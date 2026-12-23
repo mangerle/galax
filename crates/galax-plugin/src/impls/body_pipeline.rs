@@ -264,6 +264,7 @@ mod tests {
                     value: serde_json::json!("admin"),
                 }],
                 max_body_size: 1024,
+                sm4_headers: Vec::new(),
             },
             &ctx_build,
         )

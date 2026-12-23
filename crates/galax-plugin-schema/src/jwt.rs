@@ -137,13 +137,65 @@ pub fn build_decoding_key(algorithm: Algorithm, config: &JwtConfig) -> anyhow::R
     }
 }
 
+/// 国密 JWT 验签算法（全工程唯一真源）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GmJwtAlg {
+    /// 对称 `HMAC-SM3`（对应配置名 `HSM3` / `HMAC-SM3` / `HMAC_SM3`）。
+    HmacSm3,
+    /// 非对称 `SM2-with-SM3`（对应配置名 `SM2` / `SM2SM3` / `SM2-SM3` / `SM2WITHSM3`）。
+    Sm2,
+}
+
+impl GmJwtAlg {
+    /// 解析 JWT 配置或 Header 中的国密算法名。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "HSM3" | "HMAC-SM3" | "HMAC_SM3" => Some(Self::HmacSm3),
+            "SM2" | "SM2SM3" | "SM2-SM3" | "SM2WITHSM3" => Some(Self::Sm2),
+            _ => None,
+        }
+    }
+
+    /// 判断 JWT Header 中的 `alg` 字段是否与期望算法一致（防算法混淆攻击）。
+    pub fn matches_header_alg(self, header_alg: &str) -> bool {
+        Self::parse(header_alg) == Some(self)
+    }
+}
+
 /// 纯配置校验：校验算法、验签密钥与 Header 名称合法性（不构造插件实例）。
 ///
 /// # Errors
 /// 算法不支持、密钥缺失或过弱、PEM 解析失败、注入 header 名或提取 header 名非法时返回中文错误。
 pub fn validate_jwt_config(config: &JwtConfig) -> anyhow::Result<()> {
+    if let Some(gm_alg) = GmJwtAlg::parse(&config.algorithm) {
+        match gm_alg {
+            GmJwtAlg::HmacSm3 => {
+                let secret = config
+                    .secret
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("HMAC-SM3 JWT 算法需要配置 secret"))?;
+                if secret.len() < 16 {
+                    anyhow::bail!("HMAC-SM3 JWT secret 长度不足 16 字节");
+                }
+            }
+            GmJwtAlg::Sm2 => {
+                let pem = config
+                    .public_key
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("SM2 JWT 算法需要配置 public_key (PEM)"))?;
+                if !pem.contains("BEGIN PUBLIC KEY") {
+                    anyhow::bail!("SM2 JWT public_key 必须为有效的公钥 PEM 文本");
+                }
+            }
+        }
+        return validate_jwt_headers(config);
+    }
     let algorithm = parse_algorithm(&config.algorithm)?;
     let _ = build_decoding_key(algorithm, config)?;
+    validate_jwt_headers(config)
+}
+
+fn validate_jwt_headers(config: &JwtConfig) -> anyhow::Result<()> {
     if let Some(inject_claims) = &config.inject_claims {
         for header in inject_claims.values() {
             let _ = parse_header_name(header, "注入 header 名")?;

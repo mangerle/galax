@@ -43,6 +43,9 @@ pub struct ResponseTransformConfig {
     /// 解析或序列化失败时的容错策略：Passthrough（透传原始响应）或 Block500（阻断响应体防止敏感数据泄露 BUG-5）
     #[serde(default)]
     pub fail_strategy: FailStrategy,
+    /// 可选：响应头级国密 SM4 加解密规则。
+    #[serde(default)]
+    pub sm4_headers: Vec<crate::transform_ops::Sm4HeaderTransformOp>,
 }
 
 /// 插件展示元数据。

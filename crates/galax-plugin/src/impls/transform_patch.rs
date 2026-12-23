@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use super::transform_ops::{CompiledTransformOp, apply_compiled_transforms};
+use super::transform_ops::CompiledTransformOp;
 
 /// 静态构建好的零 DOM 流式 JSON 路径补丁计划。
 ///
@@ -62,7 +62,9 @@ impl StreamingPatchPlan {
                         return None;
                     }
                 }
-                CompiledTransformOp::Rename { .. } => return None,
+                CompiledTransformOp::Rename { .. }
+                | CompiledTransformOp::Sm4Encrypt { .. }
+                | CompiledTransformOp::Sm4Decrypt { .. } => return None,
             }
         }
         root.finalize_fresh_objects();
@@ -434,9 +436,11 @@ fn patch_object(
 /// JSON 转换流水线失败阶段。
 pub(super) enum JsonTransformFailure {
     /// 输入字节流不是合法 JSON（包含严格校验模式下的嵌套语义错误）。
-    ParseFailed,
+    Parse,
+    /// 字段级转换（如 SM4 加解密）执行失败。
+    Transform,
     /// 修改后的 DOM 重新序列化为字节流失败。
-    SerializeFailed,
+    Serialize,
 }
 
 /// 统一执行 `Zero-DOM 流式补丁 -> 已有 DOM / 全量反序列化回退` 转换流水线。
@@ -453,7 +457,7 @@ pub(super) fn apply_patch_or_dom(
 ) -> Result<Vec<u8>, JsonTransformFailure> {
     if strict_validate && serde_json::from_slice::<serde::de::IgnoredAny>(raw).is_err() {
         log::warn!("{}: 严格 JSON 语法校验失败", plugin_name);
-        return Err(JsonTransformFailure::ParseFailed);
+        return Err(JsonTransformFailure::Parse);
     }
 
     if let Some(plan) = patch_plan
@@ -468,13 +472,16 @@ pub(super) fn apply_patch_or_dom(
             Ok(v) => v,
             Err(e) => {
                 log::warn!("{}: 解析 JSON 失败: {:?}", plugin_name, e);
-                return Err(JsonTransformFailure::ParseFailed);
+                return Err(JsonTransformFailure::Parse);
             }
         },
     };
-    apply_compiled_transforms(&mut root, operations);
+    if let Err(err) = super::transform_ops::try_apply_compiled_transforms(&mut root, operations) {
+        log::warn!("{}: 字段转换失败: {}", plugin_name, err);
+        return Err(JsonTransformFailure::Transform);
+    }
     serde_json::to_vec(&root).map_err(|e| {
         log::warn!("{}: 重新序列化 JSON 失败: {:?}", plugin_name, e);
-        JsonTransformFailure::SerializeFailed
+        JsonTransformFailure::Serialize
     })
 }

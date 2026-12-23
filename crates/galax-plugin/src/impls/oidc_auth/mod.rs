@@ -77,6 +77,14 @@ impl OidcAuthPlugin {
                 jwks_uri: config.jwks_uri.clone(),
                 end_session_endpoint: config.end_session_endpoint.clone(),
             },
+            sm2_verifier: config
+                .sm2_public_key
+                .as_deref()
+                .map(|pem| {
+                    crate::gm::CompiledSm2VerifyingKey::from_pem(pem)
+                        .map_err(|msg| anyhow::anyhow!(msg))
+                })
+                .transpose()?,
         });
         let sessions = SessionManager::from_config(
             &config,

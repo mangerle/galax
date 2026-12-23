@@ -17,6 +17,9 @@ pub struct RequestTransformConfig {
     /// 请求体最大处理大小（字节），超过则拒绝请求，默认 2MB
     #[serde(default = "default_2mb")]
     pub max_body_size: usize,
+    /// 可选：请求头级国密 SM4 加解密规则。
+    #[serde(default)]
+    pub sm4_headers: Vec<crate::transform_ops::Sm4HeaderTransformOp>,
 }
 
 /// 插件展示元数据。

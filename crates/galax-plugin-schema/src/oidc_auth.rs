@@ -165,6 +165,9 @@ pub struct OidcAuthConfig {
     /// 可选：显式覆盖 IdP 登出端点 URL。
     #[serde(default)]
     pub end_session_endpoint: Option<String>,
+    /// 可选：国密 SM2 `id_token` 验签公钥 PEM（适配政企统一认证平台）。
+    #[serde(default)]
+    pub sm2_public_key: Option<String>,
 }
 
 fn default_redis_namespace() -> String {

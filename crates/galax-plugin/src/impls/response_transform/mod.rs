@@ -1,4 +1,4 @@
-use super::transform_ops::{CompiledTransformOp, compile_transforms};
+use super::transform_ops::{CompiledTransformOp, try_compile_transforms};
 use super::transform_patch::{JsonTransformFailure, StreamingPatchPlan, apply_patch_or_dom};
 use crate::body_collector::{BodyBufferCollector, BufferResult};
 use crate::context::PluginCtx;
@@ -33,6 +33,7 @@ pub struct ResponseTransformPlugin {
     max_body_size: usize,
     fail_strategy: FailStrategy,
     body_budget: BodyMemoryBudget,
+    sm4_headers: Vec<super::transform_ops::CompiledSm4HeaderOp>,
 }
 
 impl ResponseTransformPlugin {
@@ -46,8 +47,9 @@ impl ResponseTransformPlugin {
     ) -> anyhow::Result<Self> {
         validate_config_fields(&config)?;
 
-        let operations = compile_transforms(&config.operations);
+        let operations = try_compile_transforms(&config.operations)?;
         let patch_plan = StreamingPatchPlan::compile(&operations);
+        let sm4_headers = super::transform_ops::compile_sm4_header_ops(&config.sm4_headers)?;
         Ok(Self {
             operations,
             patch_plan,
@@ -55,6 +57,7 @@ impl ResponseTransformPlugin {
             max_body_size: config.max_body_size,
             fail_strategy: config.fail_strategy,
             body_budget: context.body_budget(),
+            sm4_headers,
         })
     }
 }
@@ -92,6 +95,31 @@ impl GatewayPlugin for ResponseTransformPlugin {
         // 1. 检查状态码是否在白名单中
         if !self.status_codes.contains(&status) {
             return Ok(());
+        }
+        if !self.sm4_headers.is_empty() {
+            match super::transform_ops::compute_sm4_header_updates(
+                &upstream_response.headers,
+                &self.sm4_headers,
+            ) {
+                Ok(updates) => {
+                    for (name, val) in updates {
+                        let _ = upstream_response.insert_header(name, val);
+                    }
+                }
+                Err(err) => {
+                    if self.fail_strategy == FailStrategy::Block500 {
+                        log::warn!(
+                            "ResponseTransform SM4 Header 处理失败，已按 Block500 拦截: {err}"
+                        );
+                        return Err(crate::PluginError::execution(
+                            META.name,
+                            "sm4_header",
+                            format!("响应头 SM4 加解密失败: {err}"),
+                        ));
+                    }
+                    log::warn!("ResponseTransform SM4 Header 处理失败，按 Passthrough 放行: {err}");
+                }
+            }
         }
 
         // 2. 若响应体已被压缩或非 JSON 类型，跳过 JSON 转换
@@ -221,7 +249,7 @@ impl ResponseTransformPlugin {
                 *body = Some(Bytes::from(new_bytes));
                 Ok(())
             }
-            Err(JsonTransformFailure::ParseFailed) => {
+            Err(JsonTransformFailure::Parse) => {
                 if self.fail_strategy == FailStrategy::Block500 {
                     log::error!(
                         "ResponseTransform: 策略为 Block500, 拦截未脱敏响应体防止数据泄露 (BUG-5)"
@@ -234,7 +262,20 @@ impl ResponseTransformPlugin {
                 *body = Some(full_bytes);
                 Ok(())
             }
-            Err(JsonTransformFailure::SerializeFailed) => {
+            Err(JsonTransformFailure::Transform) => {
+                if self.fail_strategy == FailStrategy::Block500 {
+                    log::error!("ResponseTransform: 策略为 Block500, 字段转换失败，拦截响应体");
+                    *body = None;
+                    return Err(ResponseBodyAction::Truncate {
+                        reason: Cow::Borrowed(
+                            "响应体字段转换（如 SM4 加解密）失败，策略 Block500 触发短路",
+                        ),
+                    });
+                }
+                *body = Some(full_bytes);
+                Ok(())
+            }
+            Err(JsonTransformFailure::Serialize) => {
                 if self.fail_strategy == FailStrategy::Block500 {
                     log::error!("ResponseTransform: 策略为 Block500, 拦截损坏的响应体");
                     *body = None;

@@ -56,7 +56,8 @@ fn valid_hs256_token_decodes() {
     let plugin = make_hs256_plugin("s3cret-s3cret-s3cret");
     let claims = json!({ "sub": "alice", "exp": now_secs() + 300 });
     let token = encode_hs256("s3cret-s3cret-s3cret", &claims);
-    let data = decode::<Value>(&token, &plugin.decoding_key, &plugin.validation).unwrap();
+    let (key, validation) = plugin.standard_key_and_validation();
+    let data = decode::<Value>(&token, key, validation).unwrap();
     assert_eq!(
         data.claims.get("sub").and_then(|v| v.as_str()),
         Some("alice")
@@ -82,9 +83,8 @@ fn fast_path_ignored_any_decodes() {
     .unwrap();
     let claims = json!({ "sub": "bob", "exp": now_secs() + 300 });
     let token = encode_hs256("s3cret-s3cret-s3cret", &claims);
-    assert!(
-        decode::<serde::de::IgnoredAny>(&token, &plugin.decoding_key, &plugin.validation).is_ok()
-    );
+    let (key, validation) = plugin.standard_key_and_validation();
+    assert!(decode::<serde::de::IgnoredAny>(&token, key, validation).is_ok());
 }
 
 #[test]
@@ -93,7 +93,8 @@ fn expired_token_rejected() {
     // 5 分钟前过期,leeway 60s 不足以挽救
     let claims = json!({ "sub": "alice", "exp": now_secs() - 300 });
     let token = encode_hs256("s3cret-s3cret-s3cret", &claims);
-    let err = decode::<Value>(&token, &plugin.decoding_key, &plugin.validation).unwrap_err();
+    let (key, validation) = plugin.standard_key_and_validation();
+    let err = decode::<Value>(&token, key, validation).unwrap_err();
     assert!(matches!(err.kind(), ErrorKind::ExpiredSignature));
 }
 
@@ -102,7 +103,8 @@ fn wrong_secret_rejected() {
     let plugin = make_hs256_plugin("correct-correct-correct");
     let claims = json!({ "sub": "alice", "exp": now_secs() + 300 });
     let token = encode_hs256("wrong", &claims);
-    let err = decode::<Value>(&token, &plugin.decoding_key, &plugin.validation).unwrap_err();
+    let (key, validation) = plugin.standard_key_and_validation();
+    let err = decode::<Value>(&token, key, validation).unwrap_err();
     assert!(matches!(err.kind(), ErrorKind::InvalidSignature));
 }
 

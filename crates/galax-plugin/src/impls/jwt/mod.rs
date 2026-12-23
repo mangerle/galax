@@ -1,7 +1,9 @@
 use crate::context::PluginCtx;
+use crate::gm::{CompiledSm2VerifyingKey, GmJwtKey, GmJwtValidation, verify_gm_jwt};
 use crate::traits::{
     GatewayPlugin, GatewayPluginWithConfig, HookOutput, PluginAction, PluginPhases,
 };
+use galax_model::SecretString;
 use http::header::{AUTHORIZATION, HeaderName};
 use jsonwebtoken::{DecodingKey, Validation, decode, errors::ErrorKind};
 use pingora::proxy::Session;
@@ -15,9 +17,23 @@ use super::{
 
 pub use galax_plugin_schema::jwt::*;
 
+enum JwtVerifier {
+    Standard {
+        decoding_key: DecodingKey,
+        validation: Validation,
+    },
+    Gm {
+        alg: GmJwtAlg,
+        key: GmJwtKey,
+        issuer: Option<String>,
+        audience: Option<String>,
+        leeway_seconds: u64,
+        require_exp: bool,
+    },
+}
+
 pub struct JwtPlugin {
-    decoding_key: DecodingKey,
-    validation: Validation,
+    verifier: JwtVerifier,
     header_name: HeaderName,
     token_prefix: String,
     query_name: Option<String>,
@@ -32,6 +48,65 @@ pub struct JwtPlugin {
 /// 构造海量同名 Query 参数（如 `?token=a&token=b...`）触发数百次非对称验签造成 CPU DoS。
 const MAX_TOKEN_CANDIDATES: usize = 3;
 
+/// 根据配置构建标准或国密 JWT 验签器（SM2 公钥在构造期完成真正 PEM 解析与 `Z_A` 预计算）。
+fn build_jwt_verifier(config: &JwtConfig) -> anyhow::Result<JwtVerifier> {
+    if let Some(gm_alg) = GmJwtAlg::parse(&config.algorithm) {
+        let key = match gm_alg {
+            GmJwtAlg::HmacSm3 => {
+                let secret = config
+                    .secret
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("HMAC-SM3 JWT 算法需要配置 secret"))?;
+                if secret.len() < 16 {
+                    anyhow::bail!("HMAC-SM3 JWT secret 长度不足 16 字节");
+                }
+                GmJwtKey::HmacSm3(SecretString::new(secret))
+            }
+            GmJwtAlg::Sm2 => {
+                let pem = config
+                    .public_key
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("SM2 JWT 算法需要配置 public_key (PEM)"))?;
+                let vk =
+                    CompiledSm2VerifyingKey::from_pem(pem).map_err(|msg| anyhow::anyhow!(msg))?;
+                GmJwtKey::Sm2(vk)
+            }
+        };
+        return Ok(JwtVerifier::Gm {
+            alg: gm_alg,
+            key,
+            issuer: config.issuer.clone(),
+            audience: config.audience.clone(),
+            leeway_seconds: config.leeway_seconds.unwrap_or(60),
+            require_exp: config.require_exp,
+        });
+    }
+
+    let algorithm = parse_algorithm(&config.algorithm)?;
+    let decoding_key = build_decoding_key(algorithm, config)?;
+    let mut validation = Validation::new(algorithm);
+    validation.leeway = config.leeway_seconds.unwrap_or(60);
+    // require_exp=false 时同时放宽 validate_exp 与 required_spec_claims:
+    // 二者任一保留都会拒绝无 exp 的 token(validate_exp 校验 exp 数值,
+    // required_spec_claims 校验 exp 存在性)。
+    validation.validate_exp = config.require_exp;
+    validation.validate_nbf = true;
+    if !config.require_exp {
+        validation.set_required_spec_claims(&[] as &[&str]);
+    }
+    validation.validate_aud = config.audience.is_some();
+    if let Some(iss) = &config.issuer {
+        validation.set_issuer(&[iss.as_str()]);
+    }
+    if let Some(aud) = &config.audience {
+        validation.set_audience(&[aud.as_str()]);
+    }
+    Ok(JwtVerifier::Standard {
+        decoding_key,
+        validation,
+    })
+}
+
 enum TokenSource {
     Header,
     Query,
@@ -45,26 +120,7 @@ enum VerifiedJwt {
 
 impl JwtPlugin {
     pub fn new(config: JwtConfig) -> anyhow::Result<Self> {
-        let algorithm = parse_algorithm(&config.algorithm)?;
-        let decoding_key = build_decoding_key(algorithm, &config)?;
-
-        let mut validation = Validation::new(algorithm);
-        validation.leeway = config.leeway_seconds.unwrap_or(60);
-        // require_exp=false 时同时放宽 validate_exp 与 required_spec_claims:
-        // 二者任一保留都会拒绝无 exp 的 token(validate_exp 校验 exp 数值,
-        // required_spec_claims 校验 exp 存在性)。
-        validation.validate_exp = config.require_exp;
-        validation.validate_nbf = true;
-        if !config.require_exp {
-            validation.set_required_spec_claims(&[] as &[&str]);
-        }
-        validation.validate_aud = config.audience.is_some();
-        if let Some(iss) = &config.issuer {
-            validation.set_issuer(&[iss.as_str()]);
-        }
-        if let Some(aud) = &config.audience {
-            validation.set_audience(&[aud.as_str()]);
-        }
+        let verifier = build_jwt_verifier(&config)?;
 
         // 预解析 inject_claims 的 header 名,运行期零解析
         let inject_claims = match config.inject_claims {
@@ -83,8 +139,7 @@ impl JwtPlugin {
         };
 
         Ok(Self {
-            decoding_key,
-            validation,
+            verifier,
             header_name,
             token_prefix: config.token_prefix.unwrap_or_else(|| "Bearer ".to_string()),
             query_name: config.query_name,
@@ -121,16 +176,57 @@ impl JwtPlugin {
         }
     }
 
+    /// 测试辅助：获取标准验签器的密钥与校验规则引用。
+    #[cfg(test)]
+    fn standard_key_and_validation(&self) -> (&DecodingKey, &Validation) {
+        match &self.verifier {
+            JwtVerifier::Standard {
+                decoding_key,
+                validation,
+            } => (decoding_key, validation),
+            JwtVerifier::Gm { .. } => panic!("预期标准 JWT 验签器"),
+        }
+    }
+
     /// 校验单个候选 token：无 claim 注入配置时走零 JSON AST 分配快路径。
     fn verify_token(&self, token: &str) -> Result<VerifiedJwt, &'static str> {
-        if self.inject_claims.is_empty() {
-            decode::<serde::de::IgnoredAny>(token, &self.decoding_key, &self.validation)
-                .map(|_| VerifiedJwt::Ignored)
-                .map_err(|err| jwt_error_message(err.kind()))
-        } else {
-            decode::<Value>(token, &self.decoding_key, &self.validation)
-                .map(|data| VerifiedJwt::Claims(data.claims))
-                .map_err(|err| jwt_error_message(err.kind()))
+        match &self.verifier {
+            JwtVerifier::Standard {
+                decoding_key,
+                validation,
+            } => {
+                if self.inject_claims.is_empty() {
+                    decode::<serde::de::IgnoredAny>(token, decoding_key, validation)
+                        .map(|_| VerifiedJwt::Ignored)
+                        .map_err(|err| jwt_error_message(err.kind()))
+                } else {
+                    decode::<Value>(token, decoding_key, validation)
+                        .map(|data| VerifiedJwt::Claims(data.claims))
+                        .map_err(|err| jwt_error_message(err.kind()))
+                }
+            }
+            JwtVerifier::Gm {
+                alg,
+                key,
+                issuer,
+                audience,
+                leeway_seconds,
+                require_exp,
+            } => {
+                let opts = GmJwtValidation {
+                    issuer: issuer.as_deref(),
+                    audience: audience.as_deref(),
+                    leeway_seconds: *leeway_seconds,
+                    require_exp: *require_exp,
+                };
+                verify_gm_jwt(token, *alg, key.as_ref(), &opts).map(|claims| {
+                    if self.inject_claims.is_empty() {
+                        VerifiedJwt::Ignored
+                    } else {
+                        VerifiedJwt::Claims(claims)
+                    }
+                })
+            }
         }
     }
 

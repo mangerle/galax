@@ -4,9 +4,12 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::BytesMut;
 use galax_common::{OutboundUrlPolicy, validate_outbound_url};
 use galax_model::SecretString;
+use galax_plugin_schema::oidc_auth::OidcTokenAuthMethod;
 use jsonwebtoken::jwk::JwkSet;
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode, decode_header};
 use parking_lot::RwLock;
@@ -16,7 +19,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::Mutex;
 
-use galax_plugin_schema::oidc_auth::OidcTokenAuthMethod;
+use crate::gm::{CompiledSm2VerifyingKey, GmJwtAlg, GmJwtKeyRef, GmJwtValidation, verify_gm_jwt};
 
 /// Discovery / JWKS / Token 响应最大允许体量（1MB，防畸形 IdP 响应耗尽内存）。
 const MAX_OIDC_RESPONSE_BYTES: usize = 1024 * 1024;
@@ -86,6 +89,7 @@ pub(super) struct OidcProviderState {
     metadata: RwLock<Option<OidcMetadata>>,
     jwks: RwLock<Option<CachedJwks>>,
     refresh_lock: Mutex<()>,
+    sm2_verifier: Option<CompiledSm2VerifyingKey>,
 }
 
 #[derive(Clone, Default)]
@@ -149,6 +153,7 @@ pub(super) struct ProviderInitOptions {
     pub jwks_ttl: Duration,
     pub allow_plain_http: bool,
     pub overrides: EndpointOverrides,
+    pub sm2_verifier: Option<CompiledSm2VerifyingKey>,
 }
 
 impl OidcProviderState {
@@ -166,6 +171,7 @@ impl OidcProviderState {
             metadata: RwLock::new(None),
             jwks: RwLock::new(None),
             refresh_lock: Mutex::new(()),
+            sm2_verifier: opts.sm2_verifier,
         }
     }
 
@@ -289,6 +295,13 @@ impl OidcProviderState {
         id_token: &str,
         expected_nonce: &str,
     ) -> Result<Value, String> {
+        if let Some(claims) = self.try_verify_sm2_id_token(id_token)? {
+            let actual_nonce = claims.get("nonce").and_then(Value::as_str).unwrap_or("");
+            if actual_nonce != expected_nonce {
+                return Err("id_token nonce 校验不匹配（疑似重放攻击）".to_string());
+            }
+            return Ok(claims);
+        }
         let header =
             decode_header(id_token).map_err(|err| format!("解析 id_token Header 失败: {err}"))?;
         let jwk_key = self.resolve_decoding_key(header.kid.as_deref()).await?;
@@ -318,6 +331,36 @@ impl OidcProviderState {
             return Err("id_token nonce 校验不匹配（疑似重放攻击）".to_string());
         }
         Ok(data.claims)
+    }
+
+    fn try_verify_sm2_id_token(&self, id_token: &str) -> Result<Option<Value>, String> {
+        let Some(header_b64) = id_token.split('.').next() else {
+            return Ok(None);
+        };
+        let Ok(header_bytes) = URL_SAFE_NO_PAD.decode(header_b64) else {
+            return Ok(None);
+        };
+        let Ok(header_json) = serde_json::from_slice::<Value>(&header_bytes) else {
+            return Ok(None);
+        };
+        let Some(alg_str) = header_json.get("alg").and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        if GmJwtAlg::parse(alg_str) != Some(GmJwtAlg::Sm2) {
+            return Ok(None);
+        }
+        let Some(vk) = self.sm2_verifier.as_ref() else {
+            return Err("收到 SM2 签名的 id_token，但未配置 sm2_public_key 公钥 PEM".to_string());
+        };
+        let opts = GmJwtValidation {
+            issuer: Some(self.issuer.as_str()),
+            audience: Some(self.client_id.as_str()),
+            leeway_seconds: 60,
+            require_exp: true,
+        };
+        let claims = verify_gm_jwt(id_token, GmJwtAlg::Sm2, GmJwtKeyRef::Sm2(vk), &opts)
+            .map_err(|msg| msg.to_string())?;
+        Ok(Some(claims))
     }
 
     async fn resolve_decoding_key(&self, kid: Option<&str>) -> Result<DecodingKey, String> {

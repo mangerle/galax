@@ -39,6 +39,7 @@ fn test_response_transform_fail_closed_on_invalid_json() {
         status_codes: vec![200],
         max_body_size: 1024,
         fail_strategy: FailStrategy::Block500,
+        sm4_headers: Vec::new(),
     };
     let plugin = ResponseTransformPlugin::new(config).unwrap();
 
@@ -72,6 +73,7 @@ fn test_response_transform_streaming_and_exceeded() {
         status_codes: vec![200],
         max_body_size: 30,
         fail_strategy: FailStrategy::Passthrough,
+        sm4_headers: Vec::new(),
     };
     let plugin = ResponseTransformPlugin::new(config).unwrap();
 
@@ -131,6 +133,7 @@ async fn test_response_transform_passthrough_skips_oversized_content_length() {
         status_codes: vec![200],
         max_body_size: 100,
         fail_strategy: FailStrategy::Passthrough,
+        sm4_headers: Vec::new(),
     })
     .unwrap();
 
@@ -165,6 +168,7 @@ async fn test_response_transform_passthrough_skips_oversized_content_length() {
         status_codes: vec![200],
         max_body_size: 100,
         fail_strategy: FailStrategy::Block500,
+        sm4_headers: Vec::new(),
     })
     .unwrap();
 
@@ -194,6 +198,7 @@ async fn test_response_filter_adds_chunked_encoding_and_skips_head_request() {
         status_codes: vec![200],
         max_body_size: 4096,
         fail_strategy: FailStrategy::Passthrough,
+        sm4_headers: Vec::new(),
     })
     .unwrap();
 
@@ -270,6 +275,7 @@ fn test_response_transform_zero_dom_equivalence_and_block500_strict_sibling_chec
         status_codes: vec![200],
         max_body_size: 4096,
         fail_strategy: FailStrategy::Passthrough,
+        sm4_headers: Vec::new(),
     })
     .unwrap();
     assert!(passthrough.patch_plan.is_some());
@@ -299,6 +305,7 @@ fn test_response_transform_zero_dom_equivalence_and_block500_strict_sibling_chec
         status_codes: vec![200],
         max_body_size: 4096,
         fail_strategy: FailStrategy::Block500,
+        sm4_headers: Vec::new(),
     })
     .unwrap();
     let mut ctx_blk_state = PluginState::with_active_slot(0);
@@ -327,6 +334,7 @@ mod sync_limit_tests {
             status_codes: vec![200],
             max_body_size: MAX_SYNC_BODY_SIZE + 1,
             fail_strategy: FailStrategy::Passthrough,
+            sm4_headers: Vec::new(),
         };
         assert!(ResponseTransformPlugin::new(config).is_err());
     }

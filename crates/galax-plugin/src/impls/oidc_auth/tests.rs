@@ -104,6 +104,7 @@ fn base_config() -> OidcAuthConfig {
         token_endpoint: Some("https://idp.example.com/token".to_string()),
         jwks_uri: Some("https://idp.example.com/jwks".to_string()),
         end_session_endpoint: None,
+        sm2_public_key: None,
     }
 }
 

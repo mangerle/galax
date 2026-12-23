@@ -1,4 +1,4 @@
-use super::transform_ops::{CompiledTransformOp, compile_transforms};
+use super::transform_ops::{CompiledTransformOp, try_compile_transforms};
 use super::transform_patch::{StreamingPatchPlan, apply_patch_or_dom};
 use crate::context::PluginCtx;
 use crate::impls::body_pipeline::{
@@ -46,6 +46,7 @@ pub struct RequestTransformPlugin {
     patch_plan: Option<Arc<StreamingPatchPlan>>,
     max_body_size: usize,
     body_budget: BodyMemoryBudget,
+    sm4_headers: Vec<super::transform_ops::CompiledSm4HeaderOp>,
 }
 
 impl RequestTransformPlugin {
@@ -59,13 +60,15 @@ impl RequestTransformPlugin {
     ) -> anyhow::Result<Self> {
         validate_config_fields(&config)?;
 
-        let compiled = compile_transforms(&config.operations);
+        let compiled = try_compile_transforms(&config.operations)?;
         let patch_plan = StreamingPatchPlan::compile(&compiled).map(Arc::new);
+        let sm4_headers = super::transform_ops::compile_sm4_header_ops(&config.sm4_headers)?;
         Ok(Self {
             operations: Arc::new(compiled),
             patch_plan,
             max_body_size: config.max_body_size,
             body_budget: context.body_budget(),
+            sm4_headers,
         })
     }
 }
@@ -84,6 +87,26 @@ impl GatewayPlugin for RequestTransformPlugin {
         session: &'a mut Session,
         ctx: &'a mut PluginCtx,
     ) -> HookOutput<'a, PluginAction> {
+        if !self.sm4_headers.is_empty() {
+            let updates = match super::transform_ops::compute_sm4_header_updates(
+                &session.req_header().headers,
+                &self.sm4_headers,
+            ) {
+                Ok(u) => u,
+                Err(err) => {
+                    log::warn!("RequestTransform SM4 Header 处理失败: {err}");
+                    return HookOutput::Ready(Ok(PluginAction::reject(
+                        400,
+                        "Bad Request",
+                        "请求头 SM4 加解密校验失败",
+                    )));
+                }
+            };
+            let req = session.req_header_mut();
+            for (name, val) in updates {
+                let _ = req.insert_header(name, val);
+            }
+        }
         HookOutput::Ready(Ok(
             match prepare_json_body_pipeline(
                 session,
@@ -230,6 +253,7 @@ mod tests {
                 value: serde_json::Value::String("v1".to_string()),
             }],
             max_body_size: 20,
+            sm4_headers: Vec::new(),
         };
         let plugin = RequestTransformPlugin::new(config).unwrap();
 
@@ -268,6 +292,7 @@ mod tests {
                 value: serde_json::Value::String("v1".to_string()),
             }],
             max_body_size: 10,
+            sm4_headers: Vec::new(),
         })
         .unwrap();
         let mut ctx_overflow_state = PluginState::with_active_slot(0);
@@ -307,7 +332,7 @@ mod tests {
                 path: "nested.drop".to_string(),
             },
         ];
-        let compiled = compile_transforms(&ops);
+        let compiled = try_compile_transforms(&ops).unwrap();
         let plan = StreamingPatchPlan::compile(&compiled).expect("应构造零 DOM 补丁计划");
 
         let payloads: &[&[u8]] = &[
@@ -340,10 +365,11 @@ mod tests {
                 .is_none()
         );
 
-        let rename_compiled = compile_transforms(&[TransformOp::Rename {
+        let rename_compiled = try_compile_transforms(&[TransformOp::Rename {
             from: "a".to_string(),
             to: "b".to_string(),
-        }]);
+        }])
+        .unwrap();
         assert!(StreamingPatchPlan::compile(&rename_compiled).is_none());
     }
 }
