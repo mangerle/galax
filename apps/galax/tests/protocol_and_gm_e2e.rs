@@ -1,5 +1,8 @@
+use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::path::PathBuf;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -31,6 +34,19 @@ fn workspace_root() -> PathBuf {
         .join("../..")
         .canonicalize()
         .expect("定位仓库根目录失败")
+}
+
+/// 将测试私钥复制到临时目录并在 Unix 下收紧为 0600。
+///
+/// Git 仅跟踪可执行位而不保留 0600 权限，CI 检出后 `configs/certs/server.key`
+/// 权限为 644，直接引用会触发启动期私钥权限校验失败。
+fn prepare_private_key(src: &Path, tmp_dir: &Path) -> PathBuf {
+    let dst = tmp_dir.join("server.key");
+    fs::copy(src, &dst).expect("复制测试私钥到临时目录失败");
+    #[cfg(unix)]
+    fs::set_permissions(&dst, fs::Permissions::from_mode(0o600))
+        .expect("设置临时测试私钥权限为 0600 失败");
+    dst
 }
 
 #[derive(Debug)]
@@ -497,14 +513,14 @@ async fn protocol_and_gm_end_to_end() {
     let sm4_key_hex = "0123456789abcdeffedcba9876543210";
     let sm4_key = decode_sm4_key(sm4_key_hex).unwrap();
 
-    let workspace = workspace_root();
-    let cert_path = workspace.join("configs/certs/server.crt");
-    let key_path = workspace.join("configs/certs/server.key");
-    let cert_path_s = cert_path.to_str().unwrap();
-    let key_path_s = key_path.to_str().unwrap();
-
     let tmp_guard = tempfile::tempdir().expect("创建 E2E 临时目录失败");
     let tmp_dir = tmp_guard.path();
+
+    let workspace = workspace_root();
+    let cert_path = workspace.join("configs/certs/server.crt");
+    let key_path = prepare_private_key(&workspace.join("configs/certs/server.key"), tmp_dir);
+    let cert_path_s = cert_path.to_str().unwrap();
+    let key_path_s = key_path.to_str().unwrap();
 
     let dynamic_yaml_path = tmp_dir.join("gateway-dynamic.yaml");
     let gateway_yaml_path = tmp_dir.join("gateway.yaml");
