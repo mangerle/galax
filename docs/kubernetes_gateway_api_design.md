@@ -1,6 +1,6 @@
 # Galax Kubernetes Gateway API 控制器与服务发现设计文档
 
-本文档阐述 Galax 原生 Kubernetes Gateway API 声明式配置源（`crates/galax-config/src/store/kubernetes/`）、底层 K8s 客户端（[galax-k8s-client](../crates/galax-k8s-client)）以及基于 `EndpointSlice` 的 Kubernetes 服务发现（`crates/galax-discovery/src/sources/kubernetes/`）的架构设计、资源翻译规则、多副本 Lease 选主与 Status 回写机制。
+本文档阐述 Galax 原生 Kubernetes Gateway API 声明式配置源（`crates/galax-k8s/src/gateway/`）、底层 K8s 客户端（[galax-k8s](../crates/galax-k8s)）以及基于 `EndpointSlice` 的 Kubernetes 服务发现（`crates/galax-discovery/src/sources/kubernetes/`）的架构设计、资源翻译规则、多副本 Lease 选主与 Status 回写机制。
 
 ---
 
@@ -9,7 +9,7 @@
 在 Kubernetes 环境中，Galax 无需依赖第三方 Ingress Controller 转换层，直接将 Kubernetes API Server 作为动态配置源（`dynamic_config.type: Kubernetes`）与服务发现源（`discovery_sources[].type: Kubernetes`）：
 
 - **纯函数式声明编译**：将 `GatewayClass`、`Gateway`、`HTTPRoute`、`GRPCRoute`、`TLSRoute`、`ReferenceGrant` 与 TLS `Secret` 编译为标准 `RuntimeConfig`（L7 路由、L4 透传路由、插件、域名与证书），复用 Galax 统一的无锁代际快照机制。
-- **零外部重依赖的轻量 K8s 客户端**：独立封装 `galax-k8s-client`，复用工作区 `reqwest` + `rustls` 栈，原生支持 In-Cluster 自动发现、Bound ServiceAccount Token 热轮换（60s TTL + 401 瞬时重读重试）与多根证书 CA Bundle 轮换。
+- **零外部重依赖的轻量 K8s 客户端**：独立封装 `galax-k8s`，复用工作区 `reqwest` + `rustls` 栈，原生支持 In-Cluster 自动发现、Bound ServiceAccount Token 热轮换（60s TTL + 401 瞬时重读重试）与多根证书 CA Bundle 轮换。
 - **高可用多副本协作**：通过 Kubernetes `coordination.k8s.io/v1` `Lease` 选举唯一 Leader 异步回写条件级 Diff Status，避免多副本并发 PATCH 引发写入风暴。
 
 ```mermaid
@@ -90,7 +90,7 @@ discovery_sources:
 
 ## 4. 编译翻译规则
 
-编译前端位于 `crates/galax-config/src/store/kubernetes/`（按职责拆分为 `compiler.rs`、`compiler_matching.rs`、`compiler_filters.rs`、`tls_compile.rs`、`reference_grant.rs`）：
+编译前端位于 `crates/galax-k8s/src/gateway/`（按职责拆分为 `compiler.rs`、`compiler_matching.rs`、`compiler_filters.rs`、`tls_compile.rs`、`reference_grant.rs`）：
 
 ### 4.1 Gateway 绑定与 Hostname 交集
 

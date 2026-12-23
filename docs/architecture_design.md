@@ -53,11 +53,11 @@ graph TD
 | **`galax-router`** | 路由匹配引擎。提供 Host 分桶、Radix Tree、多维断言匹配（含 `galax-expr` 规则表达式）、路径规范化与改写。 | `matchit`, `regex`, `galax-expr` |
 | **`galax-expr`** | 统一安全规则表达式引擎（词法/语法分析、AST 预编译与三阶段求值），供路由 `Predicates.expr`、`RuleExpr` 插件与限流动态 Key 提取共享。 | `regex`, `jiff`, `hmac`, `sha2` |
 | **`galax-grpc-transcode`** | 纯 Rust HTTP/JSON 到 gRPC 转码核心库：零分配 `google.api.http` 扩展提取、路径模板匹配、Protobuf 动态反射编解码与增量帧解包。 | `prost`, `prost-reflect`, `serde_json` |
-| **`galax-k8s-client`** | 轻量 Kubernetes API 客户端：支持 In-Cluster 自动发现、Bound ServiceAccount Token 60s 缓存与 401 热轮换、多根证书 CA Bundle 加载、Watch 流与 `continue` 分页。 | `reqwest`, `rustls`, `serde_json` |
-| **`galax-discovery`** | 服务发现抽象与多源实现，通过 `watch` 通道聚合 Static、DNS、Nacos、Eureka、Kubernetes (`EndpointSlice`) 与 Composite 实例快照。 | `watch`, `reqwest`, `nacos-sdk`, `galax-k8s-client` |
-| **`galax-plugin-schema`** | 无 Pingora 的插件契约层：31 个内置插件的配置结构体、展示元数据与纯配置校验，通过 `inventory` 自注册，供插件运行时与管理端共享。 | `serde`, `jsonschema`, `jiff`, `inventory`, `galax-expr` |
-| **`galax-plugin`** | 插件体系与 31 个内置插件运行时实现，覆盖鉴权（含 `ExtAuthz`）、安全（含 `RuleExpr`）、流量治理、转换、缓存、压缩与镜像；共享全局 `BodyMemoryBudget`。 | `inventory`, `reqwest`, `jsonwebtoken`, `pingora` |
-| **`galax-config`** | 配置语义层与配置仓库实现，统一 File、MySQL、Nacos、etcd v3 与 Kubernetes Gateway API（含 Lease 选主与条件级 Diff Status 回写）；`CachedConfigStore` 实现权威快照、本地修订号与细粒度 `ChangeMask` 通知。 | `serde`, `sqlx`, `nacos-sdk`, `etcd-client`, `galax-k8s-client` |
+| **`galax-k8s`** | 轻量 Kubernetes API 客户端与 Gateway API 声明式控制器（经 `gateway-api` feature 启用）：支持 In-Cluster 自动发现、Bound ServiceAccount Token 60s 缓存与 401 热轮换、多根证书 CA Bundle 加载、Watch 流与 `continue` 分页。 | `reqwest`, `rustls`, `serde_json` |
+| **`galax-discovery`** | 服务发现抽象与多源实现，通过 `watch` 通道聚合 Static、DNS、Nacos、Eureka、Kubernetes (`EndpointSlice`) 与 Composite 实例快照。 | `watch`, `reqwest`, `nacos-sdk`, `galax-k8s` |
+| **`galax-plugin-schema`** | 无 Pingora 的插件契约层：32 个内置插件的配置结构体、展示元数据与纯配置校验，通过 `inventory` 自注册，供插件运行时与管理端共享。 | `serde`, `jsonschema`, `jiff`, `inventory`, `galax-expr` |
+| **`galax-plugin`** | 插件体系与 32 个内置插件运行时实现，覆盖鉴权（含 `OidcAuth`、`ExtAuthz`）、安全（含 `Waf`、`RuleExpr`）、流量治理、转换、缓存、压缩与镜像；共享全局 `BodyMemoryBudget`。 | `inventory`, `reqwest`, `jsonwebtoken`, `pingora` |
+| **`galax-config`** | 配置语义层与配置仓库实现，统一 File、MySQL、Nacos 与 etcd v3（Kubernetes Gateway API 后端位于 `galax-k8s` 的 `gateway-api` feature）；`CachedConfigStore` 实现权威快照、本地修订号与细粒度 `ChangeMask` 通知。 | `serde`, `sqlx`, `nacos-sdk`, `etcd-client` |
 | **`galax-model`** | 领域模型与配置契约。集中定义 L7/L4 路由、gRPC 转码、静态站点、服务、插件、发现、MCP、TLS、追踪、超时与校验规则，不依赖运行时与网络实现。 | `serde`, `regex`, `thiserror` |
 | **`galax-common`** | 无 Pingora 共享基础层：日志初始化、访问日志脱敏、`TapEvent` 协议、统一出站 URL 安全校验（SSRF / DNS Rebinding 防护）、节点心跳与内部运行态 DTO。 | `tracing`, `serde`, `galax-model` |
 | **`galax-lb`** | 服务级后端快照、选点与主被动健康状态，提供轮询、随机、加权、最少连接、P2C、一致性哈希等 7 种策略。 | `ArcSwap`, `pingora-load-balancing` |

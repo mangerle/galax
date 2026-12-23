@@ -57,12 +57,12 @@
 - **7 种内置均衡算法**：轮询（`round_robin`）、平滑加权轮询（`weighted_round_robin`）、随机（`random`）、加权随机（`weighted_random`）、最少连接（`least_connections`）、二选一均衡（`power_of_two_choices`）与一致性哈希（`consistent_hash`）。
 - **无锁健康状态机**：基于 `CompiledBackendSet` 预编译选择器与 `AtomicU64` 位打包主动健康检查，兼顾低延迟与故障隔离。
 
-### 31 个内置插件体系
+### 32 个内置插件体系
 全部内置插件经 Rust `inventory` 在编译期自动汇聚，支持 7 阶段洋葱模型执行与短路拦截：
 
 | 分类 | 内置插件 |
 | :--- | :--- |
-| **身份认证与验签** | `Jwt`、`ApiKey`、`BasicAuth`、`ApiSignature`、`ExtAuthz` |
+| **身份认证与验签** | `Jwt`、`ApiKey`、`BasicAuth`、`OidcAuth`、`ApiSignature`、`ExtAuthz` |
 | **安全防护与访问控制** | `Waf`、`IPRestriction`、`BodySizeLimit`、`TimeBasedAccess`、`Cors`、`RequestValidator`、`RequestId`、`DebugHeaders`、`RuleExpr` |
 | **流量治理与路由** | `RateLimit`、`ConcurrencyLimit`、`AdaptiveConcurrency`、`CircuitBreaker`、`CanarySplit`、`TrafficRouting`（全链路灰度/染色/泳道）、`TrafficMirror`、`FaultInjection`、`GrpcGovernance` |
 | **协议与报文转换** | `Header`、`Redirect`、`Mock`、`ResponseCache`、`Compression`、`RequestDecompression`、`RequestTransform`、`ResponseTransform` |
@@ -262,8 +262,9 @@ mcp_services:
 | [服务发现设计](docs/discovery_design.md) | `Static` / `Nacos` / `Eureka` / `Dns` / `Kubernetes` 与 `watch` 快照流机制 |
 | [Kubernetes Gateway API 设计](docs/kubernetes_gateway_api_design.md) | 7 路独立 Watch、路由与 TLS 编译、Lease 多副本选主、条件级 Diff Status 回写与 EndpointSlice |
 | [插件架构设计](docs/plugin_design.md) | `inventory` 编译期汇聚、7 阶段洋葱模型与 WebSocket 兼容矩阵 |
-| [内置插件使用手册](docs/plugin_usage.md) | 全部 31 个内置插件（含 `ExtAuthz`、`RuleExpr`）的参数契约与 YAML 配置示例 |
+| [内置插件使用手册](docs/plugin_usage.md) | 全部 32 个内置插件（含 `OidcAuth`、`Waf`、`ExtAuthz`、`RuleExpr`）的参数契约与 YAML 配置示例 |
 | [MCP 网关设计](docs/mcp_design.md) | Swagger/OpenAPI 自动转 MCP Tools、远程刷新与安全边界 |
+| [Redis 分布式后端设计](docs/redis_design.md) | 共享 Redis 单机与集群后端、连接管理、生命周期与 `redis-rs 1.8.5` 行为边界 |
 | [配置中心与持久化](docs/config_store_design.md) | File / MySQL 单表版本快照 / Nacos / etcd / Kubernetes 后端与 `CachedConfigStore` |
 | [控制台认证与管理端](docs/console_auth_design.md) | JWT 撤销、RBAC 权限表、严格 REST 语义与统一应用服务层 |
 | [连接超时设计](docs/timeout_design.md) | 四级 `TimeoutConfig` 覆盖链与 HTTP/WebSocket 协议感知映射 |
@@ -288,11 +289,11 @@ galax/
 │   ├── galax-router/          # 基数树路由引擎、多维断言与路径改写
 │   ├── galax-expr/            # 统一安全规则表达式引擎（词法/语法/AST 预编译与三阶段求值）
 │   ├── galax-grpc-transcode/  # 纯 Rust HTTP/JSON 到 gRPC 转码库与 google.api.http 解析
-│   ├── galax-k8s-client/      # 轻量 K8s API 客户端（In-Cluster/Token 轮换/CA Bundle/Watch/分页）
+│   ├── galax-k8s/             # 轻量 K8s API 客户端（In-Cluster/Token 轮换/CA Bundle/Watch/分页）
 │   ├── galax-discovery/       # 多源服务发现抽象与 Static / Nacos / Eureka / DNS / Kubernetes 实现
 │   ├── galax-lb/              # 7 种负载均衡选择器、主动健康检查与无锁实例视图
-│   ├── galax-plugin-schema/   # 31 个内置插件配置结构、元数据与纯校验契约层（不依赖 Pingora）
-│   ├── galax-plugin/          # 内置插件内部契约、编译期注册表与 31 个内置插件运行时
+│   ├── galax-plugin-schema/   # 32 个内置插件配置结构、元数据与纯校验契约层（不依赖 Pingora）
+│   ├── galax-plugin/          # 内置插件内部契约、编译期注册表与 32 个内置插件运行时
 │   ├── galax-mcp/             # OpenAPI 解析器、MCP 协议分发、治理限流与会话调度
 │   ├── galax-config/          # 启动配置校验、File / MySQL / Nacos / etcd / Kubernetes 存储与权威缓存
 │   ├── galax-model/           # 共享领域模型、序列化契约与实体校验器
@@ -304,7 +305,7 @@ galax/
 │   └── certs/                 # 本地开发自签名 TLS 证书（仅测试用）
 ├── sql/                       # 数据库初始化与迁移脚本
 ├── site/                      # GitHub Pages 项目静态主页（含 logo/ 品牌资源）
-├── docs/                      # 22 份全中文架构与专题设计文档
+├── docs/                      # 23 份全中文架构与专题设计文档
 ├── tools/                     # 测试与压测工具
 │   ├── bench/                 # 转发与 MCP 压测脚本及性能报告
 │   └── e2e/                   # 端到端测试工具与辅助脚本
