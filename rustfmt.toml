@@ -1,8 +1,0 @@
-# 代码格式化配置。运行 `cargo fmt` 时按此规则统一风格。
-#
-# - edition 与 Cargo.toml 保持一致;
-# - max_width 沿用社区主流 100;
-# - use 语句的分组(std / 第三方 / 本 crate,空行分隔)由开发者手动维护,
-#   rustfmt 默认仅在各组内按字母序重排,不跨组合并,保留现有分组结构。
-edition = "2024"
-max_width = 100
