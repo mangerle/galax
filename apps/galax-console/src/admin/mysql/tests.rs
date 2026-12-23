@@ -1,7 +1,7 @@
 use super::*;
 use crate::admin::{
-    AdminError, AuditLogStore, LoginLimitStore, NewAuditLog, NodeRegistration, NodeRegistryStore,
-    UserStore,
+    AdminError, AuditLogFilter, AuditLogStore, AuditStatusFilter, LoginLimitStore, NewAuditLog,
+    NodeRegistration, NodeRegistryStore, UserStore,
 };
 use crate::admin::{IP_MAX_FAILURES, USERNAME_MAX_FAILURES};
 use crate::models::UserRole;
@@ -150,17 +150,45 @@ async fn test_admin_mysql_live_crud_limits_audit_nodes() {
         })
         .await
         .unwrap();
-    let latest = store.list_audit_logs(1, None, None).await.unwrap();
+    let latest = store
+        .list_audit_logs(&AuditLogFilter {
+            limit: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
     assert_eq!(latest.len(), 1);
     assert_eq!(latest[0].username, "alice");
     let filtered = store
-        .list_audit_logs(10, Some("ADMIN"), None)
+        .list_audit_logs(&AuditLogFilter {
+            limit: 10,
+            username: Some("ADMIN".to_string()),
+            ..Default::default()
+        })
         .await
         .unwrap();
     assert_eq!(filtered.len(), 1);
     assert_eq!(filtered[0].path, "/api/routes");
+    let by_category = store
+        .list_audit_logs(&AuditLogFilter {
+            limit: 10,
+            action: Some("config_change".to_string()),
+            method: Some("POST".to_string()),
+            status: Some(AuditStatusFilter::Success),
+            start_at: Some(20),
+            end_at: Some(20),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(by_category.len(), 1);
+    assert_eq!(by_category[0].action, "config_change:POST");
     let older = store
-        .list_audit_logs(10, None, Some(latest[0].id))
+        .list_audit_logs(&AuditLogFilter {
+            limit: 10,
+            before_id: Some(latest[0].id),
+            ..Default::default()
+        })
         .await
         .unwrap();
     assert_eq!(older.len(), 1);

@@ -1,6 +1,8 @@
 import { http } from '../utils/request';
 import type {
+  AuditLogEntry,
   CertificateSummary,
+  ClusterNodesOverview,
   ConfigStatusReport,
   DiscoverySourceSummary,
   DomainConfig,
@@ -157,9 +159,16 @@ export const systemApi = {
   getConfigStatus: () => http.get<ConfigStatusReport>('/system/config-status'),
 };
 
-/** 节点注册与选择器 API */
+/** 节点注册、选择器与治理概览 API */
 export const nodeApi = {
   listOptions: () => http.get<NodeOptionsResponse>('/nodes/options'),
+  overview: () => http.get<ClusterNodesOverview>('/nodes/overview'),
+};
+
+/** 审计日志查询 API（仅管理员） */
+export const auditApi = {
+  list: (params?: Record<string, string | number>) =>
+    http.get<AuditLogEntry[]>('/audit-logs', { params }),
 };
 
 /** HTTP/JSON ↔ gRPC 自动转码类型与 API */

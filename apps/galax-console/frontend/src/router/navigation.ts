@@ -3,7 +3,9 @@ import type { RouteRecordSingleView } from 'vue-router';
 import {
   ApiOutlined,
   AppstoreOutlined,
+  AuditOutlined,
   CloudServerOutlined,
+  ClusterOutlined,
   DashboardOutlined,
   DeploymentUnitOutlined,
   DesktopOutlined,
@@ -158,11 +160,29 @@ export const NAV_GROUPS: NavGroup[] = [
     icon: SettingOutlined,
     items: [
       {
+        path: '/cluster-nodes',
+        name: 'ClusterNodes',
+        title: '集群节点',
+        icon: ClusterOutlined,
+        component: () => import('../views/cluster-node/index.vue'),
+        // 节点概览含内部运行态地址与失败实体明细，后端已 admin-only
+        requireAdmin: true,
+      },
+      {
         path: '/user',
         name: 'UserManagement',
         title: '用户管理',
         icon: TeamOutlined,
         component: () => import('../views/user/index.vue'),
+        requireAdmin: true,
+      },
+      {
+        path: '/audit-log',
+        name: 'AuditLog',
+        title: '审计日志',
+        icon: AuditOutlined,
+        component: () => import('../views/audit-log/index.vue'),
+        // 审计日志接口已 admin-only：菜单与路由同步收敛，user 角色不可见
         requireAdmin: true,
       },
       {

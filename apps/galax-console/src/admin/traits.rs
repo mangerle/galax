@@ -8,7 +8,9 @@ use async_trait::async_trait;
 
 use crate::models::{UserDefinition, UserRole};
 
-use super::{AdminResult, AuditLogEntry, NewAuditLog, NodeRecord, NodeRegistration};
+use super::{
+    AdminResult, AuditLogEntry, AuditLogFilter, NewAuditLog, NodeRecord, NodeRegistration,
+};
 
 /// 用户账号存储契约。
 #[async_trait]
@@ -71,13 +73,8 @@ pub(crate) trait LoginLimitStore: Send + Sync {
 #[async_trait]
 pub(crate) trait AuditLogStore: Send + Sync {
     async fn record_audit(&self, entry: NewAuditLog) -> AdminResult<()>;
-    /// 按 id 倒序查询审计日志；`before_id` 为游标分页上界（仅返回更早记录）。
-    async fn list_audit_logs(
-        &self,
-        limit: u32,
-        username: Option<&str>,
-        before_id: Option<i64>,
-    ) -> AdminResult<Vec<AuditLogEntry>>;
+    /// 按 id 倒序分页查询审计日志；支持用户名、动作、方法、结果分类与时间范围过滤。
+    async fn list_audit_logs(&self, filter: &AuditLogFilter) -> AdminResult<Vec<AuditLogEntry>>;
     /// 删除创建时间早于 `cutoff` 的过期审计日志，返回删除数量。
     async fn prune_audit_logs(&self, cutoff: i64) -> AdminResult<u64>;
 }

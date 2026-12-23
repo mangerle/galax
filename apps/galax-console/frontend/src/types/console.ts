@@ -335,3 +335,21 @@ export interface NodeOption {
 export interface NodeOptionsResponse {
   nodes: NodeOption[];
 }
+
+export type {
+  AuditLogEntry,
+  AuditLogFilterState,
+  AuditStatusFilter,
+  AuditStatusTone,
+  AuditTimeRangePreset,
+} from '../utils/auditLog.ts';
+
+export type {
+  ClusterNodeFilterState,
+  ClusterNodeOverviewItem,
+  ClusterNodesOverview,
+  ClusterNodesSummary,
+  NodeConfigSyncState,
+  NodeOnlineFilter,
+  NodeStatusTone,
+} from '../utils/clusterNodes.ts';

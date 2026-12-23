@@ -47,6 +47,8 @@
     "src/utils/serviceSummary.ts",
     "src/utils/certificateValidity.ts",
     "src/utils/mcpSource.ts",
+    "src/utils/auditLog.ts",
+    "src/utils/clusterNodes.ts",
     "src/composables/useDetailDrawer.ts",
     "src/types/console.ts"
   ]

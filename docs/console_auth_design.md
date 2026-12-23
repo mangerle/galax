@@ -312,6 +312,8 @@ CREATE TABLE IF NOT EXISTS users (
 | GET / PUT / DELETE | `/api/services[/{name}[/config]]` | any | 服务列表（2s 快照缓存、支持 `keyword`/`force_refresh`）、轻量名称 `/services/names`、配置更新与孤儿配置清理 |
 | GET / PUT | `/api/global-plugins[/{name}]` | GET any / PUT **admin** | 全局插件列表与启停配置（全局影响所有路由，写入仅 admin） |
 | GET / POST / PUT / DELETE | `/api/mcp/services[/{id}]` | any | MCP 服务 CRUD（201 创建）与工具明细查询；`local` OpenAPI 源额外限制仅 **admin** 可配 |
+| GET | `/api/audit-logs` | **admin** | 审计日志查询，支持 `limit`、`username`、`action`、`method`、`status`、`start_at`、`end_at` 与 `before_id` 游标分页 |
+| GET | `/api/nodes/overview` | **admin** | 集群节点治理聚合视图，合并注册节点心跳状态与在线节点 `ConfigApplyStatus` 及集群收敛汇总 |
 
 ### 4.3 JWT Claims
 

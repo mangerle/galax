@@ -5,7 +5,7 @@ use std::sync::Arc;
 use super::common::*;
 use galax_common::{NodeHeartbeat, constant_time_token_eq, paths::NODE_TOKEN_HEADER};
 
-use crate::application::NodeRecord;
+use crate::application::{ClusterNodesOverview, NodeRecord};
 use crate::server::AppState;
 
 /// 节点注册心跳上报（内部节点接口，使用共享节点令牌鉴权）。
@@ -29,6 +29,17 @@ pub async fn node_heartbeat_handler(
 pub async fn list_nodes_handler(State(state): State<Arc<AppState>>) -> ApiResult<Vec<NodeRecord>> {
     let nodes = state.node_app().list_nodes().await?;
     ok_json(nodes)
+}
+
+/// 查询集群节点治理聚合视图（合并心跳状态与配置生效状态，仅管理员）。
+pub async fn nodes_overview_handler(
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<ClusterNodesOverview> {
+    let overview = state
+        .node_app()
+        .cluster_overview(state.runtime_client())
+        .await?;
+    ok_json(overview)
 }
 
 /// 节点选择器选项（登录用户可用，仅暴露节点标识、名称与在线状态）。

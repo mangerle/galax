@@ -62,6 +62,54 @@ pub struct AuditLogEntry {
     pub created_at: i64,
 }
 
+/// 审计日志执行结果过滤分类。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AuditStatusFilter {
+    /// HTTP 状态码 `< 400`。
+    Success,
+    /// HTTP 状态码 `>= 400`。
+    Failed,
+}
+
+/// 审计日志多维查询过滤条件（收敛参数，避免查询方法入参膨胀）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct AuditLogFilter {
+    pub(crate) limit: u32,
+    pub(crate) username: Option<String>,
+    pub(crate) action: Option<String>,
+    pub(crate) method: Option<String>,
+    pub(crate) status: Option<AuditStatusFilter>,
+    pub(crate) start_at: Option<i64>,
+    pub(crate) end_at: Option<i64>,
+    pub(crate) before_id: Option<i64>,
+}
+
+/// 支持按前缀分类筛选的审计动作白名单，避免任意前缀匹配引发意外全表扫描或语义漂移。
+const AUDIT_ACTION_CATEGORIES: &[&str] = &[
+    "config_change",
+    "user_management",
+    "user_self_service",
+    "session",
+];
+
+/// 判断过滤动作是否为受控的分类前缀键。
+pub(crate) fn is_audit_action_category(action: &str) -> bool {
+    AUDIT_ACTION_CATEGORIES.contains(&action)
+}
+
+/// 判定单条审计日志的 `action` 是否匹配过滤条件（供内存实现与测试与 MySQL 保持语义一致）。
+#[cfg(test)]
+pub(crate) fn audit_action_matches(entry_action: &str, filter_action: &str) -> bool {
+    if is_audit_action_category(filter_action) {
+        entry_action == filter_action
+            || entry_action
+                .strip_prefix(filter_action)
+                .is_some_and(|rest| rest.starts_with(':'))
+    } else {
+        entry_action == filter_action
+    }
+}
+
 /// 节点注册记录写入参数（运行态查询地址由控制台推导后写入注册表）。
 #[derive(Debug, Clone)]
 pub(crate) struct NodeRegistration {

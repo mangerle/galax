@@ -668,6 +668,49 @@ async fn console_router_enforces_auth_rbac_rest_and_security_headers() {
             .any(|log| log["username"] == "alice" && log["path"] == "/api/domains"),
         "应记录普通用户配置变更审计日志: {logs:?}"
     );
+    let filtered_audit_resp = client
+        .get(format!(
+            "{base}/audit-logs?limit=20&username=alice&action=config_change&method=POST&status=success&start_at=1&end_at=4102444800"
+        ))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .expect("多维筛选审计日志请求应完成");
+    assert_eq!(filtered_audit_resp.status(), StatusCode::OK);
+    let filtered_audit_json: serde_json::Value = filtered_audit_resp
+        .json()
+        .await
+        .expect("筛选后审计日志应为 JSON");
+    let filtered_logs = filtered_audit_json["data"]
+        .as_array()
+        .expect("筛选后审计日志应为数组");
+    assert!(
+        !filtered_logs.is_empty()
+            && filtered_logs
+                .iter()
+                .all(|log| log["username"] == "alice" && log["method"] == "POST"),
+        "多维筛选应仅返回匹配记录: {filtered_logs:?}"
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/audit-logs?status=invalid"))
+            .bearer_auth(&admin_token)
+            .send()
+            .await
+            .expect("非法 status 请求应完成")
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/audit-logs?start_at=200&end_at=100"))
+            .bearer_auth(&admin_token)
+            .send()
+            .await
+            .expect("非法时间范围请求应完成")
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
 
     // 8. 节点注册心跳与节点列表
     let heartbeat_body = serde_json::json!({
@@ -711,6 +754,41 @@ async fn console_router_enforces_auth_rbac_rest_and_security_headers() {
     assert!(nodes.iter().any(|node| node["nodeId"] == "10.0.0.11:8000"
         && node["online"] == true
         && node["apiUrl"] == "http://10.0.0.11:9100"));
+    assert_eq!(
+        client
+            .get(format!("{base}/nodes/overview"))
+            .bearer_auth(&user_token)
+            .send()
+            .await
+            .expect("普通用户访问节点概览应完成")
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let overview_resp = client
+        .get(format!("{base}/nodes/overview"))
+        .bearer_auth(&admin_token)
+        .send()
+        .await
+        .expect("节点概览请求应完成");
+    assert_eq!(overview_resp.status(), StatusCode::OK);
+    let overview_json: serde_json::Value = overview_resp.json().await.expect("节点概览应为 JSON");
+    assert!(
+        overview_json["data"]["summary"]["totalNodes"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+    let overview_nodes = overview_json["data"]["nodes"]
+        .as_array()
+        .expect("节点概览 nodes 应为数组");
+    assert!(
+        overview_nodes
+            .iter()
+            .any(|node| node["nodeId"] == "10.0.0.11:8000"
+                && node["configSyncState"].is_string()
+                && node.get("configStatus").is_some()
+                && node.get("configError").is_some())
+    );
 
     // 8.1 缺少或非法 ip 的心跳必须拒绝
     let missing_ip_heartbeat = serde_json::json!({

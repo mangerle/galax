@@ -70,6 +70,7 @@ pub fn build_app_router(state: Arc<AppState>) -> Router {
         .route("/users/{username}", put(update_user).delete(delete_user))
         .route("/audit-logs", get(list_audit_logs_handler))
         .route("/nodes", get(list_nodes_handler))
+        .route("/nodes/overview", get(nodes_overview_handler))
         .route(
             "/tls-certificates",
             get(get_tls_certificates).post(create_tls_certificate),

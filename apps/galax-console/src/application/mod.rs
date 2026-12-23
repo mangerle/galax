@@ -23,13 +23,15 @@ mod static_site;
 mod tls;
 mod user;
 
-pub(crate) use audit::{AuditApplication, AuditLogEntry, NewAuditLog};
+pub(crate) use audit::{
+    AuditApplication, AuditLogEntry, AuditLogFilter, AuditStatusFilter, NewAuditLog,
+};
 pub(crate) use auth::AuthApplication;
 pub(crate) use discovery::{DiscoveryApplication, DiscoverySourceSummary};
 pub(crate) use domain::DomainApplication;
 pub(crate) use grpc_transcode::{GrpcReflectResult, GrpcTranscodeApplication};
 pub(crate) use mcp::McpApplication;
-pub(crate) use node::{NodeApplication, NodeRecord};
+pub(crate) use node::{ClusterNodesOverview, NodeApplication, NodeRecord};
 pub(crate) use plugin::PluginApplication;
 pub(crate) use route::RouteApplication;
 pub(crate) use service::ServiceApplication;
