@@ -12,6 +12,7 @@ pub mod logging;
 mod metrics;
 mod net;
 mod node;
+pub mod proxy_protocol;
 pub mod retry;
 mod runtime;
 pub mod runtime_info;

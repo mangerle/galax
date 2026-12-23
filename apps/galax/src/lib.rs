@@ -1,6 +1,8 @@
 mod node_heartbeat;
 mod node_runtime_api;
 mod observability;
+#[cfg(unix)]
+mod proxy_protocol;
 mod runtime_view;
 
 use anyhow::{Context, Result};
@@ -15,12 +17,16 @@ use pingora::services::listening::Service;
 
 use galax_common::runtime_info::{DynamicConfigInfo, GatewaySystemInfoInput, build_system_info};
 use galax_common::{NodeHeartbeat, PortInfo, SystemInfo};
+use galax_config::startup::validation::parse_trusted_proxy_list;
 use galax_config::{ConfigViewHandle, GatewayConfig};
 use galax_core::{
-    ControlPlaneConfig, ControlPlaneService, Gateway, L4ProxyApp, ManagedBackgroundTask,
+    ControlPlaneConfig, ControlPlaneService, Gateway, L4InboundProxyProtocol, L4ProxyApp,
+    ManagedBackgroundTask,
 };
 use galax_lb::LoadBalancerRegistry;
 use galax_model::{RuntimeConfig, SecretString};
+use std::collections::HashMap;
+use std::time::Duration;
 
 /// 构建网关代理服务(包含 HTTP/HTTPS 双协议监听配置),注册到 Pingora 服务器。
 fn setup_gateway_proxy(
@@ -64,6 +70,22 @@ fn setup_gateway_proxy(
             );
         }
         svc.add_tls_with_settings(&addr, None, settings);
+        #[cfg(unix)]
+        if config.tls.proxy_protocol {
+            let trusted =
+                parse_trusted_proxy_list("tls", &config.tls.proxy_protocol_trusted_proxies)?;
+            let pre_tls = proxy_protocol::ProxyProtocolPreTls::new(
+                trusted,
+                Duration::from_millis(config.tls.proxy_protocol_timeout_ms),
+            );
+            svc.endpoints().set_pre_tls_callback(Arc::new(pre_tls));
+            info!(
+                "已为 HTTPS 监听启用入站 PROXY protocol 解析: {}, 可信代理条数={}, 超时={}ms",
+                addr,
+                config.tls.proxy_protocol_trusted_proxies.len(),
+                config.tls.proxy_protocol_timeout_ms
+            );
+        }
         info!("已启用 HTTPS 监听: {}", addr);
     }
 
@@ -73,22 +95,49 @@ fn setup_gateway_proxy(
 
 /// 将启动配置中声明的所有原生 L4 监听端口合并注册到单一 Pingora `ServerApp` 服务，
 /// 避免为每个端口单独拉起一套工作线程池与 Tokio Runtime。
-fn setup_l4_proxies(server: &mut Server, gateway: &Arc<Gateway>, config: &GatewayConfig) {
+fn setup_l4_proxies(
+    server: &mut Server,
+    gateway: &Arc<Gateway>,
+    config: &GatewayConfig,
+) -> Result<()> {
     let mut svc: Option<Service<L4ProxyApp>> = None;
+    let mut pp_policies = HashMap::new();
+    for listener in &config.l4_listeners {
+        if listener.port == 0 || !listener.proxy_protocol {
+            continue;
+        }
+        let scope = format!("l4_listeners[port={}]", listener.port);
+        let trusted = parse_trusted_proxy_list(&scope, &listener.trusted_proxies)?;
+        pp_policies.insert(
+            listener.port,
+            L4InboundProxyProtocol {
+                trusted_proxies: trusted,
+                timeout: Duration::from_millis(listener.proxy_protocol_timeout_ms),
+            },
+        );
+    }
     for listener in &config.l4_listeners {
         if listener.port == 0 {
             continue;
         }
         let target = svc.get_or_insert_with(|| {
-            Service::new("GalaxL4ProxyService".to_string(), gateway.l4_proxy_app())
+            let mut app = gateway.l4_proxy_app();
+            if !pp_policies.is_empty() {
+                app = app.with_inbound_proxy_protocol(pp_policies.clone());
+            }
+            Service::new("GalaxL4ProxyService".to_string(), app)
         });
         let addr = socket_addr_string(listener.host, listener.port);
         target.add_tcp(&addr);
-        info!("已启用原生 L4 TCP/TLS SNI 透传监听: {}", addr);
+        info!(
+            "已启用原生 L4 TCP/TLS SNI 透传监听: {} (proxy_protocol={})",
+            addr, listener.proxy_protocol
+        );
     }
     if let Some(svc) = svc {
         server.add_service(svc);
     }
+    Ok(())
 }
 
 /// 组装可观测性、控制台等后台服务时共享的运行时上下文。
@@ -289,7 +338,7 @@ pub fn assemble_server(
     server.bootstrap();
 
     setup_gateway_proxy(&mut server, gateway, &config)?;
-    setup_l4_proxies(&mut server, gateway, &config);
+    setup_l4_proxies(&mut server, gateway, &config)?;
     // 注册统一控制面后台服务（整合动态配置、路由自发现、健康检查、MCP 刷新）
     let node_heartbeat_task = build_node_heartbeat_task(&config, &system_info, &node_token)?;
     server.add_service(ControlPlaneService::new(

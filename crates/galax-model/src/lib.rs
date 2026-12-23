@@ -60,7 +60,7 @@ pub use galax_expr::{
 pub use grpc_transcode::{
     GrpcHttpBindingOverride, GrpcTranscodeServiceConfig, ProtoDescriptorSource,
 };
-pub use l4::{L4Protocol, L4RouteDefinition};
+pub use l4::{L4Protocol, L4RouteDefinition, ProxyProtocolVersion};
 pub use mcp::{
     DEFAULT_PATH_PREFIX, McpUpstreamTarget, RESERVED_SERVICE_NAMES, SseEndpointMode,
     parse_mcp_upstream, strip_upstream_prefix,

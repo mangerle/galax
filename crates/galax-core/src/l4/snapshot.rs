@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use galax_lb::{LoadBalancerRegistry, ServiceLoadBalancer};
-use galax_model::{L4Protocol, L4RouteDefinition, matches_wildcard_suffix};
+use galax_model::{L4Protocol, L4RouteDefinition, ProxyProtocolVersion, matches_wildcard_suffix};
 
 use crate::engine::CompiledDirectTarget;
 use crate::proxy::dns::parse_direct_target;
@@ -57,6 +57,7 @@ pub struct CompiledL4Route {
     pub id: Arc<str>,
     pub upstream: CompiledL4Upstream,
     pub idle_timeout: Duration,
+    pub upstream_proxy_protocol: Option<ProxyProtocolVersion>,
 }
 
 #[derive(Debug, Default)]
@@ -130,6 +131,7 @@ impl L4Snapshot {
                         .filter(|&s| s > 0)
                         .unwrap_or(DEFAULT_L4_IDLE_TIMEOUT_SECS),
                 ),
+                upstream_proxy_protocol: def.upstream_proxy_protocol,
             });
             let table = ports.entry(def.listen_port).or_default();
             match def.protocol {

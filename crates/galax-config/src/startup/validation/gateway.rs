@@ -6,6 +6,43 @@ use anyhow::Context;
 
 use super::super::models::GatewayConfig;
 use super::{MIN_NODE_TOKEN_LEN, validate_http_endpoint, validate_private_key_permissions};
+use galax_plugin_schema::ip_pattern::{IpPattern, parse_ip_pattern};
+
+/// 解析并校验入站 PROXY protocol 的可信代理 IP / CIDR 白名单（启动校验与运行期挂载共享唯一真源）。
+///
+/// # Errors
+/// 任一条目不是合法的 IP / CIDR 模式时返回附带作用域上下文的中文错误。
+pub fn parse_trusted_proxy_list(scope: &str, raw: &[String]) -> anyhow::Result<Vec<IpPattern>> {
+    let mut parsed = Vec::with_capacity(raw.len());
+    for pattern in raw {
+        let item = parse_ip_pattern(pattern)
+            .with_context(|| format!("{scope} 的可信代理项 [{pattern}] 非法"))?;
+        parsed.push(item);
+    }
+    Ok(parsed)
+}
+
+/// 校验入站 PROXY protocol 配置安全性：开启时必须提供非空合法的 `trusted_proxies` 白名单。
+fn validate_proxy_protocol_settings(
+    scope: &str,
+    enabled: bool,
+    trusted_proxies: &[String],
+    timeout_ms: u64,
+) -> anyhow::Result<()> {
+    if !enabled {
+        return Ok(());
+    }
+    if trusted_proxies.is_empty() {
+        anyhow::bail!(
+            "{scope} 开启 proxy_protocol 时必须配置非空的 trusted_proxies 可信代理白名单"
+        );
+    }
+    if timeout_ms == 0 {
+        anyhow::bail!("{scope} 的 proxy_protocol_timeout_ms 必须大于 0");
+    }
+    let _ = parse_trusted_proxy_list(scope, trusted_proxies)?;
+    Ok(())
+}
 
 impl GatewayConfig {
     /// 校验网关数据面启动配置语义。
@@ -17,6 +54,7 @@ impl GatewayConfig {
         self.dynamic_config.validate()?;
         self.validate_http_port()?;
         self.validate_tls()?;
+        self.validate_l4_listeners()?;
         self.validate_observability()?;
         self.tracing
             .validate()
@@ -116,6 +154,27 @@ impl GatewayConfig {
             fs::metadata(ca_path).with_context(|| {
                 format!("tls.client_ca_cert 客户端 CA 证书文件不存在: {ca_path}")
             })?;
+        }
+        validate_proxy_protocol_settings(
+            "tls",
+            self.tls.proxy_protocol,
+            &self.tls.proxy_protocol_trusted_proxies,
+            self.tls.proxy_protocol_timeout_ms,
+        )?;
+        Ok(())
+    }
+
+    fn validate_l4_listeners(&self) -> anyhow::Result<()> {
+        for listener in &self.l4_listeners {
+            if listener.port == 0 {
+                continue;
+            }
+            validate_proxy_protocol_settings(
+                &format!("l4_listeners[port={}]", listener.port),
+                listener.proxy_protocol,
+                &listener.trusted_proxies,
+                listener.proxy_protocol_timeout_ms,
+            )?;
         }
         Ok(())
     }

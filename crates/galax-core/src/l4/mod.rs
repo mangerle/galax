@@ -20,23 +20,22 @@ use galax_lb::{InFlightGuard, LbNode, LoadBalancerRegistry, ServiceLoadBalancer}
 use pingora::apps::ServerApp;
 use pingora::protocols::Stream;
 use pingora::server::ShutdownWatch;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use std::collections::HashMap;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 
 use crate::engine::CompiledDirectTarget;
 use crate::proxy::dns::DnsResolver;
 
+pub mod handshake;
 pub mod snapshot;
 pub mod sni;
 
+pub use handshake::L4InboundProxyProtocol;
 pub use snapshot::{CompiledL4Route, CompiledL4Upstream, L4Snapshot};
 
-use sni::{SniParseResult, extract_sni_from_client_hello};
+use handshake::{resolve_inbound_proxy_protocol, send_outbound_proxy_protocol, sniff_tls_sni};
 
-/// TLS ClientHello 预读缓冲最大字节数（16 KiB，覆盖 RFC 8446 单个 TLS Record 上限）。
-const MAX_SNI_PEEK_BYTES: usize = 16 * 1024;
-/// TLS ClientHello 预读超时（防止慢速空连接占满文件描述符）。
-const SNI_PEEK_TIMEOUT: Duration = Duration::from_secs(3);
 /// L4 收到停机信号后等待活跃双向转发自然排水的宽限期。
 const L4_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -44,6 +43,14 @@ const L4_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 struct ConnectedUpstream {
     stream: TcpStream,
     _in_flight_guard: Option<InFlightGuard>,
+}
+
+/// L4 流上下文元信息（本地/物理对端地址）。
+#[derive(Debug, Clone, Copy, Default)]
+struct L4ConnMeta {
+    listen_port: u16,
+    peer_addr: Option<SocketAddr>,
+    local_addr: Option<SocketAddr>,
 }
 
 /// 多端口共享的 Pingora 原生 L4 代理应用（直读独立 `ArcSwap<L4Snapshot>`，与 L7 代际解耦）。
@@ -57,6 +64,7 @@ pub struct L4ProxyApp {
     snapshot: Arc<ArcSwap<L4Snapshot>>,
     lb_registry: Arc<LoadBalancerRegistry>,
     dns: Arc<DnsResolver>,
+    inbound_proxy_protocol: Arc<HashMap<u16, L4InboundProxyProtocol>>,
 }
 
 impl L4ProxyApp {
@@ -70,7 +78,17 @@ impl L4ProxyApp {
             snapshot,
             lb_registry,
             dns,
+            inbound_proxy_protocol: Arc::new(HashMap::new()),
         }
+    }
+
+    /// 注入端口级入站 PROXY protocol 解析策略（仅在服务注册前调用）。
+    pub fn with_inbound_proxy_protocol(
+        mut self,
+        policies: HashMap<u16, L4InboundProxyProtocol>,
+    ) -> Self {
+        self.inbound_proxy_protocol = Arc::new(policies);
+        self
     }
 
     /// 供单元测试直接注入独立 `L4Snapshot` 的构造器。
@@ -80,6 +98,7 @@ impl L4ProxyApp {
             snapshot,
             lb_registry,
             dns: Arc::new(DnsResolver::new()),
+            inbound_proxy_protocol: Arc::new(HashMap::new()),
         }
     }
 
@@ -225,92 +244,92 @@ impl L4ProxyApp {
     }
 
     /// 核心双向透传处理（独立抽离为泛型 `AsyncRead + AsyncWrite`，便于端到端单测覆盖）。
-    async fn handle_stream<S>(&self, listen_port: u16, mut downstream: S, shutdown: &ShutdownWatch)
+    async fn handle_stream<S>(&self, meta: L4ConnMeta, mut downstream: S, shutdown: &ShutdownWatch)
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
     {
-        let snap = self.snapshot.load_full();
-        let mut peek_buf = Vec::new();
-        let mut detected_sni: Option<String> = None;
-
-        if snap.port_needs_sni_sniff(listen_port) {
-            peek_buf.reserve(1024);
-            let mut tmp = [0u8; 2048];
-            let deadline = tokio::time::Instant::now() + SNI_PEEK_TIMEOUT;
-            loop {
-                let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
-                if remain.is_zero() {
-                    log::debug!("L4 端口 [{}] 等待 TLS ClientHello 超时", listen_port);
-                    break;
-                }
-                match tokio::time::timeout(remain, downstream.read(&mut tmp)).await {
-                    Ok(Ok(0)) => return,
-                    Ok(Ok(n)) => {
-                        let take = n.min(MAX_SNI_PEEK_BYTES.saturating_sub(peek_buf.len()));
-                        peek_buf.extend_from_slice(&tmp[..take]);
-                        match extract_sni_from_client_hello(&peek_buf) {
-                            SniParseResult::Found(host) => {
-                                detected_sni = Some(host);
-                                break;
-                            }
-                            SniParseResult::Incomplete if peek_buf.len() < MAX_SNI_PEEK_BYTES => {
-                                continue;
-                            }
-                            SniParseResult::NotTls
-                            | SniParseResult::NoSni
-                            | SniParseResult::Incomplete => break,
-                        }
-                    }
-                    Ok(Err(_)) | Err(_) => return,
-                }
-            }
-        }
-
-        let Some(route) = snap.match_route(listen_port, detected_sni.as_deref()) else {
-            log::debug!(
-                "L4 端口 [{}] 未匹配任何路由 (sni={:?})，关闭连接",
-                listen_port,
-                detected_sni
-            );
+        let listen_port = meta.listen_port;
+        let Some(addrs) = resolve_inbound_proxy_protocol(
+            listen_port,
+            self.inbound_proxy_protocol.get(&listen_port),
+            meta.peer_addr,
+            meta.local_addr,
+            &mut downstream,
+        )
+        .await
+        else {
             return;
         };
 
+        let snap = self.snapshot.load_full();
+        let (peek_buf, detected_sni) = if snap.port_needs_sni_sniff(listen_port) {
+            let Some(outcome) = sniff_tls_sni(listen_port, &mut downstream).await else {
+                return;
+            };
+            (outcome.peek_buf, outcome.sni)
+        } else {
+            (Vec::new(), None)
+        };
+
+        let Some(route) = snap.match_route(listen_port, detected_sni.as_deref()) else {
+            log::debug!("L4 端口 [{listen_port}] 未匹配任何路由 (sni={detected_sni:?})，关闭连接");
+            return;
+        };
         let Some(mut connected) = self.dial_upstream(&route, snap.connect_timeout()).await else {
             return;
         };
-
+        if !send_outbound_proxy_protocol(
+            &route.id,
+            route.upstream_proxy_protocol,
+            addrs,
+            &mut connected.stream,
+        )
+        .await
+        {
+            return;
+        }
         // 先将窥探 SNI 时预读的 ClientHello 原始字节一字不差地发送给上游
         if !peek_buf.is_empty() && connected.stream.write_all(&peek_buf).await.is_err() {
             return;
         }
+        pump_bidirectional(downstream, connected.stream, shutdown, &route).await;
+    }
+}
 
-        let mut shutdown_rx = shutdown.clone();
-        let activity_seen = AtomicBool::new(false);
-        let mut tracked_downstream = ActivityTrackedStream {
-            inner: downstream,
-            activity_seen: &activity_seen,
-        };
-        let copy_fut =
-            tokio::io::copy_bidirectional(&mut tracked_downstream, &mut connected.stream);
-        tokio::pin!(copy_fut);
-        let idle_fut = wait_for_idle_timeout(&activity_seen, route.idle_timeout);
-        tokio::pin!(idle_fut);
-        loop {
-            tokio::select! {
-                biased;
-                changed = shutdown_rx.changed() => {
-                    if changed.is_err() || *shutdown_rx.borrow() {
-                        // 收到真实停机信号后给予短暂排水窗口，避免硬切断在途短事务
-                        let _ = tokio::time::timeout(L4_SHUTDOWN_DRAIN_TIMEOUT, &mut copy_fut).await;
-                        break;
-                    }
-                }
-                _ = &mut idle_fut => {
-                    log::debug!("L4 路由 [{}] 连接达到读写空闲超时 ({:?})，关闭会话", route.id, route.idle_timeout);
+/// 双向数据泵：监听停机信号（给予排水宽限期）与连接读写空闲超时。
+async fn pump_bidirectional<S>(
+    downstream: S,
+    mut upstream: TcpStream,
+    shutdown: &ShutdownWatch,
+    route: &CompiledL4Route,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send,
+{
+    let mut shutdown_rx = shutdown.clone();
+    let activity_seen = AtomicBool::new(false);
+    let mut tracked_downstream = ActivityTrackedStream {
+        inner: downstream,
+        activity_seen: &activity_seen,
+    };
+    let copy_fut = tokio::io::copy_bidirectional(&mut tracked_downstream, &mut upstream);
+    tokio::pin!(copy_fut);
+    let idle_fut = wait_for_idle_timeout(&activity_seen, route.idle_timeout);
+    tokio::pin!(idle_fut);
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown_rx.changed() => {
+                if changed.is_err() || *shutdown_rx.borrow() {
+                    // 收到真实停机信号后给予短暂排水窗口，避免硬切断在途短事务
+                    let _ = tokio::time::timeout(L4_SHUTDOWN_DRAIN_TIMEOUT, &mut copy_fut).await;
                     break;
                 }
-                _ = &mut copy_fut => break,
             }
+            _ = &mut idle_fut => {
+                log::debug!("L4 路由 [{}] 连接达到读写空闲超时 ({:?})，关闭会话", route.id, route.idle_timeout);
+                break;
+            }
+            _ = &mut copy_fut => break,
         }
     }
 }
@@ -446,16 +465,27 @@ async fn wait_for_idle_timeout(activity_seen: &AtomicBool, idle_timeout: Duratio
 #[async_trait]
 impl ServerApp for L4ProxyApp {
     async fn process_new(self: &Arc<Self>, io: Stream, shutdown: &ShutdownWatch) -> Option<Stream> {
-        let Some(listen_port) = io.get_socket_digest().and_then(|digest| {
-            digest
-                .local_addr()
-                .and_then(|addr| addr.as_inet())
-                .map(|inet| inet.port())
-        }) else {
+        let digest = io.get_socket_digest();
+        let local_addr = digest
+            .as_ref()
+            .and_then(|d| d.local_addr().and_then(|a| a.as_inet()).copied());
+        let Some(listen_port) = local_addr.map(|addr| addr.port()) else {
             log::warn!("L4 连接无法解析本地监听端口，已拒绝关闭");
             return None;
         };
-        self.handle_stream(listen_port, io, shutdown).await;
+        let peer_addr = digest
+            .as_ref()
+            .and_then(|d| d.peer_addr().and_then(|a| a.as_inet()).copied());
+        self.handle_stream(
+            L4ConnMeta {
+                listen_port,
+                peer_addr,
+                local_addr,
+            },
+            io,
+            shutdown,
+        )
+        .await;
         None
     }
 }
@@ -464,8 +494,10 @@ impl ServerApp for L4ProxyApp {
 mod tests {
     use super::*;
     use crate::l4::sni::build_test_client_hello;
+    use galax_common::proxy_protocol::{ProxyProtocolHeader, read_proxy_protocol_exact};
     use galax_model::{L4Protocol, L4RouteDefinition};
     use std::collections::HashMap;
+    use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
     async fn spawn_echo_tcp_server() -> (String, tokio::task::JoinHandle<()>) {
@@ -477,10 +509,10 @@ mod tests {
             while let Ok((mut sock, _)) = listener.accept().await {
                 tokio::spawn(async move {
                     let mut buf = [0u8; 4096];
-                    if let Ok(n) = sock.read(&mut buf).await
-                        && n > 0
-                    {
-                        let _ = sock.write_all(&buf[..n]).await;
+                    while let Ok(n) = sock.read(&mut buf).await {
+                        if n == 0 || sock.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
                     }
                     let _ = sock.shutdown().await;
                 });
@@ -502,6 +534,7 @@ mod tests {
                 sni_hosts: vec!["db.example.com".to_string()],
                 upstream: upstream_a,
                 idle_timeout_secs: Some(10),
+                upstream_proxy_protocol: None,
             },
             L4RouteDefinition {
                 id: "sni-wild".to_string(),
@@ -510,6 +543,7 @@ mod tests {
                 sni_hosts: vec!["*.internal.local".to_string()],
                 upstream: upstream_b,
                 idle_timeout_secs: Some(10),
+                upstream_proxy_protocol: None,
             },
         ])));
 
@@ -520,7 +554,16 @@ mod tests {
         let (mut client, server_side) = tokio::io::duplex(4096);
         let app_bg = Arc::clone(&app);
         let task = tokio::spawn(async move {
-            app_bg.handle_stream(8443, server_side, &shutdown).await;
+            app_bg
+                .handle_stream(
+                    L4ConnMeta {
+                        listen_port: 8443,
+                        ..Default::default()
+                    },
+                    server_side,
+                    &shutdown,
+                )
+                .await;
         });
 
         let hello = build_test_client_hello(Some("pg.internal.local"));
@@ -627,6 +670,7 @@ mod tests {
                 sni_hosts: Vec::new(),
                 upstream: upstream_a,
                 idle_timeout_secs: Some(5),
+                upstream_proxy_protocol: None,
             },
             L4RouteDefinition {
                 id: "tcp-9002".to_string(),
@@ -635,6 +679,7 @@ mod tests {
                 sni_hosts: Vec::new(),
                 upstream: upstream_b,
                 idle_timeout_secs: Some(5),
+                upstream_proxy_protocol: None,
             },
         ])));
 
@@ -647,7 +692,16 @@ mod tests {
             let app_bg = Arc::clone(&app);
             let shutdown_bg = shutdown.clone();
             let task = tokio::spawn(async move {
-                app_bg.handle_stream(port, server_side, &shutdown_bg).await;
+                app_bg
+                    .handle_stream(
+                        L4ConnMeta {
+                            listen_port: port,
+                            ..Default::default()
+                        },
+                        server_side,
+                        &shutdown_bg,
+                    )
+                    .await;
             });
             client.write_all(payload).await.expect("写入请求负载失败");
             let mut echoed = vec![0u8; payload.len()];
@@ -662,5 +716,104 @@ mod tests {
 
         h_a.abort();
         h_b.abort();
+    }
+
+    #[tokio::test]
+    async fn l4_proxy_protocol_inbound_sni_and_outbound_v2_end_to_end() {
+        use galax_common::proxy_protocol::encode_v1;
+        use galax_model::ProxyProtocolVersion;
+        use galax_plugin_schema::ip_pattern::parse_ip_pattern;
+
+        let (upstream_addr, h_up) = spawn_echo_tcp_server().await;
+        let snap = Arc::new(ArcSwap::from_pointee(L4Snapshot::compile(&[
+            L4RouteDefinition {
+                id: "sni-pp".to_string(),
+                listen_port: 9443,
+                protocol: L4Protocol::TlsPassthrough,
+                sni_hosts: vec!["pp.example.com".to_string()],
+                upstream: upstream_addr,
+                idle_timeout_secs: Some(5),
+                upstream_proxy_protocol: Some(ProxyProtocolVersion::V2),
+            },
+        ])));
+        let mut policies = HashMap::new();
+        policies.insert(
+            9443,
+            L4InboundProxyProtocol {
+                trusted_proxies: vec![parse_ip_pattern("10.0.0.0/8").unwrap()],
+                timeout: Duration::from_secs(1),
+            },
+        );
+        let lb_registry = Arc::new(LoadBalancerRegistry::new(HashMap::new()));
+        let app =
+            Arc::new(L4ProxyApp::new(snap, lb_registry).with_inbound_proxy_protocol(policies));
+        let (_tx, shutdown) = tokio::sync::watch::channel(false);
+
+        let real_src: SocketAddr = "203.0.113.55:50001".parse().unwrap();
+        let real_dst: SocketAddr = "10.0.0.2:443".parse().unwrap();
+        let hello = build_test_client_hello(Some("pp.example.com"));
+
+        // 1. 非可信来源直连发送伪造 PROXY 头，必须直接拒绝断开
+        let (mut untrusted_client, untrusted_server) = tokio::io::duplex(4096);
+        let app_bg = Arc::clone(&app);
+        let shutdown_bg = shutdown.clone();
+        let reject_task = tokio::spawn(async move {
+            app_bg
+                .handle_stream(
+                    L4ConnMeta {
+                        listen_port: 9443,
+                        peer_addr: Some("198.51.100.9:33333".parse().unwrap()),
+                        local_addr: Some(real_dst),
+                    },
+                    untrusted_server,
+                    &shutdown_bg,
+                )
+                .await;
+        });
+        let mut forged = encode_v1(real_src, real_dst).unwrap();
+        forged.extend_from_slice(&hello);
+        untrusted_client.write_all(&forged).await.unwrap();
+        let mut buf = [0u8; 64];
+        assert_eq!(untrusted_client.read(&mut buf).await.unwrap(), 0);
+        let _ = reject_task.await;
+
+        // 2. 可信代理发送 v1 头（与 TLS ClientHello 粘包），上游应收到重编码的 v2 头 + 原始 ClientHello
+        let (mut trusted_client, trusted_server) = tokio::io::duplex(4096);
+        let app_bg2 = Arc::clone(&app);
+        let shutdown_bg2 = shutdown.clone();
+        let pass_task = tokio::spawn(async move {
+            app_bg2
+                .handle_stream(
+                    L4ConnMeta {
+                        listen_port: 9443,
+                        peer_addr: Some("10.0.0.5:42000".parse().unwrap()),
+                        local_addr: Some(real_dst),
+                    },
+                    trusted_server,
+                    &shutdown_bg2,
+                )
+                .await;
+        });
+        trusted_client.write_all(&forged).await.unwrap();
+        let received = read_proxy_protocol_exact(&mut trusted_client, Duration::from_secs(1))
+            .await
+            .expect("上游应收到重编码的 PROXY protocol v2 头");
+        assert_eq!(
+            received,
+            ProxyProtocolHeader::Proxied {
+                src: real_src,
+                dst: real_dst,
+            }
+        );
+        let mut echoed_hello = vec![0u8; hello.len()];
+        trusted_client
+            .read_exact(&mut echoed_hello)
+            .await
+            .expect("上游应收到完整的原始 ClientHello");
+        assert_eq!(echoed_hello, hello);
+
+        drop(trusted_client);
+        let _ = pass_task.await;
+        h_up.abort();
     }
 }

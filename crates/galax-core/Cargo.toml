@@ -25,6 +25,7 @@ galax-router = { path = "../galax-router" }
 galax-config = { path = "../galax-config" }
 galax-k8s = { path = "../galax-k8s", features = ["gateway-api"] }
 galax-plugin = { path = "../galax-plugin" }
+galax-plugin-schema = { path = "../galax-plugin-schema" }
 galax-discovery = { path = "../galax-discovery" }
 galax-grpc-transcode = { path = "../galax-grpc-transcode" }
 galax-lb = { path = "../galax-lb" }

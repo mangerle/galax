@@ -24,7 +24,7 @@ pub use control::{
 };
 pub use engine::{Gateway, LifecycleState, ProxyEngine};
 pub use error::{GatewayErrorResponse, respond_short_circuit};
-pub use l4::{L4ProxyApp, L4Snapshot};
+pub use l4::{L4InboundProxyProtocol, L4ProxyApp, L4Snapshot};
 pub use proxy::ProxyCtx;
 pub use proxy::path::rewrite_path;
 pub use proxy::set_access_log_query_policy;

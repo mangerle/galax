@@ -13,6 +13,16 @@ pub enum L4Protocol {
     TlsPassthrough,
 }
 
+/// PROXY protocol 版本选择。
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyProtocolVersion {
+    /// HAProxy PROXY protocol v1（ASCII 文本格式）。
+    V1,
+    /// HAProxy PROXY protocol v2（二进制格式，生产推荐）。
+    V2,
+}
+
 /// 单条 L4 路由规则（静态监听端口在启动配置声明，端口内路由与后端走热更新快照）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -32,4 +42,7 @@ pub struct L4RouteDefinition {
     /// 双向透传空闲超时秒数（缺省 300 秒）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub idle_timeout_secs: Option<u64>,
+    /// 向上游发送 PROXY protocol 头部透传真实客户端地址（缺省不发送）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_proxy_protocol: Option<ProxyProtocolVersion>,
 }

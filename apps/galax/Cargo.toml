@@ -17,6 +17,7 @@ yaml_serde = { workspace = true }
 log = { workspace = true }
 galax-core = { path = "../../crates/galax-core" }
 galax-config = { path = "../../crates/galax-config" }
+galax-plugin-schema = { path = "../../crates/galax-plugin-schema" }
 galax-lb = { path = "../../crates/galax-lb" }
 galax-discovery = { path = "../../crates/galax-discovery" }
 parking_lot = { workspace = true }

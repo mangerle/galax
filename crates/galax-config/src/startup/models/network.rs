@@ -42,6 +42,11 @@ impl Default for HttpConfig {
     }
 }
 
+/// 默认 PROXY protocol 头部读取超时（毫秒）。
+fn default_proxy_protocol_timeout_ms() -> u64 {
+    3000
+}
+
 /// 下游 TLS 终止配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -65,6 +70,15 @@ pub struct TlsConfig {
     /// 开启 mTLS 时是否强制要求客户端提供证书（默认 true；false 表示可选校验）。
     #[serde(default = "default_true")]
     pub client_auth_required: bool,
+    /// 是否在 TLS 握手前解析 HAProxy PROXY protocol（v1 / v2）头部透传真实源 IP。
+    #[serde(default)]
+    pub proxy_protocol: bool,
+    /// 允许发送 PROXY protocol 头部的可信代理 IP / CIDR 列表（开启 `proxy_protocol` 时必填）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proxy_protocol_trusted_proxies: Vec<String>,
+    /// PROXY protocol 头部读取超时（毫秒，默认 3000）。
+    #[serde(default = "default_proxy_protocol_timeout_ms")]
+    pub proxy_protocol_timeout_ms: u64,
 }
 
 impl TlsConfig {
@@ -88,6 +102,9 @@ impl Default for TlsConfig {
             enable_h2: false,
             client_ca_cert: None,
             client_auth_required: true,
+            proxy_protocol: false,
+            proxy_protocol_trusted_proxies: Vec::new(),
+            proxy_protocol_timeout_ms: default_proxy_protocol_timeout_ms(),
         }
     }
 }
@@ -101,4 +118,13 @@ pub struct L4ListenerConfig {
     pub host: IpAddr,
     /// 监听端口号（端口内路由与后端由动态配置 `l4_routes` 热更新驱动）。
     pub port: u16,
+    /// 是否在入站连接首部解析 HAProxy PROXY protocol（v1 / v2）头部。
+    #[serde(default)]
+    pub proxy_protocol: bool,
+    /// 允许发送 PROXY protocol 头部的可信代理 IP / CIDR 列表（开启 `proxy_protocol` 时必填）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_proxies: Vec<String>,
+    /// PROXY protocol 头部读取超时（毫秒，默认 3000）。
+    #[serde(default = "default_proxy_protocol_timeout_ms")]
+    pub proxy_protocol_timeout_ms: u64,
 }

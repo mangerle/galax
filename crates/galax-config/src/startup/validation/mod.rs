@@ -4,6 +4,8 @@ mod console;
 mod dynamic_config;
 mod gateway;
 
+pub use gateway::parse_trusted_proxy_list;
+
 /// 校验 HTTP(S) 服务端点 URL 格式（主机、端口与禁止凭据/查询串/片段）。
 ///
 /// `require_scheme=false` 时允许 Nacos `host:port` 形态并默认按 HTTP 解析；
