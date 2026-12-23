@@ -47,6 +47,7 @@ export interface RouteFormState {
   keepaliveEnabled: boolean;
   retry: RetryFormModel;
   retryEnabled: boolean;
+  grpcWeb: boolean;
   upstreamType: 'lb' | 'direct' | 'static';
   serviceName: string;
   directHost: string;
@@ -87,6 +88,7 @@ export function createEmptyRouteForm(): RouteFormState {
     keepaliveEnabled: false,
     retry: createEmptyRetryForm(),
     retryEnabled: false,
+    grpcWeb: false,
     upstreamType: 'lb',
     serviceName: '',
     directHost: '',
@@ -143,6 +145,7 @@ export function hydrateRouteForm(record: RouteView): RouteFormState {
     keepaliveEnabled: timeoutState.keepaliveEnabled,
     retry,
     retryEnabled,
+    grpcWeb: Boolean(record.grpcWeb),
     upstreamType: record.upstreamType || 'lb',
     serviceName: record.serviceName || '',
     directHost: direct.host,
@@ -207,6 +210,7 @@ export function buildRouteDefinition(form: RouteFormState): RouteDefinitionDto {
     timeout:
       serializeTimeoutForm(form.timeout, form.timeoutEnabled, form.keepaliveEnabled) ?? null,
     retry: serializeRetryForm(form.retry, form.retryEnabled) ?? null,
+    grpcWeb: form.grpcWeb,
     upstreamType: form.upstreamType,
     serviceName: form.serviceName,
     directHostVal,

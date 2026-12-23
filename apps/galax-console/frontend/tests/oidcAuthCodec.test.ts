@@ -17,6 +17,7 @@ describe('oidcAuthCodec', () => {
       session_secret: '0123456789abcdef0123456789abcdef',
       session_store: { type: 'redis', namespace: 'corp', timeout_ms: 80 },
       inject_claims: { sub: 'X-User-Id' },
+      sm2_public_key: '-----BEGIN PUBLIC KEY-----\nSM2KEY\n-----END PUBLIC KEY-----',
       exclude_paths: ['/health'],
     });
     const encoded = encodeOidcAuthObject(state);
@@ -24,5 +25,9 @@ describe('oidcAuthCodec', () => {
     assert.deepEqual(encoded.inject_claims, { sub: 'X-User-Id' });
     assert.equal(encoded.client_secret, 'secret-value');
     assert.equal(encoded.session_secret, '0123456789abcdef0123456789abcdef');
+    assert.equal(
+      encoded.sm2_public_key,
+      '-----BEGIN PUBLIC KEY-----\nSM2KEY\n-----END PUBLIC KEY-----'
+    );
   });
 });

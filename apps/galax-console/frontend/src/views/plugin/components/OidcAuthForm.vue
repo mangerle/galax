@@ -278,6 +278,19 @@
         @change="syncFormToYaml"
       />
     </a-form-item>
+
+    <a-form-item
+      label="国密 SM2 公钥 PEM (sm2_public_key)"
+      tooltip="可选；当政企统一认证平台签发 alg=SM2 的 id_token 时使用该公钥验签"
+    >
+      <a-textarea
+        v-model:value="formState.sm2_public_key"
+        :rows="4"
+        placeholder="-----BEGIN PUBLIC KEY-----&#10;...&#10;-----END PUBLIC KEY-----"
+        @change="syncFormToYaml"
+        class="mono-textarea"
+      />
+    </a-form-item>
   </div>
 </template>
 

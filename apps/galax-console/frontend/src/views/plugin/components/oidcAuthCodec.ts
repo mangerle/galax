@@ -30,6 +30,7 @@ export interface OidcAuthFormState {
   inject_claims: OidcClaimPair[];
   inject_access_token_header: string;
   inject_id_token_header: string;
+  sm2_public_key: string;
   exclude_paths: string[];
 }
 
@@ -56,6 +57,7 @@ export const OIDC_AUTH_MANAGED_KEYS = [
   'inject_claims',
   'inject_access_token_header',
   'inject_id_token_header',
+  'sm2_public_key',
   'exclude_paths',
 ];
 
@@ -85,6 +87,7 @@ export function createDefaultOidcAuthState(): OidcAuthFormState {
     inject_claims: [],
     inject_access_token_header: '',
     inject_id_token_header: '',
+    sm2_public_key: '',
     exclude_paths: [],
   };
 }
@@ -144,6 +147,7 @@ export function decodeOidcAuthObject(
     typeof obj.inject_access_token_header === 'string' ? obj.inject_access_token_header : '';
   state.inject_id_token_header =
     typeof obj.inject_id_token_header === 'string' ? obj.inject_id_token_header : '';
+  state.sm2_public_key = typeof obj.sm2_public_key === 'string' ? obj.sm2_public_key : '';
   state.exclude_paths = Array.isArray(obj.exclude_paths) ? (obj.exclude_paths as string[]) : [];
 }
 
@@ -196,6 +200,9 @@ export function encodeOidcAuthObject(state: OidcAuthFormState): Record<string, u
   }
   if (state.inject_id_token_header.trim()) {
     out.inject_id_token_header = state.inject_id_token_header.trim();
+  }
+  if (state.sm2_public_key.trim()) {
+    out.sm2_public_key = state.sm2_public_key.trim();
   }
   return out;
 }

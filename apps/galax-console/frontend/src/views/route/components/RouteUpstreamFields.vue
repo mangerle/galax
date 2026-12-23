@@ -113,6 +113,19 @@
     <a-form-item v-if="form.upstreamType === 'lb'" label="启用 TLS 加密" name="tls">
       <a-switch v-model:checked="form.tls" />
     </a-form-item>
+
+    <a-form-item
+      v-if="
+        (form.upstreamType === 'lb' && form.scheme === 'h2') ||
+        (form.upstreamType === 'direct' &&
+          (form.directProtocol === 'h2c://' || form.directProtocol === 'h2://'))
+      "
+      label="启用 gRPC-Web 桥接 (grpc_web)"
+      name="grpcWeb"
+      tooltip="开启后支持浏览器直连 application/grpc-web[+proto] 与 application/grpc-web-text 流式 Base64 桥接到上游 HTTP/2 gRPC 服务"
+    >
+      <a-switch v-model:checked="form.grpcWeb" />
+    </a-form-item>
     </FormSection>
   </div>
 </template>

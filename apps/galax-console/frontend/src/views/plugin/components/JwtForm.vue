@@ -14,12 +14,14 @@
         <a-select-option value="PS384">PS384 (RSASSA-PSS + SHA384)</a-select-option>
         <a-select-option value="PS512">PS512 (RSASSA-PSS + SHA512)</a-select-option>
         <a-select-option value="EdDSA">EdDSA (Ed25519, 非对称)</a-select-option>
+        <a-select-option value="HSM3">HSM3 (国密 HMAC-SM3, 对称)</a-select-option>
+        <a-select-option value="SM2">SM2 (国密 SM2-with-SM3, 非对称)</a-select-option>
       </a-select>
     </a-form-item>
-    <a-form-item v-if="formState.algorithm.startsWith('HS')" label="HMAC 共享密钥 (secret)">
+    <a-form-item v-if="isSymmetricJwtAlg(formState.algorithm)" label="HMAC 共享密钥 (secret)">
       <a-input-password v-model:value="formState.secret" placeholder="例如: your-shared-secret" @change="syncFormToYaml" />
     </a-form-item>
-    <a-form-item v-else label="公钥 (PEM 格式)" tooltip="RS*/ES*/PS*/EdDSA 系列算法需配置 PEM 格式公钥">
+    <a-form-item v-else label="公钥 (PEM 格式)" tooltip="RS*/ES*/PS*/EdDSA/SM2 系列算法需配置 PEM 格式公钥">
       <a-textarea v-model:value="formState.public_key" :rows="4" placeholder="-----BEGIN PUBLIC KEY-----&#10;...&#10;-----END PUBLIC KEY-----" @change="syncFormToYaml" class="mono-textarea"/>
     </a-form-item>
     <a-row :gutter="16">
@@ -115,6 +117,11 @@ import { usePluginYamlForm } from '../../../composables/usePluginYamlForm';
 const props = defineProps<{ modelValue: string }>();
 const emit = defineEmits<{ (e: 'update:modelValue', value: string): void }>();
 
+function isSymmetricJwtAlg(alg: string): boolean {
+  const upper = alg.trim().toUpperCase();
+  return upper.startsWith('HS') || upper === 'HMAC-SM3' || upper === 'HMAC_SM3';
+}
+
 const formState = reactive({
   algorithm: 'HS256',
   secret: '',
@@ -183,7 +190,7 @@ const { syncFormToYaml } = usePluginYamlForm(
         require_exp: formState.require_exp,
         hide_credentials: formState.hide_credentials,
       };
-      if (formState.algorithm.startsWith('HS')) {
+      if (isSymmetricJwtAlg(formState.algorithm)) {
         if (formState.secret) obj.secret = formState.secret;
       } else if (formState.public_key) {
         obj.public_key = formState.public_key;
