@@ -30,6 +30,7 @@ fn test_build_plugin_cache_sorts_by_order() {
         timeout: None,
         retry: None,
         static_mount: None,
+        grpc_web: false,
     }];
 
     let base = RuntimeConfig {
@@ -89,6 +90,7 @@ fn test_build_plugin_cache_fails_on_unknown_plugin() {
         timeout: None,
         retry: None,
         static_mount: None,
+        grpc_web: false,
     }];
 
     let base = RuntimeConfig {
@@ -135,6 +137,7 @@ fn test_merge_routes_avoids_duplicate_uri() {
         timeout: None,
         retry: None,
         static_mount: None,
+        grpc_web: false,
     });
 
     let mut discovered = HashSet::new();

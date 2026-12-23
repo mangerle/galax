@@ -37,6 +37,7 @@ fn build_registry(route_count: usize) -> RouteRegistry {
             timeout: None,
             retry: None,
             static_mount: None,
+            grpc_web: false,
         })
         .collect();
     RouteRegistry::new(routes).expect("基准路由应构建成功")
@@ -59,6 +60,7 @@ fn build_host_registry(route_count: usize) -> RouteRegistry {
             timeout: None,
             retry: None,
             static_mount: None,
+            grpc_web: false,
         })
         .collect();
     RouteRegistry::new(routes).expect("Host 基准路由应构建成功")
@@ -148,6 +150,7 @@ fn route_matching(c: &mut Criterion) {
         timeout: None,
         retry: None,
         static_mount: None,
+        grpc_web: false,
     };
     c.bench_function("incremental_upsert_1000_routes", |bencher| {
         bencher.iter(|| {

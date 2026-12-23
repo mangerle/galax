@@ -109,6 +109,7 @@ pub struct Route {
     pub static_mount: Option<StaticMountMode>,
     pub timeout: Option<TimeoutConfig>,
     pub retry: Option<RetryConfig>,
+    pub grpc_web: bool,
     pub target: UpstreamTarget,
     /// 预编译的 Method 位掩码
     method_mask: MethodMask,
@@ -190,6 +191,7 @@ struct RouteFields {
     static_mount: Option<StaticMountMode>,
     timeout: Option<TimeoutConfig>,
     retry: Option<RetryConfig>,
+    grpc_web: bool,
 }
 
 impl Route {
@@ -206,6 +208,7 @@ impl Route {
             static_mount,
             timeout,
             retry,
+            grpc_web,
         } = fields;
         Route {
             id,
@@ -218,6 +221,7 @@ impl Route {
             static_mount,
             timeout,
             retry,
+            grpc_web,
             target: compiled.target,
             method_mask: compiled.method_mask,
             compiled_hosts: compiled.compiled_hosts,
@@ -249,6 +253,7 @@ impl Route {
             static_mount: def.static_mount,
             timeout: def.timeout.clone(),
             retry: def.retry.clone(),
+            grpc_web: def.grpc_web,
         })
     }
 }
@@ -266,6 +271,7 @@ impl From<RouteDefinition> for Route {
             static_mount,
             timeout,
             retry,
+            grpc_web,
         } = def;
         Self::from_fields(RouteFields {
             id: Arc::from(id),
@@ -278,6 +284,7 @@ impl From<RouteDefinition> for Route {
             static_mount,
             timeout,
             retry,
+            grpc_web,
         })
     }
 }

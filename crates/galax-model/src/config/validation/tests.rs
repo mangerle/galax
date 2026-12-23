@@ -27,6 +27,7 @@ fn dummy_route(id: &str, path: &str) -> RouteDefinition {
         static_mount: None,
         timeout: None,
         retry: None,
+        grpc_web: false,
     }
 }
 

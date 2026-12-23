@@ -38,6 +38,9 @@ pub struct RouteDefinition {
     /// 路由级上游重试与弹性策略配置（优先于服务级配置）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry: Option<RetryConfig>,
+    /// 是否启用 gRPC-Web（含二进制 `application/grpc-web[+proto]` 与 `application/grpc-web-text` Base64）桥接。
+    #[serde(default)]
+    pub grpc_web: bool,
 }
 
 impl RouteDefinition {
@@ -58,6 +61,7 @@ impl RouteDefinition {
             static_mount: None,
             timeout: None,
             retry: None,
+            grpc_web: false,
         }
     }
 }

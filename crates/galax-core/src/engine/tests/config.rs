@@ -15,6 +15,7 @@ async fn test_route_metrics_evicted_when_route_removed_by_generation() {
         timeout: None,
         retry: None,
         static_mount: None,
+        grpc_web: false,
     };
     let mut config = RuntimeConfig::default();
     config.routes.push(make_route("r1", "/r1/**"));
@@ -66,6 +67,7 @@ async fn test_gateway_new_and_atomic_apply() {
         timeout: None,
         retry: None,
         static_mount: None,
+        grpc_web: false,
     });
 
     let gw = Gateway::new(config.clone(), TimeoutConfig::default(), None).unwrap();
@@ -87,6 +89,7 @@ async fn test_gateway_new_and_atomic_apply() {
         timeout: None,
         retry: None,
         static_mount: None,
+        grpc_web: false,
     });
 
     gw.apply_dynamic(Arc::new(new_config), 0)
@@ -137,6 +140,7 @@ async fn test_gateway_new_and_atomic_apply() {
         timeout: None,
         retry: None,
         static_mount: None,
+        grpc_web: false,
     });
 
     assert!(
@@ -205,6 +209,7 @@ async fn test_apply_config_events_service_change_rebuilds_routes() {
         timeout: None,
         retry: None,
         static_mount: None,
+        grpc_web: false,
     });
     config.services.insert(
         "svc1".to_string(),
@@ -280,6 +285,7 @@ async fn test_apply_config_events_service_timeout_rebuilds_explicit_route_policy
         timeout: None,
         retry: None,
         static_mount: None,
+        grpc_web: false,
     });
     config.services.insert(
         "svc1".to_string(),
@@ -362,6 +368,7 @@ async fn test_stale_config_local_revision_does_not_overwrite_newer_runtime_state
         timeout: None,
         retry: None,
         static_mount: None,
+        grpc_web: false,
     });
     let gw = Gateway::new(RuntimeConfig::default(), TimeoutConfig::default(), None).unwrap();
     gw.apply_dynamic(Arc::new(config), 10)
@@ -385,6 +392,7 @@ async fn test_stale_config_local_revision_does_not_overwrite_newer_runtime_state
         timeout: None,
         retry: None,
         static_mount: None,
+        grpc_web: false,
     });
     gw.apply_config_events(
         Arc::new(stale),
@@ -537,6 +545,7 @@ async fn test_failed_compile_does_not_pollute_policy_slots_or_plugin_cache() {
         }),
         static_mount: None,
         retry: None,
+        grpc_web: false,
     });
     let gw = Gateway::new(initial, TimeoutConfig::default(), None).unwrap();
     let before = gw.engine.state.load_full();
@@ -576,6 +585,7 @@ async fn test_failed_compile_does_not_pollute_policy_slots_or_plugin_cache() {
         timeout: None,
         retry: None,
         static_mount: None,
+        grpc_web: false,
     });
     broken.routes.push(RouteDefinition {
         id: "r-broken".to_string(),
@@ -595,6 +605,7 @@ async fn test_failed_compile_does_not_pollute_policy_slots_or_plugin_cache() {
         timeout: None,
         retry: None,
         static_mount: None,
+        grpc_web: false,
     });
     assert!(
         gw.apply_dynamic(Arc::new(broken), 1).await.is_err(),
@@ -667,6 +678,7 @@ async fn test_route_timeout_premerged_slot_updates_with_service_without_rebuildi
         }),
         static_mount: None,
         retry: None,
+        grpc_web: false,
     });
     config.services.insert(
         "svc1".to_string(),
@@ -758,6 +770,7 @@ async fn test_lb_binding_cell_refreshes_and_seeds_from_ready_registry() {
         timeout: None,
         retry: None,
         static_mount: None,
+        grpc_web: false,
     });
     config.services.insert(
         "svc1".to_string(),

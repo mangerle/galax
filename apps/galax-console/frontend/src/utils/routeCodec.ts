@@ -46,6 +46,7 @@ export interface RouteDefinitionDto {
   static_mount?: StaticMountMode | null;
   timeout?: RouteTimeoutConfig | null;
   retry?: RetryConfig | null;
+  grpc_web?: boolean;
 }
 
 /** 静态资源路由挂载语义：root 按完整请求路径映射，alias 自动裁剪匹配到的挂载前缀。 */
@@ -75,6 +76,7 @@ export interface RouteView {
   stripIndex: number | null;
   timeout: RouteTimeoutConfig | null;
   retry?: RetryConfig | null;
+  grpcWeb?: boolean;
   upstreamType: 'lb' | 'direct' | 'static';
   serviceName: string;
   directHost: string;
@@ -227,6 +229,7 @@ export function routeDefToView(def: RouteDefinitionDto): RouteView {
     stripIndex: def.strip_index ?? null,
     timeout: def.timeout ?? null,
     retry: def.retry ?? null,
+    grpcWeb: def.grpc_web === true,
     upstreamType,
     serviceName,
     directHost,
@@ -252,6 +255,7 @@ export interface RouteFormPayloadInput {
   stripIndex: number | null;
   timeout: RouteTimeoutConfig | null;
   retry?: RetryConfig | null;
+  grpcWeb?: boolean;
   upstreamType: 'lb' | 'direct' | 'static';
   serviceName: string;
   directHostVal: string;
@@ -343,5 +347,6 @@ export function routeFormToDef(input: RouteFormPayloadInput): RouteDefinitionDto
       input.upstreamType === 'static' && input.staticMount === 'alias' ? 'alias' : undefined,
     timeout: input.timeout ?? undefined,
     retry: input.retry ?? undefined,
+    grpc_web: input.grpcWeb === true ? true : undefined,
   };
 }

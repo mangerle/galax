@@ -5,6 +5,7 @@ mod engine;
 mod error;
 mod fs_capabilities;
 mod grpc_transcode;
+mod grpc_web;
 pub mod l4;
 mod mcp;
 mod observability;

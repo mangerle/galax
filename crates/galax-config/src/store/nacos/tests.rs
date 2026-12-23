@@ -405,6 +405,7 @@ fn test_construct_serialize_parse_roundtrip() {
             timeout: None,
             retry: None,
             static_mount: None,
+            grpc_web: false,
         }],
         ..Default::default()
     });

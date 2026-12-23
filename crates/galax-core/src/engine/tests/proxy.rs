@@ -78,6 +78,7 @@ fn test_h2_authority_matches_case_insensitive_host_predicate() {
         timeout: None,
         retry: None,
         static_mount: None,
+        grpc_web: false,
     }];
     let registry = RouteRegistry::new(routes).unwrap();
 
@@ -163,6 +164,7 @@ async fn test_encoded_path_traversal_is_rejected_without_waf_plugin() {
         timeout: None,
         retry: None,
         static_mount: None,
+        grpc_web: false,
     });
     let gateway = Gateway::new(config, TimeoutConfig::default(), None).unwrap();
     gateway.mark_ready();
@@ -208,6 +210,7 @@ async fn test_literal_backslash_path_is_rejected() {
         timeout: None,
         retry: None,
         static_mount: None,
+        grpc_web: false,
     });
     let gateway = Gateway::new(config, TimeoutConfig::default(), None).unwrap();
     gateway.mark_ready();
@@ -264,6 +267,7 @@ fn test_cleanup_orphan_plugins_exact_set_difference() {
         timeout: None,
         retry: None,
         static_mount: None,
+        grpc_web: false,
     };
     let base = RuntimeConfig {
         routes: vec![route],
@@ -447,6 +451,7 @@ async fn test_duplicate_host_header_is_rejected_before_route_match() {
         timeout: None,
         retry: None,
         static_mount: None,
+        grpc_web: false,
     });
     let gateway = Gateway::new(config, TimeoutConfig::default(), None).unwrap();
     gateway.mark_ready();

@@ -77,6 +77,7 @@ pub(super) fn static_route_with(
         static_mount,
         timeout: None,
         retry: None,
+        grpc_web: false,
     }
 }
 
@@ -95,6 +96,7 @@ pub(super) fn static_route(plugins: Vec<PluginDefinition>) -> RouteDefinition {
         static_mount: None,
         timeout: None,
         retry: None,
+        grpc_web: false,
     }
 }
 

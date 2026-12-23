@@ -345,6 +345,7 @@ fn compile_http_routes(
                     static_mount: None,
                     timeout: None,
                     retry: None,
+                    grpc_web: false,
                 });
                 produced_any_route = true;
                 accum.order_seq = accum.order_seq.saturating_add(1);
@@ -456,6 +457,7 @@ fn compile_grpc_routes(
                     static_mount: None,
                     timeout: None,
                     retry: None,
+                    grpc_web: false,
                 });
                 produced_any = true;
                 accum.order_seq = accum.order_seq.saturating_add(1);
@@ -568,6 +570,7 @@ fn compile_tls_routes(
                     sni_hosts: effective_hosts.clone(),
                     upstream: uri.clone(),
                     idle_timeout_secs: None,
+                    upstream_proxy_protocol: None,
                 });
             }
             produced_any = true;

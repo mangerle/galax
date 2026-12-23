@@ -199,10 +199,11 @@ impl RouteCompileState<'_> {
                                 format!("路由 [{}] 无法编译为网络上游目标", route.id),
                             )
                         })?;
-                    CompiledTarget::Proxy {
-                        upstream,
-                        codec: None,
-                    }
+                    let codec = route.grpc_web.then(|| {
+                        Arc::new(crate::grpc_web::GrpcWebCodecFactory)
+                            as Arc<dyn crate::proxy::protocol::StreamCodecFactory>
+                    });
+                    CompiledTarget::Proxy { upstream, codec }
                 }
             }
         };
@@ -513,6 +514,7 @@ pub(crate) fn build_dynamic_routes(
             timeout: None,
             retry: None,
             static_mount: None,
+            grpc_web: false,
         };
         let route = Arc::new(Route::from(def));
         let metrics = prev_dynamic_routes

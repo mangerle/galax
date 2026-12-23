@@ -49,6 +49,7 @@ pub(super) fn build_grpc_transcode_routes(
             timeout: None,
             retry: None,
             static_mount: None,
+            grpc_web: false,
         });
         bindings.insert(id, compiled.clone());
     }
@@ -83,5 +84,6 @@ pub(crate) fn build_mcp_catchall_route(base: &RuntimeConfig) -> Option<RouteDefi
         timeout: None,
         retry: None,
         static_mount: None,
+        grpc_web: false,
     })
 }

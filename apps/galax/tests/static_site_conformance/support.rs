@@ -159,6 +159,7 @@ fn build_static_route(
         static_mount: Some(mount),
         timeout: None,
         retry: None,
+        grpc_web: false,
     }
 }
 

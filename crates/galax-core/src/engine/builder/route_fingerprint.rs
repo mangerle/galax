@@ -47,6 +47,7 @@ pub(super) fn route_definition_fingerprint(def: &RouteDefinition) -> u64 {
             static_mount: def.static_mount,
             timeout: def.timeout.as_ref(),
             retry: def.retry.as_ref(),
+            grpc_web: def.grpc_web,
         },
         &mut hasher,
     );
@@ -67,6 +68,7 @@ pub(super) fn route_fingerprint_from_route(route: &Route) -> u64 {
             static_mount: route.static_mount,
             timeout: route.timeout.as_ref(),
             retry: route.retry.as_ref(),
+            grpc_web: route.grpc_web,
         },
         &mut hasher,
     );
@@ -84,6 +86,7 @@ struct RouteFingerprintFields<'a> {
     static_mount: Option<StaticMountMode>,
     timeout: Option<&'a TimeoutConfig>,
     retry: Option<&'a RetryConfig>,
+    grpc_web: bool,
 }
 
 /// 对 JSON 参数做结构化哈希，避免序列化临时字符串；对象键在默认 `BTreeMap` 下有序遍历。
@@ -192,6 +195,7 @@ fn hash_route_fields<H: Hasher>(fields: &RouteFingerprintFields<'_>, hasher: &mu
             retry.total_budget_ms.hash(hasher);
         }
     }
+    fields.grpc_web.hash(hasher);
 }
 
 fn hash_predicates<H: Hasher>(predicates: &Predicates, hasher: &mut H) {
